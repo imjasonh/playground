@@ -1774,7 +1774,7 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 	if ok {
 		n = copy(p, overlayData[pageOffset:])
 		f.mu.Unlock()
-		f.logger.Debug("local overlay page hit", "source", source, "page", pgno, "txid", sourceTXID, "n", n)
+		f.logger.Debug("local overlay page hit", "overlay_source", source, "page", pgno, "txid", sourceTXID, "n", n)
 
 		// Update the first page to pretend like we are in journal mode.
 		if off == 0 && len(p) >= 28 {
