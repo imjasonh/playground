@@ -1,8 +1,8 @@
 # stream-boids runs on one Spot VM in a regional managed instance group.
-# When Google preempts the VM, it stops, the group starts it again once
-# its zone has capacity, and it picks the stream up again. YouTube keeps
-# the broadcast live across the gap when the broadcast was scheduled with
-# Auto-start on and Auto-stop off.
+# When Google preempts the VM, it stops, the group repairs it in any zone
+# in the region that has capacity, and it picks the stream up again.
+# YouTube keeps the broadcast live across the gap when the broadcast was
+# scheduled with Auto-start on and Auto-stop off.
 #
 # The stream key and YouTube API key live in Secret Manager. This stack
 # creates the two secrets without versions: add each value with gcloud,
@@ -218,8 +218,21 @@ resource "google_compute_region_instance_group_manager" "vm" {
   base_instance_name = var.name
   target_size        = var.running ? 1 : 0
 
+  # Allow the group to place and repair the VM in any zone in the region
+  # that has Spot capacity, rather than staying pinned to a preempted zone.
+  distribution_policy_zones        = data.google_compute_zones.available.names
+  distribution_policy_target_shape = "ANY"
+
   version {
     instance_template = google_compute_instance_template.vm.id
+  }
+
+  instance_lifecycle_policy {
+    default_action_on_failure = "REPAIR"
+    force_update_on_repair    = "YES"
+    on_repair {
+      allow_changing_zone = "YES"
+    }
   }
 
   # Never surge: two VMs would stream to the same key at once. A new
