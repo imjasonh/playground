@@ -534,10 +534,12 @@ dependencies = [
 name = "git-server-omniscience"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "git-server",
  "omniscience",
  "serde",
  "serde_json",
+ "sha1",
 ]
 
 [[package]]

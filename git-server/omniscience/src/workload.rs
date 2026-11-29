@@ -6,15 +6,22 @@
 //! maintenance repacks.
 
 use crate::protocol::GuestOp;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use git_server::object::{encode_tree, hash_object, ObjType, Oid, TreeEntry};
+use git_server::pack::delta::encode_entry_header;
 use git_server::pack::write::{deflate, PackWriter};
+use git_server::pack::TYPE_OFS_DELTA;
 use git_server::pktline::{delim_pkt, flush_pkt, parse_all, text_pkt, Pkt};
 use omniscience::rng::DetRng;
+use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
+use std::io::Write;
 
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 pub const REPO_NAME: &str = "demo";
 pub const BRANCHES: &[&str] = &["refs/heads/main", "refs/heads/dev", "refs/heads/feat"];
+pub const TAGS: &[&str] = &["refs/tags/v1", "refs/tags/v2"];
 pub const FILES: &[&str] = &[
     "README.md",
     "src.rs",
@@ -46,12 +53,22 @@ pub enum OpMeta {
         objects: Vec<(Oid, ObjType, Vec<u8>)>,
         /// True if this push included a thin `REF_DELTA` referencing a prior pack's blob.
         used_thin_delta: bool,
+        /// True if this push included an `OFS_DELTA` entry.
+        used_ofs_delta: bool,
         /// True if this push deleted a file from the tree.
         deleted_file: bool,
+        /// True if the request body was gzip-compressed.
+        used_gzip: bool,
     },
     /// Multi-ref push updating 2 refs in a single `git-receive-pack` request.
     MultiPush {
         updates: Vec<MultiRefUpdate>,
+        objects: Vec<(Oid, ObjType, Vec<u8>)>,
+    },
+    /// Annotated tag push (`refs/tags/*` pointing at an `ObjType::Tag` object).
+    TagPush {
+        refname: String,
+        tag_oid: String,
         objects: Vec<(Oid, ObjType, Vec<u8>)>,
     },
     /// Intentionally malformed/corrupt push (truncated pack, bad checksum, or
@@ -68,7 +85,12 @@ pub enum OpMeta {
         has_have: bool,
         filtered: bool,
         shallow: bool,
+        used_gzip: bool,
     },
+    InfoRefs {
+        service: &'static str,
+    },
+    LsRefs,
     BlobRead {
         refname: String,
         path: String,
@@ -80,6 +102,11 @@ pub enum OpMeta {
     TreeRead {
         refname: String,
         subdir: Option<String>,
+    },
+    RefsApi,
+    HttpRepack,
+    ErrorProbe {
+        kind: &'static str,
     },
     Status,
     Repack {
@@ -111,6 +138,8 @@ pub struct AckedPush {
 pub struct GitClientModel {
     /// Latest acknowledged tip per branch (updated when a push receives `ok`).
     pub branches: BTreeMap<String, BranchModel>,
+    /// Latest acknowledged annotated tag OIDs (`refs/tags/* -> tag_oid`).
+    pub tags: BTreeMap<String, String>,
     /// Branches with a DeleteRef that was spawned (and might have committed in
     /// the DO even if the Worker crashed before replying). Cleared when a
     /// subsequent non-delete push to the branch is acknowledged.
@@ -134,24 +163,37 @@ impl GitClientModel {
 
         // If no branches exist yet, always start with a push to main.
         if self.branches.is_empty() {
-            return self.make_push(rng, "refs/heads/main", now_ms, &nonce, false, false, false);
+            return self.make_push(
+                rng,
+                "refs/heads/main",
+                now_ms,
+                &nonce,
+                false,
+                false,
+                false,
+                false,
+            );
         }
 
-        // Weighted mix of operations to maximize interesting interleavings:
-        // 34% single-ref push (incl. thin REF_DELTA, file deletes, nested subdirs, stale CAS, force-push)
-        // 10% multi-ref push (2 branches in one receive-pack, partial CAS races)
-        // 20% maintenance repack (small budget so repacks & sweeps happen often)
-        // 14% protocol v2 fetch (full, incremental `have`, shallow `deepen 1`, partial `filter blob:none`)
-        // 12% API reads (file, blame, tree incl. subdirs)
-        // 4%  branch delete (including occasional main delete to test HEAD fallback)
-        // 4%  adversarial / malformed push (must be cleanly rejected!)
-        // 2%  status
+        // Weighted mix of operations to maximize interesting interleavings and
+        // cover all git-server HTTP routes, pack encodings, and protocol v2 paths:
+        // 30% single-ref push (thin REF_DELTA, OFS_DELTA, gzip, file deletes, nested subdirs, stale CAS, force-push)
+        //  8% multi-ref push (2 branches in one receive-pack, partial CAS races)
+        //  4% annotated tag push (`refs/tags/*` with ObjType::Tag)
+        // 16% maintenance repack (14% GuestOp::Repack + 2% POST /api/<repo>/repack)
+        // 14% protocol v2 fetch (full, incremental `have` + `thin-pack`, shallow `deepen 1`, `blob:none`/`blob:limit`/`tree:depth`, gzip)
+        //  4% protocol discovery (`info/refs` upload/receive-pack, `command=ls-refs` with peel/symrefs)
+        // 12% API reads (file, blame, tree incl. subdirs & tag peeling, `/api/<repo>/refs`, `/api/<repo>`)
+        //  4% branch delete (including occasional main delete to test HEAD fallback)
+        //  4% adversarial / malformed push (must be cleanly rejected!)
+        //  4% HTTP / protocol error probes (404, 405, invalid repo, bad service, invalid filter)
         let roll = rng.gen_range(100);
-        if roll < 34 {
+        if roll < 30 {
             let branch = BRANCHES[rng.gen_range(BRANCHES.len())];
             let force_stale = rng.chance(15, 100);
             let force_rewrite = rng.chance(15, 100);
-            let try_thin = rng.chance(40, 100);
+            let try_ofs = rng.chance(25, 100);
+            let try_thin = !try_ofs && rng.chance(40, 100);
             self.make_push(
                 rng,
                 branch,
@@ -160,10 +202,13 @@ impl GitClientModel {
                 force_stale,
                 force_rewrite,
                 try_thin,
+                try_ofs,
             )
-        } else if roll < 44 {
+        } else if roll < 38 {
             self.make_multi_push(rng, now_ms, &nonce)
-        } else if roll < 64 {
+        } else if roll < 42 {
+            self.make_tag_push(rng, now_ms, &nonce)
+        } else if roll < 56 {
             let max_packs = 2 + rng.gen_range(3); // 2..=4
             let op = GuestOp::Repack {
                 repo: REPO_NAME.to_string(),
@@ -174,13 +219,30 @@ impl GitClientModel {
                 grace_ms: 5_000,
             };
             (op, OpMeta::Repack { nonce })
-        } else if roll < 78 {
+        } else if roll < 58 {
+            let op = GuestOp::Http {
+                method: "POST".to_string(),
+                path: format!("/api/{REPO_NAME}/repack"),
+                headers: vec![("cf-ray".to_string(), format!("omni-{nonce}"))],
+                body: vec![],
+                nonce,
+            };
+            (op, OpMeta::HttpRepack)
+        } else if roll < 72 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
             let branch = &keys[rng.gen_range(keys.len())];
             let bm = &self.branches[branch];
             let want_oid = bm.tip_oid.clone();
-            let filtered = rng.chance(25, 100);
-            let shallow = rng.chance(25, 100);
+            let filter_spec: Option<&str> = match rng.gen_range(12) {
+                0 => Some("blob:none"),
+                1 => Some("blob:limit=128"),
+                2 => Some("blob:limit=1k"),
+                3 => Some("tree:0"),
+                4 => Some("tree:1"),
+                _ => None,
+            };
+            let filtered = filter_spec.is_some();
+            let shallow = rng.chance(22, 100);
             let have_oid = if rng.chance(35, 100) {
                 bm.prev_oid.clone()
             } else {
@@ -191,8 +253,11 @@ impl GitClientModel {
             body.extend_from_slice(&text_pkt("command=fetch"));
             body.extend_from_slice(&text_pkt("agent=omniscience/0.1"));
             body.extend_from_slice(delim_pkt());
-            if filtered {
-                body.extend_from_slice(&text_pkt("filter blob:none"));
+            if has_have && rng.chance(60, 100) {
+                body.extend_from_slice(&text_pkt("thin-pack"));
+            }
+            if let Some(spec) = filter_spec {
+                body.extend_from_slice(&text_pkt(&format!("filter {spec}")));
             }
             if shallow {
                 body.extend_from_slice(&text_pkt("deepen 1"));
@@ -203,10 +268,23 @@ impl GitClientModel {
             }
             body.extend_from_slice(&text_pkt("done"));
             body.extend_from_slice(flush_pkt());
+
+            let used_gzip = rng.chance(25, 100);
+            let mut headers = vec![
+                ("git-protocol".to_string(), "version=2".to_string()),
+                ("cf-ray".to_string(), format!("omni-{nonce}")),
+            ];
+            let body = if used_gzip {
+                headers.push(("content-encoding".to_string(), "gzip".to_string()));
+                gzip_bytes(&body)
+            } else {
+                body
+            };
+
             let op = GuestOp::Http {
                 method: "POST".to_string(),
                 path: format!("/{REPO_NAME}/git-upload-pack"),
-                headers: vec![("git-protocol".to_string(), "version=2".to_string())],
+                headers,
                 body,
                 nonce,
             };
@@ -217,12 +295,75 @@ impl GitClientModel {
                     has_have,
                     filtered,
                     shallow,
+                    used_gzip,
                 },
             )
-        } else if roll < 90 {
+        } else if roll < 76 {
+            match rng.gen_range(3) {
+                0 => {
+                    let op = GuestOp::Http {
+                        method: "GET".to_string(),
+                        path: format!("/{REPO_NAME}/info/refs?service=git-upload-pack"),
+                        headers: vec![("git-protocol".to_string(), "version=2".to_string())],
+                        body: vec![],
+                        nonce,
+                    };
+                    (
+                        op,
+                        OpMeta::InfoRefs {
+                            service: "git-upload-pack",
+                        },
+                    )
+                }
+                1 => {
+                    let op = GuestOp::Http {
+                        method: "GET".to_string(),
+                        path: format!("/{REPO_NAME}/info/refs?service=git-receive-pack"),
+                        headers: vec![],
+                        body: vec![],
+                        nonce,
+                    };
+                    (
+                        op,
+                        OpMeta::InfoRefs {
+                            service: "git-receive-pack",
+                        },
+                    )
+                }
+                _ => {
+                    let mut body = Vec::new();
+                    body.extend_from_slice(&text_pkt("command=ls-refs"));
+                    body.extend_from_slice(delim_pkt());
+                    body.extend_from_slice(&text_pkt("peel"));
+                    body.extend_from_slice(&text_pkt("symrefs"));
+                    body.extend_from_slice(&text_pkt("unborn"));
+                    if rng.chance(40, 100) {
+                        body.extend_from_slice(&text_pkt("ref-prefix refs/"));
+                    }
+                    body.extend_from_slice(flush_pkt());
+                    let op = GuestOp::Http {
+                        method: "POST".to_string(),
+                        path: format!("/{REPO_NAME}/git-upload-pack"),
+                        headers: vec![("git-protocol".to_string(), "version=2".to_string())],
+                        body,
+                        nonce,
+                    };
+                    (op, OpMeta::LsRefs)
+                }
+            }
+        } else if roll < 88 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
             let branch = keys[rng.gen_range(keys.len())].clone();
-            let short_ref = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+            let short_ref = if !self.tags.is_empty() && rng.chance(20, 100) {
+                let tag_keys: Vec<String> = self.tags.keys().cloned().collect();
+                let t = &tag_keys[rng.gen_range(tag_keys.len())];
+                t.strip_prefix("refs/tags/").unwrap_or(t).to_string()
+            } else {
+                branch
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&branch)
+                    .to_string()
+            };
             let files: Vec<String> = self.branches[&branch].files.keys().cloned().collect();
             let path = if files.is_empty() {
                 FILES[0].to_string()
@@ -230,7 +371,7 @@ impl GitClientModel {
                 files[rng.gen_range(files.len())].clone()
             };
             let api_roll = rng.gen_range(100);
-            if api_roll < 42 {
+            if api_roll < 34 {
                 let op = GuestOp::Http {
                     method: "GET".to_string(),
                     path: format!("/api/{REPO_NAME}/file/{short_ref}/{path}"),
@@ -241,11 +382,11 @@ impl GitClientModel {
                 (
                     op,
                     OpMeta::BlobRead {
-                        refname: branch,
+                        refname: short_ref,
                         path,
                     },
                 )
-            } else if api_roll < 78 {
+            } else if api_roll < 64 {
                 let op = GuestOp::Http {
                     method: "GET".to_string(),
                     path: format!("/api/{REPO_NAME}/blame/{short_ref}/{path}"),
@@ -256,11 +397,11 @@ impl GitClientModel {
                 (
                     op,
                     OpMeta::BlameRead {
-                        refname: branch,
+                        refname: short_ref,
                         path,
                     },
                 )
-            } else {
+            } else if api_roll < 82 {
                 let subdir = if rng.chance(50, 100) {
                     Some(if rng.chance(50, 100) {
                         "dir".to_string()
@@ -284,12 +425,30 @@ impl GitClientModel {
                 (
                     op,
                     OpMeta::TreeRead {
-                        refname: branch,
+                        refname: short_ref,
                         subdir,
                     },
                 )
+            } else if api_roll < 92 {
+                let op = GuestOp::Http {
+                    method: "GET".to_string(),
+                    path: format!("/api/{REPO_NAME}/refs"),
+                    headers: vec![],
+                    body: vec![],
+                    nonce,
+                };
+                (op, OpMeta::RefsApi)
+            } else {
+                let op = GuestOp::Http {
+                    method: "GET".to_string(),
+                    path: format!("/api/{REPO_NAME}"),
+                    headers: vec![],
+                    body: vec![],
+                    nonce,
+                };
+                (op, OpMeta::Status)
             }
-        } else if roll < 94 {
+        } else if roll < 92 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
             let branch = keys[rng.gen_range(keys.len())].clone();
             let old_oid = self.branches[&branch].tip_oid.clone();
@@ -313,17 +472,10 @@ impl GitClientModel {
                     old_oid,
                 },
             )
-        } else if roll < 98 {
+        } else if roll < 96 {
             self.make_bad_push(rng, &nonce)
         } else {
-            let op = GuestOp::Http {
-                method: "GET".to_string(),
-                path: format!("/api/{REPO_NAME}"),
-                headers: vec![],
-                body: vec![],
-                nonce,
-            };
-            (op, OpMeta::Status)
+            self.make_error_probe(rng, &nonce)
         }
     }
 
@@ -337,6 +489,7 @@ impl GitClientModel {
         force_stale: bool,
         force_rewrite: bool,
         try_thin: bool,
+        try_ofs: bool,
     ) -> (GuestOp, OpMeta) {
         let existing = self.branches.get(branch).cloned();
         let (old_oid, parent_oid, mut files) = match existing {
@@ -451,16 +604,31 @@ impl GitClientModel {
         self.commit_files.insert(new_oid.clone(), files.clone());
 
         let used_thin_delta = !thin_deltas.is_empty();
-        let total_entries = (full_objects_for_pack.len() + thin_deltas.len()) as u32;
-        let mut pw = PackWriter::new(total_entries);
-        for (ty, data) in &full_objects_for_pack {
-            pw.add_full(*ty, data);
-        }
-        for (base_oid, delta) in &thin_deltas {
-            let compressed = deflate(delta);
-            pw.add_ref_delta_precompressed(*base_oid, delta.len() as u64, &compressed);
-        }
-        let (pack_bytes, _) = pw.finish();
+        let mut used_ofs_delta = false;
+        let pack_bytes = if try_ofs
+            && !used_thin_delta
+            && full_objects_for_pack
+                .first()
+                .is_some_and(|(ty, b)| *ty == ObjType::Blob && b.len() >= 8)
+        {
+            used_ofs_delta = true;
+            let (_, target_blob) = full_objects_for_pack.remove(0);
+            let split = target_blob.len() / 2;
+            let base_blob = target_blob[..split].to_vec();
+            let delta = build_append_delta(base_blob.len(), &target_blob[split..]);
+            build_ofs_delta_pack(ObjType::Blob, &base_blob, &delta, &full_objects_for_pack)
+        } else {
+            let total_entries = (full_objects_for_pack.len() + thin_deltas.len()) as u32;
+            let mut pw = PackWriter::new(total_entries);
+            for (ty, data) in &full_objects_for_pack {
+                pw.add_full(*ty, data);
+            }
+            for (base_oid, delta) in &thin_deltas {
+                let compressed = deflate(delta);
+                pw.add_ref_delta_precompressed(*base_oid, delta.len() as u64, &compressed);
+            }
+            pw.finish().0
+        };
 
         let mut body = Vec::new();
         body.extend_from_slice(&text_pkt(&format!(
@@ -469,10 +637,19 @@ impl GitClientModel {
         body.extend_from_slice(flush_pkt());
         body.extend_from_slice(&pack_bytes);
 
+        let used_gzip = rng.chance(25, 100);
+        let mut headers = vec![("cf-ray".to_string(), format!("omni-{nonce}"))];
+        let body = if used_gzip {
+            headers.push(("content-encoding".to_string(), "gzip".to_string()));
+            gzip_bytes(&body)
+        } else {
+            body
+        };
+
         let op = GuestOp::Http {
             method: "POST".to_string(),
             path: format!("/{REPO_NAME}/git-receive-pack"),
-            headers: vec![],
+            headers,
             body,
             nonce: nonce.to_string(),
         };
@@ -483,7 +660,9 @@ impl GitClientModel {
             files,
             objects,
             used_thin_delta,
+            used_ofs_delta,
             deleted_file,
+            used_gzip,
         };
         (op, meta)
     }
@@ -689,6 +868,116 @@ impl GitClientModel {
         (op, OpMeta::BadPush { kind })
     }
 
+    fn make_tag_push(&mut self, rng: &mut DetRng, now_ms: i64, nonce: &str) -> (GuestOp, OpMeta) {
+        let keys: Vec<String> = self.branches.keys().cloned().collect();
+        let branch = &keys[rng.gen_range(keys.len())];
+        let target_oid = self.branches[branch].tip_oid.clone();
+        let tag_ref = TAGS[rng.gen_range(TAGS.len())].to_string();
+        let tag_name = tag_ref.strip_prefix("refs/tags/").unwrap_or(&tag_ref);
+        let old_oid = self
+            .tags
+            .get(&tag_ref)
+            .cloned()
+            .unwrap_or_else(|| ZERO_OID.to_string());
+
+        let ts = (now_ms / 1000).max(1_700_000_000);
+        let tag_bytes = format!(
+            "object {target_oid}\n\
+             type commit\n\
+             tag {tag_name}\n\
+             tagger Omni <omni@example.com> {ts} +0000\n\n\
+             release #{}\n",
+            self.seq
+        )
+        .into_bytes();
+        let tag_oid = hash_object(ObjType::Tag, &tag_bytes);
+        let tag_hex = tag_oid.to_hex();
+
+        let mut pw = PackWriter::new(1);
+        pw.add_full(ObjType::Tag, &tag_bytes);
+        let (pack_bytes, _) = pw.finish();
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&text_pkt(&format!(
+            "{old_oid} {tag_hex} {tag_ref}\0report-status"
+        )));
+        body.extend_from_slice(flush_pkt());
+        body.extend_from_slice(&pack_bytes);
+
+        let op = GuestOp::Http {
+            method: "POST".to_string(),
+            path: format!("/{REPO_NAME}/git-receive-pack"),
+            headers: vec![],
+            body,
+            nonce: nonce.to_string(),
+        };
+        let meta = OpMeta::TagPush {
+            refname: tag_ref,
+            tag_oid: tag_hex,
+            objects: vec![(tag_oid, ObjType::Tag, tag_bytes)],
+        };
+        (op, meta)
+    }
+
+    fn make_error_probe(&mut self, rng: &mut DetRng, nonce: &str) -> (GuestOp, OpMeta) {
+        let (kind, method, path, headers, body) = match rng.gen_range(5) {
+            0 => (
+                "not_found",
+                "GET",
+                format!("/api/{REPO_NAME}/does-not-exist"),
+                vec![],
+                vec![],
+            ),
+            1 => (
+                "bad_repo_name",
+                "GET",
+                "/.hidden/info/refs?service=git-upload-pack".to_string(),
+                vec![],
+                vec![],
+            ),
+            2 => (
+                "bad_service",
+                "GET",
+                format!("/{REPO_NAME}/info/refs?service=bogus-service"),
+                vec![],
+                vec![],
+            ),
+            3 => {
+                let mut b = Vec::new();
+                b.extend_from_slice(&text_pkt("command=fetch"));
+                b.extend_from_slice(delim_pkt());
+                b.extend_from_slice(&text_pkt("filter invalid:spec"));
+                b.extend_from_slice(&text_pkt("done"));
+                b.extend_from_slice(flush_pkt());
+                (
+                    "bad_filter",
+                    "POST",
+                    format!("/{REPO_NAME}/git-upload-pack"),
+                    vec![("git-protocol".to_string(), "version=2".to_string())],
+                    b,
+                )
+            }
+            _ => (
+                "bad_gzip",
+                "POST",
+                format!("/{REPO_NAME}/git-upload-pack"),
+                vec![
+                    ("git-protocol".to_string(), "version=2".to_string()),
+                    ("content-encoding".to_string(), "gzip".to_string()),
+                ],
+                b"not-valid-gzip".to_vec(),
+            ),
+        };
+        let op = GuestOp::Http {
+            method: method.to_string(),
+            path,
+            headers,
+            body,
+            nonce: nonce.to_string(),
+        };
+        (op, OpMeta::ErrorProbe { kind })
+    }
+
     /// Record the outcome of a completed push/delete operation into the shadow model.
     pub fn observe_push_response(
         &mut self,
@@ -794,6 +1083,17 @@ impl GitClientModel {
                     PushStatus::Accepted
                 }
             }
+            OpMeta::TagPush {
+                refname,
+                tag_oid,
+                objects,
+            } => {
+                for (oid, ty, data) in objects {
+                    self.known_objects.insert(*oid, (*ty, data.clone()));
+                }
+                self.tags.insert(refname.clone(), tag_oid.clone());
+                PushStatus::Accepted
+            }
             OpMeta::DeleteRef { refname, .. } => {
                 self.branches.remove(refname);
                 PushStatus::Accepted
@@ -801,6 +1101,65 @@ impl GitClientModel {
             _ => PushStatus::Accepted,
         }
     }
+}
+
+/// Encode a Git `OFS_DELTA` negative relative offset (exact inverse of
+/// `git_server::pack::delta::parse_ofs_delta_offset`).
+fn encode_ofs_delta_offset(mut n: u64) -> Vec<u8> {
+    let mut buf = vec![(n & 0x7f) as u8];
+    while n >= 128 {
+        n = (n >> 7) - 1;
+        buf.push(0x80 | (n & 0x7f) as u8);
+    }
+    buf.reverse();
+    buf
+}
+
+/// Build a valid Git packfile containing `base` as a full entry, a delta entry
+/// encoded as `OFS_DELTA` pointing backwards to `base`, and `rest` as full entries.
+fn build_ofs_delta_pack(
+    base_ty: ObjType,
+    base_data: &[u8],
+    delta_bytes: &[u8],
+    rest: &[(ObjType, Vec<u8>)],
+) -> Vec<u8> {
+    let total = (2 + rest.len()) as u32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PACK");
+    out.extend_from_slice(&2u32.to_be_bytes());
+    out.extend_from_slice(&total.to_be_bytes());
+
+    let base_offset = out.len() as u64;
+    out.extend_from_slice(&encode_entry_header(
+        base_ty.pack_type(),
+        base_data.len() as u64,
+    ));
+    out.extend_from_slice(&deflate(base_data));
+
+    let delta_offset = out.len() as u64;
+    let rel = delta_offset - base_offset;
+    out.extend_from_slice(&encode_entry_header(
+        TYPE_OFS_DELTA,
+        delta_bytes.len() as u64,
+    ));
+    out.extend_from_slice(&encode_ofs_delta_offset(rel));
+    out.extend_from_slice(&deflate(delta_bytes));
+
+    for (ty, data) in rest {
+        out.extend_from_slice(&encode_entry_header(ty.pack_type(), data.len() as u64));
+        out.extend_from_slice(&deflate(data));
+    }
+
+    let sum: [u8; 20] = Sha1::digest(&out).into();
+    out.extend_from_slice(&sum);
+    out
+}
+
+/// Gzip-compress `data` for `Content-Encoding: gzip` HTTP requests.
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(data).expect("gzip write");
+    enc.finish().expect("gzip finish")
 }
 
 /// Recursively build Git tree objects from a flat map of `path -> blob Oid`

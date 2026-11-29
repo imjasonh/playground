@@ -161,7 +161,10 @@ impl Target for GitServerTarget {
             serde_json::from_slice(result_bytes).expect("valid GuestResult json");
         match (&meta.op, res) {
             (
-                OpMeta::Push { .. } | OpMeta::MultiPush { .. } | OpMeta::DeleteRef { .. },
+                OpMeta::Push { .. }
+                | OpMeta::MultiPush { .. }
+                | OpMeta::TagPush { .. }
+                | OpMeta::DeleteRef { .. },
                 GuestResult::Http { status, body, .. },
             ) => {
                 let pstatus = self
@@ -172,6 +175,9 @@ impl Target for GitServerTarget {
                         ledger.sometimes("push_accepted", true);
                         if pstatus == PushStatus::PartialAccept {
                             ledger.sometimes("multi_push_partial_accept", true);
+                        }
+                        if matches!(meta.op, OpMeta::TagPush { .. }) {
+                            ledger.sometimes("annotated_tag_push_accepted", true);
                         }
                         if matches!(
                             meta.op,
@@ -185,11 +191,29 @@ impl Target for GitServerTarget {
                         if matches!(
                             meta.op,
                             OpMeta::Push {
+                                used_ofs_delta: true,
+                                ..
+                            }
+                        ) {
+                            ledger.sometimes("ofs_delta_push_accepted", true);
+                        }
+                        if matches!(
+                            meta.op,
+                            OpMeta::Push {
                                 deleted_file: true,
                                 ..
                             }
                         ) {
                             ledger.sometimes("file_deleted_push_accepted", true);
+                        }
+                        if matches!(
+                            meta.op,
+                            OpMeta::Push {
+                                used_gzip: true,
+                                ..
+                            }
+                        ) {
+                            ledger.sometimes("gzip_request_succeeded", true);
                         }
                         if meta.had_r2_transient {
                             ledger.sometimes("r2_transient_retry_survived", true);
@@ -237,12 +261,19 @@ impl Target for GitServerTarget {
                 }
                 format!("done repack -> ok={ok} {outcome}")
             }
+            (OpMeta::HttpRepack, GuestResult::Http { status, .. }) => {
+                if status == 200 {
+                    ledger.sometimes("http_repack_succeeded", true);
+                }
+                format!("done http-repack -> HTTP {status}")
+            }
             (
                 OpMeta::Fetch {
                     want_oid,
                     has_have,
                     filtered,
                     shallow,
+                    used_gzip,
                 },
                 GuestResult::Http { status, body, .. },
             ) => {
@@ -273,6 +304,9 @@ impl Target for GitServerTarget {
                         if *shallow {
                             ledger.sometimes("fetch_shallow_succeeded", true);
                         }
+                        if *used_gzip {
+                            ledger.sometimes("gzip_request_succeeded", true);
+                        }
                     }
                 }
                 format!(
@@ -280,6 +314,30 @@ impl Target for GitServerTarget {
                     want_oid,
                     body.len()
                 )
+            }
+            (OpMeta::InfoRefs { service }, GuestResult::Http { status, body, .. }) => {
+                if status == 200 {
+                    let valid = git_server::pktline::parse_all(&body).is_ok();
+                    ledger.always("info_refs_200_valid_pktline", valid, step, || {
+                        format!("GET info/refs?service={service} returned invalid pkt-line")
+                    });
+                    if valid {
+                        ledger.sometimes("info_refs_succeeded", true);
+                    }
+                }
+                format!("done info-refs({service}) -> HTTP {status}")
+            }
+            (OpMeta::LsRefs, GuestResult::Http { status, body, .. }) => {
+                if status == 200 {
+                    let valid = git_server::pktline::parse_all(&body).is_ok();
+                    ledger.always("ls_refs_200_valid_pktline", valid, step, || {
+                        "POST ls-refs returned invalid pkt-line".to_string()
+                    });
+                    if valid {
+                        ledger.sometimes("ls_refs_succeeded", true);
+                    }
+                }
+                format!("done ls-refs -> HTTP {status}")
             }
             (OpMeta::BlobRead { refname, path }, GuestResult::Http { status, body, .. }) => {
                 if status == 200 {
@@ -331,6 +389,32 @@ impl Target for GitServerTarget {
                     }
                 }
                 format!("done tree({refname}/{subdir:?}) -> HTTP {status}")
+            }
+            (OpMeta::RefsApi, GuestResult::Http { status, body, .. }) => {
+                if status == 200 {
+                    let valid = serde_json::from_slice::<serde_json::Value>(&body).is_ok();
+                    ledger.always("refs_api_200_valid_json", valid, step, || {
+                        "GET /api/refs returned invalid JSON".to_string()
+                    });
+                    if valid {
+                        ledger.sometimes("refs_api_succeeded", true);
+                    }
+                }
+                format!("done refs-api -> HTTP {status}")
+            }
+            (OpMeta::ErrorProbe { kind }, GuestResult::Http { status, body, .. }) => {
+                let rejected = status >= 400
+                    || (*kind == "bad_filter" && String::from_utf8_lossy(&body).contains("ERR "));
+                ledger.always("error_probe_rejected", rejected, step, || {
+                    format!(
+                        "error probe ({kind}) unexpectedly returned HTTP {status}: {:?}",
+                        String::from_utf8_lossy(&body)
+                    )
+                });
+                if rejected {
+                    ledger.sometimes("error_probe_rejected_cleanly", true);
+                }
+                format!("done probe({kind}) -> HTTP {status}")
             }
             (OpMeta::Status, GuestResult::Http { status, .. }) => {
                 if status == 200 {
@@ -519,40 +603,69 @@ fn check_git_server_invariants(
                 graph_err = Some(format!("ref {refname} has invalid hex oid {hex_oid}"));
                 break 'refs;
             };
-            let (commit_ty, commit_content) = match block_on_ready(odb.read(oid)) {
+            let (obj_ty, obj_content) = match block_on_ready(odb.read(oid)) {
                 Ok(Some(o)) => o,
                 Ok(None) => {
                     graph_err = Some(format!(
-                        "ref {refname} target commit {hex_oid} missing in Odb"
+                        "ref {refname} target object {hex_oid} missing in Odb"
                     ));
                     break 'refs;
                 }
                 Err(e) => {
-                    graph_err = Some(format!("ref {refname} commit {hex_oid} read error: {e}"));
+                    graph_err = Some(format!("ref {refname} object {hex_oid} read error: {e}"));
                     break 'refs;
                 }
             };
-            if commit_ty != ObjType::Commit {
-                graph_err = Some(format!(
-                    "ref {refname} target {hex_oid} is {:?}, expected Commit",
-                    commit_ty
-                ));
-                break 'refs;
-            }
             if let Some((exp_ty, exp_data)) = client.known_objects.get(&oid) {
-                if *exp_ty != commit_ty || *exp_data != *commit_content {
-                    graph_err = Some(format!("commit {hex_oid} content mismatch vs oracle"));
+                if *exp_ty != obj_ty || *exp_data != *obj_content {
+                    graph_err = Some(format!("object {hex_oid} content mismatch vs oracle"));
                     break 'refs;
                 }
             }
+            let (commit_oid, commit_content) = if obj_ty == ObjType::Tag {
+                match block_on_ready(odb.peel_to_commit(oid)) {
+                    Ok(peeled) => match block_on_ready(odb.read(peeled)) {
+                        Ok(Some((ObjType::Commit, c))) => (peeled, c),
+                        Ok(Some((other, _))) => {
+                            graph_err = Some(format!(
+                                "tag {refname} peeled to {other:?}, expected Commit"
+                            ));
+                            break 'refs;
+                        }
+                        Ok(None) => {
+                            graph_err = Some(format!(
+                                "tag {refname} target commit {peeled} missing in Odb"
+                            ));
+                            break 'refs;
+                        }
+                        Err(e) => {
+                            graph_err = Some(format!("tag {refname} target read error: {e}"));
+                            break 'refs;
+                        }
+                    },
+                    Err(e) => {
+                        graph_err = Some(format!("tag {refname} peel error: {e}"));
+                        break 'refs;
+                    }
+                }
+            } else if obj_ty == ObjType::Commit {
+                (oid, obj_content)
+            } else {
+                graph_err = Some(format!(
+                    "ref {refname} target {hex_oid} is {:?}, expected Commit or Tag",
+                    obj_ty
+                ));
+                break 'refs;
+            };
+            let commit_hex = commit_oid.to_hex();
             let parsed = match parse_commit(&commit_content) {
                 Ok(c) => c,
                 Err(e) => {
-                    graph_err = Some(format!("commit {hex_oid} parse error: {e}"));
+                    graph_err = Some(format!("commit {commit_hex} parse error: {e}"));
                     break 'refs;
                 }
             };
-            if let Err(e) = verify_tree_recursive(&odb, parsed.tree, client, hex_oid, "") {
+            if let Err(e) = verify_tree_recursive(&odb, parsed.tree, client, &commit_hex, "") {
                 graph_err = Some(e);
                 break 'refs;
             }
@@ -579,7 +692,7 @@ fn check_git_server_invariants(
         });
     }
 
-    if !state.refs.is_empty() {
+    if state.refs.keys().any(|r| r.starts_with("refs/heads/")) {
         let head_valid = state.refs.contains_key(&state.head);
         ledger.always("head_valid_when_refs_nonempty", head_valid, step, || {
             format!(
@@ -785,11 +898,19 @@ fn meta_label(meta: &OpMeta) -> String {
             used_thin_delta: true,
             ..
         } => format!("thin-push({refname})"),
+        OpMeta::Push {
+            refname,
+            used_ofs_delta: true,
+            ..
+        } => format!("ofs-push({refname})"),
         OpMeta::Push { refname, .. } => format!("push({refname})"),
         OpMeta::MultiPush { .. } => "multi-push".to_string(),
+        OpMeta::TagPush { refname, .. } => format!("tag-push({refname})"),
         OpMeta::BadPush { kind } => format!("bad-push({kind})"),
         OpMeta::DeleteRef { refname, .. } => format!("del({refname})"),
         OpMeta::Fetch { want_oid, .. } => format!("fetch({:.8})", want_oid),
+        OpMeta::InfoRefs { service } => format!("info-refs({service})"),
+        OpMeta::LsRefs => "ls-refs".to_string(),
         OpMeta::BlobRead { refname, path } => format!("blob({refname}/{path})"),
         OpMeta::BlameRead { refname, path } => format!("blame({refname}/{path})"),
         OpMeta::TreeRead {
@@ -800,6 +921,9 @@ fn meta_label(meta: &OpMeta) -> String {
             refname,
             subdir: None,
         } => format!("tree({refname})"),
+        OpMeta::RefsApi => "refs-api".to_string(),
+        OpMeta::HttpRepack => "http-repack".to_string(),
+        OpMeta::ErrorProbe { kind } => format!("probe({kind})"),
         OpMeta::Status => "status".to_string(),
         OpMeta::Repack { nonce } => format!("repack({nonce})"),
     }
