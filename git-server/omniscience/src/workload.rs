@@ -588,6 +588,20 @@ impl GitClientModel {
         let mut commit = format!("tree {}\n", tree_oid.to_hex());
         if let Some(p) = &parent_oid {
             commit.push_str(&format!("parent {p}\n"));
+            // Occasionally create a 2-parent merge commit referencing another
+            // existing branch's tip.
+            if rng.chance(15, 100) {
+                let other_tips: Vec<&String> = self
+                    .branches
+                    .iter()
+                    .filter(|(b, bm)| b.as_str() != branch && bm.tip_oid != *p)
+                    .map(|(_, bm)| &bm.tip_oid)
+                    .collect();
+                if !other_tips.is_empty() {
+                    let p2 = other_tips[rng.gen_range(other_tips.len())];
+                    commit.push_str(&format!("parent {p2}\n"));
+                }
+            }
         }
         commit.push_str(&format!(
             "author Omni <omni@example.com> {ts} +0000\n\
@@ -774,7 +788,7 @@ impl GitClientModel {
             .map(|b| b.tip_oid.clone())
             .unwrap_or_else(|| ZERO_OID.to_string());
 
-        let kind_roll = rng.gen_range(3);
+        let kind_roll = rng.gen_range(7);
         let (kind, body) = match kind_roll {
             0 => {
                 // Truncated packfile: valid ref command + truncated pack bytes.
@@ -841,7 +855,7 @@ impl GitClientModel {
                 body.extend_from_slice(&pack_bytes);
                 ("corrupt_checksum", body)
             }
-            _ => {
+            2 => {
                 // Ref pointing to a non-existent commit OID with a valid empty pack.
                 let ghost_oid =
                     hash_object(ObjType::Commit, format!("ghost-{}", self.seq).as_bytes());
@@ -855,6 +869,112 @@ impl GitClientModel {
                 body.extend_from_slice(flush_pkt());
                 body.extend_from_slice(&pack_bytes);
                 ("missing_target_oid", body)
+            }
+            3 => {
+                // Mutated pack body with RECOMPUTED valid SHA-1 trailer.
+                let blob = format!("bad-flip-{}\n", self.seq).into_bytes();
+                let blob_oid = hash_object(ObjType::Blob, &blob);
+                let mut pw = PackWriter::new(1);
+                pw.add_full(ObjType::Blob, &blob);
+                let (mut pack_bytes, _) = pw.finish();
+                let body_len = pack_bytes.len().saturating_sub(20);
+                if body_len > 12 {
+                    let pos = 12 + rng.gen_range(body_len - 12);
+                    pack_bytes[pos] ^= 0x5a;
+                    let sum: [u8; 20] = Sha1::digest(&pack_bytes[..body_len]).into();
+                    pack_bytes[body_len..].copy_from_slice(&sum);
+                }
+                let mut body = Vec::new();
+                body.extend_from_slice(&text_pkt(&format!(
+                    "{old_oid} {} {branch}\0report-status",
+                    blob_oid.to_hex()
+                )));
+                body.extend_from_slice(flush_pkt());
+                body.extend_from_slice(&pack_bytes);
+                ("bitflip_valid_sha", body)
+            }
+            4 => {
+                // Two-node cyclic REF_DELTA pack (A -> B, B -> A) with valid SHA-1.
+                let a_oid = hash_object(ObjType::Blob, b"cycle-a");
+                let b_oid = hash_object(ObjType::Blob, b"cycle-b");
+                let d_a = build_append_delta(7, &[]);
+                let d_b = build_append_delta(7, &[]);
+                let mut pw = PackWriter::new(2);
+                pw.add_ref_delta_precompressed(b_oid, d_a.len() as u64, &deflate(&d_a));
+                pw.add_ref_delta_precompressed(a_oid, d_b.len() as u64, &deflate(&d_b));
+                let (pack_bytes, _) = pw.finish();
+                let mut body = Vec::new();
+                body.extend_from_slice(&text_pkt(&format!(
+                    "{old_oid} {} {branch}\0report-status",
+                    a_oid.to_hex()
+                )));
+                body.extend_from_slice(flush_pkt());
+                body.extend_from_slice(&pack_bytes);
+                ("cyclic_ref_delta", body)
+            }
+            5 => {
+                // OFS_DELTA with invalid out-of-bounds offset and valid SHA-1.
+                let base = b"bad-ofs-base";
+                let delta = build_append_delta(base.len(), b"-tail");
+                let mut raw = Vec::new();
+                raw.extend_from_slice(b"PACK");
+                raw.extend_from_slice(&2u32.to_be_bytes());
+                raw.extend_from_slice(&2u32.to_be_bytes());
+                raw.extend_from_slice(&encode_entry_header(
+                    ObjType::Blob.pack_type(),
+                    base.len() as u64,
+                ));
+                raw.extend_from_slice(&deflate(base));
+                raw.extend_from_slice(&encode_entry_header(TYPE_OFS_DELTA, delta.len() as u64));
+                raw.extend_from_slice(&encode_ofs_delta_offset(9999));
+                raw.extend_from_slice(&deflate(&delta));
+                let sum: [u8; 20] = Sha1::digest(&raw).into();
+                raw.extend_from_slice(&sum);
+
+                let ghost_oid = hash_object(ObjType::Blob, b"bad-ofs-base-tail");
+                let mut body = Vec::new();
+                body.extend_from_slice(&text_pkt(&format!(
+                    "{old_oid} {} {branch}\0report-status",
+                    ghost_oid.to_hex()
+                )));
+                body.extend_from_slice(flush_pkt());
+                body.extend_from_slice(&raw);
+                ("bad_ofs_delta", body)
+            }
+            _ => {
+                // Adversarial delta claiming a 3 TB result_size (tests OOM DoS guard!).
+                let base = b"hello";
+                let base_oid = hash_object(ObjType::Blob, base);
+                let mut delta = Vec::new();
+                encode_delta_varint(base.len(), &mut delta);
+                // Claim 3_000_000_000_000 bytes (encoded as 7-bit varint).
+                let mut n: u64 = 3_000_000_000_000;
+                loop {
+                    let mut b = (n & 0x7f) as u8;
+                    n >>= 7;
+                    if n != 0 {
+                        b |= 0x80;
+                    }
+                    delta.push(b);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                delta.push(1);
+                delta.push(b'x');
+
+                let mut pw = PackWriter::new(2);
+                pw.add_full(ObjType::Blob, base);
+                pw.add_ref_delta_precompressed(base_oid, delta.len() as u64, &deflate(&delta));
+                let (pack_bytes, _) = pw.finish();
+                let mut body = Vec::new();
+                body.extend_from_slice(&text_pkt(&format!(
+                    "{old_oid} {} {branch}\0report-status",
+                    base_oid.to_hex()
+                )));
+                body.extend_from_slice(flush_pkt());
+                body.extend_from_slice(&pack_bytes);
+                ("delta_size_lie", body)
             }
         };
 
