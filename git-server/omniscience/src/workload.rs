@@ -15,7 +15,13 @@ use std::collections::BTreeMap;
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 pub const REPO_NAME: &str = "demo";
 pub const BRANCHES: &[&str] = &["refs/heads/main", "refs/heads/dev", "refs/heads/feat"];
-pub const FILES: &[&str] = &["README.md", "src.rs", "notes.txt"];
+pub const FILES: &[&str] = &[
+    "README.md",
+    "src.rs",
+    "notes.txt",
+    "dir/sub.rs",
+    "docs/guide.md",
+];
 
 /// One ref update inside a [`OpMeta::MultiPush`].
 #[derive(Debug, Clone)]
@@ -40,11 +46,18 @@ pub enum OpMeta {
         objects: Vec<(Oid, ObjType, Vec<u8>)>,
         /// True if this push included a thin `REF_DELTA` referencing a prior pack's blob.
         used_thin_delta: bool,
+        /// True if this push deleted a file from the tree.
+        deleted_file: bool,
     },
     /// Multi-ref push updating 2 refs in a single `git-receive-pack` request.
     MultiPush {
         updates: Vec<MultiRefUpdate>,
         objects: Vec<(Oid, ObjType, Vec<u8>)>,
+    },
+    /// Intentionally malformed/corrupt push (truncated pack, bad checksum, or
+    /// missing target OID) that the server MUST reject cleanly without panicking.
+    BadPush {
+        kind: &'static str,
     },
     DeleteRef {
         refname: String,
@@ -52,6 +65,7 @@ pub enum OpMeta {
     },
     Fetch {
         want_oid: String,
+        has_have: bool,
         filtered: bool,
         shallow: bool,
     },
@@ -65,6 +79,7 @@ pub enum OpMeta {
     },
     TreeRead {
         refname: String,
+        subdir: Option<String>,
     },
     Status,
     Repack {
@@ -77,6 +92,7 @@ pub enum OpMeta {
 #[derive(Debug, Clone)]
 pub struct BranchModel {
     pub tip_oid: String,
+    pub prev_oid: Option<String>,
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
@@ -122,15 +138,16 @@ impl GitClientModel {
         }
 
         // Weighted mix of operations to maximize interesting interleavings:
-        // 36% single-ref push (incl. thin REF_DELTA, stale CAS races, force-pushes)
+        // 34% single-ref push (incl. thin REF_DELTA, file deletes, nested subdirs, stale CAS, force-push)
         // 10% multi-ref push (2 branches in one receive-pack, partial CAS races)
         // 20% maintenance repack (small budget so repacks & sweeps happen often)
-        // 14% protocol v2 fetch (full, shallow deepen=1, partial filter=blob:none)
-        // 12% API reads (file, blame, tree)
-        // 4%  branch delete (including occasional main delete to test HEAD fallback!)
-        // 4%  status
+        // 14% protocol v2 fetch (full, incremental `have`, shallow `deepen 1`, partial `filter blob:none`)
+        // 12% API reads (file, blame, tree incl. subdirs)
+        // 4%  branch delete (including occasional main delete to test HEAD fallback)
+        // 4%  adversarial / malformed push (must be cleanly rejected!)
+        // 2%  status
         let roll = rng.gen_range(100);
-        if roll < 36 {
+        if roll < 34 {
             let branch = BRANCHES[rng.gen_range(BRANCHES.len())];
             let force_stale = rng.chance(15, 100);
             let force_rewrite = rng.chance(15, 100);
@@ -144,9 +161,9 @@ impl GitClientModel {
                 force_rewrite,
                 try_thin,
             )
-        } else if roll < 46 {
+        } else if roll < 44 {
             self.make_multi_push(rng, now_ms, &nonce)
-        } else if roll < 66 {
+        } else if roll < 64 {
             let max_packs = 2 + rng.gen_range(3); // 2..=4
             let op = GuestOp::Repack {
                 repo: REPO_NAME.to_string(),
@@ -157,12 +174,19 @@ impl GitClientModel {
                 grace_ms: 5_000,
             };
             (op, OpMeta::Repack { nonce })
-        } else if roll < 80 {
+        } else if roll < 78 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
             let branch = &keys[rng.gen_range(keys.len())];
-            let want_oid = self.branches[branch].tip_oid.clone();
+            let bm = &self.branches[branch];
+            let want_oid = bm.tip_oid.clone();
             let filtered = rng.chance(25, 100);
             let shallow = rng.chance(25, 100);
+            let have_oid = if rng.chance(35, 100) {
+                bm.prev_oid.clone()
+            } else {
+                None
+            };
+            let has_have = have_oid.is_some();
             let mut body = Vec::new();
             body.extend_from_slice(&text_pkt("command=fetch"));
             body.extend_from_slice(&text_pkt("agent=omniscience/0.1"));
@@ -174,6 +198,9 @@ impl GitClientModel {
                 body.extend_from_slice(&text_pkt("deepen 1"));
             }
             body.extend_from_slice(&text_pkt(&format!("want {want_oid}")));
+            if let Some(h) = have_oid {
+                body.extend_from_slice(&text_pkt(&format!("have {h}")));
+            }
             body.extend_from_slice(&text_pkt("done"));
             body.extend_from_slice(flush_pkt());
             let op = GuestOp::Http {
@@ -187,11 +214,12 @@ impl GitClientModel {
                 op,
                 OpMeta::Fetch {
                     want_oid,
+                    has_have,
                     filtered,
                     shallow,
                 },
             )
-        } else if roll < 92 {
+        } else if roll < 90 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
             let branch = keys[rng.gen_range(keys.len())].clone();
             let short_ref = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
@@ -202,7 +230,7 @@ impl GitClientModel {
                 files[rng.gen_range(files.len())].clone()
             };
             let api_roll = rng.gen_range(100);
-            if api_roll < 45 {
+            if api_roll < 42 {
                 let op = GuestOp::Http {
                     method: "GET".to_string(),
                     path: format!("/api/{REPO_NAME}/file/{short_ref}/{path}"),
@@ -217,7 +245,7 @@ impl GitClientModel {
                         path,
                     },
                 )
-            } else if api_roll < 80 {
+            } else if api_roll < 78 {
                 let op = GuestOp::Http {
                     method: "GET".to_string(),
                     path: format!("/api/{REPO_NAME}/blame/{short_ref}/{path}"),
@@ -233,16 +261,35 @@ impl GitClientModel {
                     },
                 )
             } else {
+                let subdir = if rng.chance(50, 100) {
+                    Some(if rng.chance(50, 100) {
+                        "dir".to_string()
+                    } else {
+                        "docs".to_string()
+                    })
+                } else {
+                    None
+                };
+                let url = match &subdir {
+                    Some(s) => format!("/api/{REPO_NAME}/tree/{short_ref}/{s}"),
+                    None => format!("/api/{REPO_NAME}/tree/{short_ref}"),
+                };
                 let op = GuestOp::Http {
                     method: "GET".to_string(),
-                    path: format!("/api/{REPO_NAME}/tree/{short_ref}"),
+                    path: url,
                     headers: vec![],
                     body: vec![],
                     nonce,
                 };
-                (op, OpMeta::TreeRead { refname: branch })
+                (
+                    op,
+                    OpMeta::TreeRead {
+                        refname: branch,
+                        subdir,
+                    },
+                )
             }
-        } else if roll < 96 {
+        } else if roll < 94 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
             let branch = keys[rng.gen_range(keys.len())].clone();
             let old_oid = self.branches[&branch].tip_oid.clone();
@@ -266,6 +313,8 @@ impl GitClientModel {
                     old_oid,
                 },
             )
+        } else if roll < 98 {
+            self.make_bad_push(rng, &nonce)
         } else {
             let op = GuestOp::Http {
                 method: "GET".to_string(),
@@ -341,6 +390,14 @@ impl GitClientModel {
             files.insert(fname, content);
         }
 
+        let mut deleted_file = false;
+        if files.len() >= 2 && rng.chance(22, 100) {
+            let keys: Vec<String> = files.keys().cloned().collect();
+            let drop_path = &keys[rng.gen_range(keys.len())];
+            files.remove(drop_path);
+            deleted_file = true;
+        }
+
         let mut full_objects_for_pack: Vec<(ObjType, Vec<u8>)> = Vec::new();
         let mut thin_blob_oids = std::collections::BTreeSet::new();
         for (base_oid, delta) in &thin_deltas {
@@ -353,13 +410,11 @@ impl GitClientModel {
             }
         }
 
-        let mut tree_entries = Vec::with_capacity(files.len());
+        let mut blob_oids: BTreeMap<String, Oid> = BTreeMap::new();
         for (name, content) in &files {
             let oid = hash_object(ObjType::Blob, content);
             if !thin_blob_oids.contains(&oid) {
                 if try_thin && self.known_objects.contains_key(&oid) && rng.chance(30, 100) {
-                    // Valid Git thin pack: re-send existing blob as a copy REF_DELTA
-                    // referencing its existing server-side copy (tests repack cycle safety!).
                     let delta = build_append_delta(content.len(), &[]);
                     thin_deltas.push((oid, delta));
                     thin_blob_oids.insert(oid);
@@ -368,16 +423,13 @@ impl GitClientModel {
                     full_objects_for_pack.push((ObjType::Blob, content.clone()));
                 }
             }
-            tree_entries.push(TreeEntry {
-                mode: "100644".to_string(),
-                name: name.clone(),
-                oid,
-            });
+            blob_oids.insert(name.clone(), oid);
         }
-        let tree_bytes = encode_tree(&tree_entries);
-        let tree_oid = hash_object(ObjType::Tree, &tree_bytes);
-        objects.push((tree_oid, ObjType::Tree, tree_bytes.clone()));
-        full_objects_for_pack.push((ObjType::Tree, tree_bytes));
+        let (tree_oid, tree_objs) = build_nested_trees(&blob_oids);
+        for (toid, tbytes) in tree_objs {
+            objects.push((toid, ObjType::Tree, tbytes.clone()));
+            full_objects_for_pack.push((ObjType::Tree, tbytes));
+        }
 
         let ts = (now_ms / 1000).max(1_700_000_000);
         let mut commit = format!("tree {}\n", tree_oid.to_hex());
@@ -396,8 +448,6 @@ impl GitClientModel {
         objects.push((commit_oid, ObjType::Commit, commit_bytes.clone()));
         full_objects_for_pack.push((ObjType::Commit, commit_bytes));
 
-        // Record in oracle immediately (a push may commit in the DO even if
-        // its HTTP response is lost to a crash or unknown-outcome fault).
         self.commit_files.insert(new_oid.clone(), files.clone());
 
         let used_thin_delta = !thin_deltas.is_empty();
@@ -433,6 +483,7 @@ impl GitClientModel {
             files,
             objects,
             used_thin_delta,
+            deleted_file,
         };
         (op, meta)
     }
@@ -467,19 +518,16 @@ impl GitClientModel {
             };
             files.insert(fname, content);
 
-            let mut tree_entries = Vec::with_capacity(files.len());
+            let mut blob_oids: BTreeMap<String, Oid> = BTreeMap::new();
             for (name, content) in &files {
                 let oid = hash_object(ObjType::Blob, content);
                 all_objects.push((oid, ObjType::Blob, content.clone()));
-                tree_entries.push(TreeEntry {
-                    mode: "100644".to_string(),
-                    name: name.clone(),
-                    oid,
-                });
+                blob_oids.insert(name.clone(), oid);
             }
-            let tree_bytes = encode_tree(&tree_entries);
-            let tree_oid = hash_object(ObjType::Tree, &tree_bytes);
-            all_objects.push((tree_oid, ObjType::Tree, tree_bytes));
+            let (tree_oid, tree_objs) = build_nested_trees(&blob_oids);
+            for (toid, tbytes) in tree_objs {
+                all_objects.push((toid, ObjType::Tree, tbytes));
+            }
 
             let ts = (now_ms / 1000).max(1_700_000_000);
             let mut commit = format!("tree {}\n", tree_oid.to_hex());
@@ -537,6 +585,108 @@ impl GitClientModel {
             objects: all_objects,
         };
         (op, meta)
+    }
+
+    fn make_bad_push(&mut self, rng: &mut DetRng, nonce: &str) -> (GuestOp, OpMeta) {
+        let branch = "refs/heads/main";
+        let old_oid = self
+            .branches
+            .get(branch)
+            .map(|b| b.tip_oid.clone())
+            .unwrap_or_else(|| ZERO_OID.to_string());
+
+        let kind_roll = rng.gen_range(3);
+        let (kind, body) = match kind_roll {
+            0 => {
+                // Truncated packfile: valid ref command + truncated pack bytes.
+                let blob = format!("bad-trunc-{}\n", self.seq).into_bytes();
+                let blob_oid = hash_object(ObjType::Blob, &blob);
+                let mut blob_oids = BTreeMap::new();
+                blob_oids.insert("README.md".to_string(), blob_oid);
+                let (tree_oid, tree_objs) = build_nested_trees(&blob_oids);
+                let commit_bytes = format!(
+                    "tree {}\nauthor Bad <b@x> 1700000000 +0000\ncommitter Bad <b@x> 1700000000 +0000\n\nbad\n",
+                    tree_oid.to_hex()
+                )
+                .into_bytes();
+                let commit_oid = hash_object(ObjType::Commit, &commit_bytes);
+                let mut pw = PackWriter::new((2 + tree_objs.len()) as u32);
+                pw.add_full(ObjType::Blob, &blob);
+                for (_, tb) in &tree_objs {
+                    pw.add_full(ObjType::Tree, tb);
+                }
+                pw.add_full(ObjType::Commit, &commit_bytes);
+                let (mut pack_bytes, _) = pw.finish();
+                let cut = pack_bytes.len().saturating_sub(10);
+                pack_bytes.truncate(cut);
+
+                let mut body = Vec::new();
+                body.extend_from_slice(&text_pkt(&format!(
+                    "{old_oid} {} {branch}\0report-status",
+                    commit_oid.to_hex()
+                )));
+                body.extend_from_slice(flush_pkt());
+                body.extend_from_slice(&pack_bytes);
+                ("truncated_pack", body)
+            }
+            1 => {
+                // Corrupt pack SHA-1 trailer.
+                let blob = format!("bad-sha-{}\n", self.seq).into_bytes();
+                let blob_oid = hash_object(ObjType::Blob, &blob);
+                let mut blob_oids = BTreeMap::new();
+                blob_oids.insert("README.md".to_string(), blob_oid);
+                let (tree_oid, tree_objs) = build_nested_trees(&blob_oids);
+                let commit_bytes = format!(
+                    "tree {}\nauthor Bad <b@x> 1700000000 +0000\ncommitter Bad <b@x> 1700000000 +0000\n\nbad\n",
+                    tree_oid.to_hex()
+                )
+                .into_bytes();
+                let commit_oid = hash_object(ObjType::Commit, &commit_bytes);
+                let mut pw = PackWriter::new((2 + tree_objs.len()) as u32);
+                pw.add_full(ObjType::Blob, &blob);
+                for (_, tb) in &tree_objs {
+                    pw.add_full(ObjType::Tree, tb);
+                }
+                pw.add_full(ObjType::Commit, &commit_bytes);
+                let (mut pack_bytes, _) = pw.finish();
+                if let Some(last) = pack_bytes.last_mut() {
+                    *last ^= 0xff;
+                }
+
+                let mut body = Vec::new();
+                body.extend_from_slice(&text_pkt(&format!(
+                    "{old_oid} {} {branch}\0report-status",
+                    commit_oid.to_hex()
+                )));
+                body.extend_from_slice(flush_pkt());
+                body.extend_from_slice(&pack_bytes);
+                ("corrupt_checksum", body)
+            }
+            _ => {
+                // Ref pointing to a non-existent commit OID with a valid empty pack.
+                let ghost_oid =
+                    hash_object(ObjType::Commit, format!("ghost-{}", self.seq).as_bytes());
+                let pw = PackWriter::new(0);
+                let (pack_bytes, _) = pw.finish();
+                let mut body = Vec::new();
+                body.extend_from_slice(&text_pkt(&format!(
+                    "{old_oid} {} {branch}\0report-status",
+                    ghost_oid.to_hex()
+                )));
+                body.extend_from_slice(flush_pkt());
+                body.extend_from_slice(&pack_bytes);
+                ("missing_target_oid", body)
+            }
+        };
+
+        let op = GuestOp::Http {
+            method: "POST".to_string(),
+            path: format!("/{REPO_NAME}/git-receive-pack"),
+            headers: vec![],
+            body,
+            nonce: nonce.to_string(),
+        };
+        (op, OpMeta::BadPush { kind })
     }
 
     /// Record the outcome of a completed push/delete operation into the shadow model.
@@ -600,6 +750,7 @@ impl GitClientModel {
                     refname.clone(),
                     BranchModel {
                         tip_oid: new_oid.clone(),
+                        prev_oid: (old_oid != ZERO_OID).then(|| old_oid.clone()),
                         files: files.clone(),
                     },
                 );
@@ -624,6 +775,7 @@ impl GitClientModel {
                             u.refname.clone(),
                             BranchModel {
                                 tip_oid: u.new_oid.clone(),
+                                prev_oid: (u.old_oid != ZERO_OID).then(|| u.old_oid.clone()),
                                 files: u.files.clone(),
                             },
                         );
@@ -649,6 +801,61 @@ impl GitClientModel {
             _ => PushStatus::Accepted,
         }
     }
+}
+
+/// Recursively build Git tree objects from a flat map of `path -> blob Oid`
+/// (supporting nested directories like `dir/sub.rs` and `docs/guide.md`).
+/// Returns `(root_tree_oid, all_tree_objects)`.
+fn build_nested_trees(blob_oids: &BTreeMap<String, Oid>) -> (Oid, Vec<(Oid, Vec<u8>)>) {
+    let mut direct_blobs: Vec<TreeEntry> = Vec::new();
+    let mut subdirs: BTreeMap<String, BTreeMap<String, Oid>> = BTreeMap::new();
+
+    for (path, &oid) in blob_oids {
+        if let Some((dir, rest)) = path.split_once('/') {
+            subdirs
+                .entry(dir.to_string())
+                .or_default()
+                .insert(rest.to_string(), oid);
+        } else {
+            direct_blobs.push(TreeEntry {
+                mode: "100644".into(),
+                name: path.clone(),
+                oid,
+            });
+        }
+    }
+
+    let mut all_trees: Vec<(Oid, Vec<u8>)> = Vec::new();
+    let mut entries = direct_blobs;
+    for (dir_name, sub_blobs) in subdirs {
+        let (sub_oid, mut sub_trees) = build_nested_trees(&sub_blobs);
+        all_trees.append(&mut sub_trees);
+        entries.push(TreeEntry {
+            mode: "40000".into(),
+            name: dir_name,
+            oid: sub_oid,
+        });
+    }
+
+    // Git canonical tree sort order: directories sort as if suffixed with '/'.
+    entries.sort_by(|a, b| {
+        let ka = if a.is_tree() {
+            format!("{}/", a.name)
+        } else {
+            a.name.clone()
+        };
+        let kb = if b.is_tree() {
+            format!("{}/", b.name)
+        } else {
+            b.name.clone()
+        };
+        ka.cmp(&kb)
+    });
+
+    let tree_bytes = encode_tree(&entries);
+    let tree_oid = hash_object(ObjType::Tree, &tree_bytes);
+    all_trees.push((tree_oid, tree_bytes));
+    (tree_oid, all_trees)
 }
 
 /// Build a valid Git delta stream that copies `base_len` bytes from offset 0

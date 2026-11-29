@@ -182,6 +182,15 @@ impl Target for GitServerTarget {
                         ) {
                             ledger.sometimes("thin_ref_delta_push_accepted", true);
                         }
+                        if matches!(
+                            meta.op,
+                            OpMeta::Push {
+                                deleted_file: true,
+                                ..
+                            }
+                        ) {
+                            ledger.sometimes("file_deleted_push_accepted", true);
+                        }
                         if meta.had_r2_transient {
                             ledger.sometimes("r2_transient_retry_survived", true);
                         }
@@ -201,6 +210,22 @@ impl Target for GitServerTarget {
                 }
                 format!("done {} -> {pstatus:?}", meta_label(&meta.op))
             }
+            (OpMeta::BadPush { kind }, GuestResult::Http { status, body, .. }) => {
+                let pstatus = self
+                    .client
+                    .observe_push_response(step, &meta.op, status, &body);
+                let rejected = !matches!(pstatus, PushStatus::Accepted | PushStatus::PartialAccept);
+                ledger.always("bad_push_rejected", rejected, step, || {
+                    format!(
+                        "malformed push ({kind}) was accepted! status={status} body={:?}",
+                        String::from_utf8_lossy(&body)
+                    )
+                });
+                if rejected {
+                    ledger.sometimes("bad_push_rejected_cleanly", true);
+                }
+                format!("done bad-push({kind}) -> HTTP {status} {pstatus:?}")
+            }
             (OpMeta::Repack { .. }, GuestResult::Repack { ok, outcome }) => {
                 if ok && outcome.starts_with("Repacked") {
                     ledger.sometimes("repack_consolidated", true);
@@ -215,22 +240,33 @@ impl Target for GitServerTarget {
             (
                 OpMeta::Fetch {
                     want_oid,
+                    has_have,
                     filtered,
                     shallow,
                 },
                 GuestResult::Http { status, body, .. },
             ) => {
                 if status == 200 {
-                    let pack_check = verify_fetch_pack(&body);
+                    let pack_check = verify_fetch_pack(
+                        &body,
+                        want_oid,
+                        *has_have,
+                        *filtered,
+                        *shallow,
+                        &self.client,
+                    );
                     let ok = pack_check.is_ok();
                     ledger.always("fetch_200_valid_pack", ok, step, || {
                         format!(
-                            "HTTP 200 fetch for {want_oid} (filtered={filtered}, shallow={shallow}) invalid pack: {}",
+                            "HTTP 200 fetch for {want_oid} (have={has_have}, filtered={filtered}, shallow={shallow}) invalid pack: {}",
                             pack_check.unwrap_err()
                         )
                     });
                     if ok {
                         ledger.sometimes("fetch_succeeded", true);
+                        if *has_have {
+                            ledger.sometimes("fetch_incremental_have_succeeded", true);
+                        }
                         if *filtered {
                             ledger.sometimes("fetch_filtered_succeeded", true);
                         }
@@ -281,17 +317,20 @@ impl Target for GitServerTarget {
                 }
                 format!("done blame({refname}/{path}) -> HTTP {status}")
             }
-            (OpMeta::TreeRead { refname }, GuestResult::Http { status, body, .. }) => {
+            (OpMeta::TreeRead { refname, subdir }, GuestResult::Http { status, body, .. }) => {
                 if status == 200 {
                     let valid = serde_json::from_slice::<serde_json::Value>(&body).is_ok();
                     ledger.always("tree_200_valid_json", valid, step, || {
-                        format!("GET tree {refname} returned invalid JSON")
+                        format!("GET tree {refname} ({subdir:?}) returned invalid JSON")
                     });
                     if valid {
                         ledger.sometimes("tree_read_succeeded", true);
+                        if subdir.is_some() {
+                            ledger.sometimes("tree_subdir_read_succeeded", true);
+                        }
                     }
                 }
-                format!("done tree({refname}) -> HTTP {status}")
+                format!("done tree({refname}/{subdir:?}) -> HTTP {status}")
             }
             (OpMeta::Status, GuestResult::Http { status, .. }) => {
                 if status == 200 {
@@ -513,53 +552,9 @@ fn check_git_server_invariants(
                     break 'refs;
                 }
             };
-            let (_tree_ty, tree_content) = match block_on_ready(odb.read(parsed.tree)) {
-                Ok(Some(o)) => o,
-                Ok(None) => {
-                    graph_err = Some(format!(
-                        "tree {} for commit {hex_oid} missing in Odb",
-                        parsed.tree.to_hex()
-                    ));
-                    break 'refs;
-                }
-                Err(e) => {
-                    graph_err = Some(format!("tree read error for commit {hex_oid}: {e}"));
-                    break 'refs;
-                }
-            };
-            let entries = match parse_tree(&tree_content) {
-                Ok(e) => e,
-                Err(e) => {
-                    graph_err = Some(format!("tree parse error for commit {hex_oid}: {e}"));
-                    break 'refs;
-                }
-            };
-            for te in entries {
-                let (blob_ty, blob_content) = match block_on_ready(odb.read(te.oid)) {
-                    Ok(Some(o)) => o,
-                    Ok(None) => {
-                        graph_err = Some(format!(
-                            "blob {} ({}) for commit {hex_oid} missing in Odb",
-                            te.oid.to_hex(),
-                            te.name
-                        ));
-                        break 'refs;
-                    }
-                    Err(e) => {
-                        graph_err = Some(format!("blob read error for {}: {e}", te.name));
-                        break 'refs;
-                    }
-                };
-                if let Some((exp_ty, exp_data)) = client.known_objects.get(&te.oid) {
-                    if *exp_ty != blob_ty || *exp_data != *blob_content {
-                        graph_err = Some(format!(
-                            "blob {} ({}) content corrupted vs oracle",
-                            te.oid.to_hex(),
-                            te.name
-                        ));
-                        break 'refs;
-                    }
-                }
+            if let Err(e) = verify_tree_recursive(&odb, parsed.tree, client, hex_oid, "") {
+                graph_err = Some(e);
+                break 'refs;
             }
         }
 
@@ -596,7 +591,77 @@ fn check_git_server_invariants(
     }
 }
 
-fn verify_fetch_pack(body: &[u8]) -> Result<(), String> {
+fn verify_tree_recursive(
+    odb: &Odb<'_>,
+    tree_oid: Oid,
+    client: &GitClientModel,
+    commit_hex: &str,
+    prefix: &str,
+) -> Result<(), String> {
+    let (tree_ty, tree_content) = match block_on_ready(odb.read(tree_oid)) {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            return Err(format!(
+                "tree {} ({prefix}) for commit {commit_hex} missing in Odb",
+                tree_oid.to_hex()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "tree read error ({prefix}) for commit {commit_hex}: {e}"
+            ));
+        }
+    };
+    if tree_ty != ObjType::Tree {
+        return Err(format!(
+            "tree {} ({prefix}) for commit {commit_hex} has type {tree_ty:?}, expected Tree",
+            tree_oid.to_hex()
+        ));
+    }
+    let entries = parse_tree(&tree_content)
+        .map_err(|e| format!("tree parse error ({prefix}) for commit {commit_hex}: {e}"))?;
+    for te in entries {
+        let full_path = if prefix.is_empty() {
+            te.name.clone()
+        } else {
+            format!("{prefix}/{}", te.name)
+        };
+        if te.is_tree() {
+            verify_tree_recursive(odb, te.oid, client, commit_hex, &full_path)?;
+        } else {
+            let (blob_ty, blob_content) = match block_on_ready(odb.read(te.oid)) {
+                Ok(Some(o)) => o,
+                Ok(None) => {
+                    return Err(format!(
+                        "blob {} ({full_path}) for commit {commit_hex} missing in Odb",
+                        te.oid.to_hex()
+                    ));
+                }
+                Err(e) => return Err(format!("blob read error for {full_path}: {e}")),
+            };
+            if let Some((exp_ty, exp_data)) = client.known_objects.get(&te.oid) {
+                if *exp_ty != blob_ty || *exp_data != *blob_content {
+                    return Err(format!(
+                        "blob {} ({full_path}) content corrupted vs oracle",
+                        te.oid.to_hex()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_fetch_pack(
+    body: &[u8],
+    want_oid: &str,
+    has_have: bool,
+    filtered: bool,
+    shallow: bool,
+    client: &GitClientModel,
+) -> Result<(), String> {
+    use git_server::object::hash_object;
+    use git_server::pack::index::{resolve_pack, NoExternalBases};
     use git_server::pack::PackScanner;
     use git_server::pktline::{parse_all, Pkt};
 
@@ -628,9 +693,45 @@ fn verify_fetch_pack(body: &[u8]) -> Result<(), String> {
     scanner
         .feed(&pack_bytes)
         .map_err(|e| format!("PackScanner::feed error: {e}"))?;
-    scanner
+    let scanned = scanner
         .finish()
         .map_err(|e| format!("PackScanner::finish error: {e}"))?;
+
+    // For full (unfiltered, non-shallow, no-have) fetches, verify the returned
+    // pack is completely self-contained and includes the wanted commit + all
+    // of its blobs!
+    if !filtered && !shallow && !has_have {
+        let mem = MemStore::default();
+        let resolved = block_on_ready(resolve_pack(
+            &mem,
+            "fetch.pack",
+            &scanned,
+            &NoExternalBases,
+            Some(&pack_bytes),
+        ))
+        .map_err(|e| format!("full fetch pack failed to self-resolve: {e}"))?;
+
+        let present: BTreeSet<Oid> = resolved.iter().map(|r| r.oid).collect();
+        let want = Oid::from_hex(want_oid).ok_or("invalid want_oid")?;
+        if !present.contains(&want) {
+            return Err(format!(
+                "full fetch pack missing wanted commit {want_oid} (got {} objects)",
+                present.len()
+            ));
+        }
+        if let Some(files) = client.commit_files.get(want_oid) {
+            for (path, content) in files {
+                let blob_oid = hash_object(ObjType::Blob, content);
+                if !present.contains(&blob_oid) {
+                    return Err(format!(
+                        "full fetch pack for {want_oid} missing blob {} ({path})",
+                        blob_oid.to_hex()
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -686,11 +787,19 @@ fn meta_label(meta: &OpMeta) -> String {
         } => format!("thin-push({refname})"),
         OpMeta::Push { refname, .. } => format!("push({refname})"),
         OpMeta::MultiPush { .. } => "multi-push".to_string(),
+        OpMeta::BadPush { kind } => format!("bad-push({kind})"),
         OpMeta::DeleteRef { refname, .. } => format!("del({refname})"),
         OpMeta::Fetch { want_oid, .. } => format!("fetch({:.8})", want_oid),
         OpMeta::BlobRead { refname, path } => format!("blob({refname}/{path})"),
         OpMeta::BlameRead { refname, path } => format!("blame({refname}/{path})"),
-        OpMeta::TreeRead { refname } => format!("tree({refname})"),
+        OpMeta::TreeRead {
+            refname,
+            subdir: Some(s),
+        } => format!("tree({refname}/{s})"),
+        OpMeta::TreeRead {
+            refname,
+            subdir: None,
+        } => format!("tree({refname})"),
         OpMeta::Status => "status".to_string(),
         OpMeta::Repack { nonce } => format!("repack({nonce})"),
     }
