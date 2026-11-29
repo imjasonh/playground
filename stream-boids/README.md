@@ -149,6 +149,7 @@ The program reads its configuration from environment variables.
 | `MEMBER_WINDOW` | `30m` | How long a member counts as watching after they chat. |
 | `QUOTA_PAUSE` | `1h` | How long to stop calling the API after a quota error. |
 | `METRICS_INTERVAL` | `60s` | How often to log frame time, drops, and ffmpeg restarts. |
+| `CLOUD_MONITORING` | `false` | Write a 1/0 streaming heartbeat gauge to Cloud Monitoring every `METRICS_INTERVAL`. |
 | `LOG_LEVEL` | `info` | Log level. |
 
 A secret is a Secret Manager secret ID in the VM's project, or a full
@@ -224,8 +225,28 @@ requests, as it does for `cloudrun-sqlite`. The stack creates:
 
 The VM is disabled by default: `running` defaults to `false`, so an apply
 keeps the stack (image, secrets, network, and service account) but runs no VM
-and costs nothing for compute. To start streaming, set `running` to `true` and
-apply. The `logs` output links to the container's logs in Cloud Logging.
+and costs nothing for compute. `spot` defaults to `false` (Standard VM with
+live migration, no preemptions). To start streaming, set `running` to `true`
+and apply. The `logs` output links to the container's logs in Cloud Logging.
+
+### Freezing deploys during a long stream
+
+To prevent pushes to `main` (such as daily dependency updates) or manual
+dispatches from redeploying and restarting the VM mid-stream, set
+`"auto_deploy": false` in `stream-boids/gcp-deploy.json`. Pull request plans
+still run; flip `"auto_deploy"` back to `true` (and `running` to `false`)
+when you're ready to stop or update the stream. COS automatic OS updates are
+also disabled (`cos-update-strategy = "update_disabled"`).
+
+### Email alerts
+
+Add a `GCP_ALERT_EMAIL` secret to the GitHub `gcp` environment (or pass
+`TF_VAR_alert_email` locally) and apply `gcp/terraform` once so the deploy
+account holds `roles/monitoring.editor`. Terraform creates a Cloud Monitoring
+email notification channel and an alert policy that emails if the streaming
+heartbeat (`custom.googleapis.com/stream_boids/streaming`) is missing for
+5 minutes or reports `0` (ffmpeg down or broadcast offline) for 3 minutes.
+The alert policy is automatically enabled only while `running = true`.
 
 To apply from your own machine, copy `terraform/terraform.tfvars.example` to
 `terraform/terraform.tfvars`, then:

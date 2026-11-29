@@ -158,6 +158,10 @@ if [[ "$mode" == "check" || "$mode" == "plan-check" ]]; then
   exit 0
 fi
 
+if [[ -n "${GCP_ALERT_EMAIL:-}" ]]; then
+  export TF_VAR_alert_email="$GCP_ALERT_EMAIL"
+fi
+
 run() {
   if [[ "${DRY_RUN:-}" == "1" ]]; then
     printf '+'

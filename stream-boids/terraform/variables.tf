@@ -21,15 +21,28 @@ variable "name" {
 }
 
 variable "machine_type" {
-  description = "Spot machine type, Arm or x86. The image runs on both. n4a-highcpu-2 should keep up with 720p30; c3d-highcpu-4 with 1080p60 and the veryfast preset."
+  description = "Machine type, Arm or x86. The image runs on both. n4a-highcpu-2 should keep up with 720p30; c3d-highcpu-4 with 1080p60 and the veryfast preset."
   type        = string
   default     = "n4a-highcpu-2"
+}
+
+variable "spot" {
+  description = "Use a Spot VM instead of a Standard VM. Standard VMs live-migrate across host maintenance and are never preempted, making them much more reliable for multi-day streams."
+  type        = bool
+  default     = false
 }
 
 variable "running" {
   description = "Run the VM. Set to false to stop streaming and stop paying for the VM. Default false: the stack stays applied (image, secrets, network, service account) with no VM, so re-enabling is a one-line flip back to true."
   type        = bool
   default     = false
+}
+
+variable "alert_email" {
+  description = "Email address for Cloud Monitoring alerts when the stream stops unexpectedly while running = true. Set via the GCP_ALERT_EMAIL GitHub environment secret (or TF_VAR_alert_email) so it never enters git. Empty disables alerting."
+  type        = string
+  default     = ""
+  sensitive   = true
 }
 
 variable "channel_id" {

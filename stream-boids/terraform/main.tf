@@ -17,6 +17,7 @@ resource "google_project_service" "services" {
     "artifactregistry.googleapis.com",
     "compute.googleapis.com",
     "logging.googleapis.com",
+    "monitoring.googleapis.com",
     "secretmanager.googleapis.com",
     # The API key in Secret Manager calls the YouTube Data API, which must
     # be enabled in the key's project.
@@ -73,6 +74,12 @@ removed {
 resource "google_project_iam_member" "vm_logging" {
   project = var.project_id
   role    = "roles/logging.logWriter"
+  member  = "serviceAccount:${data.google_service_account.vm.email}"
+}
+
+resource "google_project_iam_member" "vm_monitoring" {
+  project = var.project_id
+  role    = "roles/monitoring.metricWriter"
   member  = "serviceAccount:${data.google_service_account.vm.email}"
 }
 
@@ -136,6 +143,7 @@ locals {
     X264_PRESET            = var.x264_preset
     VIDEO_BITRATE          = tostring(var.video_bitrate)
     LOG_LEVEL              = var.log_level
+    CLOUD_MONITORING       = "true"
   }
 
   family = split("-", var.machine_type)[0]
@@ -153,11 +161,11 @@ resource "google_compute_instance_template" "vm" {
 
   scheduling {
     # A managed instance group refuses Spot VMs that delete themselves.
-    instance_termination_action = "STOP"
-    provisioning_model          = "SPOT"
-    preemptible                 = true
-    automatic_restart           = false
-    on_host_maintenance         = "TERMINATE"
+    instance_termination_action = var.spot ? "STOP" : null
+    provisioning_model          = var.spot ? "SPOT" : "STANDARD"
+    preemptible                 = var.spot
+    automatic_restart           = !var.spot
+    on_host_maintenance         = var.spot ? "TERMINATE" : "MIGRATE"
   }
 
   disk {
@@ -194,6 +202,7 @@ resource "google_compute_instance_template" "vm" {
     enable-oslogin         = "TRUE"
     block-project-ssh-keys = "TRUE"
     google-logging-enabled = "true"
+    cos-update-strategy    = "update_disabled"
     user-data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
       registry = "${var.region}-docker.pkg.dev"
       image    = ko_build.app.image_ref
@@ -207,6 +216,7 @@ resource "google_compute_instance_template" "vm" {
 
   depends_on = [
     google_project_iam_member.vm_logging,
+    google_project_iam_member.vm_monitoring,
     google_artifact_registry_repository_iam_member.vm_pull,
     google_secret_manager_secret_iam_member.vm,
   ]
