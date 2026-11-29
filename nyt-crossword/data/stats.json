@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-28T08:53:58.566Z",
+  "generatedAt": "2026-11-29T08:42:55.386Z",
   "puzzles": [
     {
       "date": "2005-01-01",
@@ -56011,6 +56011,13 @@
     {
       "date": "2026-11-28",
       "id": 24687,
+      "solved": true,
+      "percentFilled": 100,
+      "seconds": 782
+    },
+    {
+      "date": "2026-11-29",
+      "id": 24574,
       "solved": false,
       "percentFilled": 0,
       "seconds": null
