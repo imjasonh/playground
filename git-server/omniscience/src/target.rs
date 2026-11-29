@@ -315,13 +315,13 @@ impl Target for GitServerTarget {
     fn record_tick_assertions(&self, ledger: &mut PropertyLedger) {
         ledger.sometimes(
             "repack_lease_expired_takeover",
-            self.backend.stats.do_leases_expired_takeover > 0,
+            self.backend.do_stats.leases_expired_takeover > 0,
         );
         ledger.sometimes(
             "repack_deferred_delete_swept",
-            self.backend.stats.r2_deletes > 0,
+            self.backend.r2.stats.deletes > 0,
         );
-        ledger.sometimes("repack_busy_lease", self.backend.stats.do_leases_busy > 0);
+        ledger.sometimes("repack_busy_lease", self.backend.do_stats.leases_busy > 0);
     }
 
     fn state_fingerprint(&self) -> String {

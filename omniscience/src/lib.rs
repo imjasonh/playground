@@ -6,6 +6,7 @@
 //! calls [`cli::run_target`], with zero changes to `omniscience` itself.
 
 pub mod abi;
+pub mod cf;
 pub mod cli;
 pub mod explorer;
 pub mod instrument;
