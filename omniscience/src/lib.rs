@@ -1,21 +1,28 @@
-//! `omniscience`: deterministic multi-VM Wasm hypervisor and coverage-guided
-//! multiverse explorer (Antithesis-style), targeting `git-server`.
+//! `omniscience`: general-purpose deterministic multi-VM Wasm hypervisor and
+//! coverage-guided multiverse explorer (Antithesis-style).
+//!
+//! The core engine (`abi`, `rng`, `instrument`, `vm`, `properties`, `target`,
+//! `sim`, `explorer`) is completely target-agnostic: any Wasm application can
+//! plug in by implementing [`target::Target`] and exporting the 5-function
+//! guest ABI (`guest_alloc`, `guest_dealloc`, `guest_start`, `guest_deliver`,
+//! `guest_poll`). Concrete target adapters live under [`targets`].
 
 pub mod abi;
 pub mod explorer;
 pub mod instrument;
 pub mod properties;
 pub mod rng;
-pub mod services;
 pub mod sim;
+pub mod target;
+pub mod targets;
 pub mod vm;
-pub mod workload;
 
 #[cfg(test)]
 mod tests {
     use crate::explorer::{explore, ExploreConfig};
-    use crate::services::FaultConfig;
     use crate::sim::Universe;
+    use crate::target::VmFaultConfig;
+    use crate::targets::git_server::GitServerTarget;
     use crate::vm::DetEngine;
 
     #[test]
@@ -28,7 +35,13 @@ mod tests {
         );
 
         let run = |seed: u64| {
-            let mut u = Universe::new(engine.clone(), seed, 3, FaultConfig::default());
+            let mut u = Universe::new(
+                engine.clone(),
+                GitServerTarget::default(),
+                seed,
+                3,
+                VmFaultConfig::default(),
+            );
             for _ in 0..80 {
                 u.tick().expect("tick");
             }
@@ -50,13 +63,18 @@ mod tests {
     #[test]
     fn snapshot_fork_and_replay_reproduce_identically() {
         let engine = DetEngine::from_default_guest().expect("build/load guest wasm");
-        let mut root = Universe::new(engine.clone(), 42, 3, FaultConfig::default());
+        let mut root = Universe::new(
+            engine.clone(),
+            GitServerTarget::default(),
+            42,
+            3,
+            VmFaultConfig::default(),
+        );
         for _ in 0..35 {
             root.tick().expect("root tick");
         }
         let snap = root.snapshot();
 
-        // Fork two child timelines from the same snapshot with different salts.
         let mut branch_a = Universe::fork_from(engine.clone(), &snap, 111).expect("fork A");
         let mut branch_b = Universe::fork_from(engine.clone(), &snap, 222).expect("fork B");
         for _ in 0..40 {
@@ -64,10 +82,9 @@ mod tests {
             branch_b.tick().expect("branch_b tick");
         }
 
-        // Replaying branch_a from its compact recipe (no snapshot bytes!) must
-        // reproduce branch_a bit-for-bit.
         let recipe_a = branch_a.recipe();
-        let replayed = Universe::replay(engine.clone(), &recipe_a).expect("replay branch A");
+        let replayed = Universe::replay(engine.clone(), GitServerTarget::default(), &recipe_a)
+            .expect("replay branch A");
 
         assert_eq!(
             branch_a.state_fingerprint(),
@@ -93,10 +110,10 @@ mod tests {
             steps_per_branch: 70,
             max_workers: 3,
             max_corpus: 16,
-            faults: FaultConfig::default(),
+            vm_faults: VmFaultConfig::default(),
             stop_on_first_violation: false,
         };
-        let report = explore(&engine, &cfg).expect("explore");
+        let report = explore(&engine, &GitServerTarget::default(), &cfg).expect("explore");
 
         assert!(
             report.unique_edges_hit > 100,
@@ -115,6 +132,11 @@ mod tests {
                 .unwrap_or(&0)
                 > 0,
             "expected at least one mid-op worker crash"
+        );
+        assert!(
+            report.findings.is_empty(),
+            "expected zero invariant violations, got {:?}",
+            report.findings
         );
     }
 }

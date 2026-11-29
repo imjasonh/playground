@@ -1,30 +1,26 @@
 # omniscience
 
-An Antithesis-style **deterministic multi-VM Wasm hypervisor** and **coverage-guided multiverse explorer**, built in Rust on `wasmtime` to test [`git-server`](../git-server) under Cloudflare Workers/R2/Durable Object fault models.
+An Antithesis-style **general-purpose deterministic multi-VM Wasm hypervisor** and **coverage-guided multiverse explorer** built in Rust on `wasmtime`.
 
-## How it works
+## Architecture: generic core vs. pluggable targets
 
-1. **Deterministic Wasm VMs (`src/vm.rs`)**
-   - Each simulated Cloudflare Worker request runs inside its own isolated `wasmtime` instance with fuel metering (`consume_fuel`), canonical NaN arithmetic (`cranelift_nan_canonicalization`), single-threaded execution, and a host-supplied virtual wall clock (`host_now_ms`).
-   - The `wasm32-unknown-unknown` guest (`guest/src/lib.rs`) wraps `git-server`'s real `GitHttp` router and `maintenance::repack_with_budget` behind a poll-based async bridge. Every external I/O call (R2 `Store`/`Uploader` or Durable Object `StateStore`) suspends cleanly at the Wasm boundary, so all in-flight Rust `async fn` state lives inside Wasm linear memory.
+The core engine has **zero dependency on any specific application**:
 
-2. **Bytecode Edge-Coverage & Full-Universe Snapshots (`src/instrument.rs`, `src/sim.rs`)**
-   - At load time, `instrument.rs` parses the compiled `.wasm` guest with `wasmparser` and re-encodes it with `wasm-encoder`:
-     - Injects `omniscience::cov_hit(site_id)` at every function entry and `if` / `else` / `loop` branch to populate an AFL-style edge-coverage bitmap on the host.
-     - Exports every mutable Wasm global (`__omni_g_*`) so `WorkerVm::snapshot()` captures 100% of mutable Wasm state (linear memory + mutable globals).
-   - A `UniverseSnapshot` clones all active Worker VMs, simulated R2 objects & in-flight multipart uploads, simulated Durable Object state & maintenance leases, the virtual clock, and the `Xoshiro256**` PRNG.
+- **`src/abi.rs`** — Opaque-bytes guest ABI (`RawPollOutcome`, `RawDelivery`). Any `wasm32-unknown-unknown` guest that exports `guest_alloc`, `guest_dealloc`, `guest_start`, `guest_deliver`, and `guest_poll` can run inside `omniscience`.
+- **`src/instrument.rs`** — Wasm bytecode pass (`wasmparser` + `wasm-encoder`) that injects AFL-style edge-coverage callbacks (`omniscience::cov_hit`) at every function entry and `if`/`else`/`loop` branch and exports all mutable globals (`__omni_g_*`) for exact snapshot/restore.
+- **`src/vm.rs`** — Isolated `wasmtime` `WorkerVm` instances with deterministic fuel metering, canonical NaN arithmetic, virtual clock (`env::host_now_ms`), and exact linear-memory + global snapshotting.
+- **`src/target.rs`** — The [`Target`](src/target.rs) trait + `VmFaultConfig` (VM-level faults: mid-op Worker crashes, fuel/CPU kills, virtual clock jumps).
+- **`src/sim.rs`** — Generic `Universe<T: Target>` multi-VM scheduler, concurrent hostcall reorderer, full-universe snapshots, and compact deterministic `ReplayRecipe` replay.
+- **`src/explorer.rs` & `src/properties.rs`** — Generic `PropertyLedger` (`always` / `sometimes`) and coverage + assertion-guided multiverse tree explorer (`explore<T: Target>`).
 
-3. **Fault Injection (`src/services.rs`, `src/sim.rs`)**
-   - Concurrent pushes, fetches, file/blame reads, and bounded maintenance repacks across `N` Worker VMs (interleaving R2/DO calls in arbitrary orders).
-   - R2 transient `10001` internal errors (exercising `git_server::storage::retry_transient`) and permanent storage failures.
-   - Durable Object backend errors.
-   - Mid-operation Worker crashes (dropped mid-I/O) and fuel exhaustion (simulated Cloudflare CPU-limit kills).
-   - Virtual clock jumps (exercising maintenance lease expiry and deferred pack deletion).
+Concrete systems under test live under **`src/targets/`**:
+- **`src/targets/git_server/`** (+ `guest/`) — Pluggable adapter testing [`git-server`](../git-server) under a simulated Cloudflare Workers/R2/Durable Objects fault model (concurrent pushes, thin `REF_DELTA` packs, multi-ref partial CAS, force-pushes, shallow/filtered fetches, file/blame/tree APIs, and bounded maintenance repacks).
 
-4. **Coverage-Guided Multiverse Exploration & Deterministic Replay (`src/explorer.rs`, `src/properties.rs`)**
-   - Runs a tree search over universe snapshots, saving snapshots whenever new Wasm edges or `sometimes` assertions are hit, and forking child timelines from promising corpus snapshots.
-   - Verifies `always` invariants on every state transition (manifest/R2 backing, no active pack in `retired`, full commit→tree→blob graph resolution via `git-server`'s `Odb`, acknowledged-push durability, blob content oracle, valid fetch packs, zero guest panics).
-   - Records a compact `ReplayRecipe` (`root_seed` + `(step, fork_salt)` branch path) so any finding reproduces bit-for-bit without saving snapshot bytes.
+### Adding another Wasm target
+
+1. Write a small `wasm32-unknown-unknown` guest crate wrapping your app behind the 5-function opaque-bytes ABI (`guest_alloc`, `guest_dealloc`, `guest_start`, `guest_deliver`, `guest_poll`).
+2. Implement `omniscience::target::Target` (workload generator + simulated environment + domain invariants).
+3. Pass `DetEngine::from_raw_wasm(&wasm_bytes)` and your `Target` into `omniscience::explorer::explore`.
 
 ## Usage
 
@@ -34,12 +30,12 @@ cd omniscience
 # Verify bit-for-bit determinism across runs
 cargo run --release -- check-determinism --seed 42 --steps 150
 
-# Run a coverage-guided multiverse exploration campaign against git-server
-cargo run --release -- explore --seed 1 --branches 40 --steps 100 --workers 3 --save-recipe /tmp/finding.json
+# Run a coverage-guided multiverse exploration campaign
+cargo run --release -- explore --seed 1 --branches 60 --steps 150 --workers 4 --save-recipe /tmp/finding.json
 
 # Deterministically replay a saved finding recipe
 cargo run --release -- replay /tmp/finding.json
 
-# Run unit & determinism/snapshot/replay tests
-cargo test
+# Run unit, determinism, snapshot/replay, and explorer tests
+cargo test --release
 ```

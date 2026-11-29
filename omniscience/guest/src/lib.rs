@@ -8,8 +8,10 @@
 
 #[path = "../../src/abi.rs"]
 mod abi;
+#[path = "../../src/targets/git_server/protocol.rs"]
+mod protocol;
 
-use abi::{GuestOp, GuestResult, HostDelivery, HostReq, HostResp, PollOutcome};
+use abi::{RawDelivery, RawPollOutcome};
 use async_trait::async_trait;
 use git_server::http::{GitHttp, Request};
 use git_server::maintenance::{repack_with_budget, RepackBudget};
@@ -21,6 +23,7 @@ use git_server::repo::Repo;
 use git_server::storage::{
     retry_transient, Result as StorageResult, StorageError, Store, Uploader,
 };
+use protocol::{GuestOp, GuestResult, HostReq, HostResp};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -499,14 +502,15 @@ pub extern "C" fn guest_start(op_ptr: u32, op_len: u32) {
 #[no_mangle]
 pub extern "C" fn guest_deliver(resp_ptr: u32, resp_len: u32) {
     let bytes = unsafe { std::slice::from_raw_parts(resp_ptr as *const u8, resp_len as usize) };
-    let delivery: HostDelivery = serde_json::from_slice(bytes).expect("valid HostDelivery json");
+    let delivery: RawDelivery = serde_json::from_slice(bytes).expect("valid RawDelivery json");
+    let resp: HostResp = serde_json::from_slice(&delivery.resp).expect("valid HostResp json");
     IO_BRIDGE.with(|b| {
-        b.borrow_mut().ready.insert(delivery.req_id, delivery.resp);
+        b.borrow_mut().ready.insert(delivery.req_id, resp);
     });
 }
 
 /// Poll the active task once. Returns `(ptr << 32) | len` pointing to a
-/// JSON-encoded `PollOutcome` allocated in guest linear memory.
+/// JSON-encoded `RawPollOutcome` allocated in guest linear memory.
 #[no_mangle]
 pub extern "C" fn guest_poll() -> u64 {
     let waker = noop_waker();
@@ -520,16 +524,21 @@ pub extern "C" fn guest_poll() -> u64 {
         match task.as_mut().poll(&mut cx) {
             Poll::Ready(res) => {
                 *guard = None;
-                PollOutcome::Ready(res)
+                let res_bytes = serde_json::to_vec(&res).expect("serialize GuestResult");
+                RawPollOutcome::Ready(res_bytes)
             }
             Poll::Pending => {
                 let reqs = IO_BRIDGE.with(|b| std::mem::take(&mut b.borrow_mut().outbound));
-                PollOutcome::Pending(reqs)
+                let raw_reqs = reqs
+                    .into_iter()
+                    .map(|(id, req)| (id, serde_json::to_vec(&req).expect("serialize HostReq")))
+                    .collect();
+                RawPollOutcome::Pending(raw_reqs)
             }
         }
     });
 
-    let encoded = serde_json::to_vec(&outcome).expect("serialize PollOutcome");
+    let encoded = serde_json::to_vec(&outcome).expect("serialize RawPollOutcome");
     let len = encoded.len() as u32;
     let ptr = encoded.as_ptr() as u32;
     std::mem::forget(encoded);

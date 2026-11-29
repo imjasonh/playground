@@ -5,7 +5,7 @@
 //! protocol v2 `git-upload-pack` fetches, file/blame API reads, and bounded
 //! maintenance repacks.
 
-use crate::abi::GuestOp;
+use super::protocol::GuestOp;
 use crate::rng::DetRng;
 use git_server::object::{encode_tree, hash_object, ObjType, Oid, TreeEntry};
 use git_server::pack::write::{deflate, PackWriter};
@@ -324,10 +324,15 @@ impl GitClientModel {
             // optionally emit it as a thin REF_DELTA!
             if try_thin {
                 if let Some(prev) = &prev_opt {
-                    if content.starts_with(prev) && content.len() > prev.len() {
-                        let base_oid = hash_object(ObjType::Blob, prev);
-                        if self.known_objects.contains_key(&base_oid) {
+                    let base_oid = hash_object(ObjType::Blob, prev);
+                    if self.known_objects.contains_key(&base_oid) {
+                        if content.starts_with(prev) && content.len() > prev.len() {
                             let delta = build_append_delta(prev.len(), &content[prev.len()..]);
+                            thin_deltas.push((base_oid, delta));
+                        } else if rng.chance(25, 100) {
+                            // Valid Git thin pack: re-send existing blob as a copy REF_DELTA
+                            // of its existing server-side copy (tests repack cycle handling!).
+                            let delta = build_append_delta(prev.len(), &[]);
                             thin_deltas.push((base_oid, delta));
                         }
                     }
@@ -352,8 +357,16 @@ impl GitClientModel {
         for (name, content) in &files {
             let oid = hash_object(ObjType::Blob, content);
             if !thin_blob_oids.contains(&oid) {
-                objects.push((oid, ObjType::Blob, content.clone()));
-                full_objects_for_pack.push((ObjType::Blob, content.clone()));
+                if try_thin && self.known_objects.contains_key(&oid) && rng.chance(30, 100) {
+                    // Valid Git thin pack: re-send existing blob as a copy REF_DELTA
+                    // referencing its existing server-side copy (tests repack cycle safety!).
+                    let delta = build_append_delta(content.len(), &[]);
+                    thin_deltas.push((oid, delta));
+                    thin_blob_oids.insert(oid);
+                } else {
+                    objects.push((oid, ObjType::Blob, content.clone()));
+                    full_objects_for_pack.push((ObjType::Blob, content.clone()));
+                }
             }
             tree_entries.push(TreeEntry {
                 mode: "100644".to_string(),

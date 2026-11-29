@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=guest/Cargo.toml");
     println!("cargo:rerun-if-changed=guest/src/lib.rs");
     println!("cargo:rerun-if-changed=src/abi.rs");
+    println!("cargo:rerun-if-changed=src/targets/git_server/protocol.rs");
     println!("cargo:rerun-if-changed=../git-server/src");
     println!("cargo:rerun-if-changed=../git-server/Cargo.toml");
 

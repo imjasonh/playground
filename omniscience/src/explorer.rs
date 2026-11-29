@@ -1,4 +1,4 @@
-//! Coverage + assertion-guided multiverse tree explorer.
+//! Target-agnostic coverage + assertion-guided multiverse tree explorer.
 //!
 //! Starts from a root seed, snapshots universe states whenever new Wasm
 //! control-flow edges or `sometimes` assertions are reached, and forks child
@@ -6,8 +6,8 @@
 
 use crate::properties::{PropertyLedger, Violation};
 use crate::rng::DetRng;
-use crate::services::FaultConfig;
 use crate::sim::{ReplayRecipe, Universe, UniverseSnapshot};
+use crate::target::{Target, VmFaultConfig};
 use crate::vm::{DetEngine, COV_MAP_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -24,8 +24,8 @@ pub struct ExploreConfig {
     pub max_workers: usize,
     /// Maximum number of snapshots kept in the corpus.
     pub max_corpus: usize,
-    /// Fault injection probabilities.
-    pub faults: FaultConfig,
+    /// Generic VM-level fault-injection probabilities.
+    pub vm_faults: VmFaultConfig,
     /// Stop early as soon as a property violation is found.
     pub stop_on_first_violation: bool,
 }
@@ -38,7 +38,7 @@ impl Default for ExploreConfig {
             steps_per_branch: 80,
             max_workers: 3,
             max_corpus: 24,
-            faults: FaultConfig::default(),
+            vm_faults: VmFaultConfig::default(),
             stop_on_first_violation: false,
         }
     }
@@ -64,14 +64,12 @@ pub struct ExploreReport {
     pub findings: Vec<Finding>,
 }
 
-struct CorpusEntry {
-    snapshot: UniverseSnapshot,
+struct CorpusEntry<T: Target> {
+    snapshot: UniverseSnapshot<T>,
     novelty: usize,
     forks: usize,
 }
 
-/// Bucket raw hit count into an AFL-style logarithmic bitmask so repeated
-/// loop counts also register as new coverage without noise.
 #[inline]
 fn count_bucket(count: u8) -> u8 {
     match count {
@@ -87,14 +85,19 @@ fn count_bucket(count: u8) -> u8 {
     }
 }
 
-/// Run a coverage- and assertion-guided multiverse exploration campaign.
-pub fn explore(engine: &DetEngine, cfg: &ExploreConfig) -> Result<ExploreReport, String> {
+/// Run a coverage- and assertion-guided multiverse exploration campaign over
+/// any Wasm [`Target`].
+pub fn explore<T: Target>(
+    engine: &DetEngine,
+    initial_target: &T,
+    cfg: &ExploreConfig,
+) -> Result<ExploreReport, String> {
     let mut meta_rng = DetRng::from_seed(cfg.root_seed ^ 0x5eed_cafe_babe_1234);
     let mut global_cov = vec![0u8; COV_MAP_SIZE];
     let mut unique_edges_hit: usize = 0;
     let mut seen_sometimes: BTreeSet<String> = BTreeSet::new();
 
-    let mut corpus: Vec<CorpusEntry> = Vec::new();
+    let mut corpus: Vec<CorpusEntry<T>> = Vec::new();
     let mut merged_ledger = PropertyLedger::default();
     let mut findings: Vec<Finding> = Vec::new();
     let mut seen_violation_keys: BTreeSet<String> = BTreeSet::new();
@@ -107,12 +110,12 @@ pub fn explore(engine: &DetEngine, cfg: &ExploreConfig) -> Result<ExploreReport,
         let mut universe = if branch_idx == 0 || corpus.is_empty() {
             Universe::new(
                 engine.clone(),
+                initial_target.clone(),
                 cfg.root_seed.wrapping_add(branch_idx as u64),
                 cfg.max_workers,
-                cfg.faults.clone(),
+                cfg.vm_faults.clone(),
             )
         } else {
-            // Select a corpus snapshot favoring high novelty and fewer forks.
             let chosen = pick_corpus_index(&corpus, &mut meta_rng);
             corpus[chosen].forks += 1;
             let fork_salt = meta_rng.next_u64();
@@ -126,7 +129,6 @@ pub fn explore(engine: &DetEngine, cfg: &ExploreConfig) -> Result<ExploreReport,
             let tick = universe.tick()?;
             total_steps += 1;
 
-            // Score Wasm edge-coverage novelty.
             let mut new_edges = 0usize;
             for (edge, count) in tick.edges {
                 let b = count_bucket(count);
@@ -140,7 +142,6 @@ pub fn explore(engine: &DetEngine, cfg: &ExploreConfig) -> Result<ExploreReport,
                 }
             }
 
-            // Score newly reached `sometimes` assertions.
             let mut new_sometimes = 0usize;
             for (name, &hits) in &universe.ledger.sometimes {
                 if hits > 0 && seen_sometimes.insert(name.clone()) {
@@ -194,8 +195,7 @@ pub fn explore(engine: &DetEngine, cfg: &ExploreConfig) -> Result<ExploreReport,
     })
 }
 
-fn pick_corpus_index(corpus: &[CorpusEntry], rng: &mut DetRng) -> usize {
-    // Score = (novelty + 1) / (forks + 1) using integer weights.
+fn pick_corpus_index<T: Target>(corpus: &[CorpusEntry<T>], rng: &mut DetRng) -> usize {
     let mut total_weight: usize = 0;
     let mut weights = Vec::with_capacity(corpus.len());
     for e in corpus {
@@ -213,9 +213,9 @@ fn pick_corpus_index(corpus: &[CorpusEntry], rng: &mut DetRng) -> usize {
     0
 }
 
-fn insert_corpus(
-    corpus: &mut Vec<CorpusEntry>,
-    snapshot: UniverseSnapshot,
+fn insert_corpus<T: Target>(
+    corpus: &mut Vec<CorpusEntry<T>>,
+    snapshot: UniverseSnapshot<T>,
     novelty: usize,
     max_corpus: usize,
 ) {
@@ -227,7 +227,6 @@ fn insert_corpus(
         });
         return;
     }
-    // Evict the entry with the lowest (novelty / (forks + 1)) score.
     if let Some((idx, _)) = corpus
         .iter()
         .enumerate()

@@ -1,8 +1,10 @@
 //! CLI for `omniscience`: deterministic multi-VM Wasm exploration and replay.
 
 use omniscience::explorer::{explore, ExploreConfig};
-use omniscience::services::FaultConfig;
 use omniscience::sim::{ReplayRecipe, Universe};
+use omniscience::target::VmFaultConfig;
+use omniscience::targets::git_server::services::FaultConfig as GitFaultConfig;
+use omniscience::targets::git_server::GitServerTarget;
 use omniscience::vm::DetEngine;
 use std::env;
 use std::process::ExitCode;
@@ -41,6 +43,7 @@ fn main() -> ExitCode {
 
 fn cmd_explore(args: &[String]) -> ExitCode {
     let mut cfg = ExploreConfig::default();
+    let mut backend_faults = GitFaultConfig::default();
     let mut save_recipe: Option<String> = None;
 
     let mut i = 0;
@@ -75,7 +78,8 @@ fn cmd_explore(args: &[String]) -> ExitCode {
                     .unwrap_or(cfg.max_workers);
             }
             "--no-faults" => {
-                cfg.faults = FaultConfig::none();
+                cfg.vm_faults = VmFaultConfig::none();
+                backend_faults = GitFaultConfig::none();
             }
             "--stop-first" => {
                 cfg.stop_on_first_violation = true;
@@ -101,11 +105,12 @@ fn cmd_explore(args: &[String]) -> ExitCode {
     };
 
     println!(
-        "omniscience: exploring git-server (seed={}, branches={}, steps/branch={}, workers={}, cov_sites={})",
+        "omniscience: exploring target=git-server (seed={}, branches={}, steps/branch={}, workers={}, cov_sites={})",
         cfg.root_seed, cfg.branches, cfg.steps_per_branch, cfg.max_workers, engine.num_cov_sites
     );
 
-    let report = match explore(&engine, &cfg) {
+    let target = GitServerTarget::new(backend_faults);
+    let report = match explore(&engine, &target, &cfg) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("exploration error: {e}");
@@ -192,7 +197,7 @@ fn cmd_replay(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match Universe::replay(engine, &recipe) {
+    match Universe::replay(engine, GitServerTarget::default(), &recipe) {
         Ok(u) => {
             println!("replayed {} steps: {}", u.step, u.state_fingerprint());
             for line in &u.trace {
@@ -244,7 +249,13 @@ fn cmd_check_det(args: &[String]) -> ExitCode {
     };
 
     let run = || {
-        let mut u = Universe::new(engine.clone(), seed, 3, FaultConfig::default());
+        let mut u = Universe::new(
+            engine.clone(),
+            GitServerTarget::default(),
+            seed,
+            3,
+            VmFaultConfig::default(),
+        );
         for _ in 0..steps {
             u.tick().expect("tick");
         }

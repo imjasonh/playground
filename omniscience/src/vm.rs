@@ -8,7 +8,7 @@
 //! - AFL-style edge-coverage bitmap (`omniscience::cov_hit`),
 //! - exact snapshot/restore of linear memory and all mutable Wasm globals.
 
-use crate::abi::{GuestOp, HostDelivery, PollOutcome};
+use crate::abi::{RawDelivery, RawPollOutcome};
 use crate::instrument::{instrument_wasm, InstrumentedWasm};
 use std::sync::Arc;
 use wasmtime::{
@@ -315,11 +315,10 @@ impl WorkerVm {
         res
     }
 
-    /// Start a new [`GuestOp`] inside this Worker VM.
-    pub fn start(&mut self, op: &GuestOp, now_ms: f64, fuel_budget: u64) -> Result<(), VmTrap> {
-        let encoded = serde_json::to_vec(op).expect("serialize GuestOp");
+    /// Start a new opaque operation payload inside this Worker VM.
+    pub fn start(&mut self, op_bytes: &[u8], now_ms: f64, fuel_budget: u64) -> Result<(), VmTrap> {
         self.with_fuel(now_ms, fuel_budget, |vm| {
-            let (ptr, len) = vm.write_guest_bytes(&encoded)?;
+            let (ptr, len) = vm.write_guest_bytes(op_bytes)?;
             let r = vm
                 .fn_start
                 .call(&mut vm.store, (ptr, len))
@@ -329,9 +328,9 @@ impl WorkerVm {
         })
     }
 
-    /// Deliver a [`HostDelivery`] to a suspended Worker VM.
-    pub fn deliver(&mut self, delivery: &HostDelivery, now_ms: f64) -> Result<(), VmTrap> {
-        let encoded = serde_json::to_vec(delivery).expect("serialize HostDelivery");
+    /// Deliver a [`RawDelivery`] to a suspended Worker VM.
+    pub fn deliver(&mut self, delivery: &RawDelivery, now_ms: f64) -> Result<(), VmTrap> {
+        let encoded = serde_json::to_vec(delivery).expect("serialize RawDelivery");
         self.with_fuel(now_ms, DEFAULT_STEP_FUEL, |vm| {
             let (ptr, len) = vm.write_guest_bytes(&encoded)?;
             let r = vm
@@ -343,8 +342,8 @@ impl WorkerVm {
         })
     }
 
-    /// Poll the Worker VM once until it suspends on a [`HostReq`] or finishes.
-    pub fn poll(&mut self, now_ms: f64, fuel_budget: u64) -> Result<PollOutcome, VmTrap> {
+    /// Poll the Worker VM once until it suspends on hostcalls or finishes.
+    pub fn poll(&mut self, now_ms: f64, fuel_budget: u64) -> Result<RawPollOutcome, VmTrap> {
         self.with_fuel(now_ms, fuel_budget, |vm| {
             let packed = vm.fn_poll.call(&mut vm.store, ()).map_err(classify_trap)?;
             let ptr = (packed >> 32) as u32;
@@ -355,7 +354,7 @@ impl WorkerVm {
             };
             let _ = vm.fn_dealloc.call(&mut vm.store, (ptr, len));
             serde_json::from_slice(&bytes)
-                .map_err(|e| VmTrap::Trap(format!("invalid PollOutcome json: {e}")))
+                .map_err(|e| VmTrap::Trap(format!("invalid RawPollOutcome json: {e}")))
         })
     }
 }

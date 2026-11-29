@@ -4,13 +4,15 @@
 //! All state uses `BTreeMap` and derives `Clone` so capturing and forking a
 //! full-universe snapshot is deterministic and fast.
 
-use crate::abi::{HostReq, HostResp};
+use super::protocol::{HostReq, HostResp};
 use crate::rng::DetRng;
 use git_server::refs::{PushDelta, RepackSwap, RepoState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Tunable fault-injection probabilities (all expressed as `num / 1000`).
+/// Tunable Cloudflare R2 / Durable Object fault-injection probabilities
+/// (all expressed as `num / 1000`). VM-level faults (crashes, fuel kills,
+/// clock jumps) live in [`crate::target::VmFaultConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultConfig {
     /// Probability (per 1000) of injecting an R2 transient `10001` error.
@@ -19,14 +21,6 @@ pub struct FaultConfig {
     pub r2_permanent_permille: u32,
     /// Probability (per 1000) of injecting a Durable Object backend error.
     pub do_error_permille: u32,
-    /// Probability (per 1000) of killing a Worker mid-operation (crash / OOM).
-    pub worker_crash_permille: u32,
-    /// Probability (per 1000) of advancing the virtual clock by a large jump
-    /// (exercises maintenance lease expiry and deferred pack deletion).
-    pub clock_jump_permille: u32,
-    /// Probability (per 1000) of starving a Worker's fuel budget to trigger
-    /// deterministic CPU-limit termination.
-    pub fuel_kill_permille: u32,
     /// Probability (per 1000) that a mutating R2/DO write COMMITS on the
     /// backend but returns a transient network/500 error to the caller
     /// (classic distributed-systems "unknown outcome" fault).
@@ -39,24 +33,18 @@ impl Default for FaultConfig {
             r2_transient_permille: 60,
             r2_permanent_permille: 15,
             do_error_permille: 20,
-            worker_crash_permille: 25,
-            clock_jump_permille: 40,
-            fuel_kill_permille: 10,
             unknown_outcome_permille: 25,
         }
     }
 }
 
 impl FaultConfig {
-    /// Zero faults — useful for sanity checks and baseline determinism tests.
+    /// Zero backend faults.
     pub fn none() -> Self {
         Self {
             r2_transient_permille: 0,
             r2_permanent_permille: 0,
             do_error_permille: 0,
-            worker_crash_permille: 0,
-            clock_jump_permille: 0,
-            fuel_kill_permille: 0,
             unknown_outcome_permille: 0,
         }
     }
