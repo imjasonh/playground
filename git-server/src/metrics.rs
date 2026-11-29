@@ -56,11 +56,27 @@ pub struct Metrics {
     pub max_chunk_in: u64,
 }
 
+#[cfg(all(target_arch = "wasm32", not(feature = "worker")))]
+thread_local! {
+    static CUSTOM_CLOCK: std::cell::Cell<fn() -> f64> = std::cell::Cell::new(|| 0.0);
+}
+
+/// Install a custom wall-clock source on non-worker `wasm32` targets
+/// (used by deterministic VM hosts).
+#[cfg(all(target_arch = "wasm32", not(feature = "worker")))]
+pub fn set_clock_fn(f: fn() -> f64) {
+    CUSTOM_CLOCK.with(|c| c.set(f));
+}
+
 /// Milliseconds on a monotonic-enough clock for both targets.
 pub fn now_ms() -> f64 {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "worker"))]
     {
         js_sys::Date::now()
+    }
+    #[cfg(all(target_arch = "wasm32", not(feature = "worker")))]
+    {
+        CUSTOM_CLOCK.with(|c| (c.get())())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

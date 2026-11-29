@@ -1,0 +1,18 @@
+[package]
+name = "omniscience"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "General-purpose deterministic multi-VM Wasm hypervisor and coverage-guided multiverse explorer (Antithesis-style)"
+publish = false
+
+[dependencies]
+wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmparser = "0.224"
+wasm-encoder = { version = "0.224", features = ["wasmparser"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustc-demangle = "0.1"
+
+[lints.rust]
+unused = "deny"

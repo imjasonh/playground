@@ -249,8 +249,13 @@ impl<'a> Odb<'a> {
 
     /// Locate an oid: (pack_id, record).
     pub fn locate(&self, oid: Oid) -> Option<(&str, &EntryRecord)> {
-        // Newest pack first: recent pushes shadow older copies of the same oid.
-        for p in self.packs.iter().rev() {
+        // Oldest pack first: Git objects are immutable by oid, and packs are
+        // ordered chronologically so a pack can only delta against bases in
+        // itself or earlier packs. Picking the earliest copy guarantees that
+        // cross-pack REF_DELTA chains (and repack deduplication) are strictly
+        // acyclic — a later thin pack re-encoding an existing object as a
+        // REF_DELTA cannot shadow the earlier copy into a cycle.
+        for p in &self.packs {
             if let Some(rec) = p.index.lookup(oid) {
                 return Some((&p.pack_id, rec));
             }
@@ -556,6 +561,69 @@ mod tests {
             assert!(err.contains("peels to a blob"), "{err}");
             let err = odb.peel_to_commit(Oid::ZERO).await.unwrap_err();
             assert!(err.contains("not found"), "{err}");
+        });
+    }
+
+    #[test]
+    fn self_ref_delta_in_newer_pack_does_not_cycle() {
+        use crate::pack::index::resolve_pack;
+        use crate::pack::scan::PackScanner;
+        use crate::pack::write::{deflate, PackWriter};
+        block_on(async {
+            let store = MemStore::new();
+            let content = b"hello world\n";
+            let oid = hash_object(ObjType::Blob, content);
+
+            // Pack 1 has the full blob.
+            let p1 = build_pack(&[(ObjType::Blob, content.to_vec())]);
+            let id1 = install_pack(&store, "r", &p1).await;
+
+            // Pack 2 re-encodes the same blob as a 0-diff copy REF_DELTA of itself.
+            let delta = vec![
+                content.len() as u8,
+                content.len() as u8,
+                0x80 | 0x10, // copy from offset 0, 1-byte size
+                content.len() as u8,
+            ];
+            let mut pw = PackWriter::new(1);
+            pw.add_ref_delta_precompressed(oid, delta.len() as u64, &deflate(&delta));
+            let (p2, _) = pw.finish();
+
+            let mut sc = PackScanner::new();
+            sc.feed(&p2).unwrap();
+            let scanned = sc.finish().unwrap();
+            let id2 = hex::encode(scanned.checksum);
+            let key2 = pack_key("r", &id2);
+            store.put(&key2, p2.clone()).await.unwrap();
+
+            struct SingleBase(Oid, Vec<u8>);
+            #[async_trait::async_trait(?Send)]
+            impl crate::pack::index::ExternalBases for SingleBase {
+                async fn get_object(
+                    &self,
+                    want: Oid,
+                ) -> Result<Option<(ObjType, Rc<Vec<u8>>)>, String> {
+                    if want == self.0 {
+                        Ok(Some((ObjType::Blob, Rc::new(self.1.clone()))))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+            let ext = SingleBase(oid, content.to_vec());
+            let recs = resolve_pack(&store, &key2, &scanned, &ext, Some(&p2))
+                .await
+                .unwrap();
+            let idx2 = PackIndex::new(recs);
+            store
+                .put(&index_key("r", &id2), idx2.to_bytes())
+                .await
+                .unwrap();
+
+            let odb = Odb::open(&store, "r", &[id1, id2]).await.unwrap();
+            let (ty, got) = odb.read(oid).await.unwrap().unwrap();
+            assert_eq!(ty, ObjType::Blob);
+            assert_eq!(*got, content);
         });
     }
 }

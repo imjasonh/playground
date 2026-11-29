@@ -8,7 +8,7 @@
 //! while that request's future is being polled.
 
 use std::cell::RefCell;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "worker")))]
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -39,7 +39,7 @@ thread_local! {
 
 /// A new, empty frame. Fetch, the background repack, and cron each start on
 /// one of these. Native code other than tests stays on the root frame.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "worker")))]
 pub(crate) fn fresh() -> Handle {
     Rc::default()
 }
@@ -65,14 +65,14 @@ fn leave(prev: Handle) {
 }
 
 /// A future that runs with `frame` as the current frame.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "worker")))]
 pub(crate) struct Scoped<F> {
     frame: Handle,
     inner: Pin<Box<F>>,
 }
 
 /// Poll `fut` with `frame` as the current frame.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "worker")))]
 pub(crate) fn run<F: Future>(frame: Handle, fut: F) -> Scoped<F> {
     Scoped {
         frame,
@@ -80,7 +80,7 @@ pub(crate) fn run<F: Future>(frame: Handle, fut: F) -> Scoped<F> {
     }
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "worker")))]
 impl<F: Future> Future for Scoped<F> {
     type Output = F::Output;
 

@@ -156,7 +156,9 @@ const ZLIB_SCRATCH_BYTES: usize = 64 * 1024;
 /// behind [`inflate`] / [`inflate_unchecked`]; `capacity` is a buffer
 /// pre-size hint only.
 fn inflate_all(data: &[u8], capacity: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(capacity);
+    // Cap initial pre-allocation so a forged pack header claiming a huge
+    // inflated size cannot OOM the isolate before zlib validates the stream.
+    let mut out = Vec::with_capacity(capacity.min(1024 * 1024));
     let mut dec = flate2::Decompress::new(true);
     let mut scratch = vec![0u8; ZLIB_SCRATCH_BYTES];
     let mut pos = 0usize;

@@ -32,7 +32,10 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
         parse_size_varint(&delta[pos..]).ok_or("delta: truncated result size")?;
     pos += n;
 
-    let mut out = Vec::with_capacity(result_size as usize);
+    // Cap initial pre-allocation so a tiny untrusted delta claiming a huge
+    // `result_size` cannot OOM the isolate before its opcodes are validated.
+    let initial_cap = result_size.min(1024 * 1024) as usize;
+    let mut out = Vec::with_capacity(initial_cap);
     while pos < delta.len() {
         let op = delta[pos];
         pos += 1;

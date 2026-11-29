@@ -237,8 +237,15 @@ struct LoadReply {
 
 #[derive(Serialize, Deserialize)]
 struct LeaseRequest {
+    holder: String,
     now_ms: i64,
     ttl_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnleaseRequest {
+    #[serde(default)]
+    holder: String,
 }
 
 /// The per-repo Durable Object. Every request for a given repo name routes to
@@ -295,18 +302,24 @@ impl RepoStateDo {
         Ok(applied)
     }
 
-    async fn lease_doc(&self, now_ms: i64, ttl_ms: i64) -> worker::Result<bool> {
+    async fn lease_doc(&self, holder: &str, now_ms: i64, ttl_ms: i64) -> worker::Result<bool> {
         let storage = self.state.storage();
         let until: i64 = storage.get("lease_until").await?.unwrap_or(0);
         if until > now_ms {
             return Ok(false);
         }
         storage.put("lease_until", now_ms + ttl_ms).await?;
+        storage.put("lease_holder", holder).await?;
         Ok(true)
     }
 
-    async fn unlease_doc(&self) -> worker::Result<()> {
-        self.state.storage().put("lease_until", 0i64).await?;
+    async fn unlease_doc(&self, holder: &str) -> worker::Result<()> {
+        let storage = self.state.storage();
+        let current: Option<String> = storage.get("lease_holder").await?;
+        if current.as_deref() == Some(holder) {
+            storage.put("lease_until", 0i64).await?;
+            storage.put("lease_holder", "").await?;
+        }
         Ok(())
     }
 
@@ -481,17 +494,18 @@ impl StateStore for DirectState<'_> {
     async fn repack_lease(
         &self,
         _repo: &str,
+        holder: &str,
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<bool, StateError> {
         self.owner
-            .lease_doc(now_ms, ttl_ms)
+            .lease_doc(holder, now_ms, ttl_ms)
             .await
             .map_err(state_err)
     }
 
-    async fn repack_unlease(&self, _repo: &str) -> Result<(), StateError> {
-        self.owner.unlease_doc().await.map_err(state_err)
+    async fn repack_unlease(&self, _repo: &str, holder: &str) -> Result<(), StateError> {
+        self.owner.unlease_doc(holder).await.map_err(state_err)
     }
 }
 
@@ -546,11 +560,14 @@ impl DurableObject for RepoStateDo {
             // TTL bounds a crashed holder.
             "/lease" => {
                 let body: LeaseRequest = req.json().await?;
-                let acquired = self.lease_doc(body.now_ms, body.ttl_ms).await?;
+                let acquired = self
+                    .lease_doc(&body.holder, body.now_ms, body.ttl_ms)
+                    .await?;
                 Response::from_json(&serde_json::json!({ "acquired": acquired }))
             }
             "/unlease" => {
-                self.unlease_doc().await?;
+                let body: UnleaseRequest = req.json().await?;
+                self.unlease_doc(&body.holder).await?;
                 Response::from_json(&serde_json::json!({ "released": true }))
             }
             _ => Response::error("not found", 404),
@@ -645,9 +662,19 @@ impl StateStore for DoStateStore {
         Ok(value["applied"].as_bool().unwrap_or(false))
     }
 
-    async fn repack_lease(&self, repo: &str, now_ms: i64, ttl_ms: i64) -> Result<bool, StateError> {
-        let body = serde_json::to_string(&LeaseRequest { now_ms, ttl_ms })
-            .map_err(|e| StateError::Backend(e.to_string()))?;
+    async fn repack_lease(
+        &self,
+        repo: &str,
+        holder: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StateError> {
+        let body = serde_json::to_string(&LeaseRequest {
+            holder: holder.to_string(),
+            now_ms,
+            ttl_ms,
+        })
+        .map_err(|e| StateError::Backend(e.to_string()))?;
         let mut resp = self.call(repo, "/lease", Some(body)).await?;
         let value: serde_json::Value = resp
             .json()
@@ -656,8 +683,12 @@ impl StateStore for DoStateStore {
         Ok(value["acquired"].as_bool().unwrap_or(false))
     }
 
-    async fn repack_unlease(&self, repo: &str) -> Result<(), StateError> {
-        let _ = self.call(repo, "/unlease", Some("{}".into())).await?;
+    async fn repack_unlease(&self, repo: &str, holder: &str) -> Result<(), StateError> {
+        let body = serde_json::to_string(&UnleaseRequest {
+            holder: holder.to_string(),
+        })
+        .map_err(|e| StateError::Backend(e.to_string()))?;
+        let _ = self.call(repo, "/unlease", Some(body)).await?;
         Ok(())
     }
 }
