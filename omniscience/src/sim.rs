@@ -21,6 +21,7 @@ struct ActiveWorker<M> {
     vm: WorkerVm,
     meta: M,
     pending_reqs: Vec<(u64, Vec<u8>)>,
+    clock_skew_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -29,10 +30,11 @@ struct ActiveWorkerSnapshot<M> {
     vm: WorkerSnapshot,
     meta: M,
     pending_reqs: Vec<(u64, Vec<u8>)>,
+    clock_skew_ms: i64,
 }
 
 /// Complete, pure-data snapshot of a simulated universe (all Worker VMs +
-/// target environment + PRNG + virtual clock + property ledger).
+/// warm idle isolates + target environment + PRNG + virtual clock + ledger).
 #[derive(Debug, Clone)]
 pub struct UniverseSnapshot<T: Target> {
     pub root_seed: u64,
@@ -44,6 +46,7 @@ pub struct UniverseSnapshot<T: Target> {
     pub step: u64,
     pub next_worker_id: u64,
     workers: Vec<ActiveWorkerSnapshot<T::OpMeta>>,
+    idle_vms: Vec<WorkerSnapshot>,
     pub target: T,
     pub ledger: PropertyLedger,
     pub trace: Vec<String>,
@@ -82,6 +85,7 @@ pub struct Universe<T: Target> {
     pub step: u64,
     next_worker_id: u64,
     workers: BTreeMap<u64, ActiveWorker<T::OpMeta>>,
+    idle_vms: Vec<WorkerVm>,
     pub target: T,
     pub ledger: PropertyLedger,
     pub trace: Vec<String>,
@@ -106,6 +110,7 @@ impl<T: Target> Universe<T> {
             step: 0,
             next_worker_id: 1,
             workers: BTreeMap::new(),
+            idle_vms: Vec::new(),
             target,
             ledger: PropertyLedger::default(),
             trace: Vec::new(),
@@ -122,8 +127,10 @@ impl<T: Target> Universe<T> {
                 vm: w.vm.snapshot(),
                 meta: w.meta.clone(),
                 pending_reqs: w.pending_reqs.clone(),
+                clock_skew_ms: w.clock_skew_ms,
             })
             .collect();
+        let idle_vms = self.idle_vms.iter_mut().map(|vm| vm.snapshot()).collect();
         UniverseSnapshot {
             root_seed: self.root_seed,
             branch_path: self.branch_path.clone(),
@@ -134,6 +141,7 @@ impl<T: Target> Universe<T> {
             step: self.step,
             next_worker_id: self.next_worker_id,
             workers,
+            idle_vms,
             target: self.target.clone(),
             ledger: self.ledger.clone(),
             trace: self.trace.clone(),
@@ -149,7 +157,7 @@ impl<T: Target> Universe<T> {
     ) -> Result<Self, String> {
         let mut workers = BTreeMap::new();
         for ws in &snap.workers {
-            let vm = WorkerVm::restore(&engine, &ws.vm, snap.now_ms as f64)?;
+            let vm = WorkerVm::restore(&engine, &ws.vm, (snap.now_ms + ws.clock_skew_ms) as f64)?;
             workers.insert(
                 ws.id,
                 ActiveWorker {
@@ -157,8 +165,13 @@ impl<T: Target> Universe<T> {
                     vm,
                     meta: ws.meta.clone(),
                     pending_reqs: ws.pending_reqs.clone(),
+                    clock_skew_ms: ws.clock_skew_ms,
                 },
             );
+        }
+        let mut idle_vms = Vec::with_capacity(snap.idle_vms.len());
+        for iv in &snap.idle_vms {
+            idle_vms.push(WorkerVm::restore(&engine, iv, snap.now_ms as f64)?);
         }
         let mut rng = snap.rng.clone();
         let forked_rng = rng.fork(fork_salt);
@@ -176,6 +189,7 @@ impl<T: Target> Universe<T> {
             step: snap.step,
             next_worker_id: snap.next_worker_id,
             workers,
+            idle_vms,
             target: snap.target.clone(),
             ledger: snap.ledger.clone(),
             trace: snap.trace.clone(),
@@ -250,11 +264,24 @@ impl<T: Target> Universe<T> {
             let wid = self.next_worker_id;
             self.next_worker_id += 1;
 
-            let mut vm = WorkerVm::new(&self.engine, self.now_ms as f64)?;
+            let skew = if self.vm_faults.clock_skew_ms > 0 {
+                self.rng
+                    .gen_range_i64(-self.vm_faults.clock_skew_ms, self.vm_faults.clock_skew_ms)
+            } else {
+                0
+            };
+            let worker_now = (self.now_ms + skew) as f64;
+
+            let mut vm = if !self.idle_vms.is_empty() && self.rng.chance(65, 100) {
+                self.ledger.sometimes("warm_isolate_reused", true);
+                self.idle_vms.pop().unwrap()
+            } else {
+                WorkerVm::new(&self.engine, worker_now)?
+            };
             self.log_event(format!("w{wid} spawn {label}"));
 
-            match vm.start(&op_bytes, self.now_ms as f64, DEFAULT_STEP_FUEL) {
-                Ok(()) => match vm.poll(self.now_ms as f64, DEFAULT_STEP_FUEL) {
+            match vm.start(&op_bytes, worker_now, DEFAULT_STEP_FUEL) {
+                Ok(()) => match vm.poll(worker_now, DEFAULT_STEP_FUEL) {
                     Ok(RawPollOutcome::Pending(reqs)) => {
                         edges.extend(vm.drain_edges());
                         sites.extend(vm.drain_sites());
@@ -265,6 +292,7 @@ impl<T: Target> Universe<T> {
                                 vm,
                                 meta,
                                 pending_reqs: reqs,
+                                clock_skew_ms: skew,
                             },
                         );
                         let active_metas: Vec<&T::OpMeta> =
@@ -274,6 +302,9 @@ impl<T: Target> Universe<T> {
                     Ok(RawPollOutcome::Ready(res)) => {
                         edges.extend(vm.drain_edges());
                         sites.extend(vm.drain_sites());
+                        if self.idle_vms.len() < self.vm_faults.warm_isolate_pool {
+                            self.idle_vms.push(vm);
+                        }
                         let line =
                             self.target
                                 .on_complete(wid, &meta, &res, self.step, &mut self.ledger);
@@ -316,7 +347,7 @@ impl<T: Target> Universe<T> {
                     &req_bytes,
                     &other_active,
                     &mut self.rng,
-                    self.now_ms,
+                    self.now_ms + w.clock_skew_ms,
                     self.step,
                     &mut self.ledger,
                 );
@@ -328,12 +359,13 @@ impl<T: Target> Universe<T> {
                     DEFAULT_STEP_FUEL
                 };
 
+                let worker_now = (self.now_ms + w.clock_skew_ms) as f64;
                 let delivery = RawDelivery {
                     req_id,
                     resp: handled.resp_bytes,
                 };
-                match w.vm.deliver(&delivery, self.now_ms as f64) {
-                    Ok(()) => match w.vm.poll(self.now_ms as f64, fuel_budget) {
+                match w.vm.deliver(&delivery, worker_now) {
+                    Ok(()) => match w.vm.poll(worker_now, fuel_budget) {
                         Ok(RawPollOutcome::Pending(next_reqs)) => {
                             edges.extend(w.vm.drain_edges());
                             sites.extend(w.vm.drain_sites());
@@ -346,6 +378,9 @@ impl<T: Target> Universe<T> {
                         Ok(RawPollOutcome::Ready(res)) => {
                             edges.extend(w.vm.drain_edges());
                             sites.extend(w.vm.drain_sites());
+                            if self.idle_vms.len() < self.vm_faults.warm_isolate_pool {
+                                self.idle_vms.push(w.vm);
+                            }
                             let line = self.target.on_complete(
                                 chosen_id,
                                 &w.meta,

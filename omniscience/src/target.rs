@@ -16,9 +16,18 @@ pub struct VmFaultConfig {
     pub clock_jump_permille: u32,
     /// Range `(min_ms, max_ms)` for large virtual clock jumps.
     pub clock_jump_range_ms: (i64, i64),
+    /// Maximum per-worker clock skew `[-clock_skew_ms, +clock_skew_ms]`
+    /// (models NTP/colo wall-clock drift between concurrent Workers).
+    #[serde(default)]
+    pub clock_skew_ms: i64,
     /// Probability (per 1000) of starving a Worker's fuel budget to simulate
     /// deterministic CPU-limit termination.
     pub fuel_kill_permille: u32,
+    /// Maximum number of cleanly completed Worker VMs retained in a warm
+    /// isolate pool for reuse across requests (exposes isolate-local cache
+    /// staleness bugs).
+    #[serde(default)]
+    pub warm_isolate_pool: usize,
 }
 
 impl Default for VmFaultConfig {
@@ -27,7 +36,9 @@ impl Default for VmFaultConfig {
             worker_crash_permille: 25,
             clock_jump_permille: 40,
             clock_jump_range_ms: (5_500, 150_000),
+            clock_skew_ms: 3_000,
             fuel_kill_permille: 10,
+            warm_isolate_pool: 3,
         }
     }
 }
@@ -38,7 +49,9 @@ impl VmFaultConfig {
             worker_crash_permille: 0,
             clock_jump_permille: 0,
             clock_jump_range_ms: (0, 0),
+            clock_skew_ms: 0,
             fuel_kill_permille: 0,
+            warm_isolate_pool: 0,
         }
     }
 }

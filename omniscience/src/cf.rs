@@ -20,9 +20,15 @@ pub struct R2FaultConfig {
     pub transient_permille: u32,
     /// Probability (per 1000) of injecting a permanent R2 error.
     pub permanent_permille: u32,
-    /// Probability (per 1000) that a mutating write COMMITS to R2 and then
-    /// returns a transient `10001` error (dropped reply / unknown outcome).
+    /// Probability (per 1000) that a mutating write (`put`, `upload_complete`)
+    /// COMMITS to R2 and then returns a transient `10001` error (dropped reply /
+    /// unknown outcome).
     pub unknown_outcome_permille: u32,
+    /// Probability (per 1000) when healthy of entering a correlated R2 brownout
+    /// (consecutive transient `10001` failures that can exhaust retry budgets).
+    pub brownout_start_permille: u32,
+    /// Inclusive `(min, max)` number of consecutive R2 calls affected by a brownout.
+    pub brownout_len_range: (u32, u32),
 }
 
 impl Default for R2FaultConfig {
@@ -31,6 +37,8 @@ impl Default for R2FaultConfig {
             transient_permille: 60,
             permanent_permille: 15,
             unknown_outcome_permille: 25,
+            brownout_start_permille: 12,
+            brownout_len_range: (4, 10),
         }
     }
 }
@@ -41,6 +49,8 @@ impl R2FaultConfig {
             transient_permille: 0,
             permanent_permille: 0,
             unknown_outcome_permille: 0,
+            brownout_start_permille: 0,
+            brownout_len_range: (0, 0),
         }
     }
 }
@@ -56,6 +66,8 @@ pub struct R2Stats {
     pub uploads_aborted: u64,
     pub transient_injected: u64,
     pub permanent_injected: u64,
+    pub brownouts_started: u64,
+    pub brownout_faults: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -71,11 +83,37 @@ pub struct SimR2 {
     pub objects: BTreeMap<String, Vec<u8>>,
     pub uploads: BTreeMap<u64, PendingUpload>,
     pub next_upload_id: u64,
+    pub brownout_remaining: u32,
     pub stats: R2Stats,
 }
 
 impl SimR2 {
     fn maybe_pre_fault(&mut self, faults: &R2FaultConfig, rng: &mut DetRng) -> Result<(), String> {
+        if self.brownout_remaining > 0 {
+            self.brownout_remaining -= 1;
+            self.stats.transient_injected += 1;
+            self.stats.brownout_faults += 1;
+            return Err(
+                "R2 error 10001: We encountered an internal error. Please try again. (brownout)"
+                    .into(),
+            );
+        }
+        if faults.brownout_start_permille > 0 && rng.chance(faults.brownout_start_permille, 1000) {
+            let (lo, hi) = faults.brownout_len_range;
+            let dur = if hi > lo {
+                lo + rng.gen_range((hi - lo + 1) as usize) as u32
+            } else {
+                lo.max(1)
+            };
+            self.brownout_remaining = dur.saturating_sub(1);
+            self.stats.brownouts_started += 1;
+            self.stats.transient_injected += 1;
+            self.stats.brownout_faults += 1;
+            return Err(
+                "R2 error 10001: We encountered an internal error. Please try again. (brownout)"
+                    .into(),
+            );
+        }
         if rng.chance(faults.transient_permille, 1000) {
             self.stats.transient_injected += 1;
             return Err(
@@ -203,6 +241,13 @@ impl SimR2 {
             self.stats.uploads_completed += 1;
             let len = u.buf.len() as u64;
             self.objects.insert(u.key, u.buf);
+            if rng.chance(faults.unknown_outcome_permille, 1000) {
+                self.stats.transient_injected += 1;
+                return Err(
+                    "R2 error 10001: We encountered an internal error. Please try again. (upload committed)"
+                        .into(),
+                );
+            }
             Ok(len)
         } else {
             Err(format!("unknown upload id {upload_id}"))
