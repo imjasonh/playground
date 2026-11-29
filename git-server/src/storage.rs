@@ -83,7 +83,7 @@ const R2_TRANSIENT_ATTEMPTS: u32 = 3;
 
 /// True when `message` is an R2 internal error worth trying again.
 #[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) fn is_transient_r2(message: &str) -> bool {
+pub fn is_transient_r2(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("10001") || lower.contains("internal error")
 }
@@ -91,7 +91,7 @@ pub(crate) fn is_transient_r2(message: &str) -> bool {
 /// Run `op` again when it fails with [`is_transient_r2`], up to
 /// [`R2_TRANSIENT_ATTEMPTS`] times. Other errors return immediately.
 #[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) async fn retry_transient<T>(mut op: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+pub async fn retry_transient<T>(mut op: impl AsyncFnMut() -> Result<T>) -> Result<T> {
     let mut attempt = 0u32;
     loop {
         attempt += 1;

@@ -197,14 +197,14 @@ pub async fn repack_with_budget(
     // instead of consolidating in parallel and losing the swap race.
     if !repo
         .states
-        .repack_lease(repo.name, now_ms, LEASE_TTL_MS)
+        .repack_lease(repo.name, nonce, now_ms, LEASE_TTL_MS)
         .await
         .map_err(|e| e.to_string())?
     {
         return Ok(RepackOutcome::Busy);
     }
     let outcome = repack_leased(repo, nonce, budget, now_ms).await;
-    let _ = repo.states.repack_unlease(repo.name).await;
+    let _ = repo.states.repack_unlease(repo.name, nonce).await;
     outcome
 }
 

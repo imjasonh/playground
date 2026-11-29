@@ -541,7 +541,7 @@ fn strip_git(name: &str) -> &str {
 
 /// Repo name from a successful `POST /<repo>/git-receive-pack`.
 /// The cron registry records that name after the response is sent.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(target_arch = "wasm32", feature = "worker")))]
 pub(crate) fn pushed_repo<'a>(method: &str, path: &'a str, status: u16) -> Option<&'a str> {
     if method != "POST" || status != 200 {
         return None;

@@ -16,34 +16,34 @@
 /// Handle to the currently open custom span (opaque on native).
 #[derive(Clone)]
 pub struct ActiveSpan {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "worker"))]
     inner: wasm::Span,
 }
 
 impl ActiveSpan {
     /// Attach a string attribute when this request is being traced.
     pub fn set_attribute(&self, key: &str, value: &str) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "worker"))]
         self.inner.set_attribute_str(key, value);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", feature = "worker")))]
         let _ = (key, value);
     }
 
     /// Attach a numeric attribute (JS `number`).
     pub fn set_attribute_f64(&self, key: &str, value: f64) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "worker"))]
         self.inner.set_attribute_num(key, value);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", feature = "worker")))]
         let _ = (key, value);
     }
 
     /// Whether the platform is recording this span (head sampling).
     pub fn is_traced(&self) -> bool {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "worker"))]
         {
             self.inner.is_traced()
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", feature = "worker")))]
         {
             false
         }
@@ -108,7 +108,7 @@ pub fn record_phase(label: &str, ms: f64) {
 ///
 /// `name` and the future must be `'static` because the platform keeps the
 /// span open until the returned promise settles.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker"))]
 pub async fn span_async<F, Fut, T>(name: &'static str, f: F) -> T
 where
     F: FnOnce(ActiveSpan) -> Fut + 'static,
@@ -118,7 +118,7 @@ where
     wasm::enter_span_async(name, f).await
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", feature = "worker")))]
 pub async fn span_async<F, Fut, T>(_name: &'static str, f: F) -> T
 where
     F: FnOnce(ActiveSpan) -> Fut,
@@ -131,7 +131,7 @@ where
     out
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker"))]
 mod wasm {
     use super::{pop_active, push_active, ActiveSpan};
     use js_sys::Promise;

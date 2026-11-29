@@ -66,5 +66,5 @@ pub mod timefmt;
 pub mod timing;
 pub mod trace;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker"))]
 mod worker_entry;

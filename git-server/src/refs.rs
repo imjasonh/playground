@@ -366,16 +366,25 @@ pub trait StateStore {
     /// this: they only append. Bumps the version when applied.
     async fn apply_repack(&self, repo: &str, swap: &RepackSwap) -> Result<bool, StateError>;
 
-    /// Try to acquire the repo's single maintenance lease until
+    /// Try to acquire the repo's single maintenance lease for `holder` until
     /// `now_ms + ttl_ms`. Returns `false` if another holder's lease has not
     /// yet expired. The lease makes concurrent repack triggers (the per-push
     /// alarm, cron, the on-demand API) cheap to collapse: losers skip
     /// instead of doing a full consolidation's work and then losing the
-    /// swap. The TTL bounds the damage of a crashed holder.
-    async fn repack_lease(&self, repo: &str, now_ms: i64, ttl_ms: i64) -> Result<bool, StateError>;
+    /// swap. The TTL bounds the damage of a crashed holder, and `holder`
+    /// fences [`Self::repack_unlease`] so a slow/expired holder cannot
+    /// clobber a newer holder's active lease.
+    async fn repack_lease(
+        &self,
+        repo: &str,
+        holder: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StateError>;
 
-    /// Release the maintenance lease (best-effort; expiry also releases).
-    async fn repack_unlease(&self, repo: &str) -> Result<(), StateError>;
+    /// Release the maintenance lease iff it is still owned by `holder`
+    /// (best-effort; expiry also releases).
+    async fn repack_unlease(&self, repo: &str, holder: &str) -> Result<(), StateError>;
 }
 
 /// In-memory [`StateStore`] for tests/benchmarks. Cheap to clone and
@@ -383,8 +392,8 @@ pub trait StateStore {
 #[derive(Default, Clone)]
 pub struct MemStateStore {
     inner: Arc<Mutex<BTreeMap<String, (RepoState, u64)>>>,
-    /// Maintenance lease expiry (epoch ms) per repo.
-    leases: Arc<Mutex<BTreeMap<String, i64>>>,
+    /// Maintenance lease `(expiry_ms, holder)` per repo.
+    leases: Arc<Mutex<BTreeMap<String, (i64, String)>>>,
     /// Durable Object requests this store would have made in production
     /// (each `load` and `commit` is one DO request), for cost-model checks.
     ops: Arc<Mutex<u64>>,
@@ -416,7 +425,13 @@ impl StateStore for MemStateStore {
             .get(repo)
             .cloned()
             .unwrap_or((RepoState::empty(), 0));
-        let lease_until_ms = self.leases.lock().unwrap().get(repo).copied().unwrap_or(0);
+        let lease_until_ms = self
+            .leases
+            .lock()
+            .unwrap()
+            .get(repo)
+            .map(|(until, _)| *until)
+            .unwrap_or(0);
         Ok(LoadResult {
             state,
             version,
@@ -448,21 +463,33 @@ impl StateStore for MemStateStore {
         Ok(applied)
     }
 
-    async fn repack_lease(&self, repo: &str, now_ms: i64, ttl_ms: i64) -> Result<bool, StateError> {
+    async fn repack_lease(
+        &self,
+        repo: &str,
+        holder: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StateError> {
         let _t = crate::metrics::BackendTimer::start(crate::metrics::Op::DoRequest);
         *self.ops.lock().unwrap() += 1;
         let mut leases = self.leases.lock().unwrap();
-        if leases.get(repo).is_some_and(|until| *until > now_ms) {
+        if leases.get(repo).is_some_and(|(until, _)| *until > now_ms) {
             return Ok(false);
         }
-        leases.insert(repo.to_string(), now_ms + ttl_ms);
+        leases.insert(repo.to_string(), (now_ms + ttl_ms, holder.to_string()));
         Ok(true)
     }
 
-    async fn repack_unlease(&self, repo: &str) -> Result<(), StateError> {
+    async fn repack_unlease(&self, repo: &str, holder: &str) -> Result<(), StateError> {
         let _t = crate::metrics::BackendTimer::start(crate::metrics::Op::DoRequest);
         *self.ops.lock().unwrap() += 1;
-        self.leases.lock().unwrap().remove(repo);
+        let mut leases = self.leases.lock().unwrap();
+        if leases
+            .get(repo)
+            .is_some_and(|(_, current)| current == holder)
+        {
+            leases.remove(repo);
+        }
         Ok(())
     }
 }
@@ -698,15 +725,18 @@ mod tests {
         block_on(async {
             let s = MemStateStore::new();
             // Acquire; a second holder is refused until expiry.
-            assert!(s.repack_lease("r", 1000, 100).await.unwrap());
-            assert!(!s.repack_lease("r", 1050, 100).await.unwrap());
-            // Expired: acquirable again.
-            assert!(s.repack_lease("r", 1101, 100).await.unwrap());
-            // Explicit release frees it immediately.
-            s.repack_unlease("r").await.unwrap();
-            assert!(s.repack_lease("r", 1102, 100).await.unwrap());
+            assert!(s.repack_lease("r", "h1", 1000, 100).await.unwrap());
+            assert!(!s.repack_lease("r", "h2", 1050, 100).await.unwrap());
+            // Expired: h2 takes over.
+            assert!(s.repack_lease("r", "h2", 1101, 100).await.unwrap());
+            // Stale holder h1 releasing MUST NOT clobber h2's active lease.
+            s.repack_unlease("r", "h1").await.unwrap();
+            assert!(!s.repack_lease("r", "h3", 1102, 100).await.unwrap());
+            // Active holder h2 releasing frees it immediately.
+            s.repack_unlease("r", "h2").await.unwrap();
+            assert!(s.repack_lease("r", "h3", 1102, 100).await.unwrap());
             // Leases are per-repo.
-            assert!(s.repack_lease("other", 1103, 100).await.unwrap());
+            assert!(s.repack_lease("other", "h4", 1103, 100).await.unwrap());
         });
     }
 
@@ -749,7 +779,7 @@ mod tests {
     fn load_includes_lease_until() {
         block_on(async {
             let s = MemStateStore::new();
-            assert!(s.repack_lease("r", 1000, 500).await.unwrap());
+            assert!(s.repack_lease("r", "h1", 1000, 500).await.unwrap());
             let LoadResult { lease_until_ms, .. } = s.load("r").await.unwrap();
             assert_eq!(lease_until_ms, 1500);
         });

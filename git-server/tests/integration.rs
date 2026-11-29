@@ -466,12 +466,17 @@ fn incremental_repack_converges_within_budget() {
 
     // A held maintenance lease makes a run skip as Busy, without work.
     let now = git_server::metrics::now_ms() as i64;
-    assert!(block_on(server.states.repack_lease("inc", now, 60_000)).unwrap());
+    assert!(block_on(
+        server
+            .states
+            .repack_lease("inc", "test-holder", now, 60_000)
+    )
+    .unwrap());
     assert_eq!(
         block_on(repack_with_budget(&repo, "held", &budget)).unwrap(),
         RepackOutcome::Busy
     );
-    block_on(server.states.repack_unlease("inc")).unwrap();
+    block_on(server.states.repack_unlease("inc", "test-holder")).unwrap();
 
     // First run folds exactly the budgeted number of packs, not everything.
     match block_on(repack_with_budget(&repo, "r0", &budget)).unwrap() {
