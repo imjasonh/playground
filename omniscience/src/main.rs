@@ -55,8 +55,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let status = Command::new(cargo)
+            let status = Command::new("cargo")
                 .arg("test")
                 .arg("--manifest-path")
                 .arg(&manifest)
@@ -135,8 +134,7 @@ fn cmd_list(root: Option<&Path>) -> ExitCode {
 }
 
 fn run_cargo_harness(manifest: &Path, subcmd: &str, extra_args: &[String]) -> ExitCode {
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let status = Command::new(cargo)
+    let status = Command::new("cargo")
         .arg("run")
         .arg("--manifest-path")
         .arg(manifest)

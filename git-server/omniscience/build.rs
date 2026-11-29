@@ -15,8 +15,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../src");
     println!("cargo:rerun-if-changed=../Cargo.toml");
 
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let status = Command::new(cargo)
+    let status = Command::new("cargo")
         .arg("build")
         .arg("--manifest-path")
         .arg(&guest_manifest)
