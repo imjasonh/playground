@@ -14,7 +14,7 @@ use std::process::ExitCode;
 fn print_usage(target_name: &str) {
     eprintln!(
         "Usage ({target_name} omniscience harness):
-  explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--stop-first] [--save-recipe PATH]
+  explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--stop-first] [--save-recipe PATH] [--cov-report] [--cov-filter SUBSTR]
   replay <recipe.json>
   check-determinism [--seed N] [--steps N]"
     );
@@ -62,6 +62,8 @@ where
     let mut cfg = ExploreConfig::default();
     let mut faults_enabled = true;
     let mut save_recipe: Option<String> = None;
+    let mut cov_report = false;
+    let mut cov_filter: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -105,6 +107,14 @@ where
                 i += 1;
                 save_recipe = args.get(i).cloned();
             }
+            "--cov-report" => {
+                cov_report = true;
+            }
+            "--cov-filter" => {
+                i += 1;
+                cov_filter = args.get(i).cloned();
+                cov_report = true;
+            }
             other => {
                 eprintln!("unknown flag: {other}");
                 return ExitCode::from(2);
@@ -127,14 +137,20 @@ where
         }
     };
 
+    let site_pct = if report.total_cov_sites > 0 {
+        (report.unique_sites_hit as f64) * 100.0 / (report.total_cov_sites as f64)
+    } else {
+        0.0
+    };
     println!("\n=== Exploration Summary ===");
     println!("branches run:      {}", report.branches_run);
     println!("total ticks:       {}", report.total_steps);
     println!("snapshots taken:   {}", report.snapshots_taken);
     println!(
-        "Wasm edges hit:    {} (from {} instrumented sites)",
-        report.unique_edges_hit, report.total_cov_sites
+        "Wasm sites hit:    {} / {} ({site_pct:.1}%)",
+        report.unique_sites_hit, report.total_cov_sites
     );
+    println!("Wasm edges hit:    {}", report.unique_edges_hit);
 
     println!("\n=== ALWAYS Properties ===");
     for (name, (pass, fail)) in &report.ledger.always {
@@ -146,6 +162,10 @@ where
     for (name, hits) in &report.ledger.sometimes {
         let mark = if *hits > 0 { "HIT " } else { "MISS" };
         println!("  [{mark}] {name:<34} hits={hits}");
+    }
+
+    if cov_report {
+        print_cov_report(&report.func_coverage, cov_filter.as_deref());
     }
 
     if report.findings.is_empty() {
@@ -273,5 +293,84 @@ where
     } else {
         eprintln!("DETERMINISM FAILED!\nrun1: {fp1}\nrun2: {fp2}");
         ExitCode::FAILURE
+    }
+}
+
+fn print_cov_report(funcs: &[crate::explorer::FuncCoverage], filter: Option<&str>) {
+    let matched: Vec<&crate::explorer::FuncCoverage> = funcs
+        .iter()
+        .filter(|f| match filter {
+            None => true,
+            Some(sub) => {
+                if let Some(prefix) = sub.strip_prefix('^') {
+                    f.name.starts_with(prefix)
+                        || f.name
+                            .strip_prefix('<')
+                            .is_some_and(|s| s.starts_with(prefix))
+                } else {
+                    f.name.contains(sub)
+                }
+            }
+        })
+        .collect();
+
+    let total_funcs = matched.len();
+    let hit_funcs = matched.iter().filter(|f| f.sites_hit > 0).count();
+    let total_sites: u32 = matched.iter().map(|f| f.sites_total).sum();
+    let hit_sites: u32 = matched.iter().map(|f| f.sites_hit).sum();
+    let pct = if total_sites > 0 {
+        (hit_sites as f64) * 100.0 / (total_sites as f64)
+    } else {
+        0.0
+    };
+
+    let heading = match filter {
+        Some(sub) => format!("Function Coverage (filter: {sub})"),
+        None => "Function Coverage (all functions)".to_string(),
+    };
+    println!("\n=== {heading} ===");
+    println!("  functions hit: {hit_funcs} / {total_funcs}");
+    println!("  sites hit:     {hit_sites} / {total_sites} ({pct:.1}%)");
+
+    let mut unhit: Vec<&crate::explorer::FuncCoverage> = matched
+        .iter()
+        .copied()
+        .filter(|f| f.sites_hit == 0 && f.sites_total > 0)
+        .collect();
+    unhit.sort_by(|a, b| b.sites_total.cmp(&a.sites_total).then(a.name.cmp(&b.name)));
+
+    if !unhit.is_empty() {
+        println!(
+            "\n  Unhit functions ({} total, showing top 30 by sites):",
+            unhit.len()
+        );
+        for f in unhit.iter().take(30) {
+            println!("    0/{:<3}  {}", f.sites_total, f.name);
+        }
+    }
+
+    let mut partial: Vec<&crate::explorer::FuncCoverage> = matched
+        .iter()
+        .copied()
+        .filter(|f| f.sites_hit > 0 && f.sites_hit < f.sites_total)
+        .collect();
+    partial.sort_by(|a, b| {
+        (b.sites_total - b.sites_hit)
+            .cmp(&(a.sites_total - a.sites_hit))
+            .then(a.name.cmp(&b.name))
+    });
+
+    if !partial.is_empty() {
+        println!(
+            "\n  Partially hit functions ({} total, showing top 30 by missed sites):",
+            partial.len()
+        );
+        for f in partial.iter().take(30) {
+            let missed = f.sites_total - f.sites_hit;
+            println!(
+                "    {:<3}/{:<3} (-{:<2})  {}",
+                f.sites_hit, f.sites_total, missed, f.name
+            );
+        }
     }
 }

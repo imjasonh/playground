@@ -52,6 +52,14 @@ pub struct Finding {
     pub trace_tail: Vec<String>,
 }
 
+/// Per-function coverage summary from an exploration run.
+#[derive(Debug, Clone)]
+pub struct FuncCoverage {
+    pub name: String,
+    pub sites_hit: u32,
+    pub sites_total: u32,
+}
+
 /// Summary of a completed multiverse exploration campaign.
 #[derive(Debug, Clone)]
 pub struct ExploreReport {
@@ -59,7 +67,9 @@ pub struct ExploreReport {
     pub total_steps: u64,
     pub snapshots_taken: usize,
     pub unique_edges_hit: usize,
+    pub unique_sites_hit: usize,
     pub total_cov_sites: u32,
+    pub func_coverage: Vec<FuncCoverage>,
     pub ledger: PropertyLedger,
     pub findings: Vec<Finding>,
 }
@@ -94,7 +104,9 @@ pub fn explore<T: Target>(
 ) -> Result<ExploreReport, String> {
     let mut meta_rng = DetRng::from_seed(cfg.root_seed ^ 0x5eed_cafe_babe_1234);
     let mut global_cov = vec![0u8; COV_MAP_SIZE];
+    let mut global_sites = vec![false; engine.num_cov_sites as usize + 1];
     let mut unique_edges_hit: usize = 0;
+    let mut unique_sites_hit: usize = 0;
     let mut seen_sometimes: BTreeSet<String> = BTreeSet::new();
 
     let mut corpus: Vec<CorpusEntry<T>> = Vec::new();
@@ -128,6 +140,14 @@ pub fn explore<T: Target>(
         for _ in 0..cfg.steps_per_branch {
             let tick = universe.tick()?;
             total_steps += 1;
+
+            for site in tick.sites {
+                let idx = site as usize;
+                if idx < global_sites.len() && !global_sites[idx] {
+                    global_sites[idx] = true;
+                    unique_sites_hit += 1;
+                }
+            }
 
             let mut new_edges = 0usize;
             for (edge, count) in tick.edges {
@@ -184,12 +204,29 @@ pub fn explore<T: Target>(
         }
     }
 
+    let func_coverage: Vec<FuncCoverage> = engine
+        .cov_funcs
+        .iter()
+        .map(|f| {
+            let start = f.start_site as usize;
+            let end = (start + f.num_sites as usize).min(global_sites.len());
+            let sites_hit = global_sites[start..end].iter().filter(|&&b| b).count() as u32;
+            FuncCoverage {
+                name: f.name.clone(),
+                sites_hit,
+                sites_total: f.num_sites,
+            }
+        })
+        .collect();
+
     Ok(ExploreReport {
         branches_run,
         total_steps,
         snapshots_taken,
         unique_edges_hit,
+        unique_sites_hit,
         total_cov_sites: engine.num_cov_sites,
+        func_coverage,
         ledger: merged_ledger,
         findings,
     })

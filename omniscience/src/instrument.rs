@@ -9,12 +9,26 @@
 //! real code-coverage feedback from inside the guest VM without modifying
 //! guest linear memory.
 
+use std::collections::HashMap;
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
     CodeSection, EntityType, Function, FunctionSection, ImportSection, Instruction, Module,
     TypeSection, ValType,
 };
-use wasmparser::{FuncType, Operator, Parser, Payload, Validator};
+use wasmparser::{
+    BinaryReader, FuncType, Name, NameSectionReader, Operator, Parser, Payload, Validator,
+};
+
+/// Coverage metadata for one defined Wasm function.
+#[derive(Debug, Clone)]
+pub struct FuncCovInfo {
+    /// Human-readable function name (demangled from the Wasm `name` section if present).
+    pub name: String,
+    /// First `site_id` belonging to this function (1-indexed, inclusive).
+    pub start_site: u32,
+    /// Number of instrumented coverage sites in this function (function entry + branches).
+    pub num_sites: u32,
+}
 
 /// Result of instrumenting a Wasm module.
 pub struct InstrumentedWasm {
@@ -22,17 +36,21 @@ pub struct InstrumentedWasm {
     pub bytes: Vec<u8>,
     /// Total number of instrumented coverage sites (function entries + branches).
     pub num_sites: u32,
+    /// Per-function coverage site ranges (in Wasm defined-function order).
+    pub funcs: Vec<FuncCovInfo>,
 }
 
 /// Instrument `raw_wasm` with edge-coverage calls to `omniscience::cov_hit(i32)`.
 pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
     // First pass: count existing types and imported functions so we know the
-    // exact index of our appended type and appended function import.
+    // exact index of our appended type and appended function import, and
+    // extract function names from the optional `name` custom section.
     let mut num_types: u32 = 0;
     let mut num_imported_funcs: u32 = 0;
     let mut existing_i32_void_type: Option<u32> = None;
     let mut num_imported_globals: u32 = 0;
     let mut mutable_globals: Vec<u32> = Vec::new();
+    let mut func_names: HashMap<u32, String> = HashMap::new();
 
     for payload in Parser::new(0).parse_all(raw_wasm) {
         let payload = payload.map_err(|e| format!("wasm parse error: {e}"))?;
@@ -82,6 +100,16 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
                     }
                 }
             }
+            Payload::CustomSection(c) if c.name() == "name" => {
+                let reader = NameSectionReader::new(BinaryReader::new(c.data(), c.data_offset()));
+                for sub in reader.into_iter().flatten() {
+                    if let Name::Function(map) = sub {
+                        for naming in map.into_iter().flatten() {
+                            func_names.insert(naming.index, demangle_rust_symbol(naming.name));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -94,12 +122,16 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
         cov_type_idx,
         add_cov_type,
         cov_func_idx,
+        num_imported_funcs,
+        defined_func_idx: 0,
         imported_funcs_seen: 0,
         next_site_id: 1,
         added_type: false,
         added_import: false,
         mutable_globals,
         exported_mutable_globals: false,
+        func_names,
+        funcs: Vec::new(),
     };
 
     let mut out = Module::new();
@@ -116,19 +148,30 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
     Ok(InstrumentedWasm {
         bytes,
         num_sites: reencoder.next_site_id.saturating_sub(1),
+        funcs: reencoder.funcs,
     })
+}
+
+/// Demangle Rust v0 (`_R...`) and legacy (`_ZN...E`) symbols from Wasm `name`
+/// sections, stripping the trailing hash disambiguator via `{:#}`.
+fn demangle_rust_symbol(raw: &str) -> String {
+    format!("{:#}", rustc_demangle::demangle(raw))
 }
 
 struct CovReencoder {
     cov_type_idx: u32,
     add_cov_type: bool,
     cov_func_idx: u32,
+    num_imported_funcs: u32,
+    defined_func_idx: u32,
     imported_funcs_seen: u32,
     next_site_id: u32,
     added_type: bool,
     added_import: bool,
     mutable_globals: Vec<u32>,
     exported_mutable_globals: bool,
+    func_names: HashMap<u32, String>,
+    funcs: Vec<FuncCovInfo>,
 }
 
 impl CovReencoder {
@@ -218,6 +261,10 @@ impl Reencode for CovReencoder {
         code: &mut CodeSection,
         func: wasmparser::FunctionBody<'_>,
     ) -> Result<(), reencode::Error<Self::Error>> {
+        let orig_func_idx = self.num_imported_funcs + self.defined_func_idx;
+        self.defined_func_idx += 1;
+        let start_site = self.next_site_id;
+
         let mut locals = Vec::new();
         for local in func.get_locals_reader()? {
             let (count, val_type) = local?;
@@ -246,6 +293,18 @@ impl Reencode for CovReencoder {
                 encoded.instruction(&Instruction::Call(self.cov_func_idx));
             }
         }
+
+        let num_sites = self.next_site_id.saturating_sub(start_site);
+        let name = self
+            .func_names
+            .get(&orig_func_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("func[{orig_func_idx}]"));
+        self.funcs.push(FuncCovInfo {
+            name,
+            start_site,
+            num_sites,
+        });
 
         code.function(&encoded);
         Ok(())

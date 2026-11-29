@@ -9,7 +9,7 @@
 //! - exact snapshot/restore of linear memory and all mutable Wasm globals.
 
 use crate::abi::{RawDelivery, RawPollOutcome};
-use crate::instrument::{instrument_wasm, InstrumentedWasm};
+use crate::instrument::{instrument_wasm, FuncCovInfo, InstrumentedWasm};
 use std::sync::Arc;
 use wasmtime::{
     Caller, Config, Engine, Global, Instance, Linker, Memory, Module, Store, Trap, Val,
@@ -29,6 +29,7 @@ pub struct DetEngine {
     module: Module,
     linker: Arc<Linker<VmStoreData>>,
     pub num_cov_sites: u32,
+    pub cov_funcs: Arc<Vec<FuncCovInfo>>,
 }
 
 impl DetEngine {
@@ -42,7 +43,11 @@ impl DetEngine {
 
     /// Instrument and compile an arbitrary `omniscience` guest Wasm module.
     pub fn from_raw_wasm(raw_wasm: &[u8]) -> Result<Self, String> {
-        let InstrumentedWasm { bytes, num_sites } = instrument_wasm(raw_wasm)?;
+        let InstrumentedWasm {
+            bytes,
+            num_sites,
+            funcs,
+        } = instrument_wasm(raw_wasm)?;
 
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
@@ -73,6 +78,7 @@ impl DetEngine {
             module,
             linker: Arc::new(linker),
             num_cov_sites: num_sites,
+            cov_funcs: Arc::new(funcs),
         })
     }
 }
@@ -85,20 +91,31 @@ pub struct VmStoreData {
     cov_bitmap: Vec<u8>,
     /// Indices of non-zero entries in `cov_bitmap` for O(touched) draining.
     touched_edges: Vec<u16>,
+    /// Sites hit since the last `drain_sites()` call.
+    hit_sites: Vec<bool>,
+    /// Indices of `true` entries in `hit_sites` for O(touched) draining.
+    touched_sites: Vec<u32>,
 }
 
 impl VmStoreData {
-    fn new(now_ms: f64) -> Self {
+    fn new(now_ms: f64, num_sites: u32) -> Self {
         Self {
             now_ms,
             prev_loc: 0,
             cov_bitmap: vec![0u8; COV_MAP_SIZE],
             touched_edges: Vec::new(),
+            hit_sites: vec![false; num_sites as usize + 1],
+            touched_sites: Vec::new(),
         }
     }
 
     #[inline]
     fn record_site(&mut self, site_id: u32) {
+        let s_idx = site_id as usize;
+        if s_idx < self.hit_sites.len() && !self.hit_sites[s_idx] {
+            self.hit_sites[s_idx] = true;
+            self.touched_sites.push(site_id);
+        }
         let edge = ((self.prev_loc ^ site_id) as usize) & COV_MAP_MASK;
         let slot = &mut self.cov_bitmap[edge];
         if *slot == 0 {
@@ -114,6 +131,15 @@ impl VmStoreData {
             let count = self.cov_bitmap[edge as usize];
             self.cov_bitmap[edge as usize] = 0;
             out.push((edge, count));
+        }
+        out
+    }
+
+    fn drain_sites(&mut self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.touched_sites.len());
+        for site in self.touched_sites.drain(..) {
+            self.hit_sites[site as usize] = false;
+            out.push(site);
         }
         out
     }
@@ -171,7 +197,10 @@ pub struct WorkerVm {
 impl WorkerVm {
     /// Instantiate a fresh Worker VM.
     pub fn new(engine: &DetEngine, now_ms: f64) -> Result<Self, String> {
-        let mut store = Store::new(&engine.engine, VmStoreData::new(now_ms));
+        let mut store = Store::new(
+            &engine.engine,
+            VmStoreData::new(now_ms, engine.num_cov_sites),
+        );
         store
             .set_fuel(DEFAULT_STEP_FUEL)
             .map_err(|e| format!("set_fuel: {e}"))?;
@@ -282,6 +311,11 @@ impl WorkerVm {
     /// Drain edge-coverage hits recorded since the last drain.
     pub fn drain_edges(&mut self) -> Vec<(u16, u8)> {
         self.store.data_mut().drain_edges()
+    }
+
+    /// Drain unique site IDs hit since the last drain.
+    pub fn drain_sites(&mut self) -> Vec<u32> {
+        self.store.data_mut().drain_sites()
     }
 
     fn write_guest_bytes(&mut self, bytes: &[u8]) -> Result<(u32, u32), VmTrap> {

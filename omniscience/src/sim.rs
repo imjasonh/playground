@@ -64,6 +64,8 @@ pub struct ReplayRecipe {
 pub struct TickReport {
     /// Edge-coverage hits collected from the Wasm VM stepped in this tick.
     pub edges: Vec<(u16, u8)>,
+    /// Unique coverage site IDs hit in this tick.
+    pub sites: Vec<u32>,
     /// True if a new property violation was recorded during this tick.
     pub new_violation: bool,
 }
@@ -237,6 +239,7 @@ impl<T: Target> Universe<T> {
         }
 
         let mut edges = Vec::new();
+        let mut sites = Vec::new();
         let mut should_check_invariants = false;
 
         let spawn_new = self.workers.is_empty()
@@ -254,6 +257,7 @@ impl<T: Target> Universe<T> {
                 Ok(()) => match vm.poll(self.now_ms as f64, DEFAULT_STEP_FUEL) {
                     Ok(RawPollOutcome::Pending(reqs)) => {
                         edges.extend(vm.drain_edges());
+                        sites.extend(vm.drain_sites());
                         self.workers.insert(
                             wid,
                             ActiveWorker {
@@ -269,6 +273,7 @@ impl<T: Target> Universe<T> {
                     }
                     Ok(RawPollOutcome::Ready(res)) => {
                         edges.extend(vm.drain_edges());
+                        sites.extend(vm.drain_sites());
                         let line =
                             self.target
                                 .on_complete(wid, &meta, &res, self.step, &mut self.ledger);
@@ -277,12 +282,14 @@ impl<T: Target> Universe<T> {
                     }
                     Err(trap) => {
                         edges.extend(vm.drain_edges());
+                        sites.extend(vm.drain_sites());
                         self.handle_trap(wid, &meta, trap);
                         should_check_invariants = true;
                     }
                 },
                 Err(trap) => {
                     edges.extend(vm.drain_edges());
+                    sites.extend(vm.drain_sites());
                     self.handle_trap(wid, &meta, trap);
                     should_check_invariants = true;
                 }
@@ -329,6 +336,7 @@ impl<T: Target> Universe<T> {
                     Ok(()) => match w.vm.poll(self.now_ms as f64, fuel_budget) {
                         Ok(RawPollOutcome::Pending(next_reqs)) => {
                             edges.extend(w.vm.drain_edges());
+                            sites.extend(w.vm.drain_sites());
                             w.pending_reqs.extend(next_reqs);
                             self.workers.insert(chosen_id, w);
                             if handled.check_invariants {
@@ -337,6 +345,7 @@ impl<T: Target> Universe<T> {
                         }
                         Ok(RawPollOutcome::Ready(res)) => {
                             edges.extend(w.vm.drain_edges());
+                            sites.extend(w.vm.drain_sites());
                             let line = self.target.on_complete(
                                 chosen_id,
                                 &w.meta,
@@ -349,12 +358,14 @@ impl<T: Target> Universe<T> {
                         }
                         Err(trap) => {
                             edges.extend(w.vm.drain_edges());
+                            sites.extend(w.vm.drain_sites());
                             self.handle_trap(chosen_id, &w.meta, trap);
                             should_check_invariants = true;
                         }
                     },
                     Err(trap) => {
                         edges.extend(w.vm.drain_edges());
+                        sites.extend(w.vm.drain_sites());
                         self.handle_trap(chosen_id, &w.meta, trap);
                         should_check_invariants = true;
                     }
@@ -371,6 +382,7 @@ impl<T: Target> Universe<T> {
         let new_violation = self.ledger.violations.len() > prev_violations;
         Ok(TickReport {
             edges,
+            sites,
             new_violation,
         })
     }
