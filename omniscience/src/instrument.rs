@@ -51,11 +51,14 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
     let mut num_imported_globals: u32 = 0;
     let mut mutable_globals: Vec<u32> = Vec::new();
     let mut func_names: HashMap<u32, String> = HashMap::new();
+    let mut has_import_section = false;
+    let mut type_section_end: usize = 8; // right after 8-byte Wasm header
 
     for payload in Parser::new(0).parse_all(raw_wasm) {
         let payload = payload.map_err(|e| format!("wasm parse error: {e}"))?;
         match payload {
             Payload::TypeSection(reader) => {
+                type_section_end = reader.range().end;
                 for rec_group in reader {
                     let rec_group = rec_group.map_err(|e| format!("type section error: {e}"))?;
                     for sub_ty in rec_group.into_types() {
@@ -78,6 +81,7 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
                 }
             }
             Payload::ImportSection(reader) => {
+                has_import_section = true;
                 for imp in reader {
                     let imp = imp.map_err(|e| format!("import section error: {e}"))?;
                     match imp.ty {
@@ -114,6 +118,20 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
         }
     }
 
+    // If the input module has no ImportSection, splice an empty one right after
+    // TypeSection so `CovReencoder::parse_import_section` injects `cov_hit`.
+    let normalized_wasm;
+    let input_wasm: &[u8] = if has_import_section {
+        raw_wasm
+    } else {
+        let mut patched = Vec::with_capacity(raw_wasm.len() + 3);
+        patched.extend_from_slice(&raw_wasm[..type_section_end]);
+        patched.extend_from_slice(&[0x02, 0x01, 0x00]); // empty ImportSection
+        patched.extend_from_slice(&raw_wasm[type_section_end..]);
+        normalized_wasm = patched;
+        &normalized_wasm
+    };
+
     let cov_type_idx = existing_i32_void_type.unwrap_or(num_types);
     let add_cov_type = existing_i32_void_type.is_none();
     let cov_func_idx = num_imported_funcs;
@@ -136,7 +154,7 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
 
     let mut out = Module::new();
     reencoder
-        .parse_core_module(&mut out, Parser::new(0), raw_wasm)
+        .parse_core_module(&mut out, Parser::new(0), input_wasm)
         .map_err(|e| format!("wasm reencode error: {e}"))?;
 
     let bytes = out.finish();
@@ -308,5 +326,72 @@ impl Reencode for CovReencoder {
 
         code.function(&encoded);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_encoder::{
+        BlockType, CustomSection, FunctionSection, NameMap, NameSection, TypeSection,
+    };
+
+    #[test]
+    fn parses_name_section_demangles_rust_symbols_and_counts_sites() {
+        // Build a minimal valid Wasm module with 2 functions and a `name`
+        // custom section containing one v0-mangled and one legacy-mangled name.
+        let mut m = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        m.section(&types);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        funcs.function(0);
+        m.section(&funcs);
+
+        let mut code = CodeSection::new();
+        // func 0: entry + if + else => 3 sites
+        let mut f0 = Function::new([]);
+        f0.instruction(&Instruction::I32Const(1));
+        f0.instruction(&Instruction::If(BlockType::Empty));
+        f0.instruction(&Instruction::Nop);
+        f0.instruction(&Instruction::Else);
+        f0.instruction(&Instruction::Nop);
+        f0.instruction(&Instruction::End);
+        f0.instruction(&Instruction::End);
+        code.function(&f0);
+
+        // func 1: entry + loop => 2 sites
+        let mut f1 = Function::new([]);
+        f1.instruction(&Instruction::Loop(BlockType::Empty));
+        f1.instruction(&Instruction::End);
+        f1.instruction(&Instruction::End);
+        code.function(&f1);
+        m.section(&code);
+
+        let mut func_names = NameMap::new();
+        func_names.append(0, "_RNvNtCs1234_5myapp4http5route");
+        func_names.append(1, "_ZN5myapp4pack7resolve17h0123456789abcdefE");
+        let mut names = NameSection::new();
+        names.functions(&func_names);
+        m.section(&names);
+
+        // Also include an unrelated custom section to ensure it's ignored cleanly.
+        m.section(&CustomSection {
+            name: std::borrow::Cow::Borrowed("producers"),
+            data: std::borrow::Cow::Borrowed(&[]),
+        });
+
+        let raw = m.finish();
+        let inst = instrument_wasm(&raw).expect("instrument_wasm");
+        assert_eq!(inst.num_sites, 5);
+        assert_eq!(inst.funcs.len(), 2);
+        assert_eq!(inst.funcs[0].name, "myapp::http::route");
+        assert_eq!(inst.funcs[0].start_site, 1);
+        assert_eq!(inst.funcs[0].num_sites, 3);
+        assert_eq!(inst.funcs[1].name, "myapp::pack::resolve");
+        assert_eq!(inst.funcs[1].start_site, 4);
+        assert_eq!(inst.funcs[1].num_sites, 2);
     }
 }

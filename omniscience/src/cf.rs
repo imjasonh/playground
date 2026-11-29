@@ -373,3 +373,140 @@ impl SimKv {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_crud_range_and_multipart_roundtrip() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig::none();
+        let mut rng = DetRng::from_seed(1);
+
+        r2.put("a/b", b"hello world".to_vec(), &faults, &mut rng)
+            .unwrap();
+        assert_eq!(r2.size("a/b", &faults, &mut rng).unwrap(), Some(11));
+        assert_eq!(
+            r2.get("a/b", &faults, &mut rng).unwrap(),
+            Some(b"hello world".to_vec())
+        );
+        assert_eq!(
+            r2.get_range("a/b", 6, 5, &faults, &mut rng).unwrap(),
+            Some(b"world".to_vec())
+        );
+        assert_eq!(
+            r2.get_range("a/b", 100, 5, &faults, &mut rng).unwrap(),
+            Some(Vec::new())
+        );
+
+        // Multipart upload complete.
+        let id = r2.upload_start("mp/1", &faults, &mut rng).unwrap();
+        r2.upload_write(id, b"part1-", &faults, &mut rng).unwrap();
+        r2.upload_write(id, b"part2", &faults, &mut rng).unwrap();
+        assert_eq!(r2.upload_complete(id, &faults, &mut rng).unwrap(), 11);
+        assert_eq!(
+            r2.get("mp/1", &faults, &mut rng).unwrap(),
+            Some(b"part1-part2".to_vec())
+        );
+
+        // Multipart upload abort does not publish object.
+        let id2 = r2.upload_start("mp/aborted", &faults, &mut rng).unwrap();
+        r2.upload_write(id2, b"draft", &faults, &mut rng).unwrap();
+        r2.upload_abort(id2, &faults, &mut rng).unwrap();
+        assert_eq!(r2.get("mp/aborted", &faults, &mut rng).unwrap(), None);
+
+        // Delete removes key.
+        r2.delete("a/b", &faults, &mut rng).unwrap();
+        assert_eq!(r2.get("a/b", &faults, &mut rng).unwrap(), None);
+    }
+
+    #[test]
+    fn r2_brownout_injects_consecutive_10001_errors_then_recovers() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            transient_permille: 0,
+            permanent_permille: 0,
+            unknown_outcome_permille: 0,
+            brownout_start_permille: 1000,
+            brownout_len_range: (5, 5),
+        };
+        let mut rng = DetRng::from_seed(42);
+
+        // First call starts a 5-call brownout; calls 1..=5 all return 10001.
+        for i in 0..5 {
+            let err = r2.get("k", &faults, &mut rng).unwrap_err();
+            assert!(err.contains("10001"), "call {i} err={err}");
+        }
+        assert_eq!(r2.stats.brownouts_started, 1);
+        assert_eq!(r2.stats.brownout_faults, 5);
+        assert_eq!(r2.brownout_remaining, 0);
+
+        // With brownout_start disabled, next call succeeds immediately.
+        let ok_faults = R2FaultConfig::none();
+        assert_eq!(r2.get("k", &ok_faults, &mut rng).unwrap(), None);
+    }
+
+    #[test]
+    fn r2_upload_complete_unknown_outcome_commits_before_erroring() {
+        let mut r2 = SimR2::default();
+        let mut rng = DetRng::from_seed(7);
+        let id = r2
+            .upload_start("pack/1", &R2FaultConfig::none(), &mut rng)
+            .unwrap();
+        r2.upload_write(id, b"PACKDATA", &R2FaultConfig::none(), &mut rng)
+            .unwrap();
+
+        let unknown_faults = R2FaultConfig {
+            transient_permille: 0,
+            permanent_permille: 0,
+            unknown_outcome_permille: 1000,
+            brownout_start_permille: 0,
+            brownout_len_range: (0, 0),
+        };
+        let err = r2
+            .upload_complete(id, &unknown_faults, &mut rng)
+            .unwrap_err();
+        assert!(err.contains("10001"), "{err}");
+        // Object MUST already be committed in R2 despite the 10001 reply!
+        assert_eq!(
+            r2.objects.get("pack/1").map(Vec::as_slice),
+            Some(b"PACKDATA".as_slice())
+        );
+        // Retrying upload_complete with the same id now sees unknown upload id.
+        let retry_err = r2
+            .upload_complete(id, &R2FaultConfig::none(), &mut rng)
+            .unwrap_err();
+        assert!(retry_err.contains("unknown upload id"), "{retry_err}");
+    }
+
+    #[test]
+    fn do_faults_and_kv_operations_are_deterministic() {
+        let do_cfg = DoFaultConfig::default();
+        let mut rng1 = DetRng::from_seed(99);
+        let mut rng2 = DetRng::from_seed(99);
+        let seq1: Vec<bool> = (0..200)
+            .map(|_| do_cfg.maybe_pre_error(&mut rng1).is_err())
+            .collect();
+        let seq2: Vec<bool> = (0..200)
+            .map(|_| do_cfg.maybe_pre_error(&mut rng2).is_err())
+            .collect();
+        assert_eq!(seq1, seq2);
+        assert!(seq1.iter().any(|&b| b));
+
+        let mut kv = SimKv::new(0);
+        kv.put("sub/a", b"1".to_vec(), &mut rng1).unwrap();
+        kv.put("sub/b", b"2".to_vec(), &mut rng1).unwrap();
+        kv.put("other/c", b"3".to_vec(), &mut rng1).unwrap();
+        assert_eq!(kv.get("sub/a", &mut rng1).unwrap(), Some(b"1".to_vec()));
+        assert_eq!(
+            kv.list("sub/", &mut rng1).unwrap(),
+            vec!["sub/a".to_string(), "sub/b".to_string()]
+        );
+        kv.delete("sub/a", &mut rng1).unwrap();
+        assert_eq!(kv.get("sub/a", &mut rng1).unwrap(), None);
+
+        let flaky_kv = SimKv::new(1000);
+        assert!(flaky_kv.get("sub/b", &mut rng1).is_err());
+    }
+}

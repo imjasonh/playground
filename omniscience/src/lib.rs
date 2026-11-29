@@ -308,6 +308,151 @@ mod tests {
         .unwrap();
         assert!(report.findings.is_empty());
         assert!(report.unique_edges_hit > 0);
+        assert!(report.unique_sites_hit > 0);
         assert!(*report.ledger.sometimes.get("toy_completed").unwrap_or(&0) > 0);
+    }
+
+    #[test]
+    fn warm_isolate_pool_and_clock_skew_are_deterministic_across_fork_and_replay() {
+        let raw = build_toy_guest_wasm();
+        let engine = DetEngine::from_raw_wasm(&raw).unwrap();
+        let faults = VmFaultConfig {
+            worker_crash_permille: 20,
+            clock_jump_permille: 50,
+            clock_jump_range_ms: (1_000, 10_000),
+            clock_skew_ms: 4_000,
+            fuel_kill_permille: 15,
+            warm_isolate_pool: 3,
+        };
+
+        let mut u = Universe::new(engine.clone(), ToyTarget::default(), 1337, 4, faults);
+        for _ in 0..60 {
+            u.tick().unwrap();
+        }
+        assert!(
+            *u.ledger.sometimes.get("warm_isolate_reused").unwrap_or(&0) > 0,
+            "expected warm isolates to be reused"
+        );
+
+        let snap = u.snapshot();
+        let mut branch = Universe::fork_from(engine.clone(), &snap, 0xdead_beef).unwrap();
+        for _ in 0..40 {
+            branch.tick().unwrap();
+        }
+        let replayed =
+            Universe::replay(engine.clone(), ToyTarget::default(), &branch.recipe()).unwrap();
+        assert_eq!(branch.state_fingerprint(), replayed.state_fingerprint());
+        assert_eq!(branch.trace, replayed.trace);
+    }
+
+    /// A toy target with a planted concurrency bug (fires only when >=2 workers
+    /// overlap after >=3 completions) to self-test `explore()` + `replay()`.
+    #[derive(Clone, Default)]
+    struct PlantedBugTarget {
+        inner: ToyTarget,
+        concurrent_overlap_after_3: bool,
+    }
+
+    impl Target for PlantedBugTarget {
+        type OpMeta = u64;
+
+        fn next_op(&mut self, rng: &mut DetRng, now_ms: i64) -> (Vec<u8>, u64, String) {
+            self.inner.next_op(rng, now_ms)
+        }
+
+        fn on_spawn_active(&mut self, active_metas: &[&u64], ledger: &mut PropertyLedger) {
+            if active_metas.len() >= 2 && self.inner.completed >= 3 {
+                self.concurrent_overlap_after_3 = true;
+                ledger.sometimes("overlap_after_3", true);
+            }
+        }
+
+        fn handle_req(
+            &mut self,
+            worker_id: u64,
+            meta: &mut u64,
+            req_bytes: &[u8],
+            active_worker_ids: &[u64],
+            rng: &mut DetRng,
+            now_ms: i64,
+            step: u64,
+            ledger: &mut PropertyLedger,
+        ) -> ReqHandled {
+            self.inner.handle_req(
+                worker_id,
+                meta,
+                req_bytes,
+                active_worker_ids,
+                rng,
+                now_ms,
+                step,
+                ledger,
+            )
+        }
+
+        fn on_complete(
+            &mut self,
+            worker_id: u64,
+            meta: &u64,
+            result_bytes: &[u8],
+            step: u64,
+            ledger: &mut PropertyLedger,
+        ) -> String {
+            self.inner
+                .on_complete(worker_id, meta, result_bytes, step, ledger)
+        }
+
+        fn op_label(&self, meta: &u64) -> String {
+            self.inner.op_label(meta)
+        }
+
+        fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
+            self.inner.check_invariants(step, ledger);
+            ledger.always(
+                "planted_race_bug",
+                !self.concurrent_overlap_after_3,
+                step,
+                || "planted concurrent overlap bug triggered".to_string(),
+            );
+        }
+
+        fn state_fingerprint(&self) -> String {
+            format!(
+                "{} bug={}",
+                self.inner.state_fingerprint(),
+                self.concurrent_overlap_after_3
+            )
+        }
+    }
+
+    #[test]
+    fn explorer_finds_and_deterministically_replays_planted_concurrency_bug() {
+        let raw = build_toy_guest_wasm();
+        let engine = DetEngine::from_raw_wasm(&raw).unwrap();
+
+        let report = explore(
+            &engine,
+            &PlantedBugTarget::default(),
+            &ExploreConfig {
+                root_seed: 7,
+                branches: 12,
+                steps_per_branch: 40,
+                max_workers: 3,
+                max_corpus: 8,
+                vm_faults: VmFaultConfig::default(),
+                stop_on_first_violation: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.findings.len(), 1);
+        let finding = &report.findings[0];
+        assert_eq!(finding.violation.property, "planted_race_bug");
+
+        let replayed =
+            Universe::replay(engine, PlantedBugTarget::default(), &finding.recipe).unwrap();
+        assert_eq!(replayed.ledger.violations.len(), 1);
+        assert_eq!(replayed.ledger.violations[0].property, "planted_race_bug");
+        assert_eq!(replayed.ledger.violations[0].step, finding.violation.step);
     }
 }
