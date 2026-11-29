@@ -2,40 +2,46 @@
 
 An Antithesis-style **general-purpose deterministic multi-VM Wasm hypervisor** and **coverage-guided multiverse explorer** built in Rust on `wasmtime`.
 
-## Architecture: generic core vs. pluggable targets
+`omniscience/` has **zero dependencies on any target application**. Each app that wants deterministic VM testing adds a self-contained `<app>/omniscience/` crate referencing `omniscience` as a library, and the `omniscience` CLI discovers and runs it automatically.
 
-The core engine has **zero dependency on any specific application**:
+## Library & Core Architecture
 
 - **`src/abi.rs`** — Opaque-bytes guest ABI (`RawPollOutcome`, `RawDelivery`). Any `wasm32-unknown-unknown` guest that exports `guest_alloc`, `guest_dealloc`, `guest_start`, `guest_deliver`, and `guest_poll` can run inside `omniscience`.
-- **`src/instrument.rs`** — Wasm bytecode pass (`wasmparser` + `wasm-encoder`) that injects AFL-style edge-coverage callbacks (`omniscience::cov_hit`) at every function entry and `if`/`else`/`loop` branch and exports all mutable globals (`__omni_g_*`) for exact snapshot/restore.
+- **`src/instrument.rs`** — Wasm bytecode pass (`wasmparser` + `wasm-encoder`) injecting AFL-style edge-coverage callbacks (`omniscience::cov_hit`) at function entries and `if`/`else`/`loop` branches and exporting all mutable globals (`__omni_g_*`) for exact snapshot/restore.
 - **`src/vm.rs`** — Isolated `wasmtime` `WorkerVm` instances with deterministic fuel metering, canonical NaN arithmetic, virtual clock (`env::host_now_ms`), and exact linear-memory + global snapshotting.
 - **`src/target.rs`** — The [`Target`](src/target.rs) trait + `VmFaultConfig` (VM-level faults: mid-op Worker crashes, fuel/CPU kills, virtual clock jumps).
 - **`src/sim.rs`** — Generic `Universe<T: Target>` multi-VM scheduler, concurrent hostcall reorderer, full-universe snapshots, and compact deterministic `ReplayRecipe` replay.
 - **`src/explorer.rs` & `src/properties.rs`** — Generic `PropertyLedger` (`always` / `sometimes`) and coverage + assertion-guided multiverse tree explorer (`explore<T: Target>`).
+- **`src/cli.rs`** — Reusable CLI runner (`omniscience::cli::run_target`) for target harness binaries.
+- **`src/main.rs`** — Discovery CLI that finds `<target>/omniscience/Cargo.toml` and runs it.
 
-Concrete systems under test live under **`src/targets/`**:
-- **`src/targets/git_server/`** (+ `guest/`) — Pluggable adapter testing [`git-server`](../git-server) under a simulated Cloudflare Workers/R2/Durable Objects fault model (concurrent pushes, thin `REF_DELTA` packs, multi-ref partial CAS, force-pushes, shallow/filtered fetches, file/blame/tree APIs, and bounded maintenance repacks).
+## Adding `omniscience` to an app (no changes to `omniscience/` needed)
 
-### Adding another Wasm target
-
-1. Write a small `wasm32-unknown-unknown` guest crate wrapping your app behind the 5-function opaque-bytes ABI (`guest_alloc`, `guest_dealloc`, `guest_start`, `guest_deliver`, `guest_poll`).
-2. Implement `omniscience::target::Target` (workload generator + simulated environment + domain invariants).
-3. Pass `DetEngine::from_raw_wasm(&wasm_bytes)` and your `Target` into `omniscience::explorer::explore`.
+Create `<app>/omniscience/` (see [`git-server/omniscience/`](../git-server/omniscience/) as a reference):
+1. `<app>/omniscience/guest/`: a `wasm32-unknown-unknown` `cdylib` wrapping the app behind the 5-function opaque-bytes ABI.
+2. `<app>/omniscience/Cargo.toml`: depends on `omniscience = { path = "../../omniscience" }` and `<app> = { path = ".." }`.
+3. `<app>/omniscience/src/main.rs`: loads the guest `.wasm` and calls `omniscience::cli::run_target(...)`.
 
 ## Usage
 
 ```bash
-cd omniscience
+# From the repository root:
 
-# Verify bit-for-bit determinism across runs
-cargo run --release -- check-determinism --seed 42 --steps 150
+# List all apps with an omniscience harness
+cargo run --manifest-path omniscience/Cargo.toml -- list
+
+# Verify bit-for-bit determinism for a target
+cargo run --manifest-path omniscience/Cargo.toml -- check-determinism git-server --seed 42 --steps 150
 
 # Run a coverage-guided multiverse exploration campaign
-cargo run --release -- explore --seed 1 --branches 60 --steps 150 --workers 4 --save-recipe /tmp/finding.json
+cargo run --manifest-path omniscience/Cargo.toml -- explore git-server --seed 1 --branches 60 --steps 150 --workers 4 --save-recipe /tmp/finding.json
 
 # Deterministically replay a saved finding recipe
-cargo run --release -- replay /tmp/finding.json
+cargo run --manifest-path omniscience/Cargo.toml -- replay git-server /tmp/finding.json
 
-# Run unit, determinism, snapshot/replay, and explorer tests
-cargo test --release
+# Run a target's omniscience test suite
+cargo run --manifest-path omniscience/Cargo.toml -- test git-server
+
+# Run omniscience's own standalone core tests
+cargo test --manifest-path omniscience/Cargo.toml
 ```

@@ -1,20 +1,20 @@
-//! CLI for `omniscience`: deterministic multi-VM Wasm exploration and replay.
+//! `omniscience` dispatcher CLI.
+//!
+//! Discovers and runs `<target>/omniscience/Cargo.toml` harnesses without
+//! coupling `omniscience` to any specific application in the repository.
 
-use omniscience::explorer::{explore, ExploreConfig};
-use omniscience::sim::{ReplayRecipe, Universe};
-use omniscience::target::VmFaultConfig;
-use omniscience::targets::git_server::services::FaultConfig as GitFaultConfig;
-use omniscience::targets::git_server::GitServerTarget;
-use omniscience::vm::DetEngine;
 use std::env;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 
 fn print_usage() {
     eprintln!(
         "Usage:
-  omniscience explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--save-recipe PATH]
-  omniscience replay <recipe.json>
-  omniscience check-determinism [--seed N] [--steps N]"
+  omniscience list [root-dir]
+  omniscience explore <target-dir> [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--save-recipe PATH]
+  omniscience replay <target-dir> <recipe.json>
+  omniscience check-determinism <target-dir> [--seed N] [--steps N]
+  omniscience test <target-dir>"
     );
 }
 
@@ -26,9 +26,52 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
-        "explore" => cmd_explore(&args[1..]),
-        "replay" => cmd_replay(&args[1..]),
-        "check-determinism" => cmd_check_det(&args[1..]),
+        "list" => cmd_list(args.get(1).map(Path::new)),
+        "explore" | "replay" | "check-determinism" => {
+            let Some(target) = args.get(1) else {
+                eprintln!("{} requires a <target-dir>", args[0]);
+                print_usage();
+                return ExitCode::from(2);
+            };
+            let manifest = match resolve_harness_manifest(Path::new(target)) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            run_cargo_harness(&manifest, &args[0], &args[2..])
+        }
+        "test" => {
+            let Some(target) = args.get(1) else {
+                eprintln!("test requires a <target-dir>");
+                print_usage();
+                return ExitCode::from(2);
+            };
+            let manifest = match resolve_harness_manifest(Path::new(target)) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let status = Command::new(cargo)
+                .arg("test")
+                .arg("--manifest-path")
+                .arg(&manifest)
+                .arg("--release")
+                .args(&args[2..])
+                .status();
+            match status {
+                Ok(s) if s.success() => ExitCode::SUCCESS,
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("failed to invoke cargo: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -41,234 +84,73 @@ fn main() -> ExitCode {
     }
 }
 
-fn cmd_explore(args: &[String]) -> ExitCode {
-    let mut cfg = ExploreConfig::default();
-    let mut backend_faults = GitFaultConfig::default();
-    let mut save_recipe: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--seed" => {
-                i += 1;
-                cfg.root_seed = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.root_seed);
-            }
-            "--branches" => {
-                i += 1;
-                cfg.branches = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.branches);
-            }
-            "--steps" => {
-                i += 1;
-                cfg.steps_per_branch = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.steps_per_branch);
-            }
-            "--workers" => {
-                i += 1;
-                cfg.max_workers = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.max_workers);
-            }
-            "--no-faults" => {
-                cfg.vm_faults = VmFaultConfig::none();
-                backend_faults = GitFaultConfig::none();
-            }
-            "--stop-first" => {
-                cfg.stop_on_first_violation = true;
-            }
-            "--save-recipe" => {
-                i += 1;
-                save_recipe = args.get(i).cloned();
-            }
-            other => {
-                eprintln!("unknown flag: {other}");
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
+/// Resolve `<dir>/omniscience/Cargo.toml` (or `<dir>/Cargo.toml` if `<dir>` is
+/// already an `omniscience/` harness directory).
+fn resolve_harness_manifest(dir: &Path) -> Result<PathBuf, String> {
+    let nested = dir.join("omniscience/Cargo.toml");
+    if nested.is_file() {
+        return Ok(nested);
     }
-
-    let engine = match DetEngine::from_default_guest() {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("failed to initialize deterministic Wasm engine: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    println!(
-        "omniscience: exploring target=git-server (seed={}, branches={}, steps/branch={}, workers={}, cov_sites={})",
-        cfg.root_seed, cfg.branches, cfg.steps_per_branch, cfg.max_workers, engine.num_cov_sites
-    );
-
-    let target = GitServerTarget::new(backend_faults);
-    let report = match explore(&engine, &target, &cfg) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("exploration error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    println!("\n=== Exploration Summary ===");
-    println!("branches run:      {}", report.branches_run);
-    println!("total ticks:       {}", report.total_steps);
-    println!("snapshots taken:   {}", report.snapshots_taken);
-    println!(
-        "Wasm edges hit:    {} (from {} instrumented sites)",
-        report.unique_edges_hit, report.total_cov_sites
-    );
-
-    println!("\n=== ALWAYS Properties ===");
-    for (name, (pass, fail)) in &report.ledger.always {
-        let mark = if *fail == 0 { "PASS" } else { "FAIL" };
-        println!("  [{mark}] {name:<34} pass={pass:<6} fail={fail}");
+    let direct = dir.join("Cargo.toml");
+    if dir.file_name().is_some_and(|n| n == "omniscience") && direct.is_file() {
+        return Ok(direct);
     }
-
-    println!("\n=== SOMETIMES Properties ===");
-    for (name, hits) in &report.ledger.sometimes {
-        let mark = if *hits > 0 { "HIT " } else { "MISS" };
-        println!("  [{mark}] {name:<34} hits={hits}");
-    }
-
-    if report.findings.is_empty() {
-        println!("\nNo invariant violations found.");
-        return ExitCode::SUCCESS;
-    }
-
-    println!("\n=== VIOLATIONS FOUND ({}) ===", report.findings.len());
-    for (idx, f) in report.findings.iter().enumerate() {
-        println!(
-            "\n--- Finding #{} [{}] at step {} ---",
-            idx + 1,
-            f.violation.property,
-            f.violation.step
-        );
-        println!("detail: {}", f.violation.detail);
-        println!("branch_path: {:?}", f.recipe.branch_path);
-        println!("trace tail:");
-        for line in &f.trace_tail {
-            println!("  {line}");
-        }
-        if idx == 0 {
-            if let Some(path) = &save_recipe {
-                if let Ok(json) = serde_json::to_string_pretty(&f.recipe) {
-                    let _ = std::fs::write(path, json);
-                    println!("saved replay recipe to {path}");
-                }
-            }
-        }
-    }
-
-    ExitCode::FAILURE
+    Err(format!(
+        "no omniscience harness found under {} (expected {})",
+        dir.display(),
+        nested.display()
+    ))
 }
 
-fn cmd_replay(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
-        eprintln!("replay requires a <recipe.json> path");
-        return ExitCode::from(2);
-    };
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("failed to read {path}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let recipe: ReplayRecipe = match serde_json::from_str(&raw) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("invalid recipe json: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let engine = match DetEngine::from_default_guest() {
+fn cmd_list(root: Option<&Path>) -> ExitCode {
+    let root = root.unwrap_or_else(|| Path::new("."));
+    let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("failed to initialize engine: {e}");
+            eprintln!("failed to read {}: {e}", root.display());
             return ExitCode::FAILURE;
         }
     };
-    match Universe::replay(engine, GitServerTarget::default(), &recipe) {
-        Ok(u) => {
-            println!("replayed {} steps: {}", u.step, u.state_fingerprint());
-            for line in &u.trace {
-                println!("  {line}");
-            }
-            if u.ledger.has_violations() {
-                println!("\nViolations reproduced ({}):", u.ledger.violations.len());
-                for v in &u.ledger.violations {
-                    println!("  [step {}] {}: {}", v.step, v.property, v.detail);
-                }
-                ExitCode::FAILURE
-            } else {
-                println!("\nNo violations reproduced.");
-                ExitCode::SUCCESS
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && path.join("omniscience/Cargo.toml").is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                found.push(name.to_string());
             }
         }
+    }
+    found.sort();
+    if found.is_empty() {
+        println!(
+            "No omniscience harnesses found under {} (looking for <app>/omniscience/Cargo.toml).",
+            root.display()
+        );
+    } else {
+        for name in found {
+            println!("{name}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_cargo_harness(manifest: &Path, subcmd: &str, extra_args: &[String]) -> ExitCode {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let status = Command::new(cargo)
+        .arg("run")
+        .arg("--manifest-path")
+        .arg(manifest)
+        .arg("--release")
+        .arg("--")
+        .arg(subcmd)
+        .args(extra_args)
+        .status();
+    match status {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
         Err(e) => {
-            eprintln!("replay error: {e}");
+            eprintln!("failed to invoke cargo: {e}");
             ExitCode::FAILURE
         }
-    }
-}
-
-fn cmd_check_det(args: &[String]) -> ExitCode {
-    let mut seed: u64 = 12345;
-    let mut steps: u64 = 120;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--seed" => {
-                i += 1;
-                seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(seed);
-            }
-            "--steps" => {
-                i += 1;
-                steps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(steps);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let engine = match DetEngine::from_default_guest() {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("engine init error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let run = || {
-        let mut u = Universe::new(
-            engine.clone(),
-            GitServerTarget::default(),
-            seed,
-            3,
-            VmFaultConfig::default(),
-        );
-        for _ in 0..steps {
-            u.tick().expect("tick");
-        }
-        (u.state_fingerprint(), u.trace)
-    };
-
-    let (fp1, t1) = run();
-    let (fp2, t2) = run();
-    if fp1 == fp2 && t1 == t2 {
-        println!("DETERMINISM OK (seed={seed}, steps={steps}): {fp1}");
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("DETERMINISM FAILED!\nrun1: {fp1}\nrun2: {fp2}");
-        ExitCode::FAILURE
     }
 }

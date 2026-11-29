@@ -4,15 +4,15 @@
 //! All state uses `BTreeMap` and derives `Clone` so capturing and forking a
 //! full-universe snapshot is deterministic and fast.
 
-use super::protocol::{HostReq, HostResp};
-use crate::rng::DetRng;
+use crate::protocol::{HostReq, HostResp};
 use git_server::refs::{PushDelta, RepackSwap, RepoState};
+use omniscience::rng::DetRng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Tunable Cloudflare R2 / Durable Object fault-injection probabilities
 /// (all expressed as `num / 1000`). VM-level faults (crashes, fuel kills,
-/// clock jumps) live in [`crate::target::VmFaultConfig`].
+/// clock jumps) live in [`omniscience::target::VmFaultConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultConfig {
     /// Probability (per 1000) of injecting an R2 transient `10001` error.

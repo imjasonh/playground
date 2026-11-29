@@ -5,11 +5,11 @@
 //! protocol v2 `git-upload-pack` fetches, file/blame API reads, and bounded
 //! maintenance repacks.
 
-use super::protocol::GuestOp;
-use crate::rng::DetRng;
+use crate::protocol::GuestOp;
 use git_server::object::{encode_tree, hash_object, ObjType, Oid, TreeEntry};
 use git_server::pack::write::{deflate, PackWriter};
 use git_server::pktline::{delim_pkt, flush_pkt, parse_all, text_pkt, Pkt};
+use omniscience::rng::DetRng;
 use std::collections::BTreeMap;
 
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";

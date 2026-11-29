@@ -22,9 +22,6 @@ const COV_MAP_MASK: usize = COV_MAP_SIZE - 1;
 /// Default generous fuel budget per poll step (can be lowered to inject CPU OOMs).
 pub const DEFAULT_STEP_FUEL: u64 = 50_000_000;
 
-/// Embedded path to the compiled `omniscience-guest` Wasm binary (produced by `build.rs`).
-pub const GUEST_WASM_PATH: &str = env!("OMNISCIENCE_GUEST_WASM");
-
 /// Shared, immutable deterministic Wasm engine and compiled guest module.
 #[derive(Clone)]
 pub struct DetEngine {
@@ -35,10 +32,11 @@ pub struct DetEngine {
 }
 
 impl DetEngine {
-    /// Load, instrument, and compile the default `git-server` guest Wasm module.
-    pub fn from_default_guest() -> Result<Self, String> {
-        let raw = std::fs::read(GUEST_WASM_PATH)
-            .map_err(|e| format!("failed to read guest wasm at {GUEST_WASM_PATH}: {e}"))?;
+    /// Load, instrument, and compile a guest `.wasm` file from disk.
+    pub fn from_wasm_file(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let p = path.as_ref();
+        let raw = std::fs::read(p)
+            .map_err(|e| format!("failed to read guest wasm at {}: {e}", p.display()))?;
         Self::from_raw_wasm(&raw)
     }
 

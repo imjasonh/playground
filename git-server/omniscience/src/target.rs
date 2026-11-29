@@ -4,23 +4,19 @@
 //! Durable Objects, Git pack/push/fetch/repack workload generation, and
 //! Git/storage invariants—behind the generic [`crate::target::Target`] trait.
 
-pub mod protocol;
-pub mod services;
-pub mod workload;
-
-use crate::properties::PropertyLedger;
-use crate::rng::DetRng;
-use crate::target::{ReqHandled, Target};
+use crate::protocol::{GuestResult, HostReq, HostResp};
+use crate::services::{FaultConfig, SimBackend};
+use crate::workload::{GitClientModel, OpMeta, PushStatus, REPO_NAME};
 use git_server::object::{parse_commit, parse_tree, ObjType, Oid};
 use git_server::odb::{index_key, pack_key, Odb};
 use git_server::storage::{MemStore, Store};
-use protocol::{GuestResult, HostReq, HostResp};
-use services::{FaultConfig, SimBackend};
+use omniscience::properties::PropertyLedger;
+use omniscience::rng::DetRng;
+use omniscience::target::{ReqHandled, Target};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use workload::{GitClientModel, OpMeta, PushStatus, REPO_NAME};
 
 /// Per-worker metadata tracked alongside each `git-server` Worker VM.
 #[derive(Debug, Clone)]

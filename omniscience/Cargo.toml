@@ -3,19 +3,15 @@ name = "omniscience"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Deterministic multi-VM Wasm hypervisor and coverage-guided multiverse explorer (Antithesis-style) targeting git-server"
+description = "General-purpose deterministic multi-VM Wasm hypervisor and coverage-guided multiverse explorer (Antithesis-style)"
 publish = false
 
 [dependencies]
-git-server = { path = "../git-server" }
 wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "std"] }
 wasmparser = "0.224"
 wasm-encoder = { version = "0.224", features = ["wasmparser"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1 = "0.11"
-hex = "0.4"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [lints.rust]
 unused = "deny"

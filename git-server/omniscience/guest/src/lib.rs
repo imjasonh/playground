@@ -6,9 +6,9 @@
 //! boundary, so the entire Worker state lives in Wasm linear memory and can be
 //! snapshotted and forked at any I/O step.
 
-#[path = "../../src/abi.rs"]
+#[path = "../../../../omniscience/src/abi.rs"]
 mod abi;
-#[path = "../../src/targets/git_server/protocol.rs"]
+#[path = "../../src/protocol.rs"]
 mod protocol;
 
 use abi::{RawDelivery, RawPollOutcome};
