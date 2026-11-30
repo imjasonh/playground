@@ -155,6 +155,7 @@ pub struct TickReport {
 struct OpState<M> {
     id: u64,
     meta: M,
+    label: String,
     pending: Vec<(u64, Vec<u8>)>,
 }
 
@@ -546,6 +547,7 @@ impl<T: Target> Universe<T> {
                 op: OpState {
                     id,
                     meta,
+                    label,
                     pending: Vec::new(),
                 },
             };
@@ -566,8 +568,7 @@ impl<T: Target> Universe<T> {
         let id = runnable[self.choices.gen_range(runnable.len())];
         let mut inst = self.instances.remove(&id).expect("runnable instance");
         if self.choices.chance(faults.worker_crash_permille, 1000) {
-            let lbl = self.target.op_label(&inst.op.meta);
-            self.log_event(format!("w{id} CRASHED mid-{lbl}"));
+            self.log_event(format!("w{id} CRASHED mid-{}", inst.op.label));
             self.ledger.sometimes("worker_crashed_mid_op", true);
             self.ledger.discharge(OP_COMPLETES, &op_key(id));
             out.check = true;
@@ -699,7 +700,7 @@ impl<T: Target> Universe<T> {
                 Outcome::Completed
             }
             Err(trap) => {
-                self.handle_trap(op_id, &inst.op.meta, trap);
+                self.handle_trap(op_id, &inst.op.label, trap);
                 self.ledger.discharge(OP_COMPLETES, &who);
                 out.check = true;
                 Outcome::Died
@@ -738,8 +739,7 @@ impl<T: Target> Universe<T> {
         }
     }
 
-    fn handle_trap(&mut self, op_id: u64, meta: &T::OpMeta, trap: VmTrap) {
-        let lbl = self.target.op_label(meta);
+    fn handle_trap(&mut self, op_id: u64, lbl: &str, trap: VmTrap) {
         let who = op_key(op_id);
         match trap {
             VmTrap::OutOfFuel => {

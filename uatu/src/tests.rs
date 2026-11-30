@@ -216,10 +216,6 @@ impl Target for ToyTarget {
         format!("done op({meta}) -> {result:?}")
     }
 
-    fn op_label(&self, meta: &u64) -> String {
-        format!("op({meta})")
-    }
-
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
         ledger.always(
             "completed_le_reqs",
@@ -389,10 +385,6 @@ impl Target for StuckAfterQuietTarget {
         self.quiet = true;
     }
 
-    fn op_label(&self, meta: &u64) -> String {
-        self.inner.op_label(meta)
-    }
-
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
         self.inner.check_invariants(step, ledger);
     }
@@ -465,10 +457,6 @@ impl Target for PlantedBugTarget {
         ledger: &mut PropertyLedger,
     ) -> String {
         self.inner.on_complete(meta, result, ctx, ledger)
-    }
-
-    fn op_label(&self, meta: &u64) -> String {
-        self.inner.op_label(meta)
     }
 
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {

@@ -436,10 +436,6 @@ impl Target for GitServerTarget {
         }
     }
 
-    fn op_label(&self, meta: &Self::OpMeta) -> String {
-        meta_label(&meta.op)
-    }
-
     fn on_quiet(&mut self, step: u64, ledger: &mut PropertyLedger) {
         self.faults = FaultConfig::none();
         self.client.retry_push = true;

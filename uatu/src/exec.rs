@@ -154,10 +154,6 @@ impl Target for ExecTarget {
         summary
     }
 
-    fn op_label(&self, _meta: &()) -> String {
-        "run".to_string()
-    }
-
     fn check_invariants(&self, _step: u64, _ledger: &mut PropertyLedger) {}
 
     fn state_fingerprint(&self) -> String {

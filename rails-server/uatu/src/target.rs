@@ -752,10 +752,6 @@ impl Target for RailsServerTarget {
         }
     }
 
-    fn op_label(&self, meta: &Self::OpMeta) -> String {
-        meta_label(&meta.op)
-    }
-
     fn on_quiet(&mut self, _step: u64, _ledger: &mut PropertyLedger) {
         self.faults = FaultConfig::none();
     }

@@ -110,10 +110,6 @@ impl Target for CommandTarget {
         )
     }
 
-    fn op_label(&self, meta: &String) -> String {
-        meta.clone()
-    }
-
     fn check_invariants(&self, _step: u64, _ledger: &mut PropertyLedger) {}
 
     fn state_fingerprint(&self) -> String {

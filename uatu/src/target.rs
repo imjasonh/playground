@@ -119,9 +119,6 @@ pub trait Target: Clone {
     /// whatever the system should achieve once faults stop.
     fn on_quiet(&mut self, _step: u64, _ledger: &mut PropertyLedger) {}
 
-    /// Format a short label for `meta` (used in crash/trap trace lines).
-    fn op_label(&self, meta: &Self::OpMeta) -> String;
-
     /// Run global invariants over the target's simulated state and record any
     /// `always` / `sometimes` assertions in `ledger`.
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger);
