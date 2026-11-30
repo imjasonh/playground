@@ -10,28 +10,98 @@ use crate::shrink::shrink;
 use crate::sim::{ReplayRecipe, SimConfig, Universe};
 use crate::target::{Target, VmFaultConfig};
 use crate::vm::DetEngine;
-use std::env;
+use clap::{Args, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-/// Replays a shrink may run unless `--runs` or `--shrink-runs` says otherwise.
-const DEFAULT_SHRINK_RUNS: usize = 500;
 
 /// Environment variable that names a guest `.wasm` to load in place of the
 /// harness's default. `--guest PATH` takes precedence.
 pub const GUEST_ENV: &str = "UATU_GUEST";
 
-fn print_usage(target_name: &str) {
-    eprintln!(
-        "Usage ({target_name} uatu harness) [--guest PATH]:
-  explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--quiet N] [--stop-first] [--shrink] [--shrink-runs N] [--db DIR] [--cov-report] [--cov-filter SUBSTR]
-  replay <recipe.json>
-  shrink <recipe.json> [--property NAME] [--runs N] [--out PATH]
-  check-determinism [--seed N] [--steps N]
+#[derive(Parser)]
+struct HarnessCli {
+    /// A .wasm to load in place of the harness's build. A module that
+    /// `uatu instrument` already instrumented loads as is.
+    #[arg(long, global = true, env = GUEST_ENV, value_name = "PATH")]
+    guest: Option<PathBuf>,
+    #[command(subcommand)]
+    command: HarnessCommand,
+}
 
---guest PATH (or {GUEST_ENV}=PATH) loads that .wasm in place of the harness's
-build. A module that `uatu instrument` already instrumented loads as is."
-    );
+/// A harness subcommand.
+#[derive(Subcommand)]
+pub enum HarnessCommand {
+    /// Explores the target's state space from forked snapshots.
+    Explore(ExploreArgs),
+    /// Replays a recipe and reports the violations it reproduces.
+    Replay {
+        /// The recipe to replay.
+        recipe: PathBuf,
+    },
+    /// Shrinks a failing recipe's choices and saves the result.
+    Shrink(ShrinkArgs),
+    /// Runs one seed twice and compares the state and trace.
+    CheckDeterminism {
+        #[arg(long, default_value_t = 12345)]
+        seed: u64,
+        #[arg(long, default_value_t = 120)]
+        steps: u64,
+    },
+}
+
+/// Flags of `explore`.
+#[derive(Args)]
+pub struct ExploreArgs {
+    /// The root seed; each branch's seed derives from it.
+    #[arg(long, default_value_t = ExploreConfig::default().root_seed)]
+    seed: u64,
+    /// Branches to fork and run.
+    #[arg(long, default_value_t = ExploreConfig::default().branches)]
+    branches: usize,
+    /// Ticks in each branch.
+    #[arg(long, default_value_t = ExploreConfig::default().steps_per_branch)]
+    steps: u64,
+    /// Requests in flight at once; the default is the simulator's.
+    #[arg(long)]
+    workers: Option<usize>,
+    /// Turns off the target's and the VM's injected faults.
+    #[arg(long)]
+    no_faults: bool,
+    /// Ticks of the quiet phase, with faults off, after each branch.
+    #[arg(long, default_value_t = ExploreConfig::default().quiet_ticks)]
+    quiet: u64,
+    /// Stops at the first violation.
+    #[arg(long)]
+    stop_first: bool,
+    /// Shrinks each finding, spending at most RUNS replays.
+    #[arg(long, value_name = "RUNS", num_args = 0..=1, default_missing_value = "500")]
+    shrink: Option<usize>,
+    /// The failure database: replays its recipes first and saves new ones.
+    #[arg(long, value_name = "DIR")]
+    db: Option<PathBuf>,
+    /// Prints coverage by function.
+    #[arg(long)]
+    cov_report: bool,
+    /// Prints coverage of the functions whose names contain SUBSTR, or start
+    /// with it after a `^`.
+    #[arg(long, value_name = "SUBSTR")]
+    cov_filter: Option<String>,
+}
+
+/// Flags of `shrink`.
+#[derive(Args)]
+pub struct ShrinkArgs {
+    /// The failing recipe.
+    recipe: PathBuf,
+    /// The property to keep failing; the default is the first violation's.
+    #[arg(long)]
+    property: Option<String>,
+    /// Replays the shrinker may spend.
+    #[arg(long, default_value_t = 500)]
+    runs: usize,
+    /// Where to save the shrunk recipe; the default is `<recipe>.shrunk.json`.
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 /// Entry point for a target harness binary. It loads the guest from
@@ -43,41 +113,22 @@ where
     T: Target,
     F: Fn(bool) -> T,
 {
-    let mut args: Vec<String> = env::args().skip(1).collect();
-    let mut guest = env::var_os(GUEST_ENV).map(PathBuf::from);
-    if let Some(i) = args.iter().position(|a| a == "--guest") {
-        let Some(path) = args.get(i + 1).cloned() else {
-            eprintln!("--guest requires a path");
-            return ExitCode::from(2);
-        };
-        guest = Some(PathBuf::from(path));
-        args.drain(i..i + 2);
-    }
-    let guest = guest.unwrap_or_else(|| default_guest.to_path_buf());
-    run_target_args(target_name, &guest, args, make_target)
+    let cli = HarnessCli::parse();
+    let guest = cli.guest.unwrap_or_else(|| default_guest.to_path_buf());
+    run_target_command(target_name, &guest, cli.command, make_target)
 }
 
-/// [`run_target`] with the guest and the arguments, starting at the
-/// subcommand, already chosen.
-pub fn run_target_args<T, F>(
+/// [`run_target`] with the guest and the subcommand already chosen.
+pub fn run_target_command<T, F>(
     target_name: &str,
     guest: &Path,
-    args: Vec<String>,
+    command: HarnessCommand,
     make_target: F,
 ) -> ExitCode
 where
     T: Target,
     F: Fn(bool) -> T,
 {
-    if args.is_empty() {
-        print_usage(target_name);
-        return ExitCode::from(2);
-    }
-    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print_usage(target_name);
-        return ExitCode::SUCCESS;
-    }
-
     let engine = match DetEngine::from_wasm_file(guest) {
         Ok(e) => e,
         Err(e) => {
@@ -89,15 +140,12 @@ where
         }
     };
 
-    match args[0].as_str() {
-        "explore" => cmd_explore(target_name, &engine, &make_target, &args[1..]),
-        "replay" => cmd_replay(&engine, &make_target, &args[1..]),
-        "shrink" => cmd_shrink(&engine, &make_target, &args[1..]),
-        "check-determinism" => cmd_check_det(&engine, &make_target, &args[1..]),
-        other => {
-            eprintln!("unknown subcommand: {other}");
-            print_usage(target_name);
-            ExitCode::from(2)
+    match command {
+        HarnessCommand::Explore(args) => cmd_explore(target_name, &engine, &make_target, args),
+        HarnessCommand::Replay { recipe } => cmd_replay(&engine, &make_target, &recipe),
+        HarnessCommand::Shrink(args) => cmd_shrink(&engine, &make_target, args),
+        HarnessCommand::CheckDeterminism { seed, steps } => {
+            cmd_check_det(&engine, &make_target, seed, steps)
         }
     }
 }
@@ -106,89 +154,22 @@ fn cmd_explore<T, F>(
     target_name: &str,
     engine: &DetEngine,
     make_target: &F,
-    args: &[String],
+    args: ExploreArgs,
 ) -> ExitCode
 where
     T: Target,
     F: Fn(bool) -> T,
 {
-    let mut cfg = ExploreConfig::default();
-    let mut faults_enabled = true;
-    let mut workers: Option<usize> = None;
-    let mut shrink_runs: Option<usize> = None;
-    let mut db_dir: Option<PathBuf> = None;
-    let mut cov_report = false;
-    let mut cov_filter: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--seed" => {
-                i += 1;
-                cfg.root_seed = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.root_seed);
-            }
-            "--branches" => {
-                i += 1;
-                cfg.branches = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.branches);
-            }
-            "--steps" => {
-                i += 1;
-                cfg.steps_per_branch = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.steps_per_branch);
-            }
-            "--workers" => {
-                i += 1;
-                workers = args.get(i).and_then(|s| s.parse().ok());
-            }
-            "--no-faults" => {
-                faults_enabled = false;
-            }
-            "--quiet" => {
-                i += 1;
-                cfg.quiet_ticks = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.quiet_ticks);
-            }
-            "--stop-first" => {
-                cfg.stop_on_first_violation = true;
-            }
-            "--shrink" => {
-                shrink_runs.get_or_insert(DEFAULT_SHRINK_RUNS);
-            }
-            "--shrink-runs" => {
-                i += 1;
-                shrink_runs = args.get(i).and_then(|s| s.parse().ok());
-            }
-            "--db" => {
-                i += 1;
-                db_dir = args.get(i).map(PathBuf::from);
-            }
-            "--cov-report" => {
-                cov_report = true;
-            }
-            "--cov-filter" => {
-                i += 1;
-                cov_filter = args.get(i).cloned();
-                cov_report = true;
-            }
-            other => {
-                eprintln!("unknown flag: {other}");
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-
-    cfg.sim = sim_config(workers, faults_enabled);
+    let faults_enabled = !args.no_faults;
+    let cfg = ExploreConfig {
+        root_seed: args.seed,
+        branches: args.branches,
+        steps_per_branch: args.steps,
+        quiet_ticks: args.quiet,
+        stop_on_first_violation: args.stop_first,
+        sim: sim_config(args.workers, faults_enabled),
+        ..ExploreConfig::default()
+    };
 
     println!(
         "uatu: exploring target={target_name} (seed={}, branches={}, steps/branch={}, quiet={}, workers={}, warm_pool={}, cov_sites={})",
@@ -203,7 +184,7 @@ where
 
     let target = make_target(faults_enabled);
     let mut regressions = 0;
-    if let Some(dir) = &db_dir {
+    if let Some(dir) = &args.db {
         match replay_db(engine, make_target, dir) {
             Ok(n) => regressions = n,
             Err(e) => {
@@ -262,8 +243,8 @@ where
         );
     }
 
-    if cov_report {
-        print_cov_report(&report.func_coverage, cov_filter.as_deref());
+    if args.cov_report || args.cov_filter.is_some() {
+        print_cov_report(&report.func_coverage, args.cov_filter.as_deref());
     }
 
     if report.findings.is_empty() {
@@ -280,7 +261,7 @@ where
         let mut violation = f.violation.clone();
         let mut recipe = f.recipe.clone();
         let mut trace_tail = f.trace_tail.clone();
-        if let Some(runs) = shrink_runs {
+        if let Some(runs) = args.shrink {
             match shrink(engine, &target, &recipe, Some(&violation.property), runs) {
                 Ok(r) => {
                     println!(
@@ -312,7 +293,7 @@ where
         for line in &trace_tail {
             println!("  {line}");
         }
-        if let Some(dir) = &db_dir {
+        if let Some(dir) = &args.db {
             match db::save(dir, &violation.property, &recipe) {
                 Ok(p) => println!("saved to {}", p.display()),
                 Err(e) => eprintln!("{e}"),
@@ -360,43 +341,12 @@ where
     Ok(failing)
 }
 
-fn cmd_shrink<T, F>(engine: &DetEngine, make_target: &F, args: &[String]) -> ExitCode
+fn cmd_shrink<T, F>(engine: &DetEngine, make_target: &F, args: ShrinkArgs) -> ExitCode
 where
     T: Target,
     F: Fn(bool) -> T,
 {
-    let mut path: Option<&String> = None;
-    let mut property: Option<String> = None;
-    let mut runs = DEFAULT_SHRINK_RUNS;
-    let mut out: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--property" => {
-                i += 1;
-                property = args.get(i).cloned();
-            }
-            "--runs" => {
-                i += 1;
-                runs = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(runs);
-            }
-            "--out" => {
-                i += 1;
-                out = args.get(i).map(PathBuf::from);
-            }
-            flag if flag.starts_with("--") => {
-                eprintln!("unknown flag: {flag}");
-                return ExitCode::from(2);
-            }
-            _ => path = Some(&args[i]),
-        }
-        i += 1;
-    }
-    let Some(path) = path else {
-        eprintln!("shrink requires a <recipe.json> path");
-        return ExitCode::from(2);
-    };
-    let recipe = match read_recipe(Path::new(path)) {
+    let recipe = match read_recipe(&args.recipe) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -404,7 +354,13 @@ where
         }
     };
     let target = make_target(faults_enabled(&recipe));
-    let report = match shrink(engine, &target, &recipe, property.as_deref(), runs) {
+    let report = match shrink(
+        engine,
+        &target,
+        &recipe,
+        args.property.as_deref(),
+        args.runs,
+    ) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("shrink error: {e}");
@@ -427,7 +383,9 @@ where
         "\n[step {}] {}: {}",
         report.violation.step, report.violation.property, report.violation.detail
     );
-    let out = out.unwrap_or_else(|| Path::new(path).with_extension("shrunk.json"));
+    let out = args
+        .out
+        .unwrap_or_else(|| args.recipe.with_extension("shrunk.json"));
     match write_recipe(&out, &report.recipe) {
         Ok(()) => {
             println!("saved shrunk recipe to {}", out.display());
@@ -456,16 +414,12 @@ fn faults_enabled(recipe: &ReplayRecipe) -> bool {
     recipe.sim.faults != VmFaultConfig::none()
 }
 
-fn cmd_replay<T, F>(engine: &DetEngine, make_target: &F, args: &[String]) -> ExitCode
+fn cmd_replay<T, F>(engine: &DetEngine, make_target: &F, path: &Path) -> ExitCode
 where
     T: Target,
     F: Fn(bool) -> T,
 {
-    let Some(path) = args.first() else {
-        eprintln!("replay requires a <recipe.json> path");
-        return ExitCode::from(2);
-    };
-    let recipe = match read_recipe(Path::new(path)) {
+    let recipe = match read_recipe(path) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -500,29 +454,11 @@ where
     }
 }
 
-fn cmd_check_det<T, F>(engine: &DetEngine, make_target: &F, args: &[String]) -> ExitCode
+fn cmd_check_det<T, F>(engine: &DetEngine, make_target: &F, seed: u64, steps: u64) -> ExitCode
 where
     T: Target,
     F: Fn(bool) -> T,
 {
-    let mut seed: u64 = 12345;
-    let mut steps: u64 = 120;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--seed" => {
-                i += 1;
-                seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(seed);
-            }
-            "--steps" => {
-                i += 1;
-                steps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(steps);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
     let sim = sim_config(None, true);
     let run = || -> Result<(String, Vec<String>), String> {
         let mut u = Universe::new(engine.clone(), make_target(true), seed, sim.clone())?;

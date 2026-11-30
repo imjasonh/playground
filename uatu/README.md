@@ -108,7 +108,7 @@ shrunk recipe, or one saved from a replay, also holds the draws, so that the
 shrinker can change them. A draw of 0 is the simplest value: no fault, the
 first option, the shortest length.
 
-`uatu shrink`, or `explore --shrink`, replays variations of a failing
+`shrink`, or `explore --shrink [RUNS]`, replays variations of a failing
 recipe and keeps the smallest one that fails the same property. It deletes
 the choices of whole ticks, deletes and zeroes blocks of choices, and
 lowers single choices. A smaller run takes fewer ticks, then fewer choices,
@@ -198,6 +198,9 @@ cargo run --release --manifest-path git-server/uatu/Cargo.toml -- shrink /tmp/fi
 cargo run --release --manifest-path git-server/uatu/Cargo.toml -- check-determinism --seed 42 --steps 150
 cargo test --release --manifest-path git-server/uatu/Cargo.toml
 ```
+
+`--help` after any subcommand lists its flags. `--cov-filter SUBSTR`
+prints coverage of the matching functions, so it needs no `--cov-report`.
 
 A harness builds its own guest by default. `--guest PATH`, or the
 `UATU_GUEST` environment variable, loads a different `.wasm` file, such as

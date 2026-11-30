@@ -1,78 +1,65 @@
 //! The `uatu` command: instrument a guest, fuzz a WASI program, or run a
 //! Go test binary. A harness crate in `<app>/uatu/` is its own binary.
 
+use clap::{Parser, Subcommand};
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use uatu::cli::HarnessCommand;
 use uatu::command::{CommandTarget, Mode};
 use uatu::instrument::{instrument_wasm, is_instrumented};
 
-fn print_usage() {
-    eprintln!(
-        "Usage:
-  uatu instrument <in.wasm> <out.wasm>
-  uatu fuzz <guest.wasm> <explore|replay|shrink|check-determinism> [flags]
-  uatu exec <program.wasm> [args]   (go test -exec 'uatu exec'; see UATU_* in the README)"
-    );
+#[derive(Parser)]
+#[command(name = "uatu")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Adds edge coverage to a Wasm module.
+    Instrument { input: PathBuf, output: PathBuf },
+    /// Explores a WASI program with drawn stdin, like a harness explores its
+    /// target.
+    Fuzz {
+        guest: PathBuf,
+        #[command(subcommand)]
+        command: HarnessCommand,
+    },
+    /// Runs a WASI program, or each test of a Go test binary, in fresh
+    /// universes (`go test -exec 'uatu exec'`; see UATU_* in the README).
+    Exec {
+        program: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 /// The name `go test` looks for on `PATH` to run a `GOOS=wasip1` binary.
 const GO_WASIP1_EXEC: &str = "go_wasip1_wasm_exec";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
     let invoked_as = env::args().next().unwrap_or_default();
     if Path::new(&invoked_as)
         .file_name()
         .is_some_and(|n| n == GO_WASIP1_EXEC)
     {
+        let args: Vec<String> = env::args().skip(1).collect();
         let Some(program) = args.first() else {
             eprintln!("{GO_WASIP1_EXEC} requires a <program.wasm>");
             return ExitCode::from(2);
         };
         return uatu::exec::run(Path::new(program), args[1..].to_vec());
     }
-    if args.is_empty() {
-        print_usage();
-        return ExitCode::from(2);
-    }
-
-    match args[0].as_str() {
-        "instrument" => {
-            let (Some(input), Some(output)) = (args.get(1), args.get(2)) else {
-                eprintln!("instrument requires <in.wasm> <out.wasm>");
-                print_usage();
-                return ExitCode::from(2);
-            };
-            cmd_instrument(Path::new(input), Path::new(output))
-        }
-        "fuzz" => {
-            let Some(guest) = args.get(1) else {
-                eprintln!("fuzz requires a <guest.wasm>");
-                print_usage();
-                return ExitCode::from(2);
-            };
-            uatu::cli::run_target_args("wasi", Path::new(guest), args[2..].to_vec(), |_| {
+    match Cli::parse().command {
+        Command::Instrument { input, output } => cmd_instrument(&input, &output),
+        Command::Fuzz { guest, command } => {
+            uatu::cli::run_target_command("wasi", &guest, command, |_| {
                 CommandTarget::new(Mode::Fuzz)
             })
         }
-        "exec" => {
-            let Some(program) = args.get(1) else {
-                eprintln!("exec requires a <program.wasm>");
-                print_usage();
-                return ExitCode::from(2);
-            };
-            uatu::exec::run(Path::new(program), args[2..].to_vec())
-        }
-        "-h" | "--help" | "help" => {
-            print_usage();
-            ExitCode::SUCCESS
-        }
-        other => {
-            eprintln!("unknown subcommand: {other}");
-            print_usage();
-            ExitCode::from(2)
-        }
+        Command::Exec { program, args } => uatu::exec::run(&program, args),
     }
 }
 
