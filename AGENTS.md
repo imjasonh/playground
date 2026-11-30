@@ -491,8 +491,9 @@ another top-level module with a relative path is also selected when that
 directory changes, so a change under `kube/` tests `git-k8s` too. A change under
 `wehadababyitsaboy/go/` selects that module and every Go app that replaces it.
 A change under `uatu/` selects `uatu`, `uatu-cf`, every `<app>/uatu/`
-harness, and every Go app that requires the SDK in `uatu/go`. A change under
-`uatu-cf/` selects `uatu-cf` and every harness.
+harness, and every Go app that requires the SDK in `uatu/go`, except that a
+change under `uatu/go/` selects only those Go apps. A change under `uatu-cf/`
+selects `uatu-cf` and every harness, and no Go app.
 `inkbot-esp32/` and `esp32-ble/` have
 a `Cargo.toml` but are excluded from Rust discovery because they need the espup
 Xtensa toolchain. `discover-esp32-apps.sh` finds them by the

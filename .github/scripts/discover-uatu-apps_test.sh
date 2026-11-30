@@ -32,18 +32,30 @@ assert_eq "$(discover liquid/internal/sim/sim.go)" '["liquid"]' \
   "a change in a Go app that requires the uatu Go SDK selects that app"
 assert_eq "$(discover gitdb/main.go)" '[]' \
   "a change in a Go app without the uatu Go SDK selects nothing"
-assert_eq "$(discover uatu/go/uatu.go)" "$all" \
-  "a change in the uatu Go SDK selects every uatu-enabled codebase"
+assert_eq "$(discover uatu/go/uatu.go)" '["liquid"]' \
+  "a change in the uatu Go SDK selects only the Go apps"
 assert_eq "$(discover uatu/src/sim.rs)" "$all" \
   "a change in uatu/ selects every uatu-enabled codebase"
-assert_eq "$(discover uatu-cf/src/lib.rs)" "$all" \
-  "a change in uatu-cf/ selects every uatu-enabled codebase"
+assert_eq "$(discover uatu-cf/src/lib.rs)" '["git-server","rails-server"]' \
+  "a change in uatu-cf/ selects only the Rust harnesses"
 assert_eq "$(discover .github/scripts/test-uatu-app.sh)" "$all" \
   "a change to test-uatu-app.sh selects every uatu-enabled codebase"
 assert_eq "$(discover .github/scripts/discover-uatu-apps.sh)" "$all" \
   "a change to discover-uatu-apps.sh selects every uatu-enabled codebase"
 assert_eq "$(discover y/src/lib.rs README.md .github/workflows/test.yml)" '[]' \
   "a change outside uatu-enabled codebases selects nothing"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/direct" "$tmp/indirect" "$tmp/oneline"
+printf 'module direct\n\nrequire (\n\tgithub.com/imjasonh/playground/uatu/go v0.0.0\n)\n' >"$tmp/direct/go.mod"
+printf 'module indirect\n\nrequire github.com/imjasonh/playground/uatu/go v0.0.0 // indirect\n' >"$tmp/indirect/go.mod"
+printf 'module oneline\n\nrequire github.com/imjasonh/playground/uatu/go v0.0.0\n' >"$tmp/oneline/go.mod"
+discover_in_tmp() {
+  (cd "$tmp" && printf '%s\n' "$@" | bash "$repo_root/.github/scripts/discover-uatu-apps.sh" --from-changes)
+}
+assert_eq "$(discover_in_tmp direct/x.go indirect/x.go oneline/x.go)" '["direct","oneline"]' \
+  "only a direct requirement of the Go SDK selects a Go app"
 
 if ((failures > 0)); then
   echo "$failures test(s) failed" >&2

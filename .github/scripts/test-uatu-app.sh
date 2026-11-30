@@ -29,10 +29,11 @@ test_go_app() {
   local uatu="$CARGO_TARGET_DIR/release/uatu"
 
   cd "$repo_root/$app"
-  local pkgs
+  local listed pkgs
+  # go list runs on its own so that set -e stops on its failure.
+  listed=$(go list -f '{{.ImportPath}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...)
   mapfile -t pkgs < <(
-    go list -f '{{.ImportPath}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... |
-      awk -v sdk="$sdk" '{ for (i = 2; i <= NF; i++) if ($i == sdk) { print $1; next } }'
+    awk -v sdk="$sdk" '{ for (i = 2; i <= NF; i++) if ($i == sdk) { print $1; next } }' <<<"$listed"
   )
   if ((${#pkgs[@]} == 0)); then
     echo "test-uatu-app.sh: no package in $app has tests that import $sdk" >&2
@@ -72,7 +73,7 @@ test_rust_harness() {
 
 if [[ -f "$harness_dir/Cargo.toml" ]]; then
   test_rust_harness
-elif [[ -f "$repo_root/$app/go.mod" ]] && grep -q "$sdk " "$repo_root/$app/go.mod"; then
+elif [[ -f "$repo_root/$app/go.mod" ]] && grep "$sdk " "$repo_root/$app/go.mod" | grep -qv '// indirect'; then
   test_go_app
 else
   echo "test-uatu-app.sh: $app has no uatu harness ($harness_dir/Cargo.toml) and does not require $sdk" >&2

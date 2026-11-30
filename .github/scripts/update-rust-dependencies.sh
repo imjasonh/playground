@@ -174,6 +174,9 @@ if uatu_json=$(bash .github/scripts/discover-uatu-apps.sh --all) &&
   uatu_lines=$(printf '%s' "$uatu_json" | jq -r '.[]'); then
   while IFS= read -r app; do
     [ -n "$app" ] || continue
+    # A Go app tested with the uatu Go SDK has no harness crate, and
+    # update-go-dependencies.sh updates its module.
+    [[ -f "$app/uatu/Cargo.toml" ]] || continue
     echo "::group::Update and verify ${app}/uatu"
     (
       set -euo pipefail
