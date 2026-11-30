@@ -25,9 +25,9 @@ A poll guest exports `memory`, `guest_alloc`, `guest_dealloc`,
 `guest_start`, `guest_deliver`, and `guest_poll`. The host starts an
 operation with its bytes, polls the guest until it returns
 `RawPollOutcome::Pending` with host requests or `Ready` with a result, and
-delivers each response with `guest_deliver` (`src/abi.rs`). One instance
-can run many operations, like a warm serverless isolate or a long-lived
-node. [`git-server/uatu/guest`](../git-server/uatu/guest) wraps a
+delivers each response with `guest_deliver` (`src/abi.rs`). A finished
+instance can be kept warm and run later operations, like a warm serverless
+isolate. [`git-server/uatu/guest`](../git-server/uatu/guest) wraps a
 Cloudflare Worker this way.
 
 ### Command guests
@@ -91,12 +91,11 @@ A harness records properties in a `PropertyLedger` (`src/properties.rs`):
   every operation.
 
 Each explored run ends in two phases. In the quiet phase (the last
-`--quiet` ticks, 20 by default), the simulator injects no faults and heals
-partitions, and every open obligation must close within its `within_ms` of
-virtual time. In the drain phase, the simulator starts new operations only
-while an obligation other than `op_completes` is open, because closing it
-may take more work. It runs until every obligation closes or fails and no
-message is in flight. An obligation still open
+`--quiet` ticks, 20 by default), the simulator injects no faults, and every
+open obligation must close within its `within_ms` of virtual time. In the
+drain phase, the simulator starts new operations only while an obligation
+other than `op_completes` is open, because closing it may take more work.
+It runs until every obligation closes or fails. An obligation still open
 at the end of a run counts as inconclusive, not failed. `--quiet 0` skips
 both phases.
 
@@ -109,7 +108,7 @@ shrunk recipe, or one saved from a replay, also holds the draws, so that the
 shrinker can change them. A draw of 0 is the simplest value: no fault, the
 first option, the shortest length.
 
-`uatu shrink`, or `explore --shrink`, replays variations of a failing
+`shrink`, or `explore --shrink [RUNS]`, replays variations of a failing
 recipe and keeps the smallest one that fails the same property. It deletes
 the choices of whole ticks, deletes and zeroes blocks of choices, and
 lowers single choices. A smaller run takes fewer ticks, then fewer choices,
@@ -148,8 +147,11 @@ holds in any run also fails the test.
 benchmarks, because the guest's clock stands still during a run. It stops
 searching a test when 90% of `-test.timeout` has passed and reports the
 runs it finished. A replay runs the binary with the arguments in the
-recipe. Relative paths in `UATU_RECIPE_DIR` and `UATU_REPLAY` are
-relative to the package directory, where `go test` runs the binary.
+recipe. Recipes go to the same failure database that `explore --db`
+uses. When `UATU_DB` is set, `uatu exec` first replays the recipes there
+for the same binary and test, and a test whose saved recipe still fails
+fails without a search. Relative paths in `UATU_DB` and `UATU_REPLAY`
+are relative to the package directory, where `go test` runs the binary.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -157,7 +159,7 @@ relative to the package directory, where `go test` runs the binary.
 | `UATU_SEED` | random | The first run's seed; run `i` uses the seed plus `i` |
 | `UATU_FUEL` | 1e11 (about 30 seconds) | Wasm fuel for one run; a run that uses it all fails |
 | `UATU_SHRINK_RUNS` | 300 | Replays the shrinker may spend |
-| `UATU_RECIPE_DIR` | the temporary directory | Where recipes of failing runs go |
+| `UATU_DB` | `uatu` in the temporary directory | The failure database: where recipes of failing runs go, and, when set, which run first |
 | `UATU_REPLAY` | none | A recipe to replay instead of searching |
 
 `uatu exec` runs any WASI program, not only Go tests. Without `-test.`
@@ -189,16 +191,16 @@ cargo run --manifest-path uatu/Cargo.toml -- fuzz guest.wasm replay /tmp/uatu-db
 # Instrument a guest once, ahead of time.
 cargo run --manifest-path uatu/Cargo.toml -- instrument guest.wasm guest.inst.wasm
 
-# List the apps with a harness, in <app>/uatu/.
-cargo run --manifest-path uatu/Cargo.toml -- list
-
-# Explore, replay, shrink, and check a harness.
-cargo run --manifest-path uatu/Cargo.toml -- explore git-server --seed 1 --branches 60 --steps 150 --shrink
-cargo run --manifest-path uatu/Cargo.toml -- replay git-server /tmp/finding.json
-cargo run --manifest-path uatu/Cargo.toml -- shrink git-server /tmp/finding.json --out /tmp/small.json
-cargo run --manifest-path uatu/Cargo.toml -- check-determinism git-server --seed 42 --steps 150
-cargo run --manifest-path uatu/Cargo.toml -- test git-server
+# A harness is its own binary. Explore, replay, shrink, and check it.
+cargo run --release --manifest-path git-server/uatu/Cargo.toml -- explore --seed 1 --branches 60 --steps 150 --shrink
+cargo run --release --manifest-path git-server/uatu/Cargo.toml -- replay /tmp/finding.json
+cargo run --release --manifest-path git-server/uatu/Cargo.toml -- shrink /tmp/finding.json --out /tmp/small.json
+cargo run --release --manifest-path git-server/uatu/Cargo.toml -- check-determinism --seed 42 --steps 150
+cargo test --release --manifest-path git-server/uatu/Cargo.toml
 ```
+
+`--help` after any subcommand lists its flags. `--cov-filter SUBSTR`
+prints coverage of the matching functions, so it needs no `--cov-report`.
 
 A harness builds its own guest by default. `--guest PATH`, or the
 `UATU_GUEST` environment variable, loads a different `.wasm` file, such as
@@ -213,8 +215,7 @@ requires the SDK and runs the packages that import it under
 `uatu exec`.
 
 `fuzz` generates stdin and checks only that the guest doesn't trap. To
-model the environment behind `uatu.call`, run many nodes at once, or
-inject faults, write a harness: a crate in `<app>/uatu/` that implements
+model the environment behind `uatu.call` or inject faults, write a harness: a crate in `<app>/uatu/` that implements
 `uatu::target::Target` and calls `uatu::cli::run_target`.
 [`git-server/uatu`](../git-server/uatu) is an example, and
 `src/command.rs` is a small one for command guests.
@@ -244,12 +245,12 @@ harness, that runs format, clippy, tests, `check-determinism`, and a short
 | `src/instrument.rs` | Coverage instrumentation and the `uatu.cov` section |
 | `src/choices.rs` | Recorded and replayed choice streams |
 | `src/target.rs` | The `Target` trait and VM fault settings |
-| `src/sim.rs` | `Universe`: the scheduler, faults, topologies, and replay |
+| `src/sim.rs` | `Universe`: the scheduler, faults, and replay |
 | `src/properties.rs` | `always`, `sometimes`, and `eventually` |
 | `src/explorer.rs` | Coverage-guided exploration |
 | `src/shrink.rs` | The shrinker |
 | `src/db.rs` | The failure database |
-| `src/command.rs` | `CommandTarget`, the target behind `fuzz` |
+| `src/command.rs` | `CommandTarget`, the target behind `fuzz` and `exec` |
 | `src/exec.rs` | `uatu exec`, which runs Go tests and other WASI programs |
 | `src/cli.rs` | `run_target`, the CLI for harness binaries |
 | `go/` | The Go SDK |

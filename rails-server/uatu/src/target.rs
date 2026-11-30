@@ -752,19 +752,12 @@ impl Target for RailsServerTarget {
         }
     }
 
-    fn op_label(&self, meta: &Self::OpMeta) -> String {
-        meta_label(&meta.op)
-    }
-
     fn on_quiet(&mut self, _step: u64, _ledger: &mut PropertyLedger) {
         self.faults = FaultConfig::none();
     }
 
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
         check_rails_server_invariants(&self.backend, &self.client, step, ledger);
-    }
-
-    fn record_tick_assertions(&self, ledger: &mut PropertyLedger) {
         ledger.sometimes("do_gate_busy_contended", self.backend.stats.gate_busy > 0);
         ledger.sometimes(
             "do_unknown_outcome_survived",

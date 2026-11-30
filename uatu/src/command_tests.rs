@@ -1,5 +1,5 @@
 use crate::abi::{RawDelivery, RawPollOutcome};
-use crate::command::CommandTarget;
+use crate::command::{CommandTarget, Mode};
 use crate::explorer::{explore, ExploreConfig};
 use crate::shrink::shrink;
 use crate::sim::{SimConfig, Universe};
@@ -180,7 +180,7 @@ fn fuzzing_a_command_guest_finds_and_shrinks_a_trap() {
     let engine = engine(&asyncified_wat());
     let report = explore(
         &engine,
-        &CommandTarget::default(),
+        &CommandTarget::new(Mode::Fuzz),
         &ExploreConfig {
             root_seed: 3,
             branches: 8,
@@ -198,7 +198,7 @@ fn fuzzing_a_command_guest_finds_and_shrinks_a_trap() {
 
     let shrunk = shrink(
         &engine,
-        &CommandTarget::default(),
+        &CommandTarget::new(Mode::Fuzz),
         &finding.recipe,
         Some("no_guest_panic"),
         2_000,
@@ -221,17 +221,9 @@ fn fuzzing_a_command_guest_finds_and_shrinks_a_trap() {
         shrunk.violation.detail
     );
 
-    let replayed = Universe::replay(engine, CommandTarget::default(), &shrunk.recipe).unwrap();
+    let replayed =
+        Universe::replay(engine, CommandTarget::new(Mode::Fuzz), &shrunk.recipe).unwrap();
     assert_eq!(replayed.ledger.violations[0], shrunk.violation);
-}
-
-#[test]
-fn command_guests_cannot_be_nodes() {
-    let engine = engine(&reverse_wat());
-    let err = Universe::new(engine, CommandTarget::default(), 1, SimConfig::nodes(2))
-        .err()
-        .expect("nodes should be refused");
-    assert!(err.contains("command guest"), "{err}");
 }
 
 /// Calls `poll_oneoff` with subscription pointer `subs`, event pointer

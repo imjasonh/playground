@@ -26,7 +26,7 @@ pub struct ExploreConfig {
     pub steps_per_branch: u64,
     /// Maximum number of snapshots kept in the corpus.
     pub max_corpus: usize,
-    /// Topology, faults, and scheduling for every universe.
+    /// Concurrency, faults, and scheduling for every universe.
     pub sim: SimConfig,
     /// Ticks at the end of each branch that run with faults off, before the
     /// drain. 0 skips both phases, which leaves `eventually` properties

@@ -7,7 +7,8 @@
 # `GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` over each package whose
 # tests import the SDK.
 #
-# Failing runs write replay recipes to UATU_RECIPE_DIR when it is set.
+# Failing runs write replay recipes to the failure database UATU_DB when it
+# is set.
 #
 # Usage:
 #   test-uatu-app.sh APP
@@ -19,8 +20,8 @@ harness_dir="$repo_root/$app/uatu"
 sdk=github.com/imjasonh/playground/uatu/go
 
 export CARGO_INCREMENTAL=0
-if [[ -n "${UATU_RECIPE_DIR:-}" ]]; then
-  mkdir -p "$UATU_RECIPE_DIR"
+if [[ -n "${UATU_DB:-}" ]]; then
+  mkdir -p "$UATU_DB"
 fi
 
 test_go_app() {
@@ -65,8 +66,8 @@ test_rust_harness() {
   cargo run --locked --release -- check-determinism --seed 42 --steps 150
 
   local explore_args=(explore --seed 1 --branches 40 --steps 200 --workers 3)
-  if [[ -n "${UATU_RECIPE_DIR:-}" ]]; then
-    explore_args+=(--save-recipe "$UATU_RECIPE_DIR/uatu-finding-$app.json")
+  if [[ -n "${UATU_DB:-}" ]]; then
+    explore_args+=(--db "$UATU_DB")
   fi
   cargo run --locked --release -- "${explore_args[@]}"
 }

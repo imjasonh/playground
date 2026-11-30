@@ -5,7 +5,7 @@ use crate::explorer::{explore, ExploreConfig};
 use crate::properties::PropertyLedger;
 use crate::shrink::shrink;
 use crate::sim::{SimConfig, Universe, OP_COMPLETES};
-use crate::target::{Envelope, OpCtx, ReqHandled, Target, VmFaultConfig};
+use crate::target::{OpCtx, ReqHandled, Target, VmFaultConfig};
 use crate::vm::{DetEngine, GuestVm, DEFAULT_STEP_FUEL};
 use wasm_encoder::{
     CodeSection, ConstExpr, DataSection, EntityType, ExportKind, ExportSection, Function,
@@ -171,19 +171,13 @@ struct ToyTarget {
     reqs_handled: u64,
     completed: u64,
     results: Vec<u8>,
-    /// Forward each external operation to the next node once.
-    gossip: bool,
-    outbox: Vec<Envelope<u64>>,
 }
-
-/// Operation metadata at or above this value marks a forwarded operation.
-const FORWARDED: u64 = 1000;
 
 impl Target for ToyTarget {
     type OpMeta = u64;
 
     fn next_op(&mut self, choices: &mut Choices, _now_ms: i64) -> (Vec<u8>, u64, String) {
-        let id = choices.gen_range(FORWARDED as usize) as u64;
+        let id = choices.gen_range(1000) as u64;
         (vec![id as u8], id, format!("op({id})"))
     }
 
@@ -219,24 +213,7 @@ impl Target for ToyTarget {
             || format!("unexpected result {result:?}"),
         );
         ledger.sometimes("toy_completed", true);
-        ledger.sometimes("toy_forwarded_completed", *meta >= FORWARDED);
-        if let (true, Some(node), true) = (self.gossip, ctx.node, *meta < FORWARDED) {
-            self.outbox.push(Envelope {
-                to: (node + 1) % 2,
-                bytes: vec![0],
-                meta: meta + FORWARDED,
-                label: format!("fwd({meta})"),
-            });
-        }
         format!("done op({meta}) -> {result:?}")
-    }
-
-    fn drain_outbox(&mut self) -> Vec<Envelope<u64>> {
-        std::mem::take(&mut self.outbox)
-    }
-
-    fn op_label(&self, meta: &u64) -> String {
-        format!("op({meta})")
     }
 
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
@@ -294,7 +271,6 @@ fn request_scoped_fork_and_replay_are_deterministic() {
         clock_jump_range_ms: (1_000, 10_000),
         clock_skew_ms: 4_000,
         fuel_kill_permille: 15,
-        ..VmFaultConfig::default()
     };
     let sim = SimConfig::request_scoped(4).with_faults(faults);
 
@@ -330,60 +306,6 @@ fn request_scoped_fork_and_replay_are_deterministic() {
     let from_choices = Universe::replay(engine, ToyTarget::default(), &recipe).unwrap();
     assert_eq!(branch.state_fingerprint(), from_choices.state_fingerprint());
     assert_eq!(branch.trace, from_choices.trace);
-}
-
-#[test]
-fn a_node_keeps_its_memory_between_operations() {
-    let engine = toy_engine();
-    let sim = SimConfig::nodes(1).with_faults(VmFaultConfig::none());
-    let mut u = Universe::new(engine, ToyTarget::default(), 5, sim).unwrap();
-    for _ in 0..80 {
-        u.tick().unwrap();
-    }
-    let results = &u.target.results;
-    assert!(results.len() >= 5, "too few completions: {results:?}");
-    let expected: Vec<u8> = (1..=results.len()).map(|n| (n % 10) as u8).collect();
-    assert_eq!(results, &expected);
-}
-
-#[test]
-fn nodes_exchange_messages_and_replay_deterministically() {
-    let engine = toy_engine();
-    let target = ToyTarget {
-        gossip: true,
-        ..ToyTarget::default()
-    };
-    let faults = VmFaultConfig {
-        worker_crash_permille: 30,
-        net: crate::target::NetFaultConfig {
-            drop_permille: 100,
-            duplicate_permille: 100,
-            partition_permille: 30,
-            partition_ticks: (5, 20),
-        },
-        ..VmFaultConfig::default()
-    };
-    let sim = SimConfig::nodes(2).with_faults(faults);
-    let mut u = Universe::new(engine.clone(), target.clone(), 99, sim).unwrap();
-    for _ in 0..300 {
-        u.tick().unwrap();
-    }
-    for name in [
-        "toy_forwarded_completed",
-        "message_dropped",
-        "message_duplicated",
-        "network_partitioned",
-        "node_restarted",
-    ] {
-        assert!(
-            *u.ledger.sometimes.get(name).unwrap_or(&0) > 0,
-            "expected {name}: {:?}",
-            u.ledger.sometimes
-        );
-    }
-    let replayed = Universe::replay(engine, target, &u.recipe()).unwrap();
-    assert_eq!(u.state_fingerprint(), replayed.state_fingerprint());
-    assert_eq!(u.trace, replayed.trace);
 }
 
 #[test]
@@ -463,10 +385,6 @@ impl Target for StuckAfterQuietTarget {
         self.quiet = true;
     }
 
-    fn op_label(&self, meta: &u64) -> String {
-        self.inner.op_label(meta)
-    }
-
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
         self.inner.check_invariants(step, ledger);
     }
@@ -539,10 +457,6 @@ impl Target for PlantedBugTarget {
         ledger: &mut PropertyLedger,
     ) -> String {
         self.inner.on_complete(meta, result, ctx, ledger)
-    }
-
-    fn op_label(&self, meta: &u64) -> String {
-        self.inner.op_label(meta)
     }
 
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {

@@ -1,5 +1,4 @@
-//! Entry point for `git-server`'s `uatu` harness (invoked directly or
-//! discovered automatically by the top-level `uatu` CLI).
+//! Entry point for `git-server`'s `uatu` harness.
 
 use git_server_uatu::services::FaultConfig;
 use git_server_uatu::target::GitServerTarget;
