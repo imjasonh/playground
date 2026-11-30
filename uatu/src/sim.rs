@@ -139,6 +139,13 @@ pub struct ReplayRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain_from_step: Option<u64>,
     pub total_steps: u64,
+    /// The arguments of a `uatu exec` run, program name first. They are in
+    /// the guest's memory, so they change the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    /// The Go test a `uatu exec` run ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
 }
 
 /// Per-tick output used by the explorer for coverage-guided scheduling.
@@ -382,6 +389,8 @@ impl<T: Target> Universe<T> {
             quiet_from_step: self.quiet_from_step,
             drain_from_step: self.drain_from_step,
             total_steps: self.step,
+            argv: None,
+            test: None,
         }
     }
 

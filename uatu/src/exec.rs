@@ -28,22 +28,25 @@
 //! - `UATU_FUEL`: Wasm fuel for one run of the program (default 1e11,
 //!   about half a minute). A run that uses it all fails as a hang.
 //! - `UATU_SHRINK_RUNS`: replays the shrinker may spend (default 300).
-//! - `UATU_RECIPE_DIR`: where to write the recipes of failing runs
-//!   (default the temporary directory).
+//! - `UATU_DB`: the failure database, a directory of recipes (default
+//!   `uatu` in the temporary directory). uatu writes the recipe of each
+//!   failing run there. When the variable is set, uatu first replays the
+//!   recipes there for the same program and test, and a test whose saved
+//!   recipe still fails fails without a search.
 //! - `UATU_REPLAY`: a recipe to replay instead of searching. The replay
 //!   uses the arguments the recipe saved.
 //!
-//! A relative path in `UATU_RECIPE_DIR` or `UATU_REPLAY` is resolved from
-//! the package's directory, where `go test` runs the binary.
+//! A relative path in `UATU_DB` or `UATU_REPLAY` is resolved from the
+//! package's directory, where `go test` runs the binary.
 
 use crate::command::{failure_detail, CommandTarget, Mode};
+use crate::db;
 use crate::properties::{PropertyLedger, Violation};
 use crate::rng::{fnv, FNV_OFFSET};
 use crate::shrink::shrink;
 use crate::sim::{ReplayRecipe, ScheduleConfig, SimConfig, Universe};
 use crate::target::VmFaultConfig;
 use crate::vm::{CommandOutput, DetEngine};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -52,23 +55,12 @@ const DEFAULT_RUNS: u64 = 100;
 const DEFAULT_FUEL: u64 = 100_000_000_000;
 const DEFAULT_SHRINK_RUNS: usize = 300;
 
-/// A recipe file: the run's recipe, the Go test it ran, if any, and the
-/// program's arguments, which are in its memory and so change the run.
-#[derive(Debug, Serialize, Deserialize)]
-struct ExecRecipe {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    test: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    args: Option<Vec<String>>,
-    recipe: ReplayRecipe,
-}
-
 struct Settings {
     runs: u64,
     seed: u64,
     fuel: u64,
     shrink_runs: usize,
-    recipe_dir: PathBuf,
+    db: Option<PathBuf>,
     replay: Option<PathBuf>,
 }
 
@@ -109,15 +101,19 @@ impl Settings {
             seed,
             fuel: env_num("UATU_FUEL")?.unwrap_or(DEFAULT_FUEL),
             shrink_runs: env_num("UATU_SHRINK_RUNS")?.map_or(DEFAULT_SHRINK_RUNS, |n| n as usize),
-            recipe_dir: absolute(
-                std::env::var_os("UATU_RECIPE_DIR")
-                    .filter(|d| !d.is_empty())
-                    .map_or_else(std::env::temp_dir, PathBuf::from),
-            ),
+            db: std::env::var_os("UATU_DB")
+                .filter(|d| !d.is_empty())
+                .map(|d| absolute(PathBuf::from(d))),
             replay: std::env::var_os("UATU_REPLAY")
                 .filter(|p| !p.is_empty())
                 .map(|p| absolute(PathBuf::from(p))),
         })
+    }
+
+    fn save_dir(&self) -> PathBuf {
+        self.db
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("uatu"))
     }
 
     fn sim(&self) -> SimConfig {
@@ -259,10 +255,14 @@ struct RunResult {
 }
 
 impl Runner {
-    fn engine(&self, args: &[String]) -> DetEngine {
+    fn argv(&self, args: &[String]) -> Vec<String> {
         let mut argv = vec![self.program.clone()];
         argv.extend_from_slice(args);
-        self.compiled.clone().with_args(&argv)
+        argv
+    }
+
+    fn engine(&self, args: &[String]) -> DetEngine {
+        self.compiled.clone().with_args(&self.argv(args))
     }
 
     fn judge(universe: Universe<CommandTarget>) -> RunResult {
@@ -316,35 +316,6 @@ impl Runner {
         eprint!("{}", String::from_utf8_lossy(&out.stderr));
     }
 
-    fn write_recipe(
-        &self,
-        test: Option<&str>,
-        args: &[String],
-        recipe: ReplayRecipe,
-        seed: u64,
-    ) -> Result<PathBuf, String> {
-        let name = test.unwrap_or("run");
-        let program = self.program.trim_end_matches(".wasm");
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let dir = fnv(FNV_OFFSET, cwd.as_os_str().as_encoded_bytes()) & 0xffff_ffff;
-        let path = self
-            .settings
-            .recipe_dir
-            .join(format!("uatu-{program}-{dir:08x}-{name}-{seed}.json"));
-        let file = ExecRecipe {
-            test: test.map(str::to_string),
-            args: Some(args.to_vec()),
-            recipe,
-        };
-        let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::create_dir_all(&self.settings.recipe_dir)
-            .and_then(|()| std::fs::write(&tmp, json))
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .map_err(|e| format!("write {}: {e}", path.display()))?;
-        Ok(path)
-    }
-
     fn replay_hint(&self, test: Option<&str>, path: &Path) -> String {
         let me = std::env::args()
             .next()
@@ -368,6 +339,9 @@ impl Runner {
     /// Searches seeds for a failing run of the program with `args`, and
     /// shrinks the first one it finds. Returns whether every run passed.
     fn search(&self, test: Option<&str>, args: &[String]) -> Result<bool, String> {
+        if !self.replay_saved(test)? {
+            return Ok(false);
+        }
         let engine = self.engine(args);
         let label = test.unwrap_or(&self.program);
         let mut sometimes = PropertyLedger::default();
@@ -476,20 +450,57 @@ impl Runner {
             recipe.choices = Some(universe.choices.record().to_vec());
         }
         Self::print_output(output.as_ref(), test, true);
-        let path = self.write_recipe(test, args, recipe, seed)?;
+        recipe.argv = Some(self.argv(args));
+        recipe.test = test.map(str::to_string);
+        let path = db::save(&self.settings.save_dir(), &violation.property, &recipe)?;
+        self.print_violation(test, &violation, &path);
+        Ok(())
+    }
+
+    fn print_violation(&self, test: Option<&str>, violation: &Violation, path: &Path) {
         eprintln!("uatu: {}: {}", violation.property, violation.detail);
         eprintln!("uatu: recipe: {}", path.display());
-        eprintln!("uatu: replay: {}", self.replay_hint(test, &path));
-        Ok(())
+        eprintln!("uatu: replay: {}", self.replay_hint(test, path));
+    }
+
+    /// Replays the recipes in `UATU_DB` that ran this program and `test`.
+    /// Returns whether they all passed.
+    fn replay_saved(&self, test: Option<&str>) -> Result<bool, String> {
+        let Some(dir) = &self.settings.db else {
+            return Ok(true);
+        };
+        for (path, recipe) in db::load(dir)? {
+            let Some(argv) = &recipe.argv else { continue };
+            if argv.first() != Some(&self.program) || recipe.test.as_deref() != test {
+                continue;
+            }
+            let args: Vec<String> = argv.iter().skip(1).cloned().collect();
+            let result = Self::judge(Universe::replay(
+                self.engine(&args),
+                CommandTarget::new(Mode::Exec),
+                &recipe,
+            )?);
+            if let Some(v) = result.failure {
+                eprintln!(
+                    "uatu: {}: a saved recipe still fails {}",
+                    test.unwrap_or(&self.program),
+                    v.property
+                );
+                Self::print_output(result.universe.target.last.as_ref(), test, true);
+                self.print_violation(test, &v, &path);
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn replay(&self, path: &Path, args: &[String]) -> Result<bool, String> {
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let file: ExecRecipe =
+        let recipe: ReplayRecipe =
             serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
-        let args = match (&file.args, &file.test) {
-            (Some(saved), _) => saved.clone(),
+        let args = match (&recipe.argv, &recipe.test) {
+            (Some(argv), _) => argv.iter().skip(1).cloned().collect(),
             (None, Some(t)) => with_flag(args, "run", &format!("^{}$", quote_meta(t))),
             (None, None) => args.to_vec(),
         };
@@ -497,7 +508,7 @@ impl Runner {
         let result = Self::judge(Universe::replay(
             engine,
             CommandTarget::new(Mode::Exec),
-            &file.recipe,
+            &recipe,
         )?);
         let out = result.universe.target.last.as_ref();
         Self::print_output(out, None, false);
@@ -507,7 +518,7 @@ impl Runner {
             return Err(format!(
                 "{} ran no tests; was {} renamed?",
                 path.display(),
-                file.test.as_deref().unwrap_or("the test")
+                recipe.test.as_deref().unwrap_or("the test")
             ));
         }
         match result.failure {
@@ -722,7 +733,7 @@ mod tests {
         )
     }
 
-    fn runner(wat_src: &str, recipe_dir: PathBuf) -> Runner {
+    fn runner(wat_src: &str, db: PathBuf) -> Runner {
         let raw = wat::parse_str(wat_src).unwrap();
         Runner {
             compiled: DetEngine::without_coverage(&raw).unwrap(),
@@ -732,7 +743,7 @@ mod tests {
                 seed: 1,
                 fuel: 1_000_000_000,
                 shrink_runs: 300,
-                recipe_dir,
+                db: Some(db),
                 replay: None,
             },
             deadline: None,
@@ -768,19 +779,23 @@ mod tests {
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(entries.len(), 1, "one recipe: {entries:?}");
-        let file: ExecRecipe =
+        let recipe: ReplayRecipe =
             serde_json::from_str(&std::fs::read_to_string(&entries[0]).unwrap()).unwrap();
+        assert_eq!(
+            recipe.argv,
+            Some(vec!["prog.wasm".to_string(), "-x".to_string()])
+        );
         let result = Runner::judge(
-            Universe::replay(
-                r.engine(&args),
-                CommandTarget::new(Mode::Exec),
-                &file.recipe,
-            )
-            .unwrap(),
+            Universe::replay(r.engine(&args), CommandTarget::new(Mode::Exec), &recipe).unwrap(),
         );
         assert_eq!(result.failure.unwrap().property, "below_limit");
         assert_eq!(drawn(result.universe.target.last.as_ref().unwrap()), 600);
         assert!(!r.replay(&entries[0], &args).unwrap());
+        assert!(
+            !r.replay_saved(None).unwrap(),
+            "the saved recipe still fails"
+        );
+        assert!(r.replay_saved(Some("TestOther")).unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

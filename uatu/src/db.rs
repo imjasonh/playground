@@ -2,9 +2,10 @@
 //!
 //! `explore --db DIR` replays every recipe in the directory before it
 //! explores, so a failure found once is checked on every later run, and it
-//! saves each new finding there. A recipe's file name is the property it
-//! failed and a hash of the recipe, so saving the same failure twice writes
-//! one file.
+//! saves each new finding there. `uatu exec` does the same with `UATU_DB`
+//! for the recipes that carry its program's name in `argv`. A recipe's file
+//! name is the property it failed and a hash of the recipe, so saving the
+//! same failure twice writes one file.
 
 use crate::rng::{fnv, FNV_OFFSET};
 use crate::sim::ReplayRecipe;

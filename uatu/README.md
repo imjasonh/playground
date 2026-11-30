@@ -147,8 +147,11 @@ holds in any run also fails the test.
 benchmarks, because the guest's clock stands still during a run. It stops
 searching a test when 90% of `-test.timeout` has passed and reports the
 runs it finished. A replay runs the binary with the arguments in the
-recipe. Relative paths in `UATU_RECIPE_DIR` and `UATU_REPLAY` are
-relative to the package directory, where `go test` runs the binary.
+recipe. Recipes go to the same failure database that `explore --db`
+uses. When `UATU_DB` is set, `uatu exec` first replays the recipes there
+for the same binary and test, and a test whose saved recipe still fails
+fails without a search. Relative paths in `UATU_DB` and `UATU_REPLAY`
+are relative to the package directory, where `go test` runs the binary.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -156,7 +159,7 @@ relative to the package directory, where `go test` runs the binary.
 | `UATU_SEED` | random | The first run's seed; run `i` uses the seed plus `i` |
 | `UATU_FUEL` | 1e11 (about 30 seconds) | Wasm fuel for one run; a run that uses it all fails |
 | `UATU_SHRINK_RUNS` | 300 | Replays the shrinker may spend |
-| `UATU_RECIPE_DIR` | the temporary directory | Where recipes of failing runs go |
+| `UATU_DB` | `uatu` in the temporary directory | The failure database: where recipes of failing runs go, and, when set, which run first |
 | `UATU_REPLAY` | none | A recipe to replay instead of searching |
 
 `uatu exec` runs any WASI program, not only Go tests. Without `-test.`

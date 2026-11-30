@@ -24,7 +24,7 @@ pub const GUEST_ENV: &str = "UATU_GUEST";
 fn print_usage(target_name: &str) {
     eprintln!(
         "Usage ({target_name} uatu harness) [--guest PATH]:
-  explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--quiet N] [--stop-first] [--shrink] [--shrink-runs N] [--db DIR] [--save-recipe PATH] [--cov-report] [--cov-filter SUBSTR]
+  explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--quiet N] [--stop-first] [--shrink] [--shrink-runs N] [--db DIR] [--cov-report] [--cov-filter SUBSTR]
   replay <recipe.json>
   shrink <recipe.json> [--property NAME] [--runs N] [--out PATH]
   check-determinism [--seed N] [--steps N]
@@ -115,7 +115,6 @@ where
     let mut cfg = ExploreConfig::default();
     let mut faults_enabled = true;
     let mut workers: Option<usize> = None;
-    let mut save_recipe: Option<String> = None;
     let mut shrink_runs: Option<usize> = None;
     let mut db_dir: Option<PathBuf> = None;
     let mut cov_report = false;
@@ -161,10 +160,6 @@ where
             }
             "--stop-first" => {
                 cfg.stop_on_first_violation = true;
-            }
-            "--save-recipe" => {
-                i += 1;
-                save_recipe = args.get(i).cloned();
             }
             "--shrink" => {
                 shrink_runs.get_or_insert(DEFAULT_SHRINK_RUNS);
@@ -317,14 +312,6 @@ where
         for line in &trace_tail {
             println!("  {line}");
         }
-        if idx == 0 {
-            if let Some(path) = &save_recipe {
-                match write_recipe(Path::new(path), &recipe) {
-                    Ok(()) => println!("saved replay recipe to {path}"),
-                    Err(e) => eprintln!("{e}"),
-                }
-            }
-        }
         if let Some(dir) = &db_dir {
             match db::save(dir, &violation.property, &recipe) {
                 Ok(p) => println!("saved to {}", p.display()),
@@ -336,13 +323,17 @@ where
     ExitCode::FAILURE
 }
 
-/// Replays every recipe in `dir` and returns how many still fail.
+/// Replays every recipe in `dir`, except those of `uatu exec` runs, and
+/// returns how many still fail.
 fn replay_db<T, F>(engine: &DetEngine, make_target: &F, dir: &Path) -> Result<usize, String>
 where
     T: Target,
     F: Fn(bool) -> T,
 {
-    let recipes = db::load(dir)?;
+    let recipes: Vec<_> = db::load(dir)?
+        .into_iter()
+        .filter(|(_, r)| r.argv.is_none())
+        .collect();
     if recipes.is_empty() {
         return Ok(0);
     }
