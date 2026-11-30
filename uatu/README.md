@@ -64,7 +64,10 @@ wasm-opt guest.wasm --asyncify --pass-arg=asyncify-imports@uatu.call -O1 -o gues
 ```
 
 Uatu refuses to load a guest that imports `uatu.call` without the Asyncify
-exports.
+exports. It grows memory for the Asyncify stack before `_start`, so the
+guest's allocator must get new memory from `memory.grow`. An allocator
+that takes all of memory at startup as its heap, as TinyGo's does,
+overwrites that stack.
 
 ### Instrumentation
 
@@ -90,17 +93,21 @@ A harness records properties in a `PropertyLedger` (`src/properties.rs`):
 Each explored run ends in two phases. In the quiet phase (the last
 `--quiet` ticks, 20 by default), the simulator injects no faults and heals
 partitions, and every open obligation must close within its `within_ms` of
-virtual time. In the drain phase, the simulator starts no new operations
-and runs until every obligation closes or fails. An obligation still open
+virtual time. In the drain phase, the simulator starts new operations only
+while an obligation other than `op_completes` is open, because closing it
+may take more work. It runs until every obligation closes or fails and no
+message is in flight. An obligation still open
 at the end of a run counts as inconclusive, not failed. `--quiet 0` skips
 both phases.
 
 ## Recorded choices and shrinking
 
 Every random decision in a run, from the simulator and the harness, is a
-draw from a `Choices` stream (`src/choices.rs`). A run records its draws in
-its `ReplayRecipe`, and a recipe replays the same run. A draw of 0 is the
-simplest value: no fault, the first option, the shortest length.
+draw from a `Choices` stream (`src/choices.rs`). A run's `ReplayRecipe`
+holds its seed and the steps where it forked, which replay the same run. A
+shrunk recipe, or one saved from a replay, also holds the draws, so that the
+shrinker can change them. A draw of 0 is the simplest value: no fault, the
+first option, the shortest length.
 
 `uatu shrink`, or `explore --shrink`, replays variations of a failing
 recipe and keeps the smallest one that fails the same property. It deletes
@@ -136,6 +143,13 @@ binary exits nonzero, or it runs out of fuel. uatu then shrinks the run's
 choices, prints the output of the shrunk run, writes its recipe, and
 prints the command that replays it. A `sometimes` property that never
 holds in any run also fails the test.
+
+`uatu exec` skips examples, because an example needs a temporary file, and
+benchmarks, because the guest's clock stands still during a run. It stops
+searching a test when 90% of `-test.timeout` has passed and reports the
+runs it finished. A replay runs the binary with the arguments in the
+recipe. Relative paths in `UATU_RECIPE_DIR` and `UATU_REPLAY` are
+relative to the package directory, where `go test` runs the binary.
 
 | Variable | Default | Effect |
 |----------|---------|--------|

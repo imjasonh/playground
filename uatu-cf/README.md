@@ -16,8 +16,8 @@ stores it in its `Target` and Uatu snapshots, forks, and replays it with the
 rest of the universe. Each fault decision draws from the random source that
 Uatu passes to the harness, so a recorded run replays the same faults.
 
-`git-server/uatu` is the harness that uses this crate. A harness for an
-app that doesn't run on Cloudflare doesn't need it.
+The `git-server/uatu` and `rails-server/uatu` harnesses use this crate. A
+harness for an app that doesn't run on Cloudflare doesn't need it.
 
 ## Test
 

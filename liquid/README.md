@@ -133,16 +133,17 @@ model with real bubblezone zones and a fake clock.
 [uatu Go SDK](../uatu/go/README.md) to draw a tank, a scene, and a script
 of brush strokes, steps, resizes, gravity changes, and shakes. It checks
 that particles stay in the tank, under the speed cap, and finite. Plain
-`go test` runs it once with random draws. Under uatu, it runs 100 times,
-and uatu shrinks a failing script:
+`go test` runs it once with random draws, or draws seeded from `UATU_SEED`
+when that variable is set. Under uatu, it runs 100 times, and uatu shrinks a
+failing script:
 
 ```bash
 cargo build --release --manifest-path ../uatu/Cargo.toml
 GOOS=wasip1 GOARCH=wasm go test -exec "$PWD/../uatu/target/release/uatu exec" ./internal/sim/
 ```
 
-CI runs the same command in the `uatu` job when `liquid/` or `uatu/`
-changes.
+The `uatu` job in CI runs the same command with `UATU_SEED=1` when
+`liquid/` or `uatu/` changes, so a run there repeats.
 
 ## Record the demo
 
