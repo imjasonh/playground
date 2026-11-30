@@ -43,6 +43,9 @@ pub struct EventuallyStats {
     pub inconclusive: u64,
 }
 
+/// The most violations a ledger keeps.
+pub const MAX_VIOLATIONS: usize = 16;
+
 /// Tracks assertion outcomes across a timeline or merged across an entire
 /// multiverse exploration campaign.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,6 +62,10 @@ pub struct PropertyLedger {
     pub open: BTreeMap<String, BTreeMap<String, Obligation>>,
     /// Detailed violation records (capped to keep snapshots small).
     pub violations: Vec<Violation>,
+    /// Violations recorded since the last [`Self::take_recent_violations`],
+    /// including ones past the cap on `violations`.
+    #[serde(skip)]
+    pub recent_violations: Vec<Violation>,
     /// The simulator's clock, which `eventually` deadlines are measured on.
     #[serde(default)]
     pub now_ms: i64,
@@ -180,13 +187,23 @@ impl PropertyLedger {
     }
 
     fn push_violation(&mut self, name: &str, step: u64, detail: String) {
-        if self.violations.len() < 16 {
-            self.violations.push(Violation {
-                property: name.to_string(),
-                step,
-                detail,
-            });
+        let v = Violation {
+            property: name.to_string(),
+            step,
+            detail,
+        };
+        if self.violations.len() < MAX_VIOLATIONS {
+            self.violations.push(v.clone());
         }
+        if self.recent_violations.len() < MAX_VIOLATIONS {
+            self.recent_violations.push(v);
+        }
+    }
+
+    /// Returns the violations recorded since the last call, at most
+    /// [`MAX_VIOLATIONS`] of them.
+    pub fn take_recent_violations(&mut self) -> Vec<Violation> {
+        std::mem::take(&mut self.recent_violations)
     }
 
     /// Adds the outcomes of `other`, a finished timeline, to this campaign
@@ -225,6 +242,21 @@ impl PropertyLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_violations_report_failures_past_the_cap() {
+        let mut l = PropertyLedger::default();
+        for step in 0..MAX_VIOLATIONS as u64 {
+            l.always("full", false, step, String::new);
+        }
+        l.take_recent_violations();
+        l.always("late", false, 99, || "after the cap".into());
+        assert_eq!(l.violations.len(), MAX_VIOLATIONS);
+        let recent = l.take_recent_violations();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].property, "late");
+        assert!(l.take_recent_violations().is_empty());
+    }
 
     #[test]
     fn eventually_has_no_deadline_until_the_quiet_phase() {

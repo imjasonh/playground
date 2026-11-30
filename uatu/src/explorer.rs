@@ -80,6 +80,8 @@ pub struct ExploreReport {
     pub total_cov_sites: u32,
     pub func_coverage: Vec<FuncCoverage>,
     pub ledger: PropertyLedger,
+    /// The first violation of each property, with the recipe that reaches
+    /// it. `ledger` counts every violation.
     pub findings: Vec<Finding>,
 }
 
@@ -121,7 +123,7 @@ pub fn explore<T: Target>(
     let mut corpus: Vec<CorpusEntry<T>> = Vec::new();
     let mut merged_ledger = PropertyLedger::default();
     let mut findings: Vec<Finding> = Vec::new();
-    let mut seen_violation_keys: BTreeSet<String> = BTreeSet::new();
+    let mut seen_violations: BTreeSet<String> = BTreeSet::new();
 
     let mut branches_run = 0usize;
     let mut total_steps = 0u64;
@@ -202,13 +204,12 @@ pub fn explore<T: Target>(
                 branch_snap_cooldown = branch_snap_cooldown.saturating_sub(1);
             }
 
-            if tick.new_violation {
-                if let Some(v) = universe.ledger.violations.last() {
-                    let key = format!("{}:{}", v.property, v.detail);
-                    if seen_violation_keys.insert(key) {
+            if !tick.new_violations.is_empty() {
+                for v in tick.new_violations {
+                    if seen_violations.insert(v.property.clone()) {
                         let tail_start = universe.trace.len().saturating_sub(30);
                         findings.push(Finding {
-                            violation: v.clone(),
+                            violation: v,
                             recipe: universe.recipe(),
                             trace_tail: universe.trace[tail_start..].to_vec(),
                         });

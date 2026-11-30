@@ -24,8 +24,13 @@ pub fn save(dir: &Path, property: &str, recipe: &ReplayRecipe) -> Result<PathBuf
             }
         })
         .collect();
-    let path = dir.join(format!("{name}-{:016x}.json", fnv64(json.as_bytes())));
-    std::fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+    let file = format!("{name}-{:016x}.json", fnv64(json.as_bytes()));
+    let path = dir.join(&file);
+    // `load` fails on a recipe it can't parse, so write the whole file
+    // before it gets its `.json` name.
+    let tmp = dir.join(format!(".{file}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, json).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
     Ok(path)
 }
 

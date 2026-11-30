@@ -27,7 +27,7 @@
 
 use crate::abi::{RawDelivery, RawPollOutcome};
 use crate::choices::Choices;
-use crate::properties::PropertyLedger;
+use crate::properties::{PropertyLedger, Violation};
 use crate::target::{Envelope, OpCtx, Target, VmFaultConfig};
 use crate::vm::{
     AssertKind, DetEngine, GuestAbi, GuestSnapshot, GuestVm, VmTrap, DEFAULT_STEP_FUEL,
@@ -131,6 +131,18 @@ impl SimConfig {
         self.faults = faults;
         self
     }
+
+    /// Rejects a configuration under which no operation could run, such as
+    /// one read from a recipe someone edited.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.topology {
+            Topology::RequestScoped {
+                max_concurrent: 0, ..
+            } => Err("max_concurrent must be at least 1".into()),
+            Topology::Nodes { count: 0 } => Err("a nodes topology needs at least 1 node".into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Default for SimConfig {
@@ -168,7 +180,7 @@ pub struct TickReport {
     /// Unique coverage site IDs hit during this tick.
     pub sites: Vec<u32>,
     /// Whether at least one new property violation was recorded.
-    pub new_violation: bool,
+    pub new_violations: Vec<Violation>,
 }
 
 #[derive(Debug, Clone)]
@@ -311,31 +323,17 @@ impl<T: Target> Universe<T> {
         sim: SimConfig,
         choices: Choices,
     ) -> Result<Self, String> {
-        let mut instances = BTreeMap::new();
-        if let Topology::Nodes { count } = sim.topology {
-            if engine.abi() == GuestAbi::Command {
-                return Err(
-                    "a command guest runs one operation per instance, so it can't be a node".into(),
-                );
-            }
-            for id in 0..count as u64 {
-                instances.insert(
-                    id,
-                    Instance {
-                        vm: GuestVm::new(&engine, INITIAL_CLOCK_MS as f64)?,
-                        skew_ms: 0,
-                        op: None,
-                        inbox: VecDeque::new(),
-                    },
-                );
-            }
+        sim.validate()?;
+        if matches!(sim.topology, Topology::Nodes { .. }) && engine.abi() == GuestAbi::Command {
+            return Err(
+                "a command guest runs one operation per instance, so it can't be a node".into(),
+            );
         }
-        let next_id = instances.len() as u64;
         let ledger = PropertyLedger {
             now_ms: INITIAL_CLOCK_MS,
             ..PropertyLedger::default()
         };
-        Ok(Self {
+        let mut u = Self {
             engine,
             sim,
             root_seed: 0,
@@ -345,8 +343,8 @@ impl<T: Target> Universe<T> {
             step: 0,
             quiet_from_step: None,
             drain_from_step: None,
-            next_id,
-            instances,
+            next_id: 0,
+            instances: BTreeMap::new(),
             idle: Vec::new(),
             backlog: VecDeque::new(),
             network: Vec::new(),
@@ -356,7 +354,32 @@ impl<T: Target> Universe<T> {
             target,
             ledger,
             trace: Vec::new(),
-        })
+        };
+        if let Topology::Nodes { count } = u.sim.topology {
+            for id in 0..count as u64 {
+                let vm = u.new_vm(INITIAL_CLOCK_MS as f64)?;
+                u.instances.insert(
+                    id,
+                    Instance {
+                        vm,
+                        skew_ms: 0,
+                        op: None,
+                        inbox: VecDeque::new(),
+                    },
+                );
+            }
+            u.next_id = count as u64;
+        }
+        Ok(u)
+    }
+
+    /// Instantiates the guest with its clock at `now_ms` and seeds its WASI
+    /// `random_get` from the choice stream, so no two instances share a
+    /// random sequence and shrinking can reach the seeds.
+    fn new_vm(&mut self, now_ms: f64) -> Result<GuestVm, String> {
+        let mut vm = GuestVm::new(&self.engine, now_ms)?;
+        vm.seed_random(self.choices.next_u64());
+        Ok(vm)
     }
 
     /// Capture a complete, cloneable snapshot of this universe.
@@ -537,14 +560,17 @@ impl<T: Target> Universe<T> {
         self.begin_quiet();
         if self.drain_from_step.is_none() {
             self.drain_from_step = Some(self.step);
-            self.log_event("drain: no new operations".to_string());
+            self.log_event(
+                "drain: no new operations unless a target obligation is open".to_string(),
+            );
         }
     }
 
     /// Reports whether every `eventually` obligation has been discharged or
-    /// has failed.
+    /// has failed and no message is in flight. A message opens its
+    /// operation's obligation only when it's delivered.
     pub fn settled(&self) -> bool {
-        self.ledger.open_count() == 0
+        self.ledger.open_count() == 0 && self.network.is_empty()
     }
 
     /// Reports whether the scheduler may start a new operation from the
@@ -557,7 +583,6 @@ impl<T: Target> Universe<T> {
     pub fn tick(&mut self) -> Result<TickReport, String> {
         self.step += 1;
         self.tick_starts.push(self.choices.len());
-        let prev_violations = self.ledger.violations.len();
         let faults = if self.is_quiet() {
             VmFaultConfig::none()
         } else {
@@ -593,7 +618,7 @@ impl<T: Target> Universe<T> {
         Ok(TickReport {
             edges: out.edges,
             sites: out.sites,
-            new_violation: self.ledger.violations.len() > prev_violations,
+            new_violations: self.ledger.take_recent_violations(),
         })
     }
 
@@ -630,7 +655,7 @@ impl<T: Target> Universe<T> {
                 self.ledger.sometimes("warm_instance_reused", true);
                 self.idle.pop().expect("idle pool is not empty")
             } else {
-                GuestVm::new(&self.engine, now)?
+                self.new_vm(now)?
             };
             self.log_event(format!("w{} spawn {}", q.id, q.label));
             let mut inst = Instance {
@@ -718,7 +743,7 @@ impl<T: Target> Universe<T> {
             self.ledger.sometimes("network_partitioned", true);
             self.partition = Some(Partition {
                 side_a,
-                until_step: self.step + ticks,
+                until_step: self.step.saturating_add(ticks),
             });
         }
 
@@ -850,7 +875,7 @@ impl<T: Target> Universe<T> {
             self.log_event(format!("n{node} {why}"));
         }
         self.ledger.sometimes("node_restarted", true);
-        inst.vm = GuestVm::new(&self.engine, (self.now_ms + inst.skew_ms) as f64)?;
+        inst.vm = self.new_vm((self.now_ms + inst.skew_ms) as f64)?;
         Ok(())
     }
 
@@ -926,9 +951,6 @@ impl<T: Target> Universe<T> {
     ) -> Outcome {
         let now = (self.now_ms + inst.skew_ms) as f64;
         let fuel = self.sim.schedule.poll_fuel;
-        if matches!(run, Run::Start(_)) && self.engine.abi() == GuestAbi::Command {
-            inst.vm.seed_random(self.choices.next_u64());
-        }
         inst.vm.lend_choices(std::mem::replace(
             &mut self.choices,
             Choices::replay(Vec::new()),
@@ -1052,7 +1074,7 @@ impl<T: Target> Universe<T> {
         if max <= 0 {
             return 0;
         }
-        let v = self.choices.gen_range_i64(0, 2 * max);
+        let v = self.choices.gen_range_i64(0, max.saturating_mul(2));
         if v % 2 == 0 {
             v / 2
         } else {
