@@ -16,15 +16,16 @@ use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use uatu::choices::Choices;
 use uatu::properties::PropertyLedger;
+use uatu::sim::DEFAULT_OP_DEADLINE_MS;
 use uatu::target::{OpCtx, ReqHandled, Target};
 
 /// The `eventually` property that a push succeeds once faults stop.
 pub const PUSH_ACCEPTED_AFTER_QUIET: &str = "push_accepted_after_quiet";
 
 /// How long after faults stop a push must be accepted: twice the default
-/// `ScheduleConfig::op_deadline_ms`, so an operation already in flight can
-/// finish and one retried push can run after it.
-const PUSH_RECOVERY_MS: i64 = 120_000;
+/// operation deadline, so an operation already in flight can finish and one
+/// retried push can run after it.
+const PUSH_RECOVERY_MS: i64 = 2 * DEFAULT_OP_DEADLINE_MS;
 
 /// Per-worker metadata tracked alongside each `git-server` Worker VM.
 #[derive(Debug, Clone)]

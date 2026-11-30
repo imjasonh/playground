@@ -78,6 +78,9 @@ pub struct ScheduleConfig {
     pub poll_fuel: u64,
 }
 
+/// The default [`ScheduleConfig::op_deadline_ms`].
+pub const DEFAULT_OP_DEADLINE_MS: i64 = 60_000;
+
 fn default_poll_fuel() -> u64 {
     DEFAULT_STEP_FUEL
 }
@@ -88,7 +91,7 @@ impl Default for ScheduleConfig {
             spawn_permille: 380,
             tick_ms: (25, 350),
             warm_reuse_permille: 650,
-            op_deadline_ms: 60_000,
+            op_deadline_ms: DEFAULT_OP_DEADLINE_MS,
             poll_fuel: DEFAULT_STEP_FUEL,
         }
     }
