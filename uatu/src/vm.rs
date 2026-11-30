@@ -13,8 +13,14 @@
 //! `guest_start`, `guest_deliver`, and `guest_poll`. A command guest is an
 //! ordinary WASI program: it reads its operation from stdin, makes host
 //! calls with `uatu.call`, and its exit code and output are the result.
+//!
+//! Any guest can also draw values from the universe's [`Choices`] with
+//! `uatu.draw` and report properties with `uatu.assert`. Neither suspends
+//! the guest, so a program that can't be asyncified, such as a Go program,
+//! can call them.
 
 use crate::abi::{RawDelivery, RawPollOutcome};
+use crate::choices::Choices;
 use crate::instrument::{instrument_wasm, FuncCovInfo, InstrumentedWasm};
 use crate::wasi::{self, ProcExit, WasiState};
 use serde::{Deserialize, Serialize};
@@ -65,6 +71,25 @@ impl CommandOutput {
     }
 }
 
+/// Which kind of property a `uatu.assert` call reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssertKind {
+    Always,
+    Sometimes,
+}
+
+/// One `uatu.assert` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestAssertion {
+    pub kind: AssertKind,
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Longest assertion name or detail the host keeps, in bytes.
+const MAX_ASSERT_TEXT: usize = 4096;
+
 /// Shared, immutable deterministic Wasm engine and compiled guest module.
 #[derive(Clone)]
 pub struct DetEngine {
@@ -73,6 +98,7 @@ pub struct DetEngine {
     linker: Arc<Linker<VmStoreData>>,
     abi: GuestAbi,
     asyncify: bool,
+    args: Arc<[Vec<u8>]>,
     pub num_cov_sites: u32,
     pub cov_funcs: Arc<Vec<FuncCovInfo>>,
 }
@@ -93,7 +119,17 @@ impl DetEngine {
             num_sites,
             funcs,
         } = instrument_wasm(raw_wasm)?;
+        Self::compile(&bytes, num_sites, funcs)
+    }
 
+    /// Compiles a guest without coverage instrumentation, for runs that
+    /// don't steer by coverage. Coverage calls cost fuel and time at every
+    /// branch.
+    pub fn without_coverage(raw_wasm: &[u8]) -> Result<Self, String> {
+        Self::compile(raw_wasm, 0, Vec::new())
+    }
+
+    fn compile(bytes: &[u8], num_sites: u32, funcs: Vec<FuncCovInfo>) -> Result<Self, String> {
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
         cfg.cranelift_nan_canonicalization(true);
@@ -103,7 +139,7 @@ impl DetEngine {
 
         let engine = Engine::new(&cfg).map_err(|e| format!("wasmtime engine error: {e}"))?;
         let module =
-            Module::new(&engine, &bytes).map_err(|e| format!("wasmtime module error: {e}"))?;
+            Module::new(&engine, bytes).map_err(|e| format!("wasmtime module error: {e}"))?;
 
         let exports = |name: &str| module.get_export(name).is_some();
         let abi = if exports("guest_poll") {
@@ -153,6 +189,12 @@ impl DetEngine {
         linker
             .func_wrap("uatu", "read_response", uatu_read_response)
             .map_err(|e| format!("link uatu.read_response: {e}"))?;
+        linker
+            .func_wrap("uatu", "draw", uatu_draw)
+            .map_err(|e| format!("link uatu.draw: {e}"))?;
+        linker
+            .func_wrap("uatu", "assert", uatu_assert)
+            .map_err(|e| format!("link uatu.assert: {e}"))?;
         wasi::add_to_linker(&mut linker, &module)?;
         linker
             .define_unknown_imports_as_traps(&module)
@@ -164,6 +206,7 @@ impl DetEngine {
             linker: Arc::new(linker),
             abi,
             asyncify,
+            args: Arc::new([]),
             num_cov_sites: num_sites,
             cov_funcs: Arc::new(funcs),
         })
@@ -171,6 +214,20 @@ impl DetEngine {
 
     pub fn abi(&self) -> GuestAbi {
         self.abi
+    }
+
+    /// Sets the command-line arguments that guests see. The first is the
+    /// program name; with none, guests see the name `guest` alone.
+    pub fn with_args(mut self, args: &[String]) -> Self {
+        self.args = args
+            .iter()
+            .map(|a| {
+                let mut arg = a.as_bytes().to_vec();
+                arg.push(0);
+                arg
+            })
+            .collect();
+        self
     }
 }
 
@@ -213,6 +270,12 @@ pub struct VmStoreData {
     suppress_cov: bool,
     pub(crate) wasi: WasiState,
     cmd: CommandState,
+    /// The universe's choices, lent to the VM for one call into the guest.
+    choices: Option<Choices>,
+    /// `uatu.assert` calls since the last `drain_guest_events()`.
+    assertions: Vec<GuestAssertion>,
+    /// `uatu.draw` calls since the last `drain_guest_events()`.
+    draws: u64,
     /// Edges hit since the last `drain_edges()` call.
     cov_bitmap: Vec<u8>,
     /// Indices of non-zero entries in `cov_bitmap` for O(touched) draining.
@@ -231,6 +294,9 @@ impl VmStoreData {
             suppress_cov: false,
             wasi: WasiState::default(),
             cmd: CommandState::default(),
+            choices: None,
+            assertions: Vec::new(),
+            draws: 0,
             cov_bitmap: vec![0u8; COV_MAP_SIZE],
             touched_edges: Vec::new(),
             hit_sites: vec![false; num_sites as usize + 1],
@@ -347,6 +413,70 @@ fn uatu_read_response(mut caller: Caller<'_, VmStoreData>, dst: i32) -> wasmtime
     Ok(())
 }
 
+/// `uatu.draw(bound) -> u64`: a value in `[0, bound)`, or any `u64` when
+/// `bound` is 0, drawn from the universe's choices so that the shrinker
+/// can make it smaller. A VM run outside a universe draws from its WASI
+/// generator.
+fn uatu_draw(mut caller: Caller<'_, VmStoreData>, bound: i64) -> i64 {
+    let data = caller.data_mut();
+    data.draws += 1;
+    let bound = bound as u64;
+    let v = match data.choices.as_mut() {
+        Some(choices) => choices.draw(bound),
+        None => {
+            let r = data.wasi.next_random();
+            if bound == 0 {
+                r
+            } else {
+                r % bound
+            }
+        }
+    };
+    v as i64
+}
+
+/// `uatu.assert(kind, name_ptr, name_len, ok, detail_ptr, detail_len)`:
+/// records an `always` (kind 0) or `sometimes` (kind 1) assertion.
+fn uatu_assert(
+    mut caller: Caller<'_, VmStoreData>,
+    kind: i32,
+    name_ptr: i32,
+    name_len: i32,
+    ok: i32,
+    detail_ptr: i32,
+    detail_len: i32,
+) -> wasmtime::Result<()> {
+    let kind = match kind {
+        0 => AssertKind::Always,
+        1 => AssertKind::Sometimes,
+        other => {
+            return Err(wasmtime::Error::msg(format!(
+                "uatu.assert: bad kind {other}"
+            )))
+        }
+    };
+    let mem = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| wasmtime::Error::msg("guest has no `memory` export"))?;
+    let text = |ptr: i32, len: i32| -> wasmtime::Result<String> {
+        let start = ptr as u32 as usize;
+        let len = (len as u32 as usize).min(MAX_ASSERT_TEXT);
+        let bytes = mem.data(&caller).get(start..start + len).ok_or_else(|| {
+            wasmtime::Error::msg(format!("uatu.assert out of bounds: {ptr}+{len}"))
+        })?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    };
+    let assertion = GuestAssertion {
+        kind,
+        name: text(name_ptr, name_len)?,
+        ok: ok != 0,
+        detail: text(detail_ptr, detail_len)?,
+    };
+    caller.data_mut().assertions.push(assertion);
+    Ok(())
+}
+
 /// Serializable value of a mutable Wasm global.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlobalVal {
@@ -436,6 +566,7 @@ impl GuestVm {
             &engine.engine,
             VmStoreData::new(now_ms, engine.num_cov_sites),
         );
+        store.data_mut().wasi.args = engine.args.clone();
         store
             .set_fuel(DEFAULT_STEP_FUEL)
             .map_err(|e| format!("set_fuel: {e}"))?;
@@ -570,6 +701,32 @@ impl GuestVm {
     /// Drain unique site IDs hit since the last drain.
     pub fn drain_sites(&mut self) -> Vec<u32> {
         self.store.data_mut().drain_sites()
+    }
+
+    /// Lends `choices` to the guest's `uatu.draw` calls until
+    /// [`Self::take_choices`].
+    pub fn lend_choices(&mut self, choices: Choices) {
+        self.store.data_mut().choices = Some(choices);
+    }
+
+    /// Takes back the choices that [`Self::lend_choices`] lent.
+    pub fn take_choices(&mut self) -> Option<Choices> {
+        self.store.data_mut().choices.take()
+    }
+
+    /// Seeds the generator behind the guest's WASI `random_get`.
+    pub fn seed_random(&mut self, seed: u64) {
+        self.store.data_mut().wasi.seed_random(seed);
+    }
+
+    /// Drains the `uatu.assert` calls and the count of `uatu.draw` calls
+    /// made since the last drain.
+    pub fn drain_guest_events(&mut self) -> (Vec<GuestAssertion>, u64) {
+        let data = self.store.data_mut();
+        (
+            std::mem::take(&mut data.assertions),
+            std::mem::take(&mut data.draws),
+        )
     }
 
     fn write_guest_bytes(&mut self, f: &PollFuncs, bytes: &[u8]) -> Result<(u32, u32), VmTrap> {

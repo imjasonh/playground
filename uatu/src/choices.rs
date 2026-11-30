@@ -76,7 +76,7 @@ impl Choices {
     }
 
     /// Draws a value in `[0, bound)`, or any `u64` when `bound` is 0.
-    fn draw(&mut self, bound: u64) -> u64 {
+    pub fn draw(&mut self, bound: u64) -> u64 {
         let v = match &mut self.source {
             Source::Random(rng) => {
                 if bound == 0 {

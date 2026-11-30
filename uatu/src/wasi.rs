@@ -5,17 +5,20 @@
 //! replay exactly:
 //!
 //! - stdin is the operation's bytes, and stdout and stderr are captured.
-//! - The clocks read the universe's virtual clock.
+//! - The clocks read the universe's virtual clock, plus however far the
+//!   guest has slept.
 //! - `random_get` draws from a per-VM generator saved in snapshots.
-//! - There are no files, preopens, arguments past the program name, or
-//!   environment variables.
-//! - `poll_oneoff` reports every subscription as ready at once, so `sleep`
-//!   returns without waiting.
+//! - The arguments are the engine's ([`crate::vm::DetEngine::with_args`]).
+//!   There are no files, preopens, or environment variables.
+//! - `poll_oneoff` on clocks alone moves the guest's clock to the earliest
+//!   deadline and returns at once, so a sleep takes no real time. With any
+//!   file descriptor subscribed, it reports every subscription ready.
 //!
 //! Any other `wasi_snapshot_preview1` import returns `ENOSYS`.
 
 use crate::vm::VmStoreData;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use wasmtime::{Caller, ExternType, Linker, Memory, Module, Val, ValType};
 
 const MODULE: &str = "wasi_snapshot_preview1";
@@ -27,6 +30,9 @@ const ERRNO_NOSYS: i32 = 52;
 const ERRNO_SPIPE: i32 = 70;
 
 const FILETYPE_CHARACTER_DEVICE: u8 = 2;
+
+const EVENTTYPE_CLOCK: u8 = 0;
+const SUBCLOCKFLAG_ABSTIME: u16 = 1;
 
 /// Bytes kept of each of stdout and stderr. A warm instance runs many
 /// operations, so the capture is bounded.
@@ -54,11 +60,28 @@ pub(crate) struct WasiState {
     pub stdin_pos: usize,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// NUL-terminated arguments. Empty means the program name alone.
+    pub args: Arc<[Vec<u8>]>,
+    /// How far `poll_oneoff` has moved this guest's clocks past the
+    /// universe's clock.
+    slept_ns: u64,
     rng: u64,
 }
 
 impl WasiState {
-    fn next_random(&mut self) -> u64 {
+    pub fn seed_random(&mut self, seed: u64) {
+        self.rng = seed;
+    }
+
+    fn argv(&self) -> Vec<&[u8]> {
+        if self.args.is_empty() {
+            vec![PROGRAM_NAME]
+        } else {
+            self.args.iter().map(Vec::as_slice).collect()
+        }
+    }
+
+    pub fn next_random(&mut self) -> u64 {
         self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.rng;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -131,7 +154,11 @@ fn is_stdio(fd: i32) -> bool {
 }
 
 fn virtual_ns(store: &VmStoreData) -> u64 {
-    (store.now_ms.max(0.0) * 1_000_000.0) as u64
+    ((store.now_ms.max(0.0) * 1_000_000.0) as u64).saturating_add(store.wasi.slept_ns)
+}
+
+fn read_u64(mem: &[u8], ptr: i32) -> Option<u64> {
+    Some(u64::from_le_bytes(slice(mem, ptr, 8)?.try_into().ok()?))
 }
 
 /// Defines the shim in `linker`, plus an `ENOSYS` stub for each other
@@ -153,9 +180,14 @@ pub(crate) fn add_to_linker(
             MODULE,
             name,
             |mut caller: Caller<'_, VmStoreData>, argc: i32, size: i32| -> i32 {
-                with_memory(&mut caller, |mem, _| {
-                    write_u32(mem, argc, 1)?;
-                    write_u32(mem, size, PROGRAM_NAME.len() as u32)?;
+                with_memory(&mut caller, |mem, store| {
+                    let argv = store.wasi.argv();
+                    write_u32(mem, argc, argv.len() as u32)?;
+                    write_u32(
+                        mem,
+                        size,
+                        argv.iter().map(|a| a.len()).sum::<usize>() as u32,
+                    )?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -168,9 +200,13 @@ pub(crate) fn add_to_linker(
             MODULE,
             name,
             |mut caller: Caller<'_, VmStoreData>, argv: i32, buf: i32| -> i32 {
-                with_memory(&mut caller, |mem, _| {
-                    write_u32(mem, argv, buf as u32)?;
-                    write_bytes(mem, buf, PROGRAM_NAME)?;
+                with_memory(&mut caller, |mem, store| {
+                    let mut at = buf as u32;
+                    for (i, arg) in store.wasi.argv().into_iter().enumerate() {
+                        write_u32(mem, (argv as u32).checked_add(4 * i as u32)? as i32, at)?;
+                        write_bytes(mem, at as i32, arg)?;
+                        at = at.checked_add(arg.len() as u32)?;
+                    }
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -392,18 +428,50 @@ pub(crate) fn add_to_linker(
              count: i32,
              nevents: i32|
              -> i32 {
-                with_memory(&mut caller, |mem, _| {
+                with_memory(&mut caller, |mem, store| {
+                    let now = virtual_ns(store);
+                    // (userdata, tag, deadline for a clock)
+                    let mut parsed = Vec::with_capacity(count as u32 as usize);
                     for i in 0..count as u32 {
                         let sub = (subs as u32).checked_add(i.checked_mul(48)?)? as i32;
-                        let userdata = slice(mem, sub, 8)?.to_vec();
+                        let userdata = read_u64(mem, sub)?;
                         let tag = *slice(mem, sub + 8, 1)?.first()?;
-                        let mut event = [0u8; 32];
-                        event[..8].copy_from_slice(&userdata);
-                        event[10] = tag;
-                        let at = (events as u32).checked_add(i.checked_mul(32)?)? as i32;
-                        write_bytes(mem, at, &event)?;
+                        let deadline = (tag == EVENTTYPE_CLOCK)
+                            .then(|| {
+                                let timeout = read_u64(mem, sub + 24)?;
+                                let flags =
+                                    u16::from_le_bytes(slice(mem, sub + 40, 2)?.try_into().ok()?);
+                                Some(if flags & SUBCLOCKFLAG_ABSTIME != 0 {
+                                    timeout
+                                } else {
+                                    now.saturating_add(timeout)
+                                })
+                            })
+                            .flatten();
+                        parsed.push((userdata, tag, deadline));
                     }
-                    write_u32(mem, nevents, count as u32)?;
+                    let only_clocks = parsed.iter().all(|&(_, tag, _)| tag == EVENTTYPE_CLOCK);
+                    let wake = if only_clocks {
+                        parsed.iter().filter_map(|&(_, _, d)| d).min()
+                    } else {
+                        None
+                    };
+                    if let Some(wake) = wake {
+                        store.wasi.slept_ns += wake.saturating_sub(now);
+                    }
+                    let mut n = 0u32;
+                    for (userdata, tag, deadline) in parsed {
+                        if wake.is_some_and(|w| deadline.is_some_and(|d| d > w)) {
+                            continue;
+                        }
+                        let mut event = [0u8; 32];
+                        event[..8].copy_from_slice(&userdata.to_le_bytes());
+                        event[10] = tag;
+                        let at = (events as u32).checked_add(n.checked_mul(32)?)? as i32;
+                        write_bytes(mem, at, &event)?;
+                        n += 1;
+                    }
+                    write_u32(mem, nevents, n)?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -422,8 +490,13 @@ pub(crate) fn add_to_linker(
         })
         .map_err(|e| err(name, e))?;
 
+    let mut stubbed = BTreeSet::new();
     for import in module.imports() {
-        if import.module() != MODULE || defined.contains(import.name()) {
+        // A module can import one name more than once; Go's wasip1 binaries do.
+        if import.module() != MODULE
+            || defined.contains(import.name())
+            || !stubbed.insert(import.name())
+        {
             continue;
         }
         let ExternType::Func(ty) = import.ty() else {

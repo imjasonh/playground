@@ -15,6 +15,7 @@ fn print_usage() {
   uatu list [root-dir]
   uatu instrument <in.wasm> <out.wasm>
   uatu fuzz <guest.wasm> <explore|replay|shrink|check-determinism> [flags]
+  uatu exec <program.wasm> [args]   (go test -exec 'uatu exec'; see UATU_* in the README)
   uatu explore <target-dir> [explore flags; see the harness's help]
   uatu replay <target-dir> <recipe.json>
   uatu shrink <target-dir> <recipe.json> [--property NAME] [--runs N] [--out PATH]
@@ -23,8 +24,22 @@ fn print_usage() {
     );
 }
 
+/// The name `go test` looks for on `PATH` to run a `GOOS=wasip1` binary.
+const GO_WASIP1_EXEC: &str = "go_wasip1_wasm_exec";
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    let invoked_as = env::args().next().unwrap_or_default();
+    if Path::new(&invoked_as)
+        .file_name()
+        .is_some_and(|n| n == GO_WASIP1_EXEC)
+    {
+        let Some(program) = args.first() else {
+            eprintln!("{GO_WASIP1_EXEC} requires a <program.wasm>");
+            return ExitCode::from(2);
+        };
+        return uatu::exec::run(Path::new(program), args[1..].to_vec());
+    }
     if args.is_empty() {
         print_usage();
         return ExitCode::from(2);
@@ -49,6 +64,14 @@ fn main() -> ExitCode {
             uatu::cli::run_target_args("wasi", Path::new(guest), args[2..].to_vec(), |_| {
                 CommandTarget::default()
             })
+        }
+        "exec" => {
+            let Some(program) = args.get(1) else {
+                eprintln!("exec requires a <program.wasm>");
+                print_usage();
+                return ExitCode::from(2);
+            };
+            uatu::exec::run(Path::new(program), args[2..].to_vec())
         }
         "explore" | "replay" | "shrink" | "check-determinism" => {
             let Some(target) = args.get(1) else {

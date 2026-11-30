@@ -29,7 +29,9 @@ use crate::abi::{RawDelivery, RawPollOutcome};
 use crate::choices::Choices;
 use crate::properties::PropertyLedger;
 use crate::target::{Envelope, OpCtx, Target, VmFaultConfig};
-use crate::vm::{DetEngine, GuestAbi, GuestSnapshot, GuestVm, VmTrap, DEFAULT_STEP_FUEL};
+use crate::vm::{
+    AssertKind, DetEngine, GuestAbi, GuestSnapshot, GuestVm, VmTrap, DEFAULT_STEP_FUEL,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -70,6 +72,14 @@ pub struct ScheduleConfig {
     /// How long after the quiet phase starts an operation may stay in flight
     /// before [`OP_COMPLETES`] fails.
     pub op_deadline_ms: i64,
+    /// Fuel for each start and poll of a guest, before fault injection
+    /// starves any.
+    #[serde(default = "default_poll_fuel")]
+    pub poll_fuel: u64,
+}
+
+fn default_poll_fuel() -> u64 {
+    DEFAULT_STEP_FUEL
 }
 
 impl Default for ScheduleConfig {
@@ -79,6 +89,7 @@ impl Default for ScheduleConfig {
             tick_ms: (25, 350),
             warm_reuse_permille: 650,
             op_deadline_ms: 60_000,
+            poll_fuel: DEFAULT_STEP_FUEL,
         }
     }
 }
@@ -230,6 +241,7 @@ pub struct UniverseSnapshot<T: Target> {
     network: Vec<InFlight<T::OpMeta>>,
     partition: Option<Partition>,
     tick_starts: Vec<usize>,
+    guest_draws: u64,
     target: T,
     ledger: PropertyLedger,
     trace: Vec<String>,
@@ -273,6 +285,8 @@ pub struct Universe<T: Target> {
     partition: Option<Partition>,
     /// `choices.len()` at the start of each tick, for the shrinker.
     pub tick_starts: Vec<usize>,
+    /// How many values guests have drawn with `uatu.draw`.
+    pub guest_draws: u64,
     pub target: T,
     pub ledger: PropertyLedger,
     /// The last [`TRACE_CAP`] events.
@@ -338,6 +352,7 @@ impl<T: Target> Universe<T> {
             network: Vec::new(),
             partition: None,
             tick_starts: Vec::new(),
+            guest_draws: 0,
             target,
             ledger,
             trace: Vec::new(),
@@ -372,6 +387,7 @@ impl<T: Target> Universe<T> {
             network: self.network.clone(),
             partition: self.partition.clone(),
             tick_starts: self.tick_starts.clone(),
+            guest_draws: self.guest_draws,
             target: self.target.clone(),
             ledger: self.ledger.clone(),
             trace: self.trace.clone(),
@@ -423,6 +439,7 @@ impl<T: Target> Universe<T> {
             network: snap.network.clone(),
             partition: snap.partition.clone(),
             tick_starts: snap.tick_starts.clone(),
+            guest_draws: snap.guest_draws,
             target: snap.target.clone(),
             ledger: snap.ledger.clone(),
             trace: snap.trace.clone(),
@@ -908,18 +925,42 @@ impl<T: Target> Universe<T> {
         out: &mut TickOut,
     ) -> Outcome {
         let now = (self.now_ms + inst.skew_ms) as f64;
+        let fuel = self.sim.schedule.poll_fuel;
+        if matches!(run, Run::Start(_)) && self.engine.abi() == GuestAbi::Command {
+            inst.vm.seed_random(self.choices.next_u64());
+        }
+        inst.vm.lend_choices(std::mem::replace(
+            &mut self.choices,
+            Choices::replay(Vec::new()),
+        ));
         let result = match run {
             Run::Start(bytes) => inst
                 .vm
-                .start(&bytes, now, DEFAULT_STEP_FUEL)
-                .and_then(|()| inst.vm.poll(now, DEFAULT_STEP_FUEL)),
+                .start(&bytes, now, fuel)
+                .and_then(|()| inst.vm.poll(now, fuel)),
             Run::Deliver(d, fuel) => inst
                 .vm
                 .deliver(&d, now)
                 .and_then(|()| inst.vm.poll(now, fuel)),
         };
+        self.choices = inst
+            .vm
+            .take_choices()
+            .expect("the VM holds the lent choices");
         out.edges.extend(inst.vm.drain_edges());
         out.sites.extend(inst.vm.drain_sites());
+        let (assertions, draws) = inst.vm.drain_guest_events();
+        self.guest_draws += draws;
+        for a in assertions {
+            match a.kind {
+                AssertKind::Always => {
+                    let who = who(op_id, node);
+                    self.ledger
+                        .always(&a.name, a.ok, self.step, || format!("{who}: {}", a.detail));
+                }
+                AssertKind::Sometimes => self.ledger.sometimes(&a.name, a.ok),
+            }
+        }
         match result {
             Ok(RawPollOutcome::Pending(reqs)) => {
                 inst.op
@@ -1023,7 +1064,7 @@ impl<T: Target> Universe<T> {
         if self.choices.chance(faults.fuel_kill_permille, 1000) {
             STARVED_FUEL
         } else {
-            DEFAULT_STEP_FUEL
+            self.sim.schedule.poll_fuel
         }
     }
 

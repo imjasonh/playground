@@ -1,4 +1,0 @@
-# Matches uatu's channel. The guest is Go, so no Rust Wasm target is needed.
-[toolchain]
-channel = "1.100.1"
-components = ["clippy", "rustfmt"]

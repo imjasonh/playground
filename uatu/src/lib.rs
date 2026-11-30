@@ -12,6 +12,7 @@ pub mod choices;
 pub mod cli;
 pub mod command;
 pub mod db;
+pub mod exec;
 pub mod explorer;
 pub mod instrument;
 pub mod properties;
