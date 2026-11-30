@@ -501,7 +501,6 @@ impl<T: Target> Universe<T> {
         let mut out = TickOut::default();
         self.schedule(&faults, &mut out)?;
 
-        self.target.record_tick_assertions(&mut self.ledger);
         if out.check {
             self.target.check_invariants(self.step, &mut self.ledger);
         }

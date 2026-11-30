@@ -120,11 +120,10 @@ pub trait Target: Clone {
     fn on_quiet(&mut self, _step: u64, _ledger: &mut PropertyLedger) {}
 
     /// Run global invariants over the target's simulated state and record any
-    /// `always` / `sometimes` assertions in `ledger`.
+    /// `always` / `sometimes` assertions in `ledger`. The simulator calls it
+    /// after a request that sets [`ReqHandled::check_invariants`] and after
+    /// an operation ends.
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger);
-
-    /// Update any service/counter-driven `sometimes` assertions after a tick.
-    fn record_tick_assertions(&self, _ledger: &mut PropertyLedger) {}
 
     /// Deterministic compact digest of target state (used for determinism
     /// checks and replay verification).

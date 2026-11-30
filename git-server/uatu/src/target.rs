@@ -450,9 +450,6 @@ impl Target for GitServerTarget {
 
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
         check_git_server_invariants(&self.backend, &self.client, step, ledger);
-    }
-
-    fn record_tick_assertions(&self, ledger: &mut PropertyLedger) {
         ledger.sometimes(
             "repack_lease_expired_takeover",
             self.backend.do_stats.leases_expired_takeover > 0,
