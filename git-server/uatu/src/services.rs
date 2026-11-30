@@ -1,4 +1,4 @@
-//! `git-server` simulated backend composing `uatu::cf`'s reusable
+//! `git-server` simulated backend composing `uatu-cf`'s reusable
 //! Cloudflare R2 and Durable Object fault helpers with `git-server`'s
 //! `RepoState` Durable Object logic.
 
@@ -6,8 +6,8 @@ use crate::protocol::{HostReq, HostResp};
 use git_server::refs::{PushDelta, RepackSwap, RepoState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use uatu::cf::{DoFaultConfig, R2FaultConfig, SimR2};
-use uatu::rng::DetRng;
+use uatu::choices::Choices;
+use uatu_cf::{DoFaultConfig, R2FaultConfig, SimR2};
 
 /// Combined R2 + Durable Object fault configuration for `git-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -56,7 +56,7 @@ pub struct SimDurableObject {
     pub repos: BTreeMap<String, DoRepoEntry>,
 }
 
-/// Combined simulated backend state (reusable `uatu::cf::SimR2` +
+/// Combined simulated backend state (reusable `uatu_cf::SimR2` +
 /// `git-server` Durable Object state).
 #[derive(Debug, Clone, Default)]
 pub struct SimBackend {
@@ -67,49 +67,58 @@ pub struct SimBackend {
 
 impl SimBackend {
     /// Execute a single [`HostReq`] against R2 or the Durable Object,
-    /// deterministically injecting configured faults via `rng`.
-    pub fn execute(&mut self, req: &HostReq, faults: &FaultConfig, rng: &mut DetRng) -> HostResp {
+    /// deterministically injecting configured faults via `choices`.
+    pub fn execute(
+        &mut self,
+        req: &HostReq,
+        faults: &FaultConfig,
+        choices: &mut Choices,
+    ) -> HostResp {
         match req {
-            HostReq::R2Put { key, data } => match self.r2.put(key, data.clone(), &faults.r2, rng) {
-                Ok(()) => HostResp::OkUnit,
-                Err(e) => HostResp::StorageErr(e),
-            },
-            HostReq::R2Get { key } => match self.r2.get(key, &faults.r2, rng) {
+            HostReq::R2Put { key, data } => {
+                match self.r2.put(key, data.clone(), &faults.r2, choices) {
+                    Ok(()) => HostResp::OkUnit,
+                    Err(e) => HostResp::StorageErr(e),
+                }
+            }
+            HostReq::R2Get { key } => match self.r2.get(key, &faults.r2, choices) {
                 Ok(b) => HostResp::BytesOpt(b),
                 Err(e) => HostResp::StorageErr(e),
             },
             HostReq::R2GetRange { key, offset, len } => {
-                match self.r2.get_range(key, *offset, *len, &faults.r2, rng) {
+                match self.r2.get_range(key, *offset, *len, &faults.r2, choices) {
                     Ok(b) => HostResp::BytesOpt(b),
                     Err(e) => HostResp::StorageErr(e),
                 }
             }
-            HostReq::R2Size { key } => match self.r2.size(key, &faults.r2, rng) {
+            HostReq::R2Size { key } => match self.r2.size(key, &faults.r2, choices) {
                 Ok(n) => HostResp::U64Opt(n),
                 Err(e) => HostResp::StorageErr(e),
             },
-            HostReq::R2Delete { key } => match self.r2.delete(key, &faults.r2, rng) {
+            HostReq::R2Delete { key } => match self.r2.delete(key, &faults.r2, choices) {
                 Ok(()) => HostResp::OkUnit,
                 Err(e) => HostResp::StorageErr(e),
             },
-            HostReq::R2UploadStart { key } => match self.r2.upload_start(key, &faults.r2, rng) {
-                Ok(id) => HostResp::UploadId(id),
-                Err(e) => HostResp::StorageErr(e),
-            },
+            HostReq::R2UploadStart { key } => {
+                match self.r2.upload_start(key, &faults.r2, choices) {
+                    Ok(id) => HostResp::UploadId(id),
+                    Err(e) => HostResp::StorageErr(e),
+                }
+            }
             HostReq::R2UploadWrite { upload_id, chunk } => {
-                match self.r2.upload_write(*upload_id, chunk, &faults.r2, rng) {
+                match self.r2.upload_write(*upload_id, chunk, &faults.r2, choices) {
                     Ok(()) => HostResp::OkUnit,
                     Err(e) => HostResp::StorageErr(e),
                 }
             }
             HostReq::R2UploadComplete { upload_id } => {
-                match self.r2.upload_complete(*upload_id, &faults.r2, rng) {
+                match self.r2.upload_complete(*upload_id, &faults.r2, choices) {
                     Ok(n) => HostResp::U64(n),
                     Err(e) => HostResp::StorageErr(e),
                 }
             }
             HostReq::R2UploadAbort { upload_id } => {
-                match self.r2.upload_abort(*upload_id, &faults.r2, rng) {
+                match self.r2.upload_abort(*upload_id, &faults.r2, choices) {
                     Ok(()) => HostResp::OkUnit,
                     Err(e) => HostResp::StorageErr(e),
                 }
@@ -119,12 +128,17 @@ impl SimBackend {
             | HostReq::DoApplyPush { .. }
             | HostReq::DoApplyRepack { .. }
             | HostReq::DoRepackLease { .. }
-            | HostReq::DoRepackUnlease { .. } => self.exec_do(req, &faults.durable, rng),
+            | HostReq::DoRepackUnlease { .. } => self.exec_do(req, &faults.durable, choices),
         }
     }
 
-    fn exec_do(&mut self, req: &HostReq, faults: &DoFaultConfig, rng: &mut DetRng) -> HostResp {
-        if let Err(e) = faults.maybe_pre_error(rng) {
+    fn exec_do(
+        &mut self,
+        req: &HostReq,
+        faults: &DoFaultConfig,
+        choices: &mut Choices,
+    ) -> HostResp {
+        if let Err(e) = faults.maybe_pre_error(choices) {
             self.do_stats.errors_injected += 1;
             return HostResp::StateBackendErr(e);
         }
@@ -148,7 +162,7 @@ impl SimBackend {
                 let applied = entry.state.merge_push(&delta);
                 if applied.applied {
                     entry.version += 1;
-                    if let Err(e) = faults.maybe_unknown_outcome("apply_push", rng) {
+                    if let Err(e) = faults.maybe_unknown_outcome("apply_push", choices) {
                         self.do_stats.errors_injected += 1;
                         return HostResp::StateBackendErr(e);
                     }
@@ -167,7 +181,7 @@ impl SimBackend {
                 if ok {
                     entry.version += 1;
                     self.do_stats.repack_swaps_ok += 1;
-                    if let Err(e) = faults.maybe_unknown_outcome("apply_repack", rng) {
+                    if let Err(e) = faults.maybe_unknown_outcome("apply_repack", choices) {
                         self.do_stats.errors_injected += 1;
                         return HostResp::StateBackendErr(e);
                     }

@@ -1,33 +1,32 @@
 //! Target-agnostic interface for plugging any Wasm system under test into
 //! `uatu`'s deterministic multi-VM universe and multiverse explorer.
 
+use crate::choices::Choices;
 use crate::properties::PropertyLedger;
-use crate::rng::DetRng;
 use serde::{Deserialize, Serialize};
 
 /// Generic VM-level fault-injection probabilities (all expressed per 1000).
-/// Target-specific backend faults (e.g. R2/DO errors) live inside each
-/// [`Target`] implementation.
+/// Target-specific backend faults (for example storage errors) live inside
+/// each [`Target`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmFaultConfig {
-    /// Probability (per 1000) of killing an active Worker VM mid-operation.
+    /// Probability (per 1000) of killing a guest instance mid-operation.
     pub worker_crash_permille: u32,
     /// Probability (per 1000) of advancing the virtual clock by a large jump.
     pub clock_jump_permille: u32,
     /// Range `(min_ms, max_ms)` for large virtual clock jumps.
     pub clock_jump_range_ms: (i64, i64),
-    /// Maximum per-worker clock skew `[-clock_skew_ms, +clock_skew_ms]`
-    /// (models NTP/colo wall-clock drift between concurrent Workers).
+    /// Maximum per-instance clock skew `[-clock_skew_ms, +clock_skew_ms]`
+    /// (models wall-clock drift between machines).
     #[serde(default)]
     pub clock_skew_ms: i64,
-    /// Probability (per 1000) of starving a Worker's fuel budget to simulate
+    /// Probability (per 1000) of starving a guest's fuel budget to simulate
     /// deterministic CPU-limit termination.
     pub fuel_kill_permille: u32,
-    /// Maximum number of cleanly completed Worker VMs retained in a warm
-    /// isolate pool for reuse across requests (exposes isolate-local cache
-    /// staleness bugs).
+    /// Faults for messages between nodes in the [`crate::sim::Topology::Nodes`]
+    /// topology.
     #[serde(default)]
-    pub warm_isolate_pool: usize,
+    pub net: NetFaultConfig,
 }
 
 impl Default for VmFaultConfig {
@@ -38,7 +37,7 @@ impl Default for VmFaultConfig {
             clock_jump_range_ms: (5_500, 150_000),
             clock_skew_ms: 3_000,
             fuel_kill_permille: 10,
-            warm_isolate_pool: 3,
+            net: NetFaultConfig::default(),
         }
     }
 }
@@ -51,7 +50,45 @@ impl VmFaultConfig {
             clock_jump_range_ms: (0, 0),
             clock_skew_ms: 0,
             fuel_kill_permille: 0,
-            warm_isolate_pool: 0,
+            net: NetFaultConfig::none(),
+        }
+    }
+}
+
+/// Network faults between nodes (probabilities per 1000). Messages are always
+/// delivered in an order the scheduler picks, so reordering needs no knob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetFaultConfig {
+    /// Probability (per 1000) that a message is lost.
+    pub drop_permille: u32,
+    /// Probability (per 1000) that a delivered message is delivered again
+    /// later.
+    pub duplicate_permille: u32,
+    /// Probability (per 1000) per tick of splitting the nodes into two sides
+    /// that can't reach each other.
+    pub partition_permille: u32,
+    /// Inclusive `(min, max)` number of ticks a partition lasts.
+    pub partition_ticks: (i64, i64),
+}
+
+impl Default for NetFaultConfig {
+    fn default() -> Self {
+        Self {
+            drop_permille: 20,
+            duplicate_permille: 10,
+            partition_permille: 5,
+            partition_ticks: (10, 60),
+        }
+    }
+}
+
+impl NetFaultConfig {
+    pub fn none() -> Self {
+        Self {
+            drop_permille: 0,
+            duplicate_permille: 0,
+            partition_permille: 0,
+            partition_ticks: (0, 0),
         }
     }
 }
@@ -67,49 +104,84 @@ pub struct ReqHandled {
     pub check_invariants: bool,
 }
 
+/// Where and when an operation is running.
+#[derive(Debug, Clone, Copy)]
+pub struct OpCtx<'a> {
+    /// The operation's ID, unique within a universe.
+    pub op_id: u64,
+    /// The node running the operation, in the
+    /// [`crate::sim::Topology::Nodes`] topology.
+    pub node: Option<u64>,
+    /// The IDs of the other operations in flight.
+    pub active_ops: &'a [u64],
+    /// The universe clock, before the instance's skew.
+    pub now_ms: i64,
+    pub step: u64,
+}
+
+/// An operation that a target sends to a node, for example a reply from one
+/// node to another. In the request-scoped topology the `to` field is ignored
+/// and the operation joins the queue of operations to start.
+#[derive(Debug, Clone)]
+pub struct Envelope<M> {
+    pub to: u64,
+    pub bytes: Vec<u8>,
+    pub meta: M,
+    pub label: String,
+}
+
 /// A pluggable system under test (workload generator + simulated environment +
 /// domain-specific invariants) driven by `uatu`'s deterministic Wasm VM.
 ///
 /// Implementing `Clone` allows [`crate::sim::Universe`] to capture and fork
 /// complete full-universe snapshots at any scheduling step.
+///
+/// Draw every decision from the [`Choices`] stream the simulator passes in,
+/// never from another source of randomness, so runs replay and shrink.
 pub trait Target: Clone {
-    /// Target-specific per-worker metadata (kept alongside each active Wasm VM
-    /// and cloned into universe snapshots).
+    /// Target-specific per-operation metadata (kept alongside each running
+    /// operation and cloned into universe snapshots).
     type OpMeta: Clone;
 
-    /// Generate the next deterministic operation payload (`Vec<u8>`) to send to
-    /// a newly spawned Worker VM, plus its metadata and a short trace label.
-    fn next_op(&mut self, rng: &mut DetRng, now_ms: i64) -> (Vec<u8>, Self::OpMeta, String);
+    /// Generate the next operation payload to start, plus its metadata and a
+    /// short trace label.
+    fn next_op(&mut self, choices: &mut Choices, now_ms: i64) -> (Vec<u8>, Self::OpMeta, String);
 
-    /// Observe that a new Worker VM is now active alongside `active_metas`
+    /// Observe that a new operation is now running alongside `active_metas`
     /// (useful for recording concurrency `sometimes` assertions).
     fn on_spawn_active(&mut self, _active_metas: &[&Self::OpMeta], _ledger: &mut PropertyLedger) {}
 
-    /// Execute one suspended hostcall from `worker_id` against the target's
-    /// simulated environment (storage, network, DB, etc.).
-    #[allow(clippy::too_many_arguments)]
+    /// Execute one suspended host call against the target's simulated
+    /// environment (storage, network, database, and so on).
     fn handle_req(
         &mut self,
-        worker_id: u64,
         meta: &mut Self::OpMeta,
         req_bytes: &[u8],
-        active_worker_ids: &[u64],
-        rng: &mut DetRng,
-        now_ms: i64,
-        step: u64,
+        ctx: &OpCtx<'_>,
+        choices: &mut Choices,
         ledger: &mut PropertyLedger,
     ) -> ReqHandled;
 
-    /// Observe a Worker VM completing its operation with `result_bytes`.
-    /// Returns a short trace line describing the outcome.
+    /// Observe an operation completing with `result_bytes`. Returns a short
+    /// trace line describing the outcome.
     fn on_complete(
         &mut self,
-        worker_id: u64,
         meta: &Self::OpMeta,
         result_bytes: &[u8],
-        step: u64,
+        ctx: &OpCtx<'_>,
         ledger: &mut PropertyLedger,
     ) -> String;
+
+    /// Operations to send to nodes, collected after each call to
+    /// [`Target::handle_req`] and [`Target::on_complete`].
+    fn drain_outbox(&mut self) -> Vec<Envelope<Self::OpMeta>> {
+        Vec::new()
+    }
+
+    /// Called once when the run enters its quiet phase. Turn off
+    /// target-level faults here, and open `eventually` obligations for
+    /// whatever the system should achieve once faults stop.
+    fn on_quiet(&mut self, _step: u64, _ledger: &mut PropertyLedger) {}
 
     /// Format a short label for `meta` (used in crash/trap trace lines).
     fn op_label(&self, meta: &Self::OpMeta) -> String;

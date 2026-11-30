@@ -10,8 +10,8 @@ use rails_server::room::WsId;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use uatu::cf::DoFaultConfig;
-use uatu::rng::DetRng;
+use uatu::choices::Choices;
+use uatu_cf::DoFaultConfig;
 
 /// Durable Object fault configuration for `rails-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -152,7 +152,7 @@ impl SimBackend {
         active_worker_ids: &[u64],
         req: &HostReq,
         faults: &FaultConfig,
-        rng: &mut DetRng,
+        choices: &mut Choices,
     ) -> HostResp {
         self.reap_dead_closing_sockets(worker_id, active_worker_ids);
         match req {
@@ -177,7 +177,7 @@ impl SimBackend {
                 HostResp::OkUnit
             }
             HostReq::StorageGet { room } => {
-                if let Err(e) = faults.durable.maybe_pre_error(rng) {
+                if let Err(e) = faults.durable.maybe_pre_error(choices) {
                     self.stats.errors_injected += 1;
                     return HostResp::DoErr(e);
                 }
@@ -186,14 +186,14 @@ impl SimBackend {
                 HostResp::JsonOpt(json)
             }
             HostReq::StoragePut { room, json } => {
-                if let Err(e) = faults.durable.maybe_pre_error(rng) {
+                if let Err(e) = faults.durable.maybe_pre_error(choices) {
                     self.stats.errors_injected += 1;
                     return HostResp::DoErr(e);
                 }
                 self.stats.storage_puts += 1;
                 let entry = self.rooms.entry(room.clone()).or_default();
                 entry.doc_json = Some(json.clone());
-                if let Err(e) = faults.durable.maybe_unknown_outcome("storage_put", rng) {
+                if let Err(e) = faults.durable.maybe_unknown_outcome("storage_put", choices) {
                     self.stats.errors_injected += 1;
                     self.stats.unknown_outcomes_injected += 1;
                     return HostResp::DoErr(e);

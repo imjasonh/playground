@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# Format-check, lint, test, check determinism, and run a coverage-guided uatu
-# exploration campaign for one uatu-enabled codebase (<app>/uatu/Cargo.toml).
+# Run the uatu checks for one uatu-enabled codebase.
+#
+# An app with a Rust harness (<app>/uatu/Cargo.toml) gets format checks,
+# lints, tests, a determinism check, and a coverage-guided exploration
+# campaign. A Go app that requires the uatu Go SDK gets
+# `GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` over each package whose
+# tests import the SDK.
+#
+# Failing runs write replay recipes to UATU_RECIPE_DIR when it is set.
 #
 # Usage:
 #   test-uatu-app.sh APP
@@ -9,35 +16,66 @@ set -euo pipefail
 app="${1:?usage: test-uatu-app.sh APP}"
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 harness_dir="$repo_root/$app/uatu"
-
-if [[ ! -f "$harness_dir/Cargo.toml" ]]; then
-  echo "test-uatu-app.sh: no uatu harness at $harness_dir/Cargo.toml" >&2
-  exit 1
-fi
+sdk=github.com/imjasonh/playground/uatu/go
 
 export CARGO_INCREMENTAL=0
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$harness_dir/target}"
+if [[ -n "${UATU_RECIPE_DIR:-}" ]]; then
+  mkdir -p "$UATU_RECIPE_DIR"
+fi
 
-cd "$harness_dir"
+test_go_app() {
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/uatu/target}"
+  (cd "$repo_root/uatu" && cargo build --locked --release)
+  local uatu="$CARGO_TARGET_DIR/release/uatu"
 
-rustup target add wasm32-unknown-unknown
-rustup component add clippy rustfmt
-
-if [[ -f guest/Cargo.toml ]]; then
-  (
-    cd guest
-    cargo fmt --check
-    cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+  cd "$repo_root/$app"
+  local listed pkgs
+  # go list runs on its own so that set -e stops on its failure.
+  listed=$(go list -f '{{.ImportPath}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...)
+  mapfile -t pkgs < <(
+    awk -v sdk="$sdk" '{ for (i = 2; i <= NF; i++) if ($i == sdk) { print $1; next } }' <<<"$listed"
   )
-fi
+  if ((${#pkgs[@]} == 0)); then
+    echo "test-uatu-app.sh: no package in $app has tests that import $sdk" >&2
+    exit 1
+  fi
+  # A fixed seed keeps CI reproducible, as the Rust harnesses' --seed does.
+  UATU_SEED="${UATU_SEED:-1}" GOOS=wasip1 GOARCH=wasm \
+    go test -exec "$uatu exec" "${pkgs[@]}"
+}
 
-cargo fmt --check
-cargo clippy --locked --release --all-targets -- -D warnings
-cargo test --locked --release
-cargo run --locked --release -- check-determinism --seed 42 --steps 150
+test_rust_harness() {
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$harness_dir/target}"
+  cd "$harness_dir"
 
-explore_args=(explore --seed 1 --branches 40 --steps 200 --workers 3)
-if [[ -n "${UATU_RECIPE_PATH:-}" ]]; then
-  explore_args+=(--save-recipe "$UATU_RECIPE_PATH")
+  rustup target add wasm32-unknown-unknown
+  rustup component add clippy rustfmt
+
+  if [[ -f guest/Cargo.toml ]]; then
+    (
+      cd guest
+      cargo fmt --check
+      cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+    )
+  fi
+
+  cargo fmt --check
+  cargo clippy --locked --release --all-targets -- -D warnings
+  cargo test --locked --release
+  cargo run --locked --release -- check-determinism --seed 42 --steps 150
+
+  local explore_args=(explore --seed 1 --branches 40 --steps 200 --workers 3)
+  if [[ -n "${UATU_RECIPE_DIR:-}" ]]; then
+    explore_args+=(--save-recipe "$UATU_RECIPE_DIR/uatu-finding-$app.json")
+  fi
+  cargo run --locked --release -- "${explore_args[@]}"
+}
+
+if [[ -f "$harness_dir/Cargo.toml" ]]; then
+  test_rust_harness
+elif [[ -f "$repo_root/$app/go.mod" ]] && grep "$sdk " "$repo_root/$app/go.mod" | grep -qv '// indirect'; then
+  test_go_app
+else
+  echo "test-uatu-app.sh: $app has no uatu harness ($harness_dir/Cargo.toml) and does not require $sdk" >&2
+  exit 1
 fi
-cargo run --locked --release -- "${explore_args[@]}"

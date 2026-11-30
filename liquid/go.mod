@@ -6,6 +6,7 @@ require (
 	charm.land/bubbletea/v2 v2.2.0
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/charmbracelet/x/ansi v0.12.0
+	github.com/imjasonh/playground/uatu/go v0.0.0
 	github.com/imjasonh/playground/wehadababyitsaboy/go v0.0.0
 	github.com/lrstanley/bubblezone/v2 v2.0.1
 	github.com/lucasb-eyer/go-colorful v1.4.1
@@ -32,3 +33,5 @@ require (
 )
 
 replace github.com/imjasonh/playground/wehadababyitsaboy/go => ../wehadababyitsaboy/go
+
+replace github.com/imjasonh/playground/uatu/go => ../uatu/go

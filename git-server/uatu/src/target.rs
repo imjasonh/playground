@@ -14,9 +14,18 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use uatu::choices::Choices;
 use uatu::properties::PropertyLedger;
-use uatu::rng::DetRng;
-use uatu::target::{ReqHandled, Target};
+use uatu::sim::DEFAULT_OP_DEADLINE_MS;
+use uatu::target::{OpCtx, ReqHandled, Target};
+
+/// The `eventually` property that a push succeeds once faults stop.
+pub const PUSH_ACCEPTED_AFTER_QUIET: &str = "push_accepted_after_quiet";
+
+/// How long after faults stop a push must be accepted: twice the default
+/// operation deadline, so an operation already in flight can finish and one
+/// retried push can run after it.
+const PUSH_RECOVERY_MS: i64 = 2 * DEFAULT_OP_DEADLINE_MS;
 
 /// Per-worker metadata tracked alongside each `git-server` Worker VM.
 #[derive(Debug, Clone)]
@@ -55,8 +64,8 @@ impl Default for GitServerTarget {
 impl Target for GitServerTarget {
     type OpMeta = WorkerOpMeta;
 
-    fn next_op(&mut self, rng: &mut DetRng, now_ms: i64) -> (Vec<u8>, Self::OpMeta, String) {
-        let (op, meta) = self.client.next_op(rng, now_ms);
+    fn next_op(&mut self, choices: &mut Choices, now_ms: i64) -> (Vec<u8>, Self::OpMeta, String) {
+        let (op, meta) = self.client.next_op(choices, now_ms);
         let label = meta_label(&meta);
         let bytes = serde_json::to_vec(&op).expect("serialize GuestOp");
         (
@@ -83,15 +92,13 @@ impl Target for GitServerTarget {
 
     fn handle_req(
         &mut self,
-        worker_id: u64,
         meta: &mut Self::OpMeta,
         req_bytes: &[u8],
-        active_worker_ids: &[u64],
-        rng: &mut DetRng,
-        _now_ms: i64,
-        step: u64,
+        ctx: &OpCtx<'_>,
+        choices: &mut Choices,
         ledger: &mut PropertyLedger,
     ) -> ReqHandled {
+        let worker_id = ctx.op_id;
         let req: HostReq = serde_json::from_slice(req_bytes).expect("valid HostReq json");
         let req_tag = host_req_tag(&req);
         let is_do_write = matches!(
@@ -99,7 +106,7 @@ impl Target for GitServerTarget {
             HostReq::DoApplyPush { .. } | HostReq::DoApplyRepack { .. } | HostReq::R2Delete { .. }
         );
 
-        let resp = self.backend.execute(&req, &self.faults, rng);
+        let resp = self.backend.execute(&req, &self.faults, choices);
         match (&req, &resp) {
             (HostReq::DoRepackLease { .. }, HostResp::Bool(true)) => {
                 self.lease_owner = Some(worker_id);
@@ -115,12 +122,12 @@ impl Target for GitServerTarget {
                 let clobbered = lease_cleared
                     && matches!(
                         prev_owner,
-                        Some(owner) if owner != worker_id && active_worker_ids.contains(&owner)
+                        Some(owner) if owner != worker_id && ctx.active_ops.contains(&owner)
                     );
                 ledger.always(
                     "repack_unlease_only_by_holder",
                     !clobbered,
-                    step,
+                    ctx.step,
                     || {
                         format!(
                             "worker w{worker_id} called repack_unlease and clobbered active lease held by w{prev_owner:?}"
@@ -151,12 +158,12 @@ impl Target for GitServerTarget {
 
     fn on_complete(
         &mut self,
-        _worker_id: u64,
         meta: &Self::OpMeta,
         result_bytes: &[u8],
-        step: u64,
+        ctx: &OpCtx<'_>,
         ledger: &mut PropertyLedger,
     ) -> String {
+        let step = ctx.step;
         let res: GuestResult =
             serde_json::from_slice(result_bytes).expect("valid GuestResult json");
         match (&meta.op, res) {
@@ -173,6 +180,7 @@ impl Target for GitServerTarget {
                 match pstatus {
                     PushStatus::Accepted | PushStatus::PartialAccept => {
                         ledger.sometimes("push_accepted", true);
+                        ledger.discharge(PUSH_ACCEPTED_AFTER_QUIET, REPO_NAME);
                         if pstatus == PushStatus::PartialAccept {
                             ledger.sometimes("multi_push_partial_accept", true);
                         }
@@ -327,7 +335,7 @@ impl Target for GitServerTarget {
                 }
                 format!("done info-refs({service}) -> HTTP {status}")
             }
-            (OpMeta::LsRefs, GuestResult::Http { status, body, .. }) => {
+            (OpMeta::LsRefs { ref_updates }, GuestResult::Http { status, body, .. }) => {
                 if status == 200 {
                     let valid = git_server::pktline::parse_all(&body).is_ok();
                     ledger.always("ls_refs_200_valid_pktline", valid, step, || {
@@ -335,6 +343,7 @@ impl Target for GitServerTarget {
                     });
                     if valid {
                         ledger.sometimes("ls_refs_succeeded", true);
+                        self.client.observe_ls_refs(&body, *ref_updates);
                     }
                 }
                 format!("done ls-refs -> HTTP {status}")
@@ -429,6 +438,18 @@ impl Target for GitServerTarget {
 
     fn op_label(&self, meta: &Self::OpMeta) -> String {
         meta_label(&meta.op)
+    }
+
+    fn on_quiet(&mut self, step: u64, ledger: &mut PropertyLedger) {
+        self.faults = FaultConfig::none();
+        self.client.retry_push = true;
+        ledger.eventually(
+            PUSH_ACCEPTED_AFTER_QUIET,
+            REPO_NAME,
+            PUSH_RECOVERY_MS,
+            step,
+            || format!("no push to {REPO_NAME} was accepted after faults stopped"),
+        );
     }
 
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
@@ -910,7 +931,7 @@ fn meta_label(meta: &OpMeta) -> String {
         OpMeta::DeleteRef { refname, .. } => format!("del({refname})"),
         OpMeta::Fetch { want_oid, .. } => format!("fetch({:.8})", want_oid),
         OpMeta::InfoRefs { service } => format!("info-refs({service})"),
-        OpMeta::LsRefs => "ls-refs".to_string(),
+        OpMeta::LsRefs { .. } => "ls-refs".to_string(),
         OpMeta::BlobRead { refname, path } => format!("blob({refname}/{path})"),
         OpMeta::BlameRead { refname, path } => format!("blame({refname}/{path})"),
         OpMeta::TreeRead {

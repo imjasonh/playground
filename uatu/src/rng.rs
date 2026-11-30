@@ -2,7 +2,8 @@
 //!
 //! Pure-Rust, zero external dependencies, `Clone + PartialEq + Eq + Serialize`
 //! so every universe snapshot captures the exact PRNG state and can fork
-//! deterministically into independent child timelines.
+//! deterministically into independent child timelines. Simulations draw from
+//! [`crate::choices::Choices`], which records what this generator produces.
 
 use serde::{Deserialize, Serialize};
 
@@ -47,10 +48,6 @@ impl DetRng {
         result
     }
 
-    pub fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
-    }
-
     /// Uniform integer in `0..bound` (panics if `bound == 0`).
     pub fn gen_range(&mut self, bound: usize) -> usize {
         assert!(bound > 0, "gen_range bound must be > 0");
@@ -62,36 +59,6 @@ impl DetRng {
             if r >= threshold {
                 return (r % bound_u64) as usize;
             }
-        }
-    }
-
-    /// Uniform integer in `lo..=hi`.
-    pub fn gen_range_i64(&mut self, lo: i64, hi: i64) -> i64 {
-        assert!(lo <= hi);
-        let span = (hi as i128 - lo as i128 + 1) as u64;
-        if span == 0 {
-            return self.next_u64() as i64;
-        }
-        let offset = self.gen_range(span as usize) as i64;
-        lo.wrapping_add(offset)
-    }
-
-    /// Returns `true` with probability `num / den`.
-    pub fn chance(&mut self, num: u32, den: u32) -> bool {
-        assert!(den > 0);
-        if num == 0 {
-            return false;
-        }
-        if num >= den {
-            return true;
-        }
-        self.gen_range(den as usize) < num as usize
-    }
-
-    pub fn fill_bytes(&mut self, out: &mut [u8]) {
-        for chunk in out.chunks_mut(8) {
-            let v = self.next_u64().to_le_bytes();
-            chunk.copy_from_slice(&v[..chunk.len()]);
         }
     }
 }

@@ -540,6 +540,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "uatu",
+ "uatu-cf",
 ]
 
 [[package]]
@@ -1327,6 +1328,14 @@ dependencies = [
  "wasm-encoder 0.224.1",
  "wasmparser 0.224.1",
  "wasmtime",
+]
+
+[[package]]
+name = "uatu-cf"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "uatu",
 ]
 
 [[package]]

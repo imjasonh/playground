@@ -1,47 +1,265 @@
 # uatu
 
-An Antithesis-style **general-purpose deterministic multi-VM Wasm hypervisor** and **coverage-guided multiverse explorer** built in Rust on `wasmtime`.
+Uatu is a deterministic Wasm hypervisor and a coverage-guided explorer for
+the systems that run in it, in the style of
+[Antithesis](https://antithesis.com/). It runs many instances of a Wasm
+guest on `wasmtime`, interleaves their host calls, injects faults, and
+checks properties. Every run comes from a list of recorded choices, so a
+failure replays exactly and shrinks to a smaller run that fails the same
+way.
 
-`uatu/` has **zero dependencies on any target application**. Each app that wants deterministic VM testing adds a self-contained `<app>/uatu/` crate referencing `uatu` as a library, and the `uatu` CLI discovers and runs it automatically.
+Uatu knows nothing about any one application. It runs any Wasm module that
+speaks one of its two ABIs, built from any language. A harness crate
+supplies the simulated environment and the properties. The Cloudflare
+models (R2, KV, and Durable Object faults) live in
+[`uatu-cf`](../uatu-cf/README.md).
 
-## Library & Core Architecture
+## Guests
 
-- **`src/abi.rs`** — Opaque-bytes guest ABI (`RawPollOutcome`, `RawDelivery`). Any `wasm32-unknown-unknown` guest that exports `guest_alloc`, `guest_dealloc`, `guest_start`, `guest_deliver`, and `guest_poll` can run inside `uatu`.
-- **`src/instrument.rs`** — Wasm bytecode pass (`wasmparser` + `wasm-encoder`) injecting AFL-style edge-coverage callbacks (`uatu::cov_hit`) at function entries and `if`/`else`/`loop` branches and exporting all mutable globals (`__omni_g_*`) for exact snapshot/restore.
-- **`src/vm.rs`** — Isolated `wasmtime` `WorkerVm` instances with deterministic fuel metering, canonical NaN arithmetic, virtual clock (`env::host_now_ms`), and exact linear-memory + global snapshotting.
-- **`src/target.rs`** — The [`Target`](src/target.rs) trait + `VmFaultConfig` (VM-level faults: mid-op Worker crashes, fuel/CPU kills, virtual clock jumps).
-- **`src/sim.rs`** — Generic `Universe<T: Target>` multi-VM scheduler, concurrent hostcall reorderer, full-universe snapshots, and compact deterministic `ReplayRecipe` replay.
-- **`src/explorer.rs` & `src/properties.rs`** — Generic `PropertyLedger` (`always` / `sometimes`) and coverage + assertion-guided multiverse tree explorer (`explore<T: Target>`).
-- **`src/cli.rs`** — Reusable CLI runner (`uatu::cli::run_target`) for target harness binaries.
-- **`src/main.rs`** — Discovery CLI that finds `<target>/uatu/Cargo.toml` and runs it.
+A guest is a Wasm module that speaks one of two ABIs. Uatu picks the ABI
+from the module's exports.
 
-## Adding `uatu` to an app (no changes to `uatu/` needed)
+### Poll guests
 
-Create `<app>/uatu/` (see [`git-server/uatu/`](../git-server/uatu/) as a reference):
-1. `<app>/uatu/guest/`: a `wasm32-unknown-unknown` `cdylib` wrapping the app behind the 5-function opaque-bytes ABI.
-2. `<app>/uatu/Cargo.toml`: depends on `uatu = { path = "../../uatu" }` and `<app> = { path = ".." }`.
-3. `<app>/uatu/src/main.rs`: loads the guest `.wasm` and calls `uatu::cli::run_target(...)`.
+A poll guest exports `memory`, `guest_alloc`, `guest_dealloc`,
+`guest_start`, `guest_deliver`, and `guest_poll`. The host starts an
+operation with its bytes, polls the guest until it returns
+`RawPollOutcome::Pending` with host requests or `Ready` with a result, and
+delivers each response with `guest_deliver` (`src/abi.rs`). One instance
+can run many operations, like a warm serverless isolate or a long-lived
+node. [`git-server/uatu/guest`](../git-server/uatu/guest) wraps a
+Cloudflare Worker this way.
+
+### Command guests
+
+A command guest is an ordinary WASI preview1 program that exports
+`_start`, for example from `wasi-sdk`, `wasm32-wasip1` Rust, TinyGo, or Go
+with `GOOS=wasip1 GOARCH=wasm`. `uatu exec` runs Go test binaries this way
+(see [Go tests](#go-tests)). Each instance runs one operation:
+
+- The operation's bytes are the program's stdin.
+- The result is a `CommandOutput` with the exit code, stdout, and stderr.
+- A trap or abort fails the `no_guest_panic` property, with the end of
+  stderr in the detail.
+
+The WASI shim (`src/wasi.rs`) is deterministic. The clocks read the
+virtual clock, `random_get` draws from a generator saved in snapshots, and
+`poll_oneoff` on clocks alone moves the guest's clock to the earliest
+deadline and returns at once. There are no files, preopens, or environment variables.
+Other WASI calls return `ENOSYS`.
+
+A command guest can also draw values and report properties without
+Asyncify. `uatu.draw(bound: i64) -> i64` returns a recorded choice below
+`bound` (any value when `bound` is 0). `uatu.assert(kind, name_ptr,
+name_len, ok, detail_ptr, detail_len)` records an `always` (kind 0) or
+`sometimes` (kind 1) property.
+
+To call the host in the middle of a run, a command guest imports
+`uatu.call(ptr, len) -> len` and `uatu.read_response(dst)`. `uatu.call`
+suspends the guest until the harness answers, so other instances run in
+between. This needs [Asyncify](https://github.com/WebAssembly/binaryen):
+
+```bash
+wasm-opt guest.wasm --asyncify --pass-arg=asyncify-imports@uatu.call -O1 -o guest.async.wasm
+```
+
+Uatu refuses to load a guest that imports `uatu.call` without the Asyncify
+exports. It grows memory for the Asyncify stack before `_start`, so the
+guest's allocator must get new memory from `memory.grow`. An allocator
+that takes all of memory at startup as its heap, as TinyGo's does,
+overwrites that stack.
+
+### Instrumentation
+
+Uatu adds edge coverage to each guest before it runs it: a call to
+`uatu.cov_hit` at each function entry and branch, and an export for each
+mutable global so snapshots can restore it. `uatu instrument` writes the
+instrumented module to a file. The file records its coverage map in a
+`uatu.cov` custom section, so Uatu loads it again as is. Run Asyncify
+before you instrument, because Asyncify would otherwise save and replay
+the coverage calls.
+
+## Properties
+
+A harness records properties in a `PropertyLedger` (`src/properties.rs`):
+
+- `always(name, ok, ...)` fails the run the first time `ok` is false.
+- `sometimes(name, cond)` passes when `cond` is true in at least one run.
+  An exploration reports the ones that never were.
+- `eventually(name, key, within_ms, ...)` opens an obligation that
+  `discharge(name, key)` closes. The simulator opens `op_completes` for
+  every operation.
+
+Each explored run ends in two phases. In the quiet phase (the last
+`--quiet` ticks, 20 by default), the simulator injects no faults and heals
+partitions, and every open obligation must close within its `within_ms` of
+virtual time. In the drain phase, the simulator starts new operations only
+while an obligation other than `op_completes` is open, because closing it
+may take more work. It runs until every obligation closes or fails and no
+message is in flight. An obligation still open
+at the end of a run counts as inconclusive, not failed. `--quiet 0` skips
+both phases.
+
+## Recorded choices and shrinking
+
+Every random decision in a run, from the simulator and the harness, is a
+draw from a `Choices` stream (`src/choices.rs`). A run's `ReplayRecipe`
+holds its seed and the steps where it forked, which replay the same run. A
+shrunk recipe, or one saved from a replay, also holds the draws, so that the
+shrinker can change them. A draw of 0 is the simplest value: no fault, the
+first option, the shortest length.
+
+`uatu shrink`, or `explore --shrink`, replays variations of a failing
+recipe and keeps the smallest one that fails the same property. It deletes
+the choices of whole ticks, deletes and zeroes blocks of choices, and
+lowers single choices. A smaller run takes fewer ticks, then fewer choices,
+then smaller values.
+
+`explore --db DIR` saves each failure in `DIR` as
+`<property>-<hash>.json`, once per distinct recipe. A later `explore` with
+the same `--db` replays the saved failures first, and it exits with an
+error while any of them still fails.
+
+## Go tests
+
+A Go package can write its uatu tests as ordinary Go tests with the
+[Go SDK](go/README.md), and run them with `go test`:
+
+```bash
+cargo build --release --manifest-path uatu/Cargo.toml
+cd liquid
+GOOS=wasip1 GOARCH=wasm go test -exec "$PWD/../uatu/target/release/uatu exec" ./internal/sim/
+```
+
+`go test -exec` runs the test binary as
+`uatu exec pkg.test -test.paniconexit0 -test.timeout=10m0s ...`.
+Copying or linking `uatu` to `go_wasip1_wasm_exec` on your `PATH` also
+works, because Go looks for that name when it runs a `wasip1` binary.
+`uatu exec` lists the binary's tests and runs each one on its own, so one
+test's draws don't change another's. A test that draws nothing runs once.
+A test that draws runs `UATU_RUNS` times, each in a fresh universe with a
+new seed. A run fails when the test fails, an `always` property fails, the
+binary exits nonzero, or it runs out of fuel. uatu then shrinks the run's
+choices, prints the output of the shrunk run, writes its recipe, and
+prints the command that replays it. A `sometimes` property that never
+holds in any run also fails the test.
+
+`uatu exec` skips examples, because an example needs a temporary file, and
+benchmarks, because the guest's clock stands still during a run. It stops
+searching a test when 90% of `-test.timeout` has passed and reports the
+runs it finished. A replay runs the binary with the arguments in the
+recipe. Relative paths in `UATU_RECIPE_DIR` and `UATU_REPLAY` are
+relative to the package directory, where `go test` runs the binary.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `UATU_RUNS` | 100 | Runs for each test that draws |
+| `UATU_SEED` | random | The first run's seed; run `i` uses the seed plus `i` |
+| `UATU_FUEL` | 1e11 (about 30 seconds) | Wasm fuel for one run; a run that uses it all fails |
+| `UATU_SHRINK_RUNS` | 300 | Replays the shrinker may spend |
+| `UATU_RECIPE_DIR` | the temporary directory | Where recipes of failing runs go |
+| `UATU_REPLAY` | none | A recipe to replay instead of searching |
+
+`uatu exec` runs any WASI program, not only Go tests. Without `-test.`
+flags, it runs the whole program as one test.
+
+These limits apply:
+
+- Each run starts over. `uatu exec` doesn't fork runs or steer them by
+  coverage, so it compiles the binary without coverage instrumentation.
+- The program sees no files and an empty environment, so tests can't
+  read `testdata/` or a fuzz corpus.
+- Go on `wasip1` has one thread and no preemption, so a goroutine that
+  spins without yielding blocks the others.
+- A `wasip1` binary that imports the SDK needs uatu to run, because other
+  runtimes don't provide the `uatu` imports. Natively, the SDK draws from
+  a pseudo-random generator and each test runs once.
+- uatu compiles the binary each time it starts, which takes a few seconds
+  for a Go test binary, including for a replay.
 
 ## Usage
 
-```bash
-# From the repository root:
+Run these from the repository root.
 
-# List all apps with a uatu harness
+```bash
+# Fuzz any WASI program with generated stdin. uatu.call echoes the request.
+cargo run --manifest-path uatu/Cargo.toml -- fuzz guest.wasm explore --branches 200 --shrink --db /tmp/uatu-db
+cargo run --manifest-path uatu/Cargo.toml -- fuzz guest.wasm replay /tmp/uatu-db/no_guest_panic-<hash>.json
+
+# Instrument a guest once, ahead of time.
+cargo run --manifest-path uatu/Cargo.toml -- instrument guest.wasm guest.inst.wasm
+
+# List the apps with a harness, in <app>/uatu/.
 cargo run --manifest-path uatu/Cargo.toml -- list
 
-# Verify bit-for-bit determinism for a target
-cargo run --manifest-path uatu/Cargo.toml -- check-determinism git-server --seed 42 --steps 150
-
-# Run a coverage-guided multiverse exploration campaign
-cargo run --manifest-path uatu/Cargo.toml -- explore git-server --seed 1 --branches 60 --steps 150 --workers 4 --save-recipe /tmp/finding.json
-
-# Deterministically replay a saved finding recipe
+# Explore, replay, shrink, and check a harness.
+cargo run --manifest-path uatu/Cargo.toml -- explore git-server --seed 1 --branches 60 --steps 150 --shrink
 cargo run --manifest-path uatu/Cargo.toml -- replay git-server /tmp/finding.json
-
-# Run a target's uatu test suite
+cargo run --manifest-path uatu/Cargo.toml -- shrink git-server /tmp/finding.json --out /tmp/small.json
+cargo run --manifest-path uatu/Cargo.toml -- check-determinism git-server --seed 42 --steps 150
 cargo run --manifest-path uatu/Cargo.toml -- test git-server
+```
 
-# Run uatu's own standalone core tests
-cargo test --manifest-path uatu/Cargo.toml
+A harness builds its own guest by default. `--guest PATH`, or the
+`UATU_GUEST` environment variable, loads a different `.wasm` file, such as
+one built by another toolchain.
+
+## Adding uatu to an app
+
+A Go app imports the [Go SDK](go/README.md) in its tests. Add the module
+with a `replace` directive to `../uatu/go`, as
+[`liquid`](../liquid/go.mod) does. CI selects every Go app whose `go.mod`
+requires the SDK and runs the packages that import it under
+`uatu exec`.
+
+`fuzz` generates stdin and checks only that the guest doesn't trap. To
+model the environment behind `uatu.call`, run many nodes at once, or
+inject faults, write a harness: a crate in `<app>/uatu/` that implements
+`uatu::target::Target` and calls `uatu::cli::run_target`.
+[`git-server/uatu`](../git-server/uatu) is an example, and
+`src/command.rs` is a small one for command guests.
+
+1. Build the guest. For a Rust app, add a `wasm32-unknown-unknown`
+   `cdylib` in `<app>/uatu/guest/` that wraps the app in the poll ABI.
+   Other languages can build a WASI command.
+2. In `<app>/uatu/Cargo.toml`, depend on
+   `uatu = { path = "../../uatu" }`, plus `uatu-cf` for a Cloudflare
+   Worker.
+3. In `<app>/uatu/src/main.rs`, implement `Target` and pass the default
+   guest path to `uatu::cli::run_target`.
+
+The `uatu` job in CI finds each `<app>/uatu/` crate and each Go app that
+requires the SDK, and runs `.github/scripts/test-uatu-app.sh` on it. For a
+harness, that runs format, clippy, tests, `check-determinism`, and a short
+`explore`. For a Go app, it builds `uatu` and runs
+`GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` with `UATU_SEED=1`.
+
+## Source layout
+
+| File | Contents |
+|------|----------|
+| `src/abi.rs` | The poll ABI's payloads |
+| `src/vm.rs` | `GuestVm`: fuel, the virtual clock, coverage, snapshots, and both ABIs |
+| `src/wasi.rs` | The deterministic WASI preview1 shim |
+| `src/instrument.rs` | Coverage instrumentation and the `uatu.cov` section |
+| `src/choices.rs` | Recorded and replayed choice streams |
+| `src/target.rs` | The `Target` trait and VM fault settings |
+| `src/sim.rs` | `Universe`: the scheduler, faults, topologies, and replay |
+| `src/properties.rs` | `always`, `sometimes`, and `eventually` |
+| `src/explorer.rs` | Coverage-guided exploration |
+| `src/shrink.rs` | The shrinker |
+| `src/db.rs` | The failure database |
+| `src/command.rs` | `CommandTarget`, the target behind `fuzz` |
+| `src/exec.rs` | `uatu exec`, which runs Go tests and other WASI programs |
+| `src/cli.rs` | `run_target`, the CLI for harness binaries |
+| `go/` | The Go SDK |
+| `src/main.rs` | The `uatu` command |
+
+## Test
+
+```bash
+cd uatu
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
