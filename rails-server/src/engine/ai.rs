@@ -632,7 +632,17 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
         build_targets.push(plan.dest_mp);
     }
 
-    // Build greedily up to remaining $20M turn budget and available cash.
+    // Deduplicate build targets while preserving priority order.
+    let mut seen_targets = HashSet::with_capacity(build_targets.len());
+    build_targets.retain(|&t| seen_targets.insert(t));
+
+    // Hazards and opponent-occupied edges do not change during a single build phase.
+    let mut hazards = active_hazards(map, state);
+    hazards
+        .blocked_edges
+        .extend(opponent_occupied_edges(state, pid));
+
+    // Build greedily up to remaining turn budget and available cash.
     for target in build_targets {
         let rem_budget = state
             .config
@@ -646,10 +656,9 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
 
         let owned = player_owned_edges(state, pid);
         let anchors = ai_network_anchors(map, state, pid);
-        let mut hazards = active_hazards(map, state);
-        hazards
-            .blocked_edges
-            .extend(opponent_occupied_edges(state, pid));
+        if anchors.contains(&target) {
+            continue;
+        }
         let bc = full_cities_for(map, state, pid);
         let Some((edges, _total_cost)) = map.shortest_build_path(
             &anchors,

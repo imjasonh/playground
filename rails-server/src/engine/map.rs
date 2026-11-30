@@ -223,6 +223,7 @@ pub struct MapIndex {
     pub adj: Vec<Vec<(MilepostId, EdgeKind)>>,
     pub edge_map: HashMap<(MilepostId, MilepostId), EdgeDef>,
     pub city_by_id: HashMap<String, usize>,
+    pub city_idx_at: Vec<Option<usize>>,
     pub commodity_by_id: HashMap<String, usize>,
     pub commodity_sources: HashMap<String, Vec<String>>,
     pub major_city_ids: Vec<String>,
@@ -242,11 +243,17 @@ impl MapIndex {
         }
 
         let mut city_by_id = HashMap::new();
+        let mut city_idx_at = vec![None; n];
         let mut commodity_sources: HashMap<String, Vec<String>> = HashMap::new();
         let mut major_city_ids = Vec::new();
 
         for (idx, c) in data.cities.iter().enumerate() {
             city_by_id.insert(c.id.clone(), idx);
+            for &mp in &c.mileposts {
+                if (mp as usize) < n {
+                    city_idx_at[mp as usize] = Some(idx);
+                }
+            }
             if c.size == CitySize::Major {
                 major_city_ids.push(c.id.clone());
             }
@@ -268,6 +275,7 @@ impl MapIndex {
             adj,
             edge_map,
             city_by_id,
+            city_idx_at,
             commodity_by_id,
             commodity_sources,
             major_city_ids,
@@ -283,14 +291,17 @@ impl MapIndex {
     }
 
     pub fn city_at(&self, mp: MilepostId) -> Option<&City> {
-        self.milepost(mp)
-            .and_then(|m| m.city_id.as_deref())
-            .and_then(|cid| self.city(cid))
+        self.city_idx_at
+            .get(mp as usize)
+            .and_then(|&i| i)
+            .map(|i| &self.data.cities[i])
     }
 
     pub fn is_same_major_city(&self, a: MilepostId, b: MilepostId) -> bool {
-        match (self.city_at(a), self.city_at(b)) {
-            (Some(ca), Some(cb)) => ca.size == CitySize::Major && ca.id == cb.id,
+        let ca = self.city_idx_at.get(a as usize).and_then(|&i| i);
+        let cb = self.city_idx_at.get(b as usize).and_then(|&i| i);
+        match (ca, cb) {
+            (Some(ia), Some(ib)) => ia == ib && self.data.cities[ia].size == CitySize::Major,
             _ => false,
         }
     }
@@ -366,7 +377,7 @@ impl MapIndex {
                     }
                 }
             }
-            for &(next, _) in &self.adj[node as usize] {
+            for &(next, kind) in &self.adj[node as usize] {
                 let ek = edge_key(node, next);
                 let is_owned = owned_edges.contains(&ek);
                 let same_major = self.is_same_major_city(node, next);
@@ -386,10 +397,7 @@ impl MapIndex {
                 let step = if is_owned || same_major {
                     0
                 } else {
-                    match self.build_step_cost(node, next) {
-                        Some(c) => c,
-                        None => continue,
-                    }
+                    self.data.mileposts[next as usize].terrain.build_cost() + kind.surcharge()
                 };
                 let next_cost = cost.saturating_add(step);
                 if next_cost < dist[next as usize] {
@@ -468,7 +476,7 @@ impl MapIndex {
                 }
             }
 
-            for &(next, _) in &self.adj[node as usize] {
+            for &(next, kind) in &self.adj[node as usize] {
                 let ek = edge_key(node, next);
                 let is_owned = owned_edges.contains(&ek);
                 let same_major = self.is_same_major_city(node, next);
@@ -490,10 +498,7 @@ impl MapIndex {
                 let step = if is_owned || same_major {
                     0
                 } else {
-                    match self.build_step_cost(node, next) {
-                        Some(c) => c,
-                        None => continue,
-                    }
+                    self.data.mileposts[next as usize].terrain.build_cost() + kind.surcharge()
                 };
                 let next_cost = cost.saturating_add(step);
                 if next_cost < dist[next as usize] {

@@ -25,6 +25,20 @@ pub struct ActiveHazards {
     pub strike_cities: HashSet<String>,
 }
 
+/// Validate `GameConfig` fields against `map` before creating or updating a room.
+pub fn validate_game_config(map: &MapIndex, config: &GameConfig) -> Result<(), RuleError> {
+    if config.victory_cash == 0 {
+        return Err(RuleError::new("Victory cash target must be greater than 0"));
+    }
+    let max_majors = map.major_city_ids.len();
+    if config.victory_major_cities == 0 || config.victory_major_cities > max_majors {
+        return Err(RuleError::new(format!(
+            "Victory major cities must be between 1 and {max_majors}"
+        )));
+    }
+    Ok(())
+}
+
 /// Create a new game with deterministic RNG seed.
 pub fn new_game(
     map: &MapIndex,
@@ -35,6 +49,7 @@ pub fn new_game(
     if specs.len() < 2 || specs.len() > 6 {
         return Err(RuleError::new("Game requires between 2 and 6 players"));
     }
+    validate_game_config(map, &config)?;
 
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut draw_pile: Vec<Card> = map
@@ -954,6 +969,13 @@ fn handle_deliver_event_bonus(
     let city_id = city.id.clone();
     let city_name = city.name.clone();
 
+    let hazards = active_hazards(map, state);
+    if hazards.strike_cities.contains(&city_id) {
+        return Err(RuleError::new(
+            "Strike active: no pickups or deliveries at this city",
+        ));
+    }
+
     let ev_idx = state
         .active_events
         .iter()
@@ -1035,7 +1057,7 @@ fn handle_pitch_hand(
     );
 
     draw_until_hand_full(map, state, pid, 3);
-    advance_turn(map, state, pid);
+    finish_turn_and_resolve_victory(map, state, pid);
     Ok(())
 }
 
@@ -1232,6 +1254,11 @@ fn handle_upgrade_train(
     if state.players[pid as usize].cash < cost {
         return Err(RuleError::new(format!("Need ${cost}M to upgrade train")));
     }
+    if state.players[pid as usize].cargo.len() > target_tier.capacity() {
+        return Err(RuleError::new(
+            "Drop excess cargo before crossgrading to a smaller train",
+        ));
+    }
 
     state.players[pid as usize].cash -= cost;
     state.players[pid as usize].train_tier = target_tier;
@@ -1256,6 +1283,11 @@ fn handle_upgrade_train(
 }
 
 fn handle_borrow(state: &mut GameState, pid: PlayerId, amount: u32) -> Result<(), RuleError> {
+    if state.phase != TurnPhase::Operate && state.phase != TurnPhase::Build {
+        return Err(RuleError::new(
+            "Can only borrow during Operate or Build phase",
+        ));
+    }
     if amount == 0 || amount > 20 {
         return Err(RuleError::new("Loan amount must be between $1M and $20M"));
     }
@@ -1264,6 +1296,7 @@ fn handle_borrow(state: &mut GameState, pid: PlayerId, amount: u32) -> Result<()
     }
     state.players[pid as usize].cash += amount;
     state.players[pid as usize].debt += amount * 2;
+    state.turn_tracker.has_acted_this_turn = true;
     state.turn_tracker.can_undo = state.undo_checkpoint.is_some();
 
     let pname = state.players[pid as usize].name.clone();
@@ -1286,57 +1319,63 @@ fn handle_end_turn(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resu
         return Err(RuleError::new("Discard down to 3 cards before ending turn"));
     }
 
-    // Official rule (Page 9): declaring victory triggers the Equal Turns final round!
-    if !state.final_round && qualifies_for_victory(map, state, pid) {
-        state.final_round = true;
-        let pname = state.players[pid as usize].name.clone();
-        state.push_log(
-            Some(pid),
-            format!("{pname} declared victory! Finishing current round for equal turns."),
-        );
-    }
+    finish_turn_and_resolve_victory(map, state, pid);
+    Ok(())
+}
 
-    let n = state.players.len() as PlayerId;
-    let next_clockwise = (pid + 1) % n;
-    let round_complete = next_clockwise == state.first_player;
+fn finish_turn_and_resolve_victory(map: &MapIndex, state: &mut GameState, pid: PlayerId) {
+    if state.phase != TurnPhase::InitialBuild {
+        // Official rule (Page 9): declaring victory triggers the Equal Turns final round!
+        if !state.final_round && qualifies_for_victory(map, state, pid) {
+            state.final_round = true;
+            let pname = state.players[pid as usize].name.clone();
+            state.push_log(
+                Some(pid),
+                format!("{pname} declared victory! Finishing current round for equal turns."),
+            );
+        }
 
-    if state.final_round && round_complete {
-        let mut qualifiers: Vec<(PlayerId, u32)> = state
-            .players
-            .iter()
-            .filter(|p| qualifies_for_victory(map, state, p.id))
-            .map(|p| (p.id, p.cash))
-            .collect();
-        qualifiers.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let n = state.players.len() as PlayerId;
+        let next_clockwise = (pid + 1) % n;
+        let round_complete = next_clockwise == state.first_player;
 
-        if let Some(&(best_pid, best_cash)) = qualifiers.first() {
-            let tied = qualifiers.len() > 1 && qualifiers[1].1 == best_cash;
-            if tied {
-                // Official Page 9 tiebreaker: raise cash target by $50M and continue!
-                state.config.victory_cash += 50;
-                state.final_round = false;
-                state.push_log(
-                    None,
-                    format!(
-                        "Victory tie at ${best_cash}M! Target raised to ${}M — play continues!",
-                        state.config.victory_cash
-                    ),
-                );
+        if state.final_round && round_complete {
+            let mut qualifiers: Vec<(PlayerId, u32)> = state
+                .players
+                .iter()
+                .filter(|p| qualifies_for_victory(map, state, p.id))
+                .map(|p| (p.id, p.cash))
+                .collect();
+            qualifiers.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+            if let Some(&(best_pid, best_cash)) = qualifiers.first() {
+                let tied = qualifiers.len() > 1 && qualifiers[1].1 == best_cash;
+                if tied {
+                    // Official Page 9 tiebreaker: raise cash target by $50M and continue!
+                    state.config.victory_cash += 50;
+                    state.final_round = false;
+                    state.push_log(
+                        None,
+                        format!(
+                            "Victory tie at ${best_cash}M! Target raised to ${}M — play continues!",
+                            state.config.victory_cash
+                        ),
+                    );
+                } else {
+                    state.winner = Some(best_pid);
+                    state.phase = TurnPhase::Finished;
+                    clear_checkpoint(state);
+                    let pname = state.players[best_pid as usize].name.clone();
+                    state.push_log(Some(best_pid), format!("{pname} WINS the game!"));
+                    return;
+                }
             } else {
-                state.winner = Some(best_pid);
-                state.phase = TurnPhase::Finished;
-                clear_checkpoint(state);
-                let pname = state.players[best_pid as usize].name.clone();
-                state.push_log(Some(best_pid), format!("{pname} WINS the game!"));
-                return Ok(());
+                state.final_round = false;
             }
-        } else {
-            state.final_round = false;
         }
     }
 
     advance_turn(map, state, pid);
-    Ok(())
 }
 
 /// Official Switchback Start (Page 5): Round 1 clockwise from `first_player`,

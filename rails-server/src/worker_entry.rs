@@ -1,71 +1,30 @@
-use crate::engine::ai::play_ai_turn;
-use crate::engine::ebm::build_default_ebm_map;
-use crate::engine::map::{MapIndex, PlayerId};
-use crate::engine::protocol::{ClientMsg, DraftPreview, RoomLobby, SeatInfo, ServerMsg};
-use crate::engine::rules::{apply_action, new_game, PlayerSpec};
-use crate::engine::state::{GameConfig, GameState, TurnPhase, PLAYER_COLORS};
-use serde::{Deserialize, Serialize};
-use worker::{
-    durable_object, event, Context, DurableObject, Env, Headers, Method, Request, Response, Result,
-    State, WebSocket, WebSocketIncomingMessage, WebSocketPair,
-};
+use crate::room::handle_worker_http;
+use crate::room::HttpReply;
+use crate::room::RoomBackend;
+use crate::room::RoomDoClient;
+use crate::room::RoomDoc;
+use crate::room::RoomHandler;
+use crate::room::WsAttachment;
+use crate::room::WsId;
+use crate::room::ROOM_KEY;
+use async_trait::async_trait;
+use std::cell::RefCell;
+use worker::durable_object;
+use worker::event;
+use worker::Context;
+use worker::DurableObject;
+use worker::Env;
+use worker::Headers;
+use worker::Method;
+use worker::Request;
+use worker::Response;
+use worker::Result;
+use worker::State;
+use worker::WebSocket;
+use worker::WebSocketIncomingMessage;
+use worker::WebSocketPair;
 
 const DO_BINDING: &str = "GAME_ROOMS";
-const ROOM_KEY: &str = "room_doc";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SeatRecord {
-    slot: PlayerId,
-    name: String,
-    color: String,
-    is_bot: bool,
-    token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RoomDoc {
-    code: String,
-    config: GameConfig,
-    seats: Vec<SeatRecord>,
-    seq: u64,
-    game: Option<GameState>,
-}
-
-impl RoomDoc {
-    fn new(code: String) -> Self {
-        Self {
-            code,
-            config: GameConfig::standard(),
-            seats: Vec::new(),
-            seq: 0,
-            game: None,
-        }
-    }
-
-    fn lobby(&self, connected_slots: &[PlayerId]) -> RoomLobby {
-        RoomLobby {
-            code: self.code.clone(),
-            config: self.config.clone(),
-            seats: self
-                .seats
-                .iter()
-                .map(|s| SeatInfo {
-                    slot: s.slot,
-                    name: s.name.clone(),
-                    color: s.color.clone(),
-                    is_bot: s.is_bot,
-                    connected: s.is_bot || connected_slots.contains(&s.slot),
-                })
-                .collect(),
-            started: self.game.is_some(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct WsAttachment {
-    slot: Option<PlayerId>,
-}
 
 fn cors_headers() -> Headers {
     let h = Headers::new();
@@ -82,67 +41,230 @@ fn with_cors(resp: Response) -> Response {
 fn random_u64() -> u64 {
     let f = js_sys::Math::random();
     let t = js_sys::Date::now() as u64;
-    t.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (f.to_bits())
+    t.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ f.to_bits()
 }
 
-fn random_room_code() -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut seed = random_u64();
-    let mut out = String::with_capacity(4);
-    for _ in 0..4 {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let idx = ((seed >> 32) as usize) % ALPHABET.len();
-        out.push(ALPHABET[idx] as char);
+fn method_str(m: &Method) -> &'static str {
+    match m {
+        Method::Options => "OPTIONS",
+        Method::Get => "GET",
+        Method::Post => "POST",
+        Method::Put => "PUT",
+        Method::Delete => "DELETE",
+        Method::Head => "HEAD",
+        Method::Patch => "PATCH",
+        _ => "OTHER",
     }
-    out
 }
 
-fn random_token() -> String {
-    format!("{:016x}{:016x}", random_u64(), random_u64())
+fn reply_to_response(reply: HttpReply) -> Result<Response> {
+    if reply.status == 204 {
+        return Ok(with_cors(Response::empty()?.with_status(204)));
+    }
+    if reply.status >= 400 {
+        return Ok(with_cors(Response::error(reply.body, reply.status)?));
+    }
+    Ok(with_cors(
+        Response::ok(reply.body)?.with_status(reply.status),
+    ))
+}
+
+struct CfDoClient<'a> {
+    env: &'a Env,
+    original_req: RefCell<Option<Request>>,
+}
+
+#[async_trait(?Send)]
+impl RoomDoClient for CfDoClient<'_> {
+    async fn fetch_do(
+        &self,
+        room_code: &str,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+    ) -> std::result::Result<HttpReply, String> {
+        let ns = self
+            .env
+            .durable_object(DO_BINDING)
+            .map_err(|e| e.to_string())?;
+        let stub = ns
+            .id_from_name(room_code)
+            .and_then(|id| id.get_stub())
+            .map_err(|e| e.to_string())?;
+        let req = if path == "/init" {
+            let full = match query {
+                Some(q) => format!("https://do.internal{path}?{q}"),
+                None => format!("https://do.internal{path}"),
+            };
+            let m = if method == "POST" {
+                Method::Post
+            } else {
+                Method::Get
+            };
+            Request::new(&full, m).map_err(|e| e.to_string())?
+        } else {
+            self.original_req
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| "missing original request".to_string())?
+        };
+        let mut resp = stub
+            .fetch_with_request(req)
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status_code();
+        if status == 101 {
+            return Ok(HttpReply::ws_accepted());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Ok(HttpReply {
+            status,
+            body,
+            websocket: false,
+        })
+    }
+
+    fn random_u64(&self) -> u64 {
+        random_u64()
+    }
 }
 
 #[event(fetch)]
 pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    if req.method() == Method::Options {
-        return Ok(with_cors(Response::empty()?.with_status(204)));
-    }
-
     let url = req.url()?;
-    let path = url.path();
+    let method = method_str(&req.method());
+    let path = url.path().to_string();
+    let query = url.query().map(str::to_string);
 
-    if path == "/health" {
-        return Ok(with_cors(Response::ok("ok")?));
-    }
-
-    if path == "/api/rooms" && req.method() == Method::Post {
-        let code = random_room_code();
-        let ns = env.durable_object(DO_BINDING)?;
-        let stub = ns.id_from_name(&code)?.get_stub()?;
-        let init_req = Request::new(
-            &format!("https://do.internal/init?code={code}"),
-            Method::Post,
-        )?;
-        let _ = stub.fetch_with_request(init_req).await?;
-        let body = serde_json::json!({ "code": code }).to_string();
-        return Ok(with_cors(Response::ok(body)?));
-    }
-
-    // Routes: /api/rooms/<CODE>/ws or /api/rooms/<CODE>
+    // WebSocket upgrade responses must be forwarded verbatim from the DO stub.
     if let Some(rest) = path.strip_prefix("/api/rooms/") {
-        let mut parts = rest.split('/');
-        let code = parts.next().unwrap_or("").to_uppercase();
-        if code.len() < 3 || code.len() > 8 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Ok(with_cors(Response::error("Invalid room code", 400)?));
+        if path.ends_with("/ws") {
+            let code = rest.split('/').next().unwrap_or("").to_uppercase();
+            if code.len() < 3 || code.len() > 8 || !code.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return Ok(with_cors(Response::error("Invalid room code", 400)?));
+            }
+            let ns = env.durable_object(DO_BINDING)?;
+            let stub = ns.id_from_name(&code)?.get_stub()?;
+            return stub.fetch_with_request(req).await;
         }
-        let ns = env.durable_object(DO_BINDING)?;
-        let stub = ns.id_from_name(&code)?.get_stub()?;
-        let resp = stub.fetch_with_request(req).await?;
-        return Ok(resp);
     }
 
-    Ok(with_cors(Response::error("Not found", 404)?))
+    let client = CfDoClient {
+        env: &env,
+        original_req: RefCell::new(Some(req)),
+    };
+    let reply = handle_worker_http(&client, method, &path, query.as_deref())
+        .await
+        .map_err(worker::Error::RustError)?;
+    reply_to_response(reply)
+}
+
+struct CfRoomBackend<'a> {
+    state: &'a State,
+    sockets: RefCell<Vec<WebSocket>>,
+    accepted_client: RefCell<Option<WebSocket>>,
+}
+
+impl<'a> CfRoomBackend<'a> {
+    fn new(state: &'a State, sender: Option<&WebSocket>) -> (Self, Option<WsId>) {
+        let mut sockets = state.get_websockets();
+        let sender_id = sender.map(|s| {
+            if let Some(pos) = sockets
+                .iter()
+                .position(|w| js_sys::Object::is(w.as_ref(), s.as_ref()))
+            {
+                pos as WsId
+            } else {
+                sockets.push(s.clone());
+                (sockets.len() - 1) as WsId
+            }
+        });
+        (
+            Self {
+                state,
+                sockets: RefCell::new(sockets),
+                accepted_client: RefCell::new(None),
+            },
+            sender_id,
+        )
+    }
+
+    fn take_accepted_client(&self) -> Option<WebSocket> {
+        self.accepted_client.borrow_mut().take()
+    }
+}
+
+#[async_trait(?Send)]
+impl RoomBackend for CfRoomBackend<'_> {
+    async fn load_doc(&self) -> std::result::Result<Option<RoomDoc>, String> {
+        self.state
+            .storage()
+            .get::<RoomDoc>(ROOM_KEY)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn save_doc(&self, doc: &RoomDoc) -> std::result::Result<(), String> {
+        self.state
+            .storage()
+            .put(ROOM_KEY, doc)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn accept_ws(
+        &self,
+        initial_attachment: WsAttachment,
+    ) -> std::result::Result<WsId, String> {
+        let pair = WebSocketPair::new().map_err(|e| e.to_string())?;
+        self.state.accept_web_socket(&pair.server);
+        let _ = pair.server.serialize_attachment(initial_attachment);
+        *self.accepted_client.borrow_mut() = Some(pair.client);
+        let mut sockets = self.sockets.borrow_mut();
+        sockets.push(pair.server);
+        Ok((sockets.len() - 1) as WsId)
+    }
+
+    async fn list_sockets(&self) -> std::result::Result<Vec<(WsId, WsAttachment)>, String> {
+        let sockets = self.sockets.borrow();
+        Ok(sockets
+            .iter()
+            .enumerate()
+            .map(|(i, ws)| {
+                let att = ws
+                    .deserialize_attachment::<WsAttachment>()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                (i as WsId, att)
+            })
+            .collect())
+    }
+
+    async fn set_attachment(
+        &self,
+        ws: WsId,
+        attachment: WsAttachment,
+    ) -> std::result::Result<(), String> {
+        let sockets = self.sockets.borrow();
+        if let Some(sock) = sockets.get(ws as usize) {
+            let _ = sock.serialize_attachment(attachment);
+        }
+        Ok(())
+    }
+
+    async fn send_ws(&self, ws: WsId, text: &str) -> std::result::Result<(), String> {
+        let sockets = self.sockets.borrow();
+        if let Some(sock) = sockets.get(ws as usize) {
+            let _ = sock.send_with_str(text);
+        }
+        Ok(())
+    }
+
+    fn random_u64(&self) -> u64 {
+        random_u64()
+    }
 }
 
 #[durable_object]
@@ -152,87 +274,6 @@ pub struct GameRoomDo {
     env: Env,
 }
 
-impl GameRoomDo {
-    async fn load_room(&self, fallback_code: &str) -> Result<RoomDoc> {
-        let storage = self.state.storage();
-        if let Some(doc) = storage.get::<RoomDoc>(ROOM_KEY).await? {
-            Ok(doc)
-        } else {
-            Ok(RoomDoc::new(fallback_code.to_string()))
-        }
-    }
-
-    async fn save_room(&self, doc: &RoomDoc) -> Result<()> {
-        self.state.storage().put(ROOM_KEY, doc).await
-    }
-
-    fn connected_slots(&self) -> Vec<PlayerId> {
-        self.state
-            .get_websockets()
-            .into_iter()
-            .filter_map(|ws| {
-                ws.deserialize_attachment::<WsAttachment>()
-                    .ok()
-                    .flatten()
-                    .and_then(|a| a.slot)
-            })
-            .collect()
-    }
-
-    fn send_msg(ws: &WebSocket, msg: &ServerMsg) {
-        if let Ok(json) = serde_json::to_string(msg) {
-            let _ = ws.send_with_str(json);
-        }
-    }
-
-    fn broadcast(&self, msg: &ServerMsg) {
-        if let Ok(json) = serde_json::to_string(msg) {
-            for ws in self.state.get_websockets() {
-                let _ = ws.send_with_str(&json);
-            }
-        }
-    }
-
-    fn broadcast_except(&self, sender: &WebSocket, msg: &ServerMsg) {
-        let sender_slot = sender
-            .deserialize_attachment::<WsAttachment>()
-            .ok()
-            .flatten()
-            .and_then(|a| a.slot);
-        if let Ok(json) = serde_json::to_string(msg) {
-            for ws in self.state.get_websockets() {
-                let ws_slot = ws
-                    .deserialize_attachment::<WsAttachment>()
-                    .ok()
-                    .flatten()
-                    .and_then(|a| a.slot);
-                if sender_slot.is_some() && ws_slot == sender_slot {
-                    continue;
-                }
-                let _ = ws.send_with_str(&json);
-            }
-        }
-    }
-
-    fn run_bot_turns_if_needed(&self, map: &MapIndex, doc: &mut RoomDoc) {
-        let Some(game) = doc.game.as_mut() else {
-            return;
-        };
-        let mut guard = 0;
-        while game.phase != TurnPhase::Finished && guard < 12 {
-            let cur = game.current_player as usize;
-            if cur >= game.players.len() || !game.players[cur].is_bot {
-                break;
-            }
-            guard += 1;
-            if play_ai_turn(map, game).is_err() {
-                break;
-            }
-            doc.seq += 1;
-        }
-    }
-}
-
 impl DurableObject for GameRoomDo {
     fn new(state: State, env: Env) -> Self {
         Self { state, env }
@@ -240,53 +281,24 @@ impl DurableObject for GameRoomDo {
 
     async fn fetch(&self, req: Request) -> Result<Response> {
         let url = req.url()?;
-        let path = url.path();
+        let path = url.path().to_string();
+        let query = url.query().map(str::to_string);
 
-        if path == "/init" {
-            let code = url
-                .query_pairs()
-                .find(|(k, _)| k == "code")
-                .map(|(_, v)| v.to_uppercase())
-                .unwrap_or_else(|| "ROOM".to_string());
-            let doc = RoomDoc::new(code);
-            self.save_room(&doc).await?;
-            return Ok(with_cors(Response::ok("initialized")?));
+        let (backend, _) = CfRoomBackend::new(&self.state, None);
+        let handler = RoomHandler::new(&backend);
+        let reply = handler
+            .handle_fetch(&path, query.as_deref())
+            .await
+            .map_err(worker::Error::RustError)?;
+
+        if reply.websocket {
+            let client = backend
+                .take_accepted_client()
+                .ok_or_else(|| worker::Error::RustError("missing accepted websocket".into()))?;
+            return Response::from_websocket(client);
         }
 
-        if path.ends_with("/ws") {
-            let code = path
-                .strip_prefix("/api/rooms/")
-                .and_then(|r| r.split('/').next())
-                .unwrap_or("ROOM")
-                .to_uppercase();
-            // Ensure room exists in storage.
-            if self
-                .state
-                .storage()
-                .get::<RoomDoc>(ROOM_KEY)
-                .await?
-                .is_none()
-            {
-                self.save_room(&RoomDoc::new(code)).await?;
-            }
-
-            let pair = WebSocketPair::new()?;
-            self.state.accept_web_socket(&pair.server);
-            let _ = pair
-                .server
-                .serialize_attachment(WsAttachment { slot: None });
-            return Response::from_websocket(pair.client);
-        }
-
-        let code = path
-            .strip_prefix("/api/rooms/")
-            .and_then(|r| r.split('/').next())
-            .unwrap_or("ROOM")
-            .to_uppercase();
-        let doc = self.load_room(&code).await?;
-        let lobby = doc.lobby(&self.connected_slots());
-        let body = serde_json::to_string(&lobby).unwrap_or_else(|_| "{}".to_string());
-        Ok(with_cors(Response::ok(body)?))
+        reply_to_response(reply)
     }
 
     async fn websocket_message(
@@ -299,290 +311,28 @@ impl DurableObject for GameRoomDo {
             WebSocketIncomingMessage::Binary(b) => String::from_utf8_lossy(&b).to_string(),
         };
 
-        let msg: ClientMsg = match serde_json::from_str(&text) {
-            Ok(m) => m,
-            Err(e) => {
-                Self::send_msg(
-                    &ws,
-                    &ServerMsg::Error {
-                        message: format!("Malformed message: {e}"),
-                    },
-                );
-                return Ok(());
-            }
-        };
-
-        if matches!(msg, ClientMsg::Ping) {
-            Self::send_msg(&ws, &ServerMsg::Pong);
-            return Ok(());
-        }
-
-        let mut doc = self.load_room("ROOM").await?;
-        let attachment = ws
-            .deserialize_attachment::<WsAttachment>()
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-
-        match msg {
-            ClientMsg::Join { name, color, token } => {
-                let clean_name = name.trim();
-                let clean_name = if clean_name.is_empty() {
-                    "Conductor".to_string()
-                } else {
-                    clean_name.chars().take(24).collect()
-                };
-
-                // Reclaim seat by token if provided.
-                if let Some(tok) = token {
-                    if let Some(seat) = doc.seats.iter().find(|s| !s.is_bot && s.token == tok) {
-                        let slot = seat.slot;
-                        let tok_copy = seat.token.clone();
-                        let _ = ws.serialize_attachment(WsAttachment { slot: Some(slot) });
-                        let lobby = doc.lobby(&self.connected_slots());
-                        Self::send_msg(
-                            &ws,
-                            &ServerMsg::Welcome {
-                                code: doc.code.clone(),
-                                slot: Some(slot),
-                                token: Some(tok_copy),
-                                lobby: lobby.clone(),
-                                state: doc.game.as_ref().map(|g| g.to_public()),
-                            },
-                        );
-                        self.broadcast(&ServerMsg::LobbyUpdate { lobby });
-                        return Ok(());
-                    }
-                }
-
-                // If game already started or room full, join as spectator.
-                if doc.game.is_some() || doc.seats.len() >= 6 {
-                    let lobby = doc.lobby(&self.connected_slots());
-                    Self::send_msg(
-                        &ws,
-                        &ServerMsg::Welcome {
-                            code: doc.code.clone(),
-                            slot: None,
-                            token: None,
-                            lobby,
-                            state: doc.game.as_ref().map(|g| g.to_public()),
-                        },
-                    );
-                    return Ok(());
-                }
-
-                // Assign new seat.
-                let slot = doc.seats.len() as PlayerId;
-                let used_colors: Vec<&str> = doc.seats.iter().map(|s| s.color.as_str()).collect();
-                let picked_color = color
-                    .filter(|c| !used_colors.contains(&c.as_str()))
-                    .unwrap_or_else(|| {
-                        PLAYER_COLORS
-                            .iter()
-                            .find(|c| !used_colors.contains(*c))
-                            .copied()
-                            .unwrap_or(PLAYER_COLORS[slot as usize % PLAYER_COLORS.len()])
-                            .to_string()
-                    });
-                let new_token = random_token();
-                doc.seats.push(SeatRecord {
-                    slot,
-                    name: clean_name,
-                    color: picked_color,
-                    is_bot: false,
-                    token: new_token.clone(),
-                });
-                self.save_room(&doc).await?;
-                let _ = ws.serialize_attachment(WsAttachment { slot: Some(slot) });
-
-                let lobby = doc.lobby(&self.connected_slots());
-                Self::send_msg(
-                    &ws,
-                    &ServerMsg::Welcome {
-                        code: doc.code.clone(),
-                        slot: Some(slot),
-                        token: Some(new_token),
-                        lobby: lobby.clone(),
-                        state: None,
-                    },
-                );
-                self.broadcast(&ServerMsg::LobbyUpdate { lobby });
-            }
-
-            ClientMsg::UpdateConfig { config } => {
-                if doc.game.is_some() {
-                    Self::send_msg(
-                        &ws,
-                        &ServerMsg::Error {
-                            message: "Cannot change config after game starts".into(),
-                        },
-                    );
-                    return Ok(());
-                }
-                doc.config = config;
-                self.save_room(&doc).await?;
-                let lobby = doc.lobby(&self.connected_slots());
-                self.broadcast(&ServerMsg::LobbyUpdate { lobby });
-            }
-
-            ClientMsg::AddBot { name } => {
-                if doc.game.is_some() || doc.seats.len() >= 6 {
-                    Self::send_msg(
-                        &ws,
-                        &ServerMsg::Error {
-                            message: "Cannot add bot right now".into(),
-                        },
-                    );
-                    return Ok(());
-                }
-                let slot = doc.seats.len() as PlayerId;
-                let used_colors: Vec<&str> = doc.seats.iter().map(|s| s.color.as_str()).collect();
-                let color = PLAYER_COLORS
-                    .iter()
-                    .find(|c| !used_colors.contains(*c))
-                    .copied()
-                    .unwrap_or(PLAYER_COLORS[slot as usize % PLAYER_COLORS.len()])
-                    .to_string();
-                let bot_name = name.unwrap_or_else(|| format!("RailBot {}", slot + 1));
-                doc.seats.push(SeatRecord {
-                    slot,
-                    name: bot_name,
-                    color,
-                    is_bot: true,
-                    token: String::new(),
-                });
-                self.save_room(&doc).await?;
-                let lobby = doc.lobby(&self.connected_slots());
-                self.broadcast(&ServerMsg::LobbyUpdate { lobby });
-            }
-
-            ClientMsg::RemoveBot { slot } => {
-                if doc.game.is_some() {
-                    return Ok(());
-                }
-                if let Some(pos) = doc.seats.iter().position(|s| s.slot == slot && s.is_bot) {
-                    doc.seats.remove(pos);
-                    for (i, s) in doc.seats.iter_mut().enumerate() {
-                        s.slot = i as PlayerId;
-                    }
-                    self.save_room(&doc).await?;
-                    let lobby = doc.lobby(&self.connected_slots());
-                    self.broadcast(&ServerMsg::LobbyUpdate { lobby });
-                }
-            }
-
-            ClientMsg::StartGame => {
-                if doc.game.is_some() {
-                    return Ok(());
-                }
-                if doc.seats.len() < 2 {
-                    Self::send_msg(
-                        &ws,
-                        &ServerMsg::Error {
-                            message: "Need at least 2 players (or add a RailBot) to start".into(),
-                        },
-                    );
-                    return Ok(());
-                }
-                let map = MapIndex::new(build_default_ebm_map());
-                let specs: Vec<PlayerSpec> = doc
-                    .seats
-                    .iter()
-                    .map(|s| PlayerSpec {
-                        name: s.name.clone(),
-                        color: Some(s.color.clone()),
-                        is_bot: s.is_bot,
-                    })
-                    .collect();
-                match new_game(&map, doc.config.clone(), &specs, random_u64()) {
-                    Ok(g) => {
-                        doc.game = Some(g);
-                        doc.seq = 1;
-                        self.run_bot_turns_if_needed(&map, &mut doc);
-                        self.save_room(&doc).await?;
-                        let lobby = doc.lobby(&self.connected_slots());
-                        self.broadcast(&ServerMsg::LobbyUpdate { lobby });
-                        if let Some(g) = &doc.game {
-                            self.broadcast(&ServerMsg::StateUpdate {
-                                seq: doc.seq,
-                                state: g.to_public(),
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        Self::send_msg(&ws, &ServerMsg::Error { message: e.message });
-                    }
-                }
-            }
-
-            ClientMsg::GameAction { action } => {
-                let Some(slot) = attachment.slot else {
-                    Self::send_msg(
-                        &ws,
-                        &ServerMsg::Error {
-                            message: "Spectators cannot perform actions".into(),
-                        },
-                    );
-                    return Ok(());
-                };
-                let map = MapIndex::new(build_default_ebm_map());
-                let res = match doc.game.as_mut() {
-                    Some(g) => apply_action(&map, g, slot, action),
-                    None => Err(crate::engine::state::RuleError::new("Game has not started")),
-                };
-                match res {
-                    Ok(()) => {
-                        doc.seq += 1;
-                        self.run_bot_turns_if_needed(&map, &mut doc);
-                        self.save_room(&doc).await?;
-                        if let Some(g) = &doc.game {
-                            self.broadcast(&ServerMsg::StateUpdate {
-                                seq: doc.seq,
-                                state: g.to_public(),
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        Self::send_msg(&ws, &ServerMsg::Error { message: e.message });
-                    }
-                }
-            }
-
-            ClientMsg::Draft {
-                build_edges,
-                move_path,
-            } => {
-                if let Some(slot) = attachment.slot {
-                    self.broadcast_except(
-                        &ws,
-                        &ServerMsg::DraftBroadcast {
-                            draft: DraftPreview {
-                                player_id: slot,
-                                build_edges,
-                                move_path,
-                            },
-                        },
-                    );
-                }
-            }
-
-            ClientMsg::Ping => {}
-        }
-
-        Ok(())
+        let (backend, sender_id) = CfRoomBackend::new(&self.state, Some(&ws));
+        let ws_id = sender_id.unwrap_or(0);
+        let handler = RoomHandler::new(&backend);
+        handler
+            .handle_ws_message(ws_id, &text)
+            .await
+            .map_err(worker::Error::RustError)
     }
 
     async fn websocket_close(
         &self,
-        _ws: WebSocket,
+        ws: WebSocket,
         _code: usize,
         _reason: String,
         _was_clean: bool,
     ) -> Result<()> {
-        if let Ok(doc) = self.load_room("ROOM").await {
-            let lobby = doc.lobby(&self.connected_slots());
-            self.broadcast(&ServerMsg::LobbyUpdate { lobby });
-        }
-        Ok(())
+        let (backend, sender_id) = CfRoomBackend::new(&self.state, Some(&ws));
+        let ws_id = sender_id.unwrap_or(0);
+        let handler = RoomHandler::new(&backend);
+        handler
+            .handle_ws_close(ws_id)
+            .await
+            .map_err(worker::Error::RustError)
     }
 }
