@@ -52,6 +52,7 @@ else
     apps=$(bash .github/scripts/discover-testable-apps.sh --all)
     modules=$(bash .github/scripts/discover-go-modules.sh --all)
     rust=$(bash .github/scripts/discover-rust-apps.sh --all)
+    uatu=$(bash .github/scripts/discover-uatu-apps.sh --all)
     ios=$(bash .github/scripts/discover-ios-apps.sh --all)
     macos=$(bash .github/scripts/discover-macos-apps.sh --all)
     esp32=$(bash .github/scripts/discover-esp32-apps.sh --all)
@@ -64,6 +65,7 @@ else
       echo "apps=${apps}"
       echo "modules=${modules}"
       echo "rust=${rust}"
+      echo "uatu=${uatu}"
       echo "ios=${ios}"
       echo "macos=${macos}"
       echo "esp32=${esp32}"
@@ -76,6 +78,7 @@ else
     echo "Testable browser apps: ${apps}"
     echo "Go apps: ${modules}"
     echo "Rust apps: ${rust}"
+    echo "uatu targets: ${uatu}"
     echo "iOS apps: ${ios}"
     echo "macOS apps: ${macos}"
     echo "ESP32 firmware: ${esp32}"
@@ -94,6 +97,7 @@ if [ -z "$changed" ]; then
   apps='[]'
   modules='[]'
   rust='[]'
+  uatu='[]'
   ios='[]'
   macos='[]'
   esp32='[]'
@@ -106,6 +110,7 @@ else
   apps=$(printf '%s\n' "$changed" | bash .github/scripts/discover-testable-apps.sh --from-changes)
   modules=$(printf '%s\n' "$changed" | bash .github/scripts/discover-go-modules.sh --from-changes)
   rust=$(printf '%s\n' "$changed" | bash .github/scripts/discover-rust-apps.sh --from-changes)
+  uatu=$(printf '%s\n' "$changed" | bash .github/scripts/discover-uatu-apps.sh --from-changes)
   ios=$(printf '%s\n' "$changed" | bash .github/scripts/discover-ios-apps.sh --from-changes)
   macos=$(printf '%s\n' "$changed" | bash .github/scripts/discover-macos-apps.sh --from-changes)
   esp32=$(printf '%s\n' "$changed" | bash .github/scripts/discover-esp32-apps.sh --from-changes)
@@ -120,6 +125,7 @@ fi
   echo "apps=${apps}"
   echo "modules=${modules}"
   echo "rust=${rust}"
+  echo "uatu=${uatu}"
   echo "ios=${ios}"
   echo "macos=${macos}"
   echo "esp32=${esp32}"
@@ -135,6 +141,7 @@ printf '%s\n' "$changed"
 echo "Testable browser apps: ${apps}"
 echo "Go apps: ${modules}"
 echo "Rust apps: ${rust}"
+echo "uatu targets: ${uatu}"
 echo "iOS apps: ${ios}"
 echo "macOS apps: ${macos}"
 echo "ESP32 firmware: ${esp32}"

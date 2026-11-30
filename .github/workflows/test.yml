@@ -40,6 +40,7 @@ jobs:
       modules: ${{ steps.discover.outputs.modules }}
       kind: ${{ steps.kind.outputs.kind }}
       rust: ${{ steps.discover.outputs.rust }}
+      uatu: ${{ steps.discover.outputs.uatu }}
       ios: ${{ steps.discover.outputs.ios }}
       macos: ${{ steps.discover.outputs.macos }}
       esp32: ${{ steps.discover.outputs.esp32 }}
@@ -290,6 +291,77 @@ jobs:
           # with reduced debuginfo. The cap leaves room for the other Rust
           # apps and the default debuginfo level.
           max-bytes: 6442450944
+          token: ${{ github.token }}
+
+  uatu:
+    name: uatu
+    needs: discover
+    if: ${{ needs.discover.outputs.uatu != '[]' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.discover.outputs.uatu) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Restore the Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-target
+            ~/.cargo/registry
+          key: cargo-uatu-${{ matrix.app }}-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            cargo-uatu-${{ matrix.app }}-${{ runner.os }}-
+
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --component clippy --component rustfmt \
+            --target wasm32-unknown-unknown
+          rustup default stable
+
+      - name: Run uatu checks for ${{ matrix.app }}
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+          UATU_RECIPE_PATH: ${{ runner.temp }}/uatu-finding-${{ matrix.app }}.json
+        run: bash .github/scripts/test-uatu-app.sh "${{ matrix.app }}"
+
+      - name: Upload replay recipe on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: uatu-finding-${{ matrix.app }}
+          path: ${{ runner.temp }}/uatu-finding-${{ matrix.app }}.json
+          if-no-files-found: ignore
+
+      - name: Prune the Cargo cache
+        id: prune-cargo
+        if: ${{ github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          locks=(-l "$APP/uatu/Cargo.lock")
+          if [[ -f "$APP/uatu/guest/Cargo.lock" ]]; then
+            locks+=(-l "$APP/uatu/guest/Cargo.lock")
+          fi
+          bash .github/scripts/prune-cargo-cache.sh "${locks[@]}" "$RUNNER_TEMP/cargo-target" "$HOME/.cargo/registry"
+
+      - name: Save the Cargo cache
+        if: ${{ steps.prune-cargo.outcome == 'success' }}
+        uses: ./.github/actions/save-cache
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-target
+            ~/.cargo/registry
+          key: cargo-uatu-${{ matrix.app }}-${{ runner.os }}-${{ github.sha }}
+          prefixes: cargo-uatu-${{ matrix.app }}-${{ runner.os }}-
+          # 2 GiB. Each uatu harness + wasmtime/cranelift deps stays under 1 GiB after prune.
+          max-bytes: 2147483648
           token: ${{ github.token }}
 
   ios:
@@ -796,6 +868,7 @@ jobs:
           bash .github/scripts/cache-scripts_test.sh
           bash .github/scripts/prune-cargo-cache_test.sh
           bash .github/scripts/discover-rust-apps_test.sh
+          bash .github/scripts/discover-uatu-apps_test.sh
           bash .github/scripts/discover-esp32-apps_test.sh
           bash .github/scripts/discover-nescript_test.sh
           bash .github/scripts/discover-go-modules_test.sh
@@ -826,7 +899,7 @@ jobs:
   # otherwise. Keep the job id `test`: branch protection and the dependency
   # update's auto-merge wait for a check with that name.
   test:
-    needs: [discover, browser, go, kind, rust, ios, macos, esp32-host, esp32-firmware, nescript, pasta, blog, index, scripts, lean]
+    needs: [discover, browser, go, kind, rust, uatu, ios, macos, esp32-host, esp32-firmware, nescript, pasta, blog, index, scripts, lean]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:

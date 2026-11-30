@@ -368,7 +368,7 @@ neither a deploy nor a comment.
 Every push to `main` and every pull request runs a `discover` job that finds
 which apps changed (`.github/scripts/discover-changed-apps.sh`). Then each
 ecosystem runs as its own job on its own runner and tests **only the changed
-apps of that type**: browser apps, Go, Rust, iOS, macOS, ESP32 firmware,
+apps of that type**: browser apps, Go, Rust, uatu harnesses, iOS, macOS, ESP32 firmware,
 nescript's example ROMs, pasta, the posts catalog, the site index, and the cache and discovery
 scripts. A job-level `if` skips an
 ecosystem with no changes, so it never starts a runner. On the first push to
@@ -384,7 +384,7 @@ It is the one check that branch protection requires, so a new job in
 The kind end-to-end tests of `git-k8s`, `kube`, `sshapp`, and `ci-substrate`
 run in a `kind` matrix job, one runner for each changed module, beside the Go
 unit tests (`.github/scripts/test-kind-e2e.sh`; `--list` prints the modules
-that have one). The iOS, macOS, and ESP32 jobs are matrix jobs too, one
+that have one). The uatu, iOS, macOS, and ESP32 jobs are matrix jobs too, one
 runner for each changed app. The Go job runs every changed module's unit
 tests, one module after another. The Rust apps share one target directory (`CARGO_TARGET_DIR`),
 so apps that depend on the same crates compile them once and the job holds
@@ -437,7 +437,8 @@ size budget, measured on disk:
   3 minutes and a warm one 35 seconds), npm's `_cacache` (1.5 GiB for the
   browser apps, and 512 MiB for Wrangler in the Rust job), the
   `worker-build` binary (256 MiB; it takes 36 seconds to build), and the
-  Rust dependency artifacts (6 GiB). Each ESP32 crate has a host cache
+  Rust dependency artifacts (6 GiB). Each uatu target keeps its own Cargo cache
+  (2 GiB; the harness plus wasmtime/cranelift dependencies). Each ESP32 crate has a host cache
   (2 GiB; inkbot-esp32's crate and tools were 1.2 GB after a prune) and a
   firmware cache (4 GiB, most of it esp-idf-sys's ESP-IDF build tree), and
   nescript has one for its benches and release compiler (1 GiB). The
@@ -493,6 +494,7 @@ pinned Wrangler version) selects every Cloudflare Worker app, and a change to
 | Browser | `index.html` **and** `package.json` with a `test` script | `npm ci` → `npm test` → `npm run test:e2e` (if defined; installs Playwright Chromium first) |
 | Go | `go.mod` | `gofmt` (`.github/scripts/check-gofmt.sh` fails the Go job when `gofmt` would change a `.go` file outside `vendor` and `testdata`) → `go build ./...` → `go test -race ./...`. `cloudrun-sqlite` builds and tests with `GOFLAGS=-tags=vfs`, and `litestream` runs the packages that upstream's CI unit-tests, with `-tags vfs` for the root package |
 | Rust | `Cargo.toml` | `cargo fmt --check` → `cargo clippy --locked --all-targets -D warnings` → `cargo test --locked`; Cloudflare Worker apps (with `wrangler.toml`) also run wasm clippy + a release `wasm32-unknown-unknown` build, then `wrangler deploy --dry-run` with the Wrangler version pinned in `.github/wrangler/package.json` (`.github/scripts/check-worker-deploy-build.sh`, with a decoy `package.json` like wrangler-action creates) so Test covers the deploy artifact path. It fails when that Wrangler doesn't recognize a `wrangler.toml` key. Crates set `[lints.rust] unused = "deny"` so unused methods fail even without clippy. |
+| uatu | `<app>/uatu/Cargo.toml` (or any change under `uatu/` or `.github/scripts/*uatu*`) via `discover-uatu-apps.sh` | `test-uatu-app.sh`: `cargo fmt --check` and `cargo clippy --locked` on `guest/` (wasm32) and the harness → `cargo test --locked --release` → `check-determinism` → `explore` (uploads replay recipe artifact on failure) |
 | pasta | `pasta/` / `.pasta/` / lintable sources (`.go`, `.js`, `.ts`, `.tsx`, `.jsx`, `.rs`, `.swift`, `.sh`, `.yml`, `.yaml`, `.html`, `.css`, `.toml`, `.tf`, `.tfvars`, `.hcl`, …) via `discover-pasta.sh` | `go build ./pasta/cmd/pasta` → `pasta test .pasta` → `pasta -fail-on=warning ./...` |
 | posts | any file under `posts/`, or `.github/scripts/build-blog*` / `test-blog.sh` / `discover-blog*` / the blog page templates, via `discover-blog.sh` | `python3 .github/scripts/build-blog_test.py` and `bash .github/scripts/discover-blog_test.sh` |
 | site index | `.github/pages/index.html.tmpl`, `render-index.py`, `publish-site-index.sh`, or the index discovery/test scripts, via `discover-index.sh` | `python3 .github/scripts/render-index_test.py` and `bash .github/scripts/discover-index_test.sh` |
