@@ -21,8 +21,10 @@ use uatu::target::{OpCtx, ReqHandled, Target};
 /// The `eventually` property that a push succeeds once faults stop.
 pub const PUSH_ACCEPTED_AFTER_QUIET: &str = "push_accepted_after_quiet";
 
-/// How long after faults stop a push must be accepted.
-const PUSH_RECOVERY_MS: i64 = 30_000;
+/// How long after faults stop a push must be accepted: twice the default
+/// `ScheduleConfig::op_deadline_ms`, so an operation already in flight can
+/// finish and one retried push can run after it.
+const PUSH_RECOVERY_MS: i64 = 120_000;
 
 /// Per-worker metadata tracked alongside each `git-server` Worker VM.
 #[derive(Debug, Clone)]
@@ -332,7 +334,7 @@ impl Target for GitServerTarget {
                 }
                 format!("done info-refs({service}) -> HTTP {status}")
             }
-            (OpMeta::LsRefs, GuestResult::Http { status, body, .. }) => {
+            (OpMeta::LsRefs { ref_updates }, GuestResult::Http { status, body, .. }) => {
                 if status == 200 {
                     let valid = git_server::pktline::parse_all(&body).is_ok();
                     ledger.always("ls_refs_200_valid_pktline", valid, step, || {
@@ -340,6 +342,7 @@ impl Target for GitServerTarget {
                     });
                     if valid {
                         ledger.sometimes("ls_refs_succeeded", true);
+                        self.client.observe_ls_refs(&body, *ref_updates);
                     }
                 }
                 format!("done ls-refs -> HTTP {status}")
@@ -439,6 +442,7 @@ impl Target for GitServerTarget {
     fn on_quiet(&mut self, step: u64, ledger: &mut PropertyLedger) {
         self.faults = FaultConfig::none();
         self.backend.r2.brownout_remaining = 0;
+        self.client.retry_push = true;
         ledger.eventually(
             PUSH_ACCEPTED_AFTER_QUIET,
             REPO_NAME,
@@ -927,7 +931,7 @@ fn meta_label(meta: &OpMeta) -> String {
         OpMeta::DeleteRef { refname, .. } => format!("del({refname})"),
         OpMeta::Fetch { want_oid, .. } => format!("fetch({:.8})", want_oid),
         OpMeta::InfoRefs { service } => format!("info-refs({service})"),
-        OpMeta::LsRefs => "ls-refs".to_string(),
+        OpMeta::LsRefs { .. } => "ls-refs".to_string(),
         OpMeta::BlobRead { refname, path } => format!("blob({refname}/{path})"),
         OpMeta::BlameRead { refname, path } => format!("blame({refname}/{path})"),
         OpMeta::TreeRead {

@@ -90,7 +90,10 @@ pub enum OpMeta {
     InfoRefs {
         service: &'static str,
     },
-    LsRefs,
+    LsRefs {
+        /// [`GitClientModel::ref_updates`] when the request was sent.
+        ref_updates: u64,
+    },
     BlobRead {
         refname: String,
         path: String,
@@ -152,6 +155,23 @@ pub struct GitClientModel {
     pub acked_pushes: Vec<AckedPush>,
     /// Monotonic counter for unique commit messages / nonces.
     pub seq: u64,
+    /// Every commit this client sent in a push, acknowledged or not, by OID.
+    pub sent_commits: BTreeMap<String, SentCommit>,
+    /// Set when a push came back "fetch first". The next operation is an
+    /// ls-refs, the fetch `git push` asks for before a retry.
+    pub needs_fetch: bool,
+    /// Set when faults stop. Until a push is accepted, every operation is a
+    /// plain push, the way a user retries `git push` until it lands.
+    pub retry_push: bool,
+    /// How many times an acknowledged push or a fetch changed `branches`.
+    pub ref_updates: u64,
+}
+
+/// A commit this client sent, with what it needs to build on it.
+#[derive(Debug, Clone)]
+pub struct SentCommit {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub objects: Vec<(Oid, ObjType, Vec<u8>)>,
 }
 
 impl GitClientModel {
@@ -161,6 +181,13 @@ impl GitClientModel {
         let seq = self.seq;
         let nonce = format!("n{seq:06}");
 
+        if std::mem::take(&mut self.needs_fetch) {
+            return self.make_ls_refs(choices, nonce);
+        }
+        if self.retry_push {
+            let branch = BRANCHES[choices.gen_range(BRANCHES.len())];
+            return self.make_push(choices, branch, now_ms, &nonce, false, false, false, false);
+        }
         // If no branches exist yet, always start with a push to main.
         if self.branches.is_empty() {
             return self.make_push(
@@ -330,26 +357,7 @@ impl GitClientModel {
                         },
                     )
                 }
-                _ => {
-                    let mut body = Vec::new();
-                    body.extend_from_slice(&text_pkt("command=ls-refs"));
-                    body.extend_from_slice(delim_pkt());
-                    body.extend_from_slice(&text_pkt("peel"));
-                    body.extend_from_slice(&text_pkt("symrefs"));
-                    body.extend_from_slice(&text_pkt("unborn"));
-                    if choices.chance(40, 100) {
-                        body.extend_from_slice(&text_pkt("ref-prefix refs/"));
-                    }
-                    body.extend_from_slice(flush_pkt());
-                    let op = GuestOp::Http {
-                        method: "POST".to_string(),
-                        path: format!("/{REPO_NAME}/git-upload-pack"),
-                        headers: vec![("git-protocol".to_string(), "version=2".to_string())],
-                        body,
-                        nonce,
-                    };
-                    (op, OpMeta::LsRefs)
-                }
+                _ => self.make_ls_refs(choices, nonce),
             }
         } else if roll < 88 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
@@ -477,6 +485,28 @@ impl GitClientModel {
         } else {
             self.make_error_probe(choices, &nonce)
         }
+    }
+
+    fn make_ls_refs(&self, choices: &mut Choices, nonce: String) -> (GuestOp, OpMeta) {
+        let mut body = Vec::new();
+        body.extend_from_slice(&text_pkt("command=ls-refs"));
+        body.extend_from_slice(delim_pkt());
+        body.extend_from_slice(&text_pkt("peel"));
+        body.extend_from_slice(&text_pkt("symrefs"));
+        body.extend_from_slice(&text_pkt("unborn"));
+        if choices.chance(40, 100) {
+            body.extend_from_slice(&text_pkt("ref-prefix refs/"));
+        }
+        body.extend_from_slice(flush_pkt());
+        let op = GuestOp::Http {
+            method: "POST".to_string(),
+            path: format!("/{REPO_NAME}/git-upload-pack"),
+            headers: vec![("git-protocol".to_string(), "version=2".to_string())],
+            body,
+            nonce,
+        };
+        let ref_updates = self.ref_updates;
+        (op, OpMeta::LsRefs { ref_updates })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -651,7 +681,9 @@ impl GitClientModel {
         body.extend_from_slice(flush_pkt());
         body.extend_from_slice(&pack_bytes);
 
-        let used_gzip = choices.chance(25, 100);
+        // git never gzips a receive-pack body, so a retry, which acts like
+        // git, sends it plain.
+        let used_gzip = !self.retry_push && choices.chance(25, 100);
         let mut headers = vec![("cf-ray".to_string(), format!("omni-{nonce}"))];
         let body = if used_gzip {
             headers.push(("content-encoding".to_string(), "gzip".to_string()));
@@ -667,6 +699,13 @@ impl GitClientModel {
             body,
             nonce: nonce.to_string(),
         };
+        self.sent_commits.insert(
+            new_oid.clone(),
+            SentCommit {
+                files: files.clone(),
+                objects: objects.clone(),
+            },
+        );
         let meta = OpMeta::Push {
             refname: branch.to_string(),
             old_oid,
@@ -778,6 +817,15 @@ impl GitClientModel {
             body,
             nonce: nonce.to_string(),
         };
+        for u in &updates {
+            self.sent_commits.insert(
+                u.new_oid.clone(),
+                SentCommit {
+                    files: u.files.clone(),
+                    objects: all_objects.clone(),
+                },
+            );
+        }
         let meta = OpMeta::MultiPush {
             updates,
             objects: all_objects,
@@ -1108,6 +1156,67 @@ impl GitClientModel {
         (op, OpMeta::ErrorProbe { kind })
     }
 
+    /// Updates branch tips from an ls-refs response, as `git fetch` would.
+    /// A push or delete whose reply was lost may have committed, so this
+    /// adopts an advertised tip that this client sent and drops a branch
+    /// that a possible delete removed. A response is ignored when an
+    /// acknowledged push changed `branches` after the request was sent, since
+    /// the server may have read its refs before that push.
+    pub fn observe_ls_refs(&mut self, body: &[u8], sent_at: u64) {
+        if self.ref_updates != sent_at {
+            return;
+        }
+        let Ok(pkts) = parse_all(body) else {
+            return;
+        };
+        let mut advertised: BTreeMap<String, String> = BTreeMap::new();
+        for pkt in pkts {
+            let Pkt::Data(bytes) = pkt else {
+                continue;
+            };
+            let line = String::from_utf8_lossy(&bytes);
+            let mut fields = line.trim_end_matches('\n').split(' ');
+            if let (Some(oid), Some(refname)) = (fields.next(), fields.next()) {
+                if refname.starts_with("refs/heads/") {
+                    advertised.insert(refname.to_string(), oid.to_string());
+                }
+            }
+        }
+        let known = self.branches.len();
+        self.branches
+            .retain(|name, _| advertised.contains_key(name) || !self.maybe_deleted.contains(name));
+        let mut changed = self.branches.len() != known;
+        for (refname, oid) in advertised {
+            if self
+                .branches
+                .get(&refname)
+                .is_some_and(|b| b.tip_oid == oid)
+            {
+                continue;
+            }
+            let Some(sent) = self.sent_commits.get(&oid) else {
+                continue;
+            };
+            for (obj_oid, ty, data) in &sent.objects {
+                self.known_objects.insert(*obj_oid, (*ty, data.clone()));
+            }
+            self.commit_files.insert(oid.clone(), sent.files.clone());
+            self.maybe_deleted.remove(&refname);
+            self.branches.insert(
+                refname,
+                BranchModel {
+                    tip_oid: oid,
+                    prev_oid: None,
+                    files: sent.files.clone(),
+                },
+            );
+            changed = true;
+        }
+        if changed {
+            self.ref_updates += 1;
+        }
+    }
+
     /// Record the outcome of a completed push/delete operation into the shadow model.
     pub fn observe_push_response(
         &mut self,
@@ -1144,12 +1253,17 @@ impl GitClientModel {
         if !unpack_ok {
             return PushStatus::UnpackFailed;
         }
+        if ng_refs.iter().any(|ng| ng.ends_with(" fetch first")) {
+            self.needs_fetch = true;
+        }
         if ok_refs.is_empty() && ng_refs.is_empty() {
             return PushStatus::MalformedReport;
         }
         if ok_refs.is_empty() {
             return PushStatus::Rejected(ng_refs.join("; "));
         }
+        self.ref_updates += 1;
+        self.retry_push = false;
 
         match meta {
             OpMeta::Push {
