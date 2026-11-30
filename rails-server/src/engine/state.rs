@@ -238,7 +238,7 @@ pub struct GameState {
     pub winner: Option<PlayerId>,
     pub log: Vec<LogEntry>,
     pub next_log_seq: u64,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_checkpoint: Option<UndoCheckpoint>,
 }
 

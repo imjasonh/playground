@@ -1,0 +1,16 @@
+[package]
+name = "rails-server-uatu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Uatu deterministic Wasm VM test harness for rails-server"
+publish = false
+
+[dependencies]
+uatu = { path = "../../uatu" }
+rails-server = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unused = "deny"

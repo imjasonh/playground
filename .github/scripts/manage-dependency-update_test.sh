@@ -28,7 +28,7 @@ echo 'internal/treesitter/ts-core.wasm' > pasta/.gitignore
 echo 'v0.1.0' > pasta/internal/treesitter/csrc/vendor/tree-sitter/VERSION
 echo 'sql x src v0.3.0' > pasta/internal/treesitter/grammars.txt
 echo 'v1' > pasta/internal/treesitter/ts-core.wasm.br
-mkdir -p gomod libapp/go libapp/rust jsapp worker git-k8s/agent/runner .github/wrangler ci-substrate/deploy/substrate
+mkdir -p gomod libapp/go libapp/rust jsapp worker/uatu/guest git-k8s/agent/runner .github/wrangler ci-substrate/deploy/substrate
 echo 'workerImage: ateworker-gvisor:v1.0.0' > ci-substrate/deploy/substrate/workerpool.yaml
 echo 'kind: Deployment' > ci-substrate/deploy/substrate/pool.yaml
 echo 'module gomod' > gomod/go.mod
@@ -44,6 +44,8 @@ echo '{}' > git-k8s/agent/runner/package-lock.json
 echo '[package]' > worker/Cargo.toml
 echo '# v1' > worker/Cargo.lock
 echo 'channel = "1.0.0"' > worker/rust-toolchain.toml
+echo '# v1' > worker/uatu/Cargo.lock
+echo '# v1' > worker/uatu/guest/Cargo.lock
 echo 'package.json' > worker/.gitignore
 echo 'fn main() {}' > worker/main.rs
 git add -A
@@ -85,6 +87,12 @@ reset_tree
 echo '# v2' > libapp/rust/Cargo.lock
 expect "library crate in an app's rust/ directory" true "$(detect)"
 expect "library crate in an app's rust/ directory staged" "M libapp/rust/Cargo.lock" "$(staged)"
+reset_tree
+
+echo '# v2' > worker/uatu/Cargo.lock
+echo '# v2' > worker/uatu/guest/Cargo.lock
+expect "uatu harness and guest lockfiles" true "$(detect)"
+expect "uatu harness and guest lockfiles staged" "M worker/uatu/Cargo.lock M worker/uatu/guest/Cargo.lock" "$(staged)"
 reset_tree
 
 echo 'channel = "1.1.0"' > worker/rust-toolchain.toml

@@ -1,8 +1,9 @@
 use crate::engine::map::{
     edge_key, Card, City, CitySize, Commodity, DemandEntry, EdgeDef, EdgeKind, EventEffect,
-    MapData, MapGeography, Milepost, MilepostId, Polyline, Terrain,
+    MapData, MapGeography, MapIndex, Milepost, MilepostId, Polyline, Terrain,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 /// Default embedded classic Empire Builder USA + Southern Canada `.ebm` map.
 pub const DEFAULT_EBM: &str = include_str!("../../maps/USAMAP.EBM");
@@ -43,17 +44,61 @@ pub fn build_default_ebm_map() -> MapData {
     parse_ebm(DEFAULT_EBM).expect("embedded USAMAP.EBM must parse cleanly")
 }
 
+/// Cached `MapIndex` for the default USA map (full geography included).
+pub fn default_map() -> &'static MapIndex {
+    static MAP: OnceLock<MapIndex> = OnceLock::new();
+    MAP.get_or_init(|| MapIndex::new(build_default_ebm_map()))
+}
+
+/// Cached `MapIndex` for server-side rules evaluation (skips unused vector
+/// geography contour tracing to stay well within Worker CPU budgets).
+pub fn default_server_map() -> &'static MapIndex {
+    static MAP: OnceLock<MapIndex> = OnceLock::new();
+    MAP.get_or_init(|| {
+        MapIndex::new(
+            parse_ebm_with_geography(DEFAULT_EBM, false)
+                .expect("embedded USAMAP.EBM must parse cleanly"),
+        )
+    })
+}
+
 /// Parse any EB Pronto / EBPEdit `.ebm` text map file into a `MapData` graph & deck.
 pub fn parse_ebm(text: &str) -> Result<MapData, String> {
+    parse_ebm_with_geography(text, true)
+}
+
+const FLAG_O: u8 = 1 << 0;
+const FLAG_L: u8 = 1 << 1;
+const FLAG_R: u8 = 1 << 2;
+const FLAG_Y: u8 = 1 << 3;
+
+fn encode_lower_flags(s: &str) -> u8 {
+    let mut f = 0u8;
+    for b in s.bytes() {
+        match b {
+            b'O' => f |= FLAG_O,
+            b'L' => f |= FLAG_L,
+            b'R' => f |= FLAG_R,
+            b'Y' => f |= FLAG_Y,
+            _ => {}
+        }
+    }
+    f
+}
+
+fn parse_ebm_with_geography(text: &str, include_geography: bool) -> Result<MapData, String> {
     let mut section = String::new();
     let mut map_kv: HashMap<String, String> = HashMap::new();
     let mut win_kv: HashMap<String, String> = HashMap::new();
-    let mut upper_dots: HashMap<(i32, i32), Vec<String>> = HashMap::new();
+    let mut upper_dots: HashMap<(i32, i32), Vec<&str>> = HashMap::new();
+    let mut lower_raw: Vec<(i32, i32, u8)> = Vec::new();
     let mut lower_dots: HashMap<(i32, i32), String> = HashMap::new();
-    let mut city_lines: Vec<String> = Vec::new();
-    let mut load_lines: Vec<String> = Vec::new();
-    let mut demand_lines: Vec<String> = Vec::new();
-    let mut event_lines: Vec<String> = Vec::new();
+    let mut city_lines: Vec<&str> = Vec::new();
+    let mut load_lines: Vec<&str> = Vec::new();
+    let mut demand_lines: Vec<&str> = Vec::new();
+    let mut event_lines: Vec<&str> = Vec::new();
+    let mut max_dot_x = 0i32;
+    let mut max_dot_y = 0i32;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -77,22 +122,33 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
                 }
             }
             "dots" => {
-                let parts: Vec<String> = line.split(';').map(|s| s.trim().to_string()).collect();
-                if parts.len() < 2 {
-                    continue;
-                }
-                if let Some((x, y, is_upper)) = parse_ebm_coord(&parts[0]) {
+                let mut it = line.split(';').map(str::trim);
+                let Some(coord) = it.next() else { continue };
+                let Some(first) = it.next() else { continue };
+                if let Some((x, y, is_upper)) = parse_ebm_coord(coord) {
                     if is_upper {
-                        upper_dots.insert((x, y), parts[1..].to_vec());
+                        let mut parts = Vec::with_capacity(3);
+                        parts.push(first);
+                        parts.extend(it);
+                        upper_dots.insert((x, y), parts);
                     } else {
-                        lower_dots.insert((x, y), parts[1].clone());
+                        if x > max_dot_x {
+                            max_dot_x = x;
+                        }
+                        if y > max_dot_y {
+                            max_dot_y = y;
+                        }
+                        lower_raw.push((x, y, encode_lower_flags(first)));
+                        if include_geography {
+                            lower_dots.insert((x, y), first.to_string());
+                        }
                     }
                 }
             }
-            "cities" => city_lines.push(line.to_string()),
-            "loads" => load_lines.push(line.to_string()),
-            "demands" => demand_lines.push(line.to_string()),
-            "events" => event_lines.push(line.to_string()),
+            "cities" => city_lines.push(line),
+            "loads" => load_lines.push(line),
+            "demands" => demand_lines.push(line),
+            "events" => event_lines.push(line),
             _ => {}
         }
     }
@@ -126,40 +182,48 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
         .unwrap_or(5);
 
     // Sub-grid dimensions: x in 0..=max_x, y in 0..=max_y
-    let max_x = (mp_x * 4).max(lower_dots.keys().map(|&(x, _)| x).max().unwrap_or(mp_x * 4));
-    let max_y = (mp_y * 4 - 1).max(
-        lower_dots
-            .keys()
-            .map(|&(_, y)| y)
-            .max()
-            .unwrap_or(mp_y * 4 - 1),
-    );
+    let max_x = (mp_x * 4).max(max_dot_x);
+    let max_y = (mp_y * 4 - 1).max(max_dot_y);
     let w = (max_x + 1) as usize;
     let h = (max_y + 1) as usize;
+
+    let mut lower_flags = vec![0u8; w * h];
+    for &(x, y, fl) in &lower_raw {
+        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+            lower_flags[y as usize * w + x as usize] = fl;
+        }
+    }
 
     // 1. Exterior ocean flood-fill bounded by 'O' (Ocean) and southern border 'Y' (y >= 2/3 height).
     //    Northern 'Y' (US-Canada border) is interior playable territory.
     let south_y_thresh = (max_y * 2) / 3;
-    let mut ext_pts: HashSet<(i32, i32)> = HashSet::new();
-    for (&(x, y), fl) in &lower_dots {
-        if fl.contains('O') || (fl.contains('Y') && y >= south_y_thresh) {
-            ext_pts.insert((x, y));
+    let mut is_ext = vec![false; w * h];
+    let mut ext_coords = Vec::new();
+    for y in 0..h {
+        let yi = y as i32;
+        let row_off = y * w;
+        for x in 0..w {
+            let fl = lower_flags[row_off + x];
+            if (fl & FLAG_O != 0) || ((fl & FLAG_Y != 0) && yi >= south_y_thresh) {
+                is_ext[row_off + x] = true;
+                ext_coords.push((x as i32, yi));
+            }
         }
     }
 
     let mut barrier = vec![false; w * h];
-    for &(x, y) in &ext_pts {
-        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-            barrier[y as usize * w + x as usize] = true;
-        }
+    for &(x, y) in &ext_coords {
+        barrier[y as usize * w + x as usize] = true;
         // Seal 8-connected diagonal steps so 4-connected flood-fill cannot leak.
         for dx in -1..=1 {
+            let bx = x + dx;
+            if bx < 0 || (bx as usize) >= w {
+                continue;
+            }
             for dy in -1..=1 {
-                if ext_pts.contains(&(x + dx, y + dy)) {
-                    let bx = x + dx;
-                    if bx >= 0 && y >= 0 && (bx as usize) < w && (y as usize) < h {
-                        barrier[y as usize * w + bx as usize] = true;
-                    }
+                let by = y + dy;
+                if by >= 0 && (by as usize) < h && is_ext[by as usize * w + bx as usize] {
+                    barrier[y as usize * w + bx as usize] = true;
                 }
             }
         }
@@ -253,7 +317,7 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
     }
 
     // 4. Enumerate all playable hex lattice mileposts (exact 63x36 staggered grid).
-    let mut grid_to_mp: HashMap<(i32, i32), MilepostId> = HashMap::new();
+    let mut grid_to_mp: Vec<Option<MilepostId>> = vec![None; w * h];
     let mut mileposts: Vec<Milepost> = Vec::new();
     let mut mp_subcoords: Vec<(i32, i32)> = Vec::new();
     let mut mp_regions: HashMap<MilepostId, String> = HashMap::new();
@@ -268,11 +332,11 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
             }
             let explicit = upper_dots.get(&(sx, sy));
             let (terrain, city_name, region) = if let Some(parts) = explicit {
-                let code = parts[0].as_str();
+                let code = parts[0];
                 if code == "H" || code == "W" {
                     continue;
                 }
-                let reg = parts.get(1).cloned().unwrap_or_default();
+                let reg = parts.get(1).copied().unwrap_or("");
                 let t = match code {
                     "M" => Terrain::Mountain,
                     "A" => Terrain::Alpine,
@@ -280,7 +344,11 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
                     _ => Terrain::Clear,
                 };
                 let cname = if code == "C" {
-                    parts.get(2).cloned().filter(|s| !s.is_empty())
+                    parts
+                        .get(2)
+                        .copied()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
                 } else {
                     None
                 };
@@ -290,15 +358,15 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
                 if ocean[idx] || barrier[idx] {
                     continue;
                 }
-                (Terrain::Clear, None, String::new())
+                (Terrain::Clear, None, "")
             };
 
             let id = mileposts.len() as MilepostId;
             let (wx, wy) = sub_to_world(sx, sy);
-            grid_to_mp.insert((sx, sy), id);
+            grid_to_mp[sy as usize * w + sx as usize] = Some(id);
             mp_subcoords.push((sx, sy));
             if !region.is_empty() {
-                mp_regions.insert(id, region);
+                mp_regions.insert(id, region.to_string());
             }
             if let Some(cn) = city_name {
                 city_centers.push((cn, id, (sx, sy)));
@@ -335,10 +403,14 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
         let mut city_mps = vec![center_id];
         if size == CitySize::Major {
             for (dx, dy) in [(0, -4), (0, 4), (-4, -2), (-4, 2), (4, -2), (4, 2)] {
-                if let Some(&nb) = grid_to_mp.get(&(cx + dx, cy + dy)) {
-                    if !claimed_by_city.contains(&nb) {
-                        claimed_by_city.insert(nb);
-                        city_mps.push(nb);
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                    if let Some(nb) = grid_to_mp[ny as usize * w + nx as usize] {
+                        if !claimed_by_city.contains(&nb) {
+                            claimed_by_city.insert(nb);
+                            city_mps.push(nb);
+                        }
                     }
                 }
             }
@@ -366,20 +438,19 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
     }
 
     // 6. Build hex edges with exact River ('R' -> +$2M), Lake ('L' -> +$2M), and Ocean ('O' -> +$3M) detection.
-    let mut edges: Vec<EdgeDef> = Vec::new();
-    let mut seen_edges: HashSet<(MilepostId, MilepostId)> = HashSet::new();
+    let mut edges: Vec<EdgeDef> = Vec::with_capacity(mileposts.len() * 3);
 
     for (i, &(x1, y1)) in mp_subcoords.iter().enumerate() {
         let a_id = i as MilepostId;
         for (dx, dy) in [(0, 4), (4, -2), (4, 2)] {
             let (x2, y2) = (x1 + dx, y1 + dy);
-            let Some(&b_id) = grid_to_mp.get(&(x2, y2)) else {
+            if x2 < 0 || y2 < 0 || (x2 as usize) >= w || (y2 as usize) >= h {
+                continue;
+            }
+            let Some(b_id) = grid_to_mp[y2 as usize * w + x2 as usize] else {
                 continue;
             };
             let ek = edge_key(a_id, b_id);
-            if !seen_edges.insert(ek) {
-                continue;
-            }
 
             let same_major = mileposts[a_id as usize].terrain == Terrain::MajorCity
                 && mileposts[b_id as usize].terrain == Terrain::MajorCity
@@ -396,24 +467,17 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
             }
 
             // Sample sub-grid cells along the segment from (x1, y1) to (x2, y2).
-            let mut crosses_ocean = false;
-            let mut crosses_lake = false;
-            let mut crosses_river = false;
+            let mut flags = 0u8;
             for step in 1..=3 {
                 let sx = (x1 * (4 - step) + x2 * step + 2) / 4;
                 let sy = (y1 * (4 - step) + y2 * step + 2) / 4;
-                if let Some(fl) = lower_dots.get(&(sx, sy)) {
-                    if fl.contains('O') {
-                        crosses_ocean = true;
-                    }
-                    if fl.contains('L') {
-                        crosses_lake = true;
-                    }
-                    if fl.contains('R') {
-                        crosses_river = true;
-                    }
+                if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
+                    flags |= lower_flags[sy as usize * w + sx as usize];
                 }
             }
+            let crosses_ocean = flags & FLAG_O != 0;
+            let crosses_lake = flags & FLAG_L != 0;
+            let crosses_river = flags & FLAG_R != 0;
 
             if crosses_ocean && !coastline_cross {
                 continue;
@@ -609,8 +673,20 @@ pub fn parse_ebm(text: &str) -> Result<MapData, String> {
         });
     }
 
-    // 9. Build crisp vector geography directly from the .ebm sub-grid!
-    let geography = build_ebm_geography(w, h, &ocean, &lower_dots);
+    // 9. Build crisp vector geography directly from the .ebm sub-grid (when requested).
+    let geography = if include_geography {
+        build_ebm_geography(w, h, &ocean, &lower_dots)
+    } else {
+        let (world_w, world_h) = sub_to_world(w as i32, h as i32);
+        MapGeography {
+            width: world_w,
+            height: world_h,
+            land_polygons: Vec::new(),
+            lake_polygons: Vec::new(),
+            rivers: Vec::new(),
+            borders: Vec::new(),
+        }
+    };
 
     Ok(MapData {
         id,

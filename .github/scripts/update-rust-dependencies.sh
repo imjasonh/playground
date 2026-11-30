@@ -170,4 +170,33 @@ else
   echo "- ❌ Could not discover ESP32 firmware crates." >> "$GITHUB_STEP_SUMMARY"
 fi
 
+if uatu_json=$(bash .github/scripts/discover-uatu-apps.sh --all) &&
+  uatu_lines=$(printf '%s' "$uatu_json" | jq -r '.[]'); then
+  while IFS= read -r app; do
+    [ -n "$app" ] || continue
+    echo "::group::Update and verify ${app}/uatu"
+    (
+      set -euo pipefail
+      cd "$app/uatu"
+      cargo update
+      if [ -f guest/Cargo.toml ]; then
+        (cd guest && cargo update)
+      fi
+    )
+    uatu_update_status=$?
+    if [ "$uatu_update_status" -eq 0 ] && bash .github/scripts/test-uatu-app.sh "$app"; then
+      echo "- ✅ \`${app}/uatu\`: dependencies updated and simulation passed" >> "$GITHUB_STEP_SUMMARY"
+    else
+      result=failure
+      echo "::error title=uatu checks failed::${app}/uatu: cargo update or test-uatu-app.sh"
+      echo "- ❌ \`${app}/uatu\`: update or simulation failed" >> "$GITHUB_STEP_SUMMARY"
+    fi
+    echo "::endgroup::"
+  done <<< "$uatu_lines"
+else
+  result=failure
+  echo "::error title=uatu discovery failed::Could not discover uatu harnesses."
+  echo "- ❌ Could not discover uatu harnesses." >> "$GITHUB_STEP_SUMMARY"
+fi
+
 echo "result=${result}" >> "$GITHUB_OUTPUT"
