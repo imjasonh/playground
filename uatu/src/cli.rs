@@ -43,25 +43,7 @@ where
     T: Target,
     F: Fn(bool) -> T,
 {
-    run_target_args(
-        target_name,
-        default_guest,
-        env::args().skip(1).collect(),
-        make_target,
-    )
-}
-
-/// [`run_target`] with explicit arguments, starting at the subcommand.
-pub fn run_target_args<T, F>(
-    target_name: &str,
-    default_guest: &Path,
-    mut args: Vec<String>,
-    make_target: F,
-) -> ExitCode
-where
-    T: Target,
-    F: Fn(bool) -> T,
-{
+    let mut args: Vec<String> = env::args().skip(1).collect();
     let mut guest = env::var_os(GUEST_ENV).map(PathBuf::from);
     if let Some(i) = args.iter().position(|a| a == "--guest") {
         let Some(path) = args.get(i + 1).cloned() else {
@@ -71,6 +53,22 @@ where
         guest = Some(PathBuf::from(path));
         args.drain(i..i + 2);
     }
+    let guest = guest.unwrap_or_else(|| default_guest.to_path_buf());
+    run_target_args(target_name, &guest, args, make_target)
+}
+
+/// [`run_target`] with the guest and the arguments, starting at the
+/// subcommand, already chosen.
+pub fn run_target_args<T, F>(
+    target_name: &str,
+    guest: &Path,
+    args: Vec<String>,
+    make_target: F,
+) -> ExitCode
+where
+    T: Target,
+    F: Fn(bool) -> T,
+{
     if args.is_empty() {
         print_usage(target_name);
         return ExitCode::from(2);
@@ -80,8 +78,7 @@ where
         return ExitCode::SUCCESS;
     }
 
-    let guest = guest.unwrap_or_else(|| default_guest.to_path_buf());
-    let engine = match DetEngine::from_wasm_file(&guest) {
+    let engine = match DetEngine::from_wasm_file(guest) {
         Ok(e) => e,
         Err(e) => {
             eprintln!(
