@@ -30,6 +30,8 @@ assert_eq "$(discover rails-server/uatu/src/target.rs)" '["rails-server"]' \
   "a change in an app's uatu harness selects that app"
 assert_eq "$(discover uatu/src/sim.rs)" "$all" \
   "a change in uatu/ selects every uatu-enabled codebase"
+assert_eq "$(discover uatu-cf/src/lib.rs)" "$all" \
+  "a change in uatu-cf/ selects every uatu-enabled codebase"
 assert_eq "$(discover .github/scripts/test-uatu-app.sh)" "$all" \
   "a change to test-uatu-app.sh selects every uatu-enabled codebase"
 assert_eq "$(discover .github/scripts/discover-uatu-apps.sh)" "$all" \

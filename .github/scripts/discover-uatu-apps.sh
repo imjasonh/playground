@@ -8,8 +8,8 @@
 #
 #   discover-uatu-apps.sh --from-changes [path...]
 #     List uatu-enabled codebases touched by the given paths (or stdin when no
-#     args). A change under uatu/ or to the uatu CI scripts selects every
-#     uatu-enabled codebase.
+#     args). A change under uatu/ or uatu-cf/, or to the uatu CI scripts,
+#     selects every uatu-enabled codebase.
 #
 # Paths are relative to the working directory, the repository root in CI.
 set -euo pipefail
@@ -37,7 +37,7 @@ from_changes() {
   local path name
   while IFS= read -r path; do
     case "$path" in
-      uatu/* | .github/scripts/test-uatu-app.sh | .github/scripts/discover-uatu-apps.sh)
+      uatu/* | uatu-cf/* | .github/scripts/test-uatu-app.sh | .github/scripts/discover-uatu-apps.sh)
         every_uatu_app
         continue
         ;;
