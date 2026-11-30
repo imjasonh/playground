@@ -33,7 +33,9 @@ Cloudflare Worker this way.
 ### Command guests
 
 A command guest is an ordinary WASI preview1 program that exports
-`_start`, for example from `wasi-sdk`, `wasm32-wasip1` Rust, or TinyGo.
+`_start`, for example from `wasi-sdk`, `wasm32-wasip1` Rust, TinyGo, or Go
+with `GOOS=wasip1 GOARCH=wasm`. [`liquid/uatu`](../liquid/uatu) runs a Go
+program this way.
 Each instance runs one operation:
 
 - The operation's bytes are the program's stdin.
@@ -138,7 +140,8 @@ one built by another toolchain.
 model the environment behind `uatu.call` or check what the program
 returns, write a harness: a crate in `<app>/uatu/` that implements
 `uatu::target::Target` and calls `uatu::cli::run_target`.
-[`git-server/uatu`](../git-server/uatu) is an example, and
+[`git-server/uatu`](../git-server/uatu) is an example,
+[`liquid/uatu`](../liquid/uatu) is one with a Go command guest, and
 `src/command.rs` is a small one for command guests.
 
 1. Build the guest. For a Rust app, add a `wasm32-unknown-unknown`
@@ -152,7 +155,8 @@ returns, write a harness: a crate in `<app>/uatu/` that implements
 
 The `uatu` job in CI finds each `<app>/uatu/` crate and runs
 `.github/scripts/test-uatu-app.sh` on it: format, clippy, tests,
-`check-determinism`, and a short `explore`.
+`check-determinism`, and a short `explore`. It installs Go first when the app
+has a `go.mod`.
 
 ## Source layout
 

@@ -129,6 +129,10 @@ go test ./...
 CI runs `go build ./...` and `go test -race ./...`. The UI tests drive the
 model with real bubblezone zones and a fake clock.
 
+[`uatu/`](uatu) also tests the simulation with uatu. It compiles a Go
+program for `GOOS=wasip1`, runs generated scripts against the `sim` package,
+and checks that particles stay in the tank, under the speed cap, and finite.
+
 ## Record the demo
 
 `demo/record.sh` builds the program, runs it under
