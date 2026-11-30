@@ -1,0 +1,71 @@
+package uatu
+
+import (
+	"testing"
+)
+
+func TestDrawsStayInRange(t *testing.T) {
+	for range 1000 {
+		if n := Intn(7); n < 0 || n >= 7 {
+			t.Fatalf("Intn(7) = %d", n)
+		}
+		if n := IntRange(-3, 3); n < -3 || n > 3 {
+			t.Fatalf("IntRange(-3, 3) = %d", n)
+		}
+		if f := Float64(); f < 0 || f >= 1 {
+			t.Fatalf("Float64() = %v", f)
+		}
+		if s := Pick([]string{"a", "b"}); s != "a" && s != "b" {
+			t.Fatalf("Pick = %q", s)
+		}
+	}
+	if got := len(Bytes(5)); got != 5 {
+		t.Errorf("len(Bytes(5)) = %d", got)
+	}
+}
+
+func TestIntRangeFullWidth(t *testing.T) {
+	// The bound wraps to 0, which must not panic or divide by zero.
+	_ = IntRange(-1<<63, 1<<63-1)
+}
+
+func TestPanics(t *testing.T) {
+	for name, f := range map[string]func(){
+		"Intn(0)":        func() { Intn(0) },
+		"IntRange(1, 0)": func() { IntRange(1, 0) },
+		"Pick(nil)":      func() { Pick[int](nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not panic", name)
+				}
+			}()
+			f()
+		})
+	}
+}
+
+type fakeTB struct {
+	testing.TB
+	failed string
+}
+
+func (f *fakeTB) Helper() {}
+
+func (f *fakeTB) Fatalf(format string, args ...any) {
+	f.failed = format
+}
+
+func TestAlways(t *testing.T) {
+	tb := &fakeTB{}
+	Always(tb, "holds", true, "unused")
+	if tb.failed != "" {
+		t.Errorf("Always(true) failed the test")
+	}
+	Always(tb, "breaks", false, "x = %d", 3)
+	if tb.failed == "" {
+		t.Errorf("Always(false) did not fail the test")
+	}
+	Sometimes("anything", false)
+}
