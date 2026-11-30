@@ -275,8 +275,12 @@ pub struct Universe<T: Target> {
     pub tick_starts: Vec<usize>,
     pub target: T,
     pub ledger: PropertyLedger,
+    /// The last [`TRACE_CAP`] events.
     pub trace: Vec<String>,
 }
+
+/// How many trace events a [`Universe`] keeps.
+pub const TRACE_CAP: usize = 400;
 
 impl<T: Target> Universe<T> {
     /// Creates a universe that draws random choices from `seed`.
@@ -1041,9 +1045,10 @@ impl<T: Target> Universe<T> {
     }
 
     fn log_event(&mut self, msg: String) {
-        if self.trace.len() < 400 {
-            self.trace.push(format!("[s{:04}] {msg}", self.step));
+        if self.trace.len() == TRACE_CAP {
+            self.trace.remove(0);
         }
+        self.trace.push(format!("[s{:04}] {msg}", self.step));
     }
 
     /// Compact deterministic state digest (useful for asserting bit-for-bit
