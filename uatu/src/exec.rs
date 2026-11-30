@@ -11,9 +11,13 @@
 //! draws the program logged are the smaller ones.
 //!
 //! `go test -exec 'uatu exec'` runs a test binary as
-//! `uatu exec pkg.test -test.paniconexit0 -test.timeout=10m0s ...`. For a
-//! Go test binary, uatu lists the tests and runs each one on its own, so
-//! that one test's draws don't change another's.
+//! `uatu exec pkg.test -test.paniconexit0 -test.timeout=10m0s ...` in the
+//! package's directory. For a Go test binary, uatu lists the tests and runs
+//! each one on its own, so that one test's draws don't change another's.
+//! It skips examples, which need a temporary file that the WASI shim can't
+//! provide, and benchmarks, which can't time anything because the guest's
+//! clock stands still during a run. It stops searching a test once 90% of
+//! `-test.timeout` has passed.
 //!
 //! Environment variables:
 //!
@@ -26,7 +30,11 @@
 //! - `UATU_SHRINK_RUNS`: replays the shrinker may spend (default 300).
 //! - `UATU_RECIPE_DIR`: where to write the recipes of failing runs
 //!   (default the temporary directory).
-//! - `UATU_REPLAY`: a recipe to replay instead of searching.
+//! - `UATU_REPLAY`: a recipe to replay instead of searching. The replay
+//!   uses the arguments the recipe saved.
+//!
+//! A relative path in `UATU_RECIPE_DIR` or `UATU_REPLAY` is resolved from
+//! the package's directory, where `go test` runs the binary.
 
 use crate::choices::Choices;
 use crate::properties::{PropertyLedger, Violation};
@@ -37,7 +45,7 @@ use crate::vm::{CommandOutput, DetEngine};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_RUNS: u64 = 100;
 const DEFAULT_FUEL: u64 = 100_000_000_000;
@@ -157,11 +165,14 @@ impl Target for ExecTarget {
     }
 }
 
-/// A recipe file: the run's recipe and the Go test it ran, if any.
+/// A recipe file: the run's recipe, the Go test it ran, if any, and the
+/// program's arguments, which are in its memory and so change the run.
 #[derive(Debug, Serialize, Deserialize)]
 struct ExecRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     test: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    args: Option<Vec<String>>,
     recipe: ReplayRecipe,
 }
 
@@ -174,6 +185,9 @@ struct Settings {
     replay: Option<PathBuf>,
 }
 
+/// The largest whole number that an `f64` holds below `u64::MAX`.
+const MAX_F64_U64: f64 = 18_446_744_073_709_549_568.0;
+
 /// Reads a whole number from `name`, written as digits or as `4e9`.
 fn env_num(name: &str) -> Result<Option<u64>, String> {
     let Some(v) = std::env::var(name).ok().filter(|v| !v.is_empty()) else {
@@ -184,7 +198,7 @@ fn env_num(name: &str) -> Result<Option<u64>, String> {
         .or_else(|| {
             v.parse::<f64>()
                 .ok()
-                .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                .filter(|f| (0.0..=MAX_F64_U64).contains(f) && f.fract() == 0.0)
                 .map(|f| f as u64)
         })
         .map(Some)
@@ -208,13 +222,14 @@ impl Settings {
             seed,
             fuel: env_num("UATU_FUEL")?.unwrap_or(DEFAULT_FUEL),
             shrink_runs: env_num("UATU_SHRINK_RUNS")?.map_or(DEFAULT_SHRINK_RUNS, |n| n as usize),
-            recipe_dir: std::env::var_os("UATU_RECIPE_DIR")
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir),
+            recipe_dir: absolute(
+                std::env::var_os("UATU_RECIPE_DIR")
+                    .filter(|d| !d.is_empty())
+                    .map_or_else(std::env::temp_dir, PathBuf::from),
+            ),
             replay: std::env::var_os("UATU_REPLAY")
                 .filter(|p| !p.is_empty())
-                .map(PathBuf::from),
+                .map(|p| absolute(PathBuf::from(p))),
         })
     }
 
@@ -232,6 +247,40 @@ impl Settings {
             },
         }
     }
+}
+
+/// `path` made absolute, so that a printed path works from any directory.
+fn absolute(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+/// Parses a Go duration such as `10m0s` or `1h30m`. Returns `None` for a
+/// zero duration, which means no timeout.
+fn go_duration(s: &str) -> Option<Duration> {
+    let mut total = 0f64;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let n: f64 = rest[..num_len].parse().ok()?;
+        rest = &rest[num_len..];
+        let unit_len = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let secs = match &rest[..unit_len] {
+            "h" => 3600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            "ms" => 1e-3,
+            "us" | "µs" => 1e-6,
+            "ns" => 1e-9,
+            _ => return None,
+        };
+        rest = &rest[unit_len..];
+        total += n * secs;
+    }
+    (total > 0.0).then(|| Duration::from_secs_f64(total))
 }
 
 fn is_go_test(args: &[String]) -> bool {
@@ -255,8 +304,15 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 /// `args` with `-test.<name>` removed and `-test.<name>=value` added.
 fn with_flag(args: &[String], name: &str, value: &str) -> Vec<String> {
+    let mut out = without_flag(args, name);
+    out.push(format!("-test.{name}={value}"));
+    out
+}
+
+/// `args` with `-test.<name>` removed, in either `-x=v` or `-x v` form.
+fn without_flag(args: &[String], name: &str) -> Vec<String> {
     let flag = format!("-test.{name}");
-    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut out = Vec::with_capacity(args.len());
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if *a == flag {
@@ -268,8 +324,26 @@ fn with_flag(args: &[String], name: &str, value: &str) -> Vec<String> {
         }
         out.push(a.clone());
     }
-    out.push(format!("{flag}={value}"));
     out
+}
+
+/// Reports whether boolean flag `-test.<name>` is set in `args`.
+fn bool_flag(args: &[String], name: &str) -> bool {
+    let flag = format!("-test.{name}");
+    args.iter()
+        .any(|a| *a == flag || a.strip_prefix(&flag) == Some("=true"))
+}
+
+/// Quotes `s` for a POSIX shell when it needs it.
+fn sh_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
 }
 
 /// Escapes regular expression metacharacters in a Go test name.
@@ -288,6 +362,8 @@ struct Runner {
     compiled: DetEngine,
     program: String,
     settings: Settings,
+    /// When to stop searching for failures, from `-test.timeout`.
+    deadline: Option<Instant>,
 }
 
 /// One finished universe.
@@ -330,12 +406,25 @@ impl Runner {
         Ok(Self::judge(u))
     }
 
-    fn print_output(out: Option<&CommandOutput>, strip_pass: bool) {
+    /// Prints a run's output. For one test of several, drops the binary's
+    /// closing `PASS` or `FAIL` line, and drops the test's own `--- PASS`
+    /// line when uatu fails it.
+    fn print_output(out: Option<&CommandOutput>, test: Option<&str>, failed: bool) {
         let Some(out) = out else { return };
         let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if strip_pass {
-            if let Some(s) = stdout.strip_suffix("PASS\n") {
+        if let Some(t) = test {
+            if let Some(s) = stdout
+                .strip_suffix("PASS\n")
+                .or_else(|| stdout.strip_suffix("FAIL\n"))
+            {
                 stdout = s.to_string();
+            }
+            if failed {
+                let pass = format!("--- PASS: {t} ");
+                stdout = stdout
+                    .split_inclusive('\n')
+                    .filter(|l| !l.starts_with(&pass))
+                    .collect();
             }
         }
         print!("{stdout}");
@@ -345,21 +434,28 @@ impl Runner {
     fn write_recipe(
         &self,
         test: Option<&str>,
+        args: &[String],
         recipe: ReplayRecipe,
         seed: u64,
     ) -> Result<PathBuf, String> {
         let name = test.unwrap_or("run");
+        let program = self.program.trim_end_matches(".wasm");
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let dir = fnv(0xcbf2_9ce4_8422_2325, cwd.as_os_str().as_encoded_bytes()) & 0xffff_ffff;
         let path = self
             .settings
             .recipe_dir
-            .join(format!("uatu-{name}-{seed}.json"));
+            .join(format!("uatu-{program}-{dir:08x}-{name}-{seed}.json"));
         let file = ExecRecipe {
             test: test.map(str::to_string),
+            args: Some(args.to_vec()),
             recipe,
         };
         let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::create_dir_all(&self.settings.recipe_dir)
-            .and_then(|()| std::fs::write(&path, json))
+            .and_then(|()| std::fs::write(&tmp, json))
+            .and_then(|()| std::fs::rename(&tmp, &path))
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         Ok(path)
     }
@@ -372,11 +468,15 @@ impl Runner {
             .map(|p| p.display().to_string())
             .unwrap_or(me);
         let run = test
-            .map(|t| format!(" -run '^{}$'", quote_meta(t)))
+            .map(|t| format!(" -run {}", sh_quote(&format!("^{}$", quote_meta(t)))))
+            .unwrap_or_default();
+        let cwd = std::env::current_dir()
+            .map(|d| format!("cd {} && ", sh_quote(&d.display().to_string())))
             .unwrap_or_default();
         format!(
-            "UATU_REPLAY={} GOOS=wasip1 GOARCH=wasm go test -exec '{me} exec'{run} .",
-            path.display()
+            "{cwd}UATU_REPLAY={} GOOS=wasip1 GOARCH=wasm go test -count=1 -exec {}{run} .",
+            sh_quote(&path.display().to_string()),
+            sh_quote(&format!("{me} exec")),
         )
     }
 
@@ -388,13 +488,14 @@ impl Runner {
         let mut sometimes = PropertyLedger::default();
         let mut first: Option<CommandOutput> = None;
         let mut runs = 0;
+        let mut out_of_time = false;
         for i in 0..self.settings.runs {
             let seed = self.settings.seed.wrapping_add(i);
             let RunResult { universe, failure } = self.run_seed(&engine, seed)?;
             runs += 1;
             if let Some(v) = failure {
                 return self
-                    .report_failure(&engine, test, universe, v, seed, runs)
+                    .report_failure(test, args, universe, v, seed, runs)
                     .map(|()| false);
             }
             sometimes.merge_from(&universe.ledger);
@@ -404,14 +505,21 @@ impl Runner {
             if universe.guest_draws == 0 {
                 break;
             }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                out_of_time = runs < self.settings.runs;
+                break;
+            }
         }
-        Self::print_output(first.as_ref(), test.is_some());
         let never: Vec<&String> = sometimes
             .sometimes
             .iter()
             .filter(|(_, &n)| n == 0)
             .map(|(name, _)| name)
             .collect();
+        Self::print_output(first.as_ref(), test, !never.is_empty());
+        if out_of_time {
+            eprintln!("uatu: {label}: stopped after {runs} runs to leave time in -test.timeout");
+        }
         if !never.is_empty() {
             eprintln!(
                 "uatu: {label}: sometimes never held in {runs} runs (seeds {}..{}): {}",
@@ -438,14 +546,15 @@ impl Runner {
 
     fn report_failure(
         &self,
-        engine: &DetEngine,
         test: Option<&str>,
+        args: &[String],
         universe: Universe<ExecTarget>,
         violation: Violation,
         seed: u64,
         runs: u64,
     ) -> Result<(), String> {
         let label = test.unwrap_or(&self.program);
+        let engine = &self.engine(args);
         eprintln!(
             "uatu: {label} failed {} on run {runs} (seed {seed})",
             violation.property
@@ -480,8 +589,8 @@ impl Runner {
         } else {
             recipe.choices = Some(universe.choices.record().to_vec());
         }
-        Self::print_output(output.as_ref(), false);
-        let path = self.write_recipe(test, recipe, seed)?;
+        Self::print_output(output.as_ref(), test, true);
+        let path = self.write_recipe(test, args, recipe, seed)?;
         eprintln!("uatu: {}: {}", violation.property, violation.detail);
         eprintln!("uatu: recipe: {}", path.display());
         eprintln!("uatu: replay: {}", self.replay_hint(test, &path));
@@ -493,9 +602,10 @@ impl Runner {
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let file: ExecRecipe =
             serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
-        let args = match &file.test {
-            Some(t) => with_flag(args, "run", &format!("^{}$", quote_meta(t))),
-            None => args.to_vec(),
+        let args = match (&file.args, &file.test) {
+            (Some(saved), _) => saved.clone(),
+            (None, Some(t)) => with_flag(args, "run", &format!("^{}$", quote_meta(t))),
+            (None, None) => args.to_vec(),
         };
         let engine = self.engine(&args);
         let result = Self::judge(Universe::replay(
@@ -503,7 +613,17 @@ impl Runner {
             ExecTarget::default(),
             &file.recipe,
         )?);
-        Self::print_output(result.universe.target.last.as_ref(), false);
+        let out = result.universe.target.last.as_ref();
+        Self::print_output(out, None, false);
+        if out.is_some_and(|o| {
+            String::from_utf8_lossy(&o.stderr).contains("testing: warning: no tests to run")
+        }) {
+            return Err(format!(
+                "{} ran no tests; was {} renamed?",
+                path.display(),
+                file.test.as_deref().unwrap_or("the test")
+            ));
+        }
         match result.failure {
             Some(v) => {
                 eprintln!("uatu: replay failed {}: {}", v.property, v.detail);
@@ -517,6 +637,7 @@ impl Runner {
     }
 
     /// Lists the Go tests, examples, and fuzz targets that `args` selects.
+    /// Benchmarks are left out: they run only with `-test.bench`.
     fn list_tests(&self, args: &[String]) -> Result<Vec<String>, String> {
         let pattern = flag_value(args, "run").unwrap_or(".");
         let engine = self.engine(&[format!("-test.list={pattern}")]);
@@ -540,21 +661,49 @@ impl Runner {
             .collect())
     }
 
+    /// Runs the program once and prints its output.
+    fn run_once(&self, args: &[String]) -> Result<bool, String> {
+        let result = self.run_seed(&self.engine(args), self.settings.seed)?;
+        Self::print_output(result.universe.target.last.as_ref(), None, false);
+        if let Some(v) = &result.failure {
+            eprintln!("uatu: {}: {}", v.property, v.detail);
+        }
+        Ok(result.failure.is_none())
+    }
+
     fn go_test(&self, args: &[String]) -> Result<bool, String> {
+        if flag_value(args, "list").is_some() {
+            return self.run_once(args);
+        }
         let pattern = flag_value(args, "run").unwrap_or("");
-        if pattern.contains('/') {
-            return self.search(None, args);
+        if flag_value(args, "bench").is_some_and(|b| !b.is_empty()) {
+            eprintln!("uatu: skipping benchmarks: the guest's clock stands still during a run");
         }
-        let tests = self.list_tests(args)?;
-        if tests.is_empty() {
-            return self.search(None, args);
-        }
+        let test_args = without_flag(args, "bench");
+        let tests = if pattern.contains('/') {
+            Vec::new()
+        } else {
+            self.list_tests(args)?
+        };
         let mut ok = true;
-        for t in &tests {
-            let run_args = with_flag(args, "run", &format!("^{}$", quote_meta(t)));
-            ok &= self.search(Some(t), &run_args)?;
+        if tests.is_empty() {
+            ok = self.search(None, &test_args)?;
+        } else {
+            for t in &tests {
+                if t.starts_with("Example") {
+                    println!("--- SKIP: {t} (uatu can't run examples)");
+                    continue;
+                }
+                let run_args = with_flag(&test_args, "run", &format!("^{}$", quote_meta(t)));
+                ok &= self.search(Some(t), &run_args)?;
+                if !ok && bool_flag(args, "failfast") {
+                    break;
+                }
+            }
         }
-        println!("{}", if ok { "PASS" } else { "FAIL" });
+        if !tests.is_empty() {
+            println!("{}", if ok { "PASS" } else { "FAIL" });
+        }
         Ok(ok)
     }
 }
@@ -563,6 +712,9 @@ impl Runner {
 pub fn run(wasm: &Path, args: Vec<String>) -> ExitCode {
     let result = Settings::from_env().and_then(|settings| {
         let raw = std::fs::read(wasm).map_err(|e| format!("read {}: {e}", wasm.display()))?;
+        let deadline = flag_value(&args, "timeout")
+            .and_then(go_duration)
+            .map(|t| Instant::now() + t.mul_f64(0.9));
         let runner = Runner {
             compiled: DetEngine::without_coverage(&raw)?,
             program: wasm
@@ -570,6 +722,7 @@ pub fn run(wasm: &Path, args: Vec<String>) -> ExitCode {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "guest".to_string()),
             settings,
+            deadline,
         };
         if let Some(path) = &runner.settings.replay {
             runner.replay(path, &args)
@@ -618,6 +771,36 @@ mod tests {
             vec!["-test.paniconexit0", "-test.v", "-test.run=^TestB$"]
         );
         assert!(is_go_test(&args));
+    }
+
+    #[test]
+    fn reads_flags() {
+        let args: Vec<String> = ["-test.failfast", "-test.bench=.", "-test.short=false"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(bool_flag(&args, "failfast"));
+        assert!(!bool_flag(&args, "short"));
+        assert_eq!(
+            without_flag(&args, "bench"),
+            vec!["-test.failfast", "-test.short=false"]
+        );
+    }
+
+    #[test]
+    fn parses_go_durations() {
+        assert_eq!(go_duration("10m0s"), Some(Duration::from_secs(600)));
+        assert_eq!(go_duration("1h30m"), Some(Duration::from_secs(5400)));
+        assert_eq!(go_duration("1.5s"), Some(Duration::from_millis(1500)));
+        assert_eq!(go_duration("0s"), None);
+        assert_eq!(go_duration("ten"), None);
+    }
+
+    #[test]
+    fn quotes_for_the_shell() {
+        assert_eq!(sh_quote("/tmp/a.json"), "/tmp/a.json");
+        assert_eq!(sh_quote("^TestA$"), "'^TestA$'");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
     }
 
     #[test]
@@ -673,6 +856,7 @@ mod tests {
                 recipe_dir,
                 replay: None,
             },
+            deadline: None,
         }
     }
 
