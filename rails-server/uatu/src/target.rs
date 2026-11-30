@@ -13,13 +13,14 @@ use crate::services::FaultConfig;
 use crate::services::SimBackend;
 use crate::workload::OpMeta;
 use crate::workload::RailsClientModel;
-use rails_server::engine::ebm::default_map;
+use rails_server::engine::ebm::default_server_map;
 use rails_server::engine::map::Card;
 use rails_server::engine::protocol::ServerMsg;
 use rails_server::engine::rules::connected_major_cities_count;
 use rails_server::engine::rules::verify_invariants;
 use rails_server::engine::state::GameMode;
 use rails_server::engine::state::TurnPhase;
+use rails_server::engine::state::PLAYER_COLORS;
 use rails_server::room::RoomDoc;
 use std::collections::BTreeSet;
 use uatu::properties::PropertyLedger;
@@ -28,7 +29,7 @@ use uatu::target::ReqHandled;
 use uatu::target::Target;
 
 /// Per-worker metadata tracked alongside each `rails-server` Worker VM.
-/// Pre-operation fields are snapshotted at `DoBegin -> GateAcquired` (the
+/// Pre-operation fields are snapshotted at `BeginGate -> GateAcquired` (the
 /// exact Durable Object serialization point) so concurrent workers on the same
 /// room do not produce stale pre-state observations.
 #[derive(Debug, Clone)]
@@ -167,7 +168,7 @@ impl Target for RailsServerTarget {
             .backend
             .execute(worker_id, active_worker_ids, &req, &self.faults, rng);
 
-        // Snapshot room state at the exact DO serialization point (`DoBegin -> GateAcquired`).
+        // Snapshot room state at the exact DO serialization point (`BeginGate -> GateAcquired`).
         if let (HostReq::BeginGate { room }, HostResp::GateAcquired) = (&req, &resp) {
             if let Some(sim_room) = self.backend.rooms.get(room) {
                 if let Some(doc) = sim_room.parsed_doc() {
@@ -254,7 +255,7 @@ impl Target for RailsServerTarget {
 
     fn on_complete(
         &mut self,
-        _worker_id: u64,
+        worker_id: u64,
         meta: &Self::OpMeta,
         result_bytes: &[u8],
         step: u64,
@@ -262,6 +263,9 @@ impl Target for RailsServerTarget {
     ) -> String {
         let res: GuestResult =
             serde_json::from_slice(result_bytes).expect("valid GuestResult json");
+        let op_frames = op_room(&meta.op)
+            .map(|room| self.backend.take_op_frames(room, worker_id))
+            .unwrap_or_default();
 
         match (&meta.op, res) {
             (OpMeta::CreateRoom { forced_collision }, GuestResult::Http { status, body, .. }) => {
@@ -330,7 +334,7 @@ impl Target for RailsServerTarget {
             (OpMeta::HttpProbe { kind }, GuestResult::Http { status, .. }) => {
                 let expected_ok = match *kind {
                     "health" => status == 200,
-                    "options" => status == 204,
+                    "options" | "options_ws" => status == 204,
                     "short_code" | "bad_chars" => status == 400,
                     "not_found" => status == 404,
                     _ => true,
@@ -347,13 +351,12 @@ impl Target for RailsServerTarget {
                 OpMeta::WsJoin {
                     room,
                     ws_id,
-                    had_seat_before: _,
                     reconnect_token,
                 },
                 GuestResult::WsHandled { ok, .. },
             ) => {
                 if ok && !meta.had_do_error {
-                    let frames = self.last_frames_for_ws(room, *ws_id);
+                    let frames = frames_for_ws(&op_frames, *ws_id);
                     for f in &frames {
                         if let Ok(ServerMsg::Welcome {
                             slot, token, lobby, ..
@@ -412,13 +415,12 @@ impl Target for RailsServerTarget {
                 OpMeta::WsUpdateConfig {
                     room,
                     ws_id,
-                    sender_slot: _,
                     config,
                 },
                 GuestResult::WsHandled { ok, .. },
             ) => {
                 if ok && !meta.had_do_error {
-                    let broadcast_lobby = self.last_op_has_lobby_update(room);
+                    let broadcast_lobby = frames_have_lobby_update(&op_frames);
                     if meta.pre_sender_slot.is_none() && !meta.pre_game_started {
                         ledger.always(
                             "spectator_cannot_mutate_lobby",
@@ -434,7 +436,7 @@ impl Target for RailsServerTarget {
                     if broadcast_lobby {
                         ledger.sometimes("config_updated", true);
                         let valid_cfg = config.victory_cash > 0
-                            && (1..=default_map().major_city_ids.len())
+                            && (1..=default_server_map().major_city_ids.len())
                                 .contains(&config.victory_major_cities);
                         ledger.always("invalid_config_rejected", valid_cfg, step, || {
                             format!("UpdateConfig accepted invalid config in {room}: {config:?}")
@@ -443,16 +445,9 @@ impl Target for RailsServerTarget {
                 }
                 format!("done update-config({room}, ws{ws_id}) -> ok={ok}")
             }
-            (
-                OpMeta::WsAddBot {
-                    room,
-                    ws_id,
-                    sender_slot: _,
-                },
-                GuestResult::WsHandled { ok, .. },
-            ) => {
+            (OpMeta::WsAddBot { room, ws_id }, GuestResult::WsHandled { ok, .. }) => {
                 if ok && !meta.had_do_error {
-                    let broadcast_lobby = self.last_op_has_lobby_update(room);
+                    let broadcast_lobby = frames_have_lobby_update(&op_frames);
                     if meta.pre_sender_slot.is_none() && !meta.pre_game_started {
                         ledger.always(
                             "spectator_cannot_mutate_lobby",
@@ -476,13 +471,12 @@ impl Target for RailsServerTarget {
                 OpMeta::WsRemoveBot {
                     room,
                     ws_id,
-                    sender_slot: _,
                     target_slot,
                 },
                 GuestResult::WsHandled { ok, .. },
             ) => {
                 if ok && !meta.had_do_error {
-                    let broadcast_lobby = self.last_op_has_lobby_update(room);
+                    let broadcast_lobby = frames_have_lobby_update(&op_frames);
                     if meta.pre_sender_slot.is_none() && !meta.pre_game_started {
                         ledger.always(
                             "spectator_cannot_mutate_lobby",
@@ -501,16 +495,9 @@ impl Target for RailsServerTarget {
                 }
                 format!("done remove-bot({room}, slot={target_slot}) -> ok={ok}")
             }
-            (
-                OpMeta::WsStartGame {
-                    room,
-                    ws_id,
-                    sender_slot: _,
-                },
-                GuestResult::WsHandled { ok, .. },
-            ) => {
+            (OpMeta::WsStartGame { room, ws_id }, GuestResult::WsHandled { ok, .. }) => {
                 if ok && !meta.had_do_error {
-                    let started_now = self.last_op_has_state_update(room);
+                    let started_now = frames_have_state_update(&op_frames);
                     if meta.pre_sender_slot.is_none() && !meta.pre_game_started {
                         ledger.always("spectator_cannot_mutate_lobby", !started_now, step, || {
                             format!(
@@ -540,16 +527,14 @@ impl Target for RailsServerTarget {
                 OpMeta::WsGameAction {
                     room,
                     ws_id,
-                    sender_slot: _,
                     action_tag,
-                    advertised_undo: _,
                     on_strike_city,
                 },
                 GuestResult::WsHandled { ok, .. },
             ) => {
                 if ok && !meta.had_do_error {
-                    let succeeded = self.last_op_has_state_update(room);
-                    let err_msg = self.last_error_for_ws(room, *ws_id);
+                    let succeeded = frames_have_state_update(&op_frames);
+                    let err_msg = first_error_for_ws(&op_frames, *ws_id);
 
                     if meta.pre_can_undo_for_sender && *action_tag == "undo" {
                         ledger.always(
@@ -679,15 +664,13 @@ impl Target for RailsServerTarget {
                 }
                 format!("done action({room}, {action_tag}) -> ok={ok}")
             }
-            (OpMeta::WsDraft { room, ws_id, .. }, GuestResult::WsHandled { ok, .. }) => {
+            (OpMeta::WsDraft { room, ws_id }, GuestResult::WsHandled { ok, .. }) => {
                 if ok && !meta.had_do_error {
-                    let sent = self.backend.rooms.get(room).is_some_and(|r| {
-                        r.last_op_frames.iter().any(|(_, txt)| {
-                            matches!(
-                                serde_json::from_str::<ServerMsg>(txt),
-                                Ok(ServerMsg::DraftBroadcast { .. })
-                            )
-                        })
+                    let sent = op_frames.iter().any(|(_, txt)| {
+                        matches!(
+                            serde_json::from_str::<ServerMsg>(txt),
+                            Ok(ServerMsg::DraftBroadcast { .. })
+                        )
                     });
                     if sent {
                         ledger.sometimes("draft_broadcasted", true);
@@ -697,7 +680,7 @@ impl Target for RailsServerTarget {
             }
             (OpMeta::WsPing { room, ws_id }, GuestResult::WsHandled { ok, .. }) => {
                 if ok && !meta.had_do_error {
-                    let got_pong = self.last_frames_for_ws(room, *ws_id).iter().any(|txt| {
+                    let got_pong = frames_for_ws(&op_frames, *ws_id).iter().any(|txt| {
                         matches!(serde_json::from_str::<ServerMsg>(txt), Ok(ServerMsg::Pong))
                     });
                     ledger.always("ping_returns_pong", got_pong, step, || {
@@ -711,7 +694,7 @@ impl Target for RailsServerTarget {
             }
             (OpMeta::WsMalformed { room, ws_id }, GuestResult::WsHandled { ok, .. }) => {
                 if ok && !meta.had_do_error {
-                    let got_err = self.last_error_for_ws(room, *ws_id).is_some();
+                    let got_err = first_error_for_ws(&op_frames, *ws_id).is_some();
                     ledger.always("malformed_msg_returns_error", got_err, step, || {
                         format!("Malformed WS message on ws{ws_id} in {room} did not return Error")
                     });
@@ -721,14 +704,7 @@ impl Target for RailsServerTarget {
                 }
                 format!("done malformed({room}, ws{ws_id}) -> ok={ok}")
             }
-            (
-                OpMeta::WsClose {
-                    room,
-                    ws_id,
-                    closed_slot: _,
-                },
-                GuestResult::WsHandled { ok, .. },
-            ) => {
+            (OpMeta::WsClose { room, ws_id }, GuestResult::WsHandled { ok, .. }) => {
                 if ok && !meta.had_do_error {
                     ledger.sometimes("ws_closed", true);
                     if let Some(slot) = meta.pre_sender_slot {
@@ -745,25 +721,23 @@ impl Target for RailsServerTarget {
                         if !other_holds_slot {
                             // Inspect LobbyUpdate frames broadcast during handle_ws_close:
                             // the closing human seat must NOT be reported as connected: true!
-                            if let Some(sim_room) = self.backend.rooms.get(room) {
-                                for (_, txt) in &sim_room.last_op_frames {
-                                    if let Ok(ServerMsg::LobbyUpdate { lobby }) =
-                                        serde_json::from_str::<ServerMsg>(txt)
+                            for (_, txt) in &op_frames {
+                                if let Ok(ServerMsg::LobbyUpdate { lobby }) =
+                                    serde_json::from_str::<ServerMsg>(txt)
+                                {
+                                    if let Some(seat) =
+                                        lobby.seats.iter().find(|s| s.slot == slot && !s.is_bot)
                                     {
-                                        if let Some(seat) =
-                                            lobby.seats.iter().find(|s| s.slot == slot && !s.is_bot)
-                                        {
-                                            ledger.always(
-                                                "closed_socket_not_reported_connected",
-                                                !seat.connected,
-                                                step,
-                                                || {
-                                                    format!(
-                                                        "handle_ws_close(ws{ws_id}) broadcast LobbyUpdate with closed slot {slot} still marked connected=true"
-                                                    )
-                                                },
-                                            );
-                                        }
+                                        ledger.always(
+                                            "closed_socket_not_reported_connected",
+                                            !seat.connected,
+                                            step,
+                                            || {
+                                                format!(
+                                                    "handle_ws_close(ws{ws_id}) broadcast LobbyUpdate with closed slot {slot} still marked connected=true"
+                                                )
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -846,51 +820,39 @@ impl Target for RailsServerTarget {
     }
 }
 
-impl RailsServerTarget {
-    fn last_frames_for_ws(&self, room: &str, ws_id: u64) -> Vec<String> {
-        self.backend
-            .rooms
-            .get(room)
-            .map(|r| {
-                r.last_op_frames
-                    .iter()
-                    .filter(|(id, _)| *id == ws_id)
-                    .map(|(_, txt)| txt.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
+fn frames_for_ws(frames: &[(u64, String)], ws_id: u64) -> Vec<&str> {
+    frames
+        .iter()
+        .filter(|(id, _)| *id == ws_id)
+        .map(|(_, txt)| txt.as_str())
+        .collect()
+}
 
-    fn last_error_for_ws(&self, room: &str, ws_id: u64) -> Option<String> {
-        self.last_frames_for_ws(room, ws_id).into_iter().find_map(
-            |txt| match serde_json::from_str::<ServerMsg>(&txt) {
-                Ok(ServerMsg::Error { message }) => Some(message),
-                _ => None,
-            },
+fn first_error_for_ws(frames: &[(u64, String)], ws_id: u64) -> Option<String> {
+    frames_for_ws(frames, ws_id).into_iter().find_map(|txt| {
+        match serde_json::from_str::<ServerMsg>(txt) {
+            Ok(ServerMsg::Error { message }) => Some(message),
+            _ => None,
+        }
+    })
+}
+
+fn frames_have_lobby_update(frames: &[(u64, String)]) -> bool {
+    frames.iter().any(|(_, txt)| {
+        matches!(
+            serde_json::from_str::<ServerMsg>(txt),
+            Ok(ServerMsg::LobbyUpdate { .. })
         )
-    }
+    })
+}
 
-    fn last_op_has_lobby_update(&self, room: &str) -> bool {
-        self.backend.rooms.get(room).is_some_and(|r| {
-            r.last_op_frames.iter().any(|(_, txt)| {
-                matches!(
-                    serde_json::from_str::<ServerMsg>(txt),
-                    Ok(ServerMsg::LobbyUpdate { .. })
-                )
-            })
-        })
-    }
-
-    fn last_op_has_state_update(&self, room: &str) -> bool {
-        self.backend.rooms.get(room).is_some_and(|r| {
-            r.last_op_frames.iter().any(|(_, txt)| {
-                matches!(
-                    serde_json::from_str::<ServerMsg>(txt),
-                    Ok(ServerMsg::StateUpdate { .. })
-                )
-            })
-        })
-    }
+fn frames_have_state_update(frames: &[(u64, String)]) -> bool {
+    frames.iter().any(|(_, txt)| {
+        matches!(
+            serde_json::from_str::<ServerMsg>(txt),
+            Ok(ServerMsg::StateUpdate { .. })
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -903,7 +865,7 @@ fn check_rails_server_invariants(
     step: u64,
     ledger: &mut PropertyLedger,
 ) {
-    let map = default_map();
+    let map = default_server_map();
     let expected_demand_cards = map.data.deck.iter().filter(|c| !c.is_event()).count();
 
     for (code, sim_room) in &backend.rooms {
@@ -920,7 +882,7 @@ fn check_rails_server_invariants(
             }
         };
 
-        // 1. Seat integrity: <= 6 seats, contiguous 0..N slots, non-empty unique human tokens.
+        // 1. Seat integrity: <= 6 seats, contiguous 0..N slots, valid palette colors, non-empty unique human tokens.
         let mut seat_err: Option<String> = None;
         if doc.seats.len() > 6 {
             seat_err = Some(format!("room {code} has {} seats (> 6)", doc.seats.len()));
@@ -931,6 +893,13 @@ fn check_rails_server_invariants(
                     seat_err = Some(format!(
                         "room {code} seat at index {idx} has non-contiguous slot {}",
                         s.slot
+                    ));
+                    break;
+                }
+                if !PLAYER_COLORS.contains(&s.color.as_str()) {
+                    seat_err = Some(format!(
+                        "room {code} seat {idx} has invalid color {:?}",
+                        s.color
                     ));
                     break;
                 }
@@ -1221,14 +1190,14 @@ fn meta_label(meta: &OpMeta) -> String {
 
 fn host_req_tag(req: &HostReq) -> &'static str {
     match req {
-        HostReq::BeginGate { .. } => "DoBegin",
-        HostReq::EndGate { .. } => "DoEnd",
-        HostReq::StorageGet { .. } => "DoGet",
-        HostReq::StoragePut { .. } => "DoPut",
-        HostReq::AcceptWs { .. } => "DoAcceptWs",
-        HostReq::ListSockets { .. } => "DoListWs",
-        HostReq::SetAttachment { .. } => "DoSetAtt",
-        HostReq::SendWs { .. } => "DoSendWs",
+        HostReq::BeginGate { .. } => "BeginGate",
+        HostReq::EndGate { .. } => "EndGate",
+        HostReq::StorageGet { .. } => "StorageGet",
+        HostReq::StoragePut { .. } => "StoragePut",
+        HostReq::AcceptWs { .. } => "AcceptWs",
+        HostReq::ListSockets { .. } => "ListSockets",
+        HostReq::SetAttachment { .. } => "SetAttachment",
+        HostReq::SendWs { .. } => "SendWs",
     }
 }
 

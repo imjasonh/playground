@@ -174,7 +174,7 @@ impl RoomBackend for SimRoomBackend {
             }
             HostResp::JsonOpt(None) => Ok(None),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for DoStorageGet: {other:?}")),
+            other => Err(format!("unexpected resp for StorageGet: {other:?}")),
         }
     }
 
@@ -188,7 +188,7 @@ impl RoomBackend for SimRoomBackend {
         {
             HostResp::OkUnit => Ok(()),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for DoStoragePut: {other:?}")),
+            other => Err(format!("unexpected resp for StoragePut: {other:?}")),
         }
     }
 
@@ -206,7 +206,7 @@ impl RoomBackend for SimRoomBackend {
                 Ok(id)
             }
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for DoAcceptWs: {other:?}")),
+            other => Err(format!("unexpected resp for AcceptWs: {other:?}")),
         }
     }
 
@@ -224,7 +224,7 @@ impl RoomBackend for SimRoomBackend {
                 })
                 .collect()),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for DoListSockets: {other:?}")),
+            other => Err(format!("unexpected resp for ListSockets: {other:?}")),
         }
     }
 
@@ -240,7 +240,7 @@ impl RoomBackend for SimRoomBackend {
         {
             HostResp::OkUnit => Ok(()),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for DoSetAttachment: {other:?}")),
+            other => Err(format!("unexpected resp for SetAttachment: {other:?}")),
         }
     }
 
@@ -254,7 +254,7 @@ impl RoomBackend for SimRoomBackend {
         {
             HostResp::OkUnit => Ok(()),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for DoSendWs: {other:?}")),
+            other => Err(format!("unexpected resp for SendWs: {other:?}")),
         }
     }
 

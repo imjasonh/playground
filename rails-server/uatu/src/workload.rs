@@ -9,7 +9,7 @@
 
 use crate::protocol::GuestOp;
 use crate::services::SimBackend;
-use rails_server::engine::ebm::default_map;
+use rails_server::engine::ebm::default_server_map;
 use rails_server::engine::map::Card;
 use rails_server::engine::map::EventEffect;
 use rails_server::engine::map::MapIndex;
@@ -65,45 +65,36 @@ pub enum OpMeta {
     WsJoin {
         room: String,
         ws_id: WsId,
-        had_seat_before: Option<PlayerId>,
         reconnect_token: Option<String>,
     },
     WsUpdateConfig {
         room: String,
         ws_id: WsId,
-        sender_slot: Option<PlayerId>,
         config: GameConfig,
     },
     WsAddBot {
         room: String,
         ws_id: WsId,
-        sender_slot: Option<PlayerId>,
     },
     WsRemoveBot {
         room: String,
         ws_id: WsId,
-        sender_slot: Option<PlayerId>,
         target_slot: PlayerId,
     },
     WsStartGame {
         room: String,
         ws_id: WsId,
-        sender_slot: Option<PlayerId>,
     },
     WsGameAction {
         room: String,
         ws_id: WsId,
-        sender_slot: Option<PlayerId>,
         action_tag: &'static str,
-        /// True if `turn_tracker.can_undo` was true for this player before sending `Action::Undo`.
-        advertised_undo: bool,
         /// True if the player's train was at a strike city before sending `DeliverEventBonus`.
         on_strike_city: bool,
     },
     WsDraft {
         room: String,
         ws_id: WsId,
-        sender_slot: Option<PlayerId>,
     },
     WsPing {
         room: String,
@@ -116,8 +107,19 @@ pub enum OpMeta {
     WsClose {
         room: String,
         ws_id: WsId,
-        closed_slot: Option<PlayerId>,
     },
+}
+
+fn socket_slot(
+    sim_room: &crate::services::SimRoom,
+    doc: Option<&RoomDoc>,
+    ws_id: WsId,
+) -> Option<PlayerId> {
+    let att = sim_room.sockets.get(&ws_id)?.attachment();
+    match doc {
+        Some(d) => att.resolve_slot(d),
+        None => att.slot,
+    }
 }
 
 /// Client-side shadow tracking of known rooms, saved reconnect tokens, and
@@ -167,7 +169,12 @@ impl RailsClientModel {
 
         // Occasionally create a second room (up to 2 rooms for multi-room concurrency)
         // or test room-code collision by replaying a prior creation seed.
-        if room_codes.len() < 2 && rng.chance(12, 100) {
+        let any_active_game = backend.rooms.values().any(|r| {
+            r.parsed_doc()
+                .and_then(|d| d.game)
+                .is_some_and(|g| g.phase != TurnPhase::Finished)
+        });
+        if room_codes.len() < 2 && rng.chance(if any_active_game { 4 } else { 12 }, 100) {
             return (
                 GuestOp::Http {
                     method: "POST".to_string(),
@@ -181,8 +188,8 @@ impl RailsClientModel {
             );
         }
 
-        // 3% room-code collision test: reuse the exact rng_seed of an existing active room.
-        if !self.created_room_seeds.is_empty() && rng.chance(3, 100) {
+        // 2% room-code collision test: reuse the exact rng_seed of an existing active room.
+        if !self.created_room_seeds.is_empty() && rng.chance(2, 100) {
             let entries: Vec<(&String, &u64)> = self.created_room_seeds.iter().collect();
             let (_, &colliding_seed) = entries[rng.gen_range(entries.len())];
             return (
@@ -198,13 +205,27 @@ impl RailsClientModel {
             );
         }
 
-        // 4% HTTP probes (health, OPTIONS, invalid room codes, 404, GET lobby).
-        if rng.chance(4, 100) {
+        // 3% HTTP probes (health, OPTIONS, invalid room codes, 404, GET lobby).
+        if rng.chance(3, 100) {
             return self.make_http_probe(&room_codes, rng, op_seed);
         }
 
-        // Pick a room to interact with.
-        let room = room_codes[rng.gen_range(room_codes.len())].clone();
+        // Pick a room to interact with, biasing toward an active in-progress game
+        // so simulations reach mid/late-game deliveries, events, and victory.
+        let active_game_rooms: Vec<&String> = room_codes
+            .iter()
+            .filter(|code| {
+                backend.rooms[*code]
+                    .parsed_doc()
+                    .and_then(|d| d.game)
+                    .is_some_and(|g| g.phase != TurnPhase::Finished)
+            })
+            .collect();
+        let room = if !active_game_rooms.is_empty() && rng.chance(85, 100) {
+            active_game_rooms[rng.gen_range(active_game_rooms.len())].clone()
+        } else {
+            room_codes[rng.gen_range(room_codes.len())].clone()
+        };
         let sim_room = &backend.rooms[&room];
         let open_sockets: Vec<WsId> = sim_room
             .sockets
@@ -214,7 +235,10 @@ impl RailsClientModel {
             .collect();
 
         // If no open sockets in this room, connect one first.
-        if open_sockets.is_empty() || (open_sockets.len() < 4 && rng.chance(14, 100)) {
+        let doc = sim_room.parsed_doc();
+        let in_game = doc.as_ref().is_some_and(|d| d.game.is_some());
+        let extra_ws_pct = if in_game { 4 } else { 14 };
+        if open_sockets.is_empty() || (open_sockets.len() < 3 && rng.chance(extra_ws_pct, 100)) {
             return (
                 GuestOp::Http {
                     method: "GET".to_string(),
@@ -226,31 +250,25 @@ impl RailsClientModel {
             );
         }
 
-        // 5% close an open socket (tests disconnect/reconnect + lobby connected flag).
-        if open_sockets.len() >= 2 && rng.chance(5, 100) {
+        // 3% close an open socket (tests disconnect/reconnect + lobby connected flag).
+        if open_sockets.len() >= 2 && rng.chance(3, 100) {
             let ws_id = open_sockets[rng.gen_range(open_sockets.len())];
-            let closed_slot = sim_room.sockets[&ws_id].attachment().slot;
             return (
                 GuestOp::WsClose {
                     room: room.clone(),
                     ws_id,
                     rng_seed: op_seed,
                 },
-                OpMeta::WsClose {
-                    room,
-                    ws_id,
-                    closed_slot,
-                },
+                OpMeta::WsClose { room, ws_id },
             );
         }
 
-        let doc = sim_room.parsed_doc();
         let ws_id = open_sockets[rng.gen_range(open_sockets.len())];
-        let sender_slot = sim_room.sockets[&ws_id].attachment().slot;
+        let sender_slot = socket_slot(sim_room, doc.as_ref(), ws_id);
 
-        // 3% Ping or Malformed message.
+        // 2% Ping or Malformed message.
         let misc = rng.gen_range(100);
-        if misc < 2 {
+        if misc < 1 {
             return (
                 GuestOp::WsMessage {
                     room: room.clone(),
@@ -261,7 +279,7 @@ impl RailsClientModel {
                 OpMeta::WsPing { room, ws_id },
             );
         }
-        if misc < 4 {
+        if misc < 2 {
             let bad = match rng.gen_range(3) {
                 0 => "{not valid json".to_string(),
                 1 => r#"{"type":"nonexistent_msg"}"#.to_string(),
@@ -301,7 +319,7 @@ impl RailsClientModel {
         rng: &mut DetRng,
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
-        match rng.gen_range(6) {
+        match rng.gen_range(9) {
             0 => (
                 GuestOp::Http {
                     method: "GET".to_string(),
@@ -322,6 +340,15 @@ impl RailsClientModel {
             ),
             2 => (
                 GuestOp::Http {
+                    method: "OPTIONS".to_string(),
+                    path: "/api/rooms/ABCD/ws".to_string(),
+                    query: None,
+                    rng_seed: op_seed,
+                },
+                OpMeta::HttpProbe { kind: "options_ws" },
+            ),
+            3 => (
+                GuestOp::Http {
                     method: "GET".to_string(),
                     path: "/api/rooms/x".to_string(),
                     query: None,
@@ -329,7 +356,7 @@ impl RailsClientModel {
                 },
                 OpMeta::HttpProbe { kind: "short_code" },
             ),
-            3 => (
+            4 => (
                 GuestOp::Http {
                     method: "GET".to_string(),
                     path: "/api/rooms/BAD!CODE".to_string(),
@@ -338,10 +365,28 @@ impl RailsClientModel {
                 },
                 OpMeta::HttpProbe { kind: "bad_chars" },
             ),
-            4 => (
+            5 => (
                 GuestOp::Http {
                     method: "GET".to_string(),
                     path: "/unknown/route".to_string(),
+                    query: None,
+                    rng_seed: op_seed,
+                },
+                OpMeta::HttpProbe { kind: "not_found" },
+            ),
+            6 => (
+                GuestOp::Http {
+                    method: "GET".to_string(),
+                    path: "/api/rooms/ABCD/extra".to_string(),
+                    query: None,
+                    rng_seed: op_seed,
+                },
+                OpMeta::HttpProbe { kind: "not_found" },
+            ),
+            7 => (
+                GuestOp::Http {
+                    method: "GET".to_string(),
+                    path: "/api/rooms/ABCD/extra/ws".to_string(),
                     query: None,
                     rng_seed: op_seed,
                 },
@@ -375,27 +420,26 @@ impl RailsClientModel {
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
         let seat_count = doc.map_or(0, |d| d.seats.len());
-        let has_bots = doc.is_some_and(|d| d.seats.iter().any(|s| s.is_bot));
+        let bot_count = doc.map_or(0, |d| d.seats.iter().filter(|s| s.is_bot).count());
+        let has_bots = bot_count > 0;
+        let is_default_config = doc.is_none_or(|d| d.config == GameConfig::standard());
 
-        // If this socket hasn't joined yet, usually join (but 20% of the time let an
+        // If this socket hasn't joined yet, usually join (but 18% of the time let an
         // unjoined socket probe lobby mutation endpoints to test authorization!).
-        if sender_slot.is_none() && rng.chance(78, 100) {
-            return self.make_join_msg(room, ws_id, None, rng, op_seed);
+        if sender_slot.is_none() && rng.chance(82, 100) {
+            return self.make_join_msg(room, ws_id, rng, op_seed);
         }
 
         let roll = rng.gen_range(100);
-        if seat_count < 2 && roll < 45 {
+        if seat_count < 2 && roll < 65 {
             // Prioritize getting players/bots into the lobby so games start quickly.
-            if rng.chance(55, 100) {
-                // Pick an unjoined socket if one exists, otherwise send Join on ws_id
-                // (testing duplicate Join behavior too!).
+            if seat_count == 0 || rng.chance(45, 100) {
                 let unjoined = open_sockets
                     .iter()
                     .copied()
-                    .find(|id| sim_room.sockets[id].attachment().slot.is_none());
+                    .find(|&id| socket_slot(sim_room, doc, id).is_none());
                 let target_ws = unjoined.unwrap_or(ws_id);
-                let had = sim_room.sockets[&target_ws].attachment().slot;
-                return self.make_join_msg(room, target_ws, had, rng, op_seed);
+                return self.make_join_msg(room, target_ws, rng, op_seed);
             }
             return (
                 GuestOp::WsMessage {
@@ -414,17 +458,14 @@ impl RailsClientModel {
                 OpMeta::WsAddBot {
                     room: room.to_string(),
                     ws_id,
-                    sender_slot,
                 },
             );
         }
 
-        if roll < 14 {
-            // Join (may be duplicate join on already-seated socket or token reconnect!).
-            return self.make_join_msg(room, ws_id, sender_slot, rng, op_seed);
-        }
-        if roll < 30 {
-            // UpdateConfig (standard, fast, events, and occasional adversarial values).
+        // Before starting a game on default config, frequently configure Fast mode +
+        // events + attainable victory thresholds so games reach TrimHand, deliveries,
+        // events, final_round, and Finished within exploration budgets.
+        if sender_slot.is_some() && is_default_config && rng.chance(65, 100) {
             let config = self.make_config(rng);
             return (
                 GuestOp::WsMessage {
@@ -439,12 +480,36 @@ impl RailsClientModel {
                 OpMeta::WsUpdateConfig {
                     room: room.to_string(),
                     ws_id,
-                    sender_slot,
                     config,
                 },
             );
         }
-        if roll < 48 {
+
+        if roll < 10 {
+            // Join (may be duplicate join on already-seated socket or token reconnect!).
+            return self.make_join_msg(room, ws_id, rng, op_seed);
+        }
+        if roll < 24 {
+            // UpdateConfig (fast, standard, events, and occasional adversarial values).
+            let config = self.make_config(rng);
+            return (
+                GuestOp::WsMessage {
+                    room: room.to_string(),
+                    ws_id,
+                    text: serde_json::to_string(&ClientMsg::UpdateConfig {
+                        config: config.clone(),
+                    })
+                    .expect("serialize update_config"),
+                    rng_seed: op_seed,
+                },
+                OpMeta::WsUpdateConfig {
+                    room: room.to_string(),
+                    ws_id,
+                    config,
+                },
+            );
+        }
+        if roll < 36 && bot_count < 2 {
             return (
                 GuestOp::WsMessage {
                     room: room.to_string(),
@@ -456,11 +521,10 @@ impl RailsClientModel {
                 OpMeta::WsAddBot {
                     room: room.to_string(),
                     ws_id,
-                    sender_slot,
                 },
             );
         }
-        if roll < 64 && (has_bots || rng.chance(25, 100)) {
+        if roll < 48 && (has_bots || rng.chance(15, 100)) {
             let target_slot = doc
                 .and_then(|d| {
                     // Prefer removing a bot that sits before a human seat to expose slot-shift bugs!
@@ -490,7 +554,6 @@ impl RailsClientModel {
                 OpMeta::WsRemoveBot {
                     room: room.to_string(),
                     ws_id,
-                    sender_slot,
                     target_slot,
                 },
             );
@@ -507,7 +570,6 @@ impl RailsClientModel {
             OpMeta::WsStartGame {
                 room: room.to_string(),
                 ws_id,
-                sender_slot,
             },
         )
     }
@@ -516,17 +578,21 @@ impl RailsClientModel {
         &self,
         room: &str,
         ws_id: WsId,
-        had_seat_before: Option<PlayerId>,
         rng: &mut DetRng,
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
         let name = PLAYER_NAMES[rng.gen_range(PLAYER_NAMES.len())].to_string();
         let color = if rng.chance(30, 100) {
-            Some(
-                rails_server::engine::state::PLAYER_COLORS
-                    [rng.gen_range(rails_server::engine::state::PLAYER_COLORS.len())]
-                .to_string(),
-            )
+            if rng.chance(15, 100) {
+                // Adversarial invalid color (must fall back to a valid palette entry).
+                Some("javascript:alert(1)".to_string())
+            } else {
+                Some(
+                    rails_server::engine::state::PLAYER_COLORS
+                        [rng.gen_range(rails_server::engine::state::PLAYER_COLORS.len())]
+                    .to_string(),
+                )
+            }
         } else {
             None
         };
@@ -559,25 +625,26 @@ impl RailsClientModel {
             OpMeta::WsJoin {
                 room: room.to_string(),
                 ws_id,
-                had_seat_before,
                 reconnect_token,
             },
         )
     }
 
     fn make_config(&self, rng: &mut DetRng) -> GameConfig {
-        let mode = if rng.chance(50, 100) {
+        let mode = if rng.chance(70, 100) {
             GameMode::Fast
         } else {
             GameMode::Standard
         };
-        let events_enabled = rng.chance(60, 100);
-        // 15% adversarial config values (victory_cash=0, victory_major_cities=0 or 99).
+        let events_enabled = rng.chance(75, 100);
+        // Mix fast-completing thresholds (so exploration reaches deliveries,
+        // final_round, and Finished), standard (250, 5), and invalid configs.
         let (victory_cash, victory_major_cities) = match rng.gen_range(20) {
             0 => (0, 5),
             1 => (250, 0),
             2 => (250, 99),
-            3 => (30, 1),
+            3..=9 => (35, 1),
+            10..=13 => (60, 2),
             _ => (250, 5),
         };
         GameConfig {
@@ -605,18 +672,16 @@ impl RailsClientModel {
         let cur_ws = open_sockets
             .iter()
             .copied()
-            .find(|id| sim_room.sockets[id].attachment().slot == Some(cur_pid));
+            .find(|&id| socket_slot(sim_room, Some(doc), id) == Some(cur_pid));
 
-        // 10% non-action in-game traffic: spectator Join, token reconnect, Draft, post-start lobby mutation.
+        // 8% non-action in-game traffic: spectator Join, token reconnect, Draft, post-start lobby mutation.
         let side_roll = rng.gen_range(100);
-        if side_roll < 4 {
+        if side_roll < 3 {
             let ws_id = open_sockets[rng.gen_range(open_sockets.len())];
-            let had = sim_room.sockets[&ws_id].attachment().slot;
-            return self.make_join_msg(room, ws_id, had, rng, op_seed);
+            return self.make_join_msg(room, ws_id, rng, op_seed);
         }
-        if side_roll < 7 {
+        if side_roll < 5 {
             let ws_id = cur_ws.unwrap_or_else(|| open_sockets[rng.gen_range(open_sockets.len())]);
-            let sender_slot = sim_room.sockets[&ws_id].attachment().slot;
             let msg = ClientMsg::Draft {
                 build_edges: vec![(0, 1)],
                 move_path: vec![0, 1],
@@ -631,14 +696,12 @@ impl RailsClientModel {
                 OpMeta::WsDraft {
                     room: room.to_string(),
                     ws_id,
-                    sender_slot,
                 },
             );
         }
-        if side_roll < 10 {
+        if side_roll < 8 {
             // Try post-start UpdateConfig / AddBot / RemoveBot / StartGame (must be rejected/no-op).
             let ws_id = open_sockets[rng.gen_range(open_sockets.len())];
-            let sender_slot = sim_room.sockets[&ws_id].attachment().slot;
             match rng.gen_range(4) {
                 0 => {
                     let config = GameConfig::fast();
@@ -655,7 +718,6 @@ impl RailsClientModel {
                         OpMeta::WsUpdateConfig {
                             room: room.to_string(),
                             ws_id,
-                            sender_slot,
                             config,
                         },
                     );
@@ -672,7 +734,6 @@ impl RailsClientModel {
                         OpMeta::WsAddBot {
                             room: room.to_string(),
                             ws_id,
-                            sender_slot,
                         },
                     );
                 }
@@ -688,7 +749,6 @@ impl RailsClientModel {
                         OpMeta::WsRemoveBot {
                             room: room.to_string(),
                             ws_id,
-                            sender_slot,
                             target_slot: 0,
                         },
                     );
@@ -704,7 +764,6 @@ impl RailsClientModel {
                         OpMeta::WsStartGame {
                             room: room.to_string(),
                             ws_id,
-                            sender_slot,
                         },
                     );
                 }
@@ -718,7 +777,7 @@ impl RailsClientModel {
                     let unjoined = open_sockets
                         .iter()
                         .copied()
-                        .find(|id| sim_room.sockets[id].attachment().slot.is_none());
+                        .find(|&id| socket_slot(sim_room, Some(doc), id).is_none());
                     if let Some(ws_id) = unjoined {
                         let msg = ClientMsg::Join {
                             name: seat.name.clone(),
@@ -735,7 +794,6 @@ impl RailsClientModel {
                             OpMeta::WsJoin {
                                 room: room.to_string(),
                                 ws_id,
-                                had_seat_before: None,
                                 reconnect_token: Some(seat.token.clone()),
                             },
                         );
@@ -756,15 +814,15 @@ impl RailsClientModel {
             }
         }
 
-        // 8% send an action from a wrong player or spectator socket (must be rejected!).
+        // 6% send an action from a wrong player or spectator socket (must be rejected!).
         let ws_id = match cur_ws {
-            Some(ws) if !rng.chance(8, 100) => ws,
+            Some(ws) if !rng.chance(6, 100) => ws,
             _ => open_sockets[rng.gen_range(open_sockets.len())],
         };
-        let sender_slot = sim_room.sockets[&ws_id].attachment().slot;
+        let sender_slot = socket_slot(sim_room, Some(doc), ws_id);
 
-        let map = default_map();
-        let (action, action_tag, advertised_undo, on_strike_city) =
+        let map = default_server_map();
+        let (action, action_tag, on_strike_city) =
             choose_game_action(map, game, sender_slot.unwrap_or(cur_pid), rng);
 
         (
@@ -778,9 +836,7 @@ impl RailsClientModel {
             OpMeta::WsGameAction {
                 room: room.to_string(),
                 ws_id,
-                sender_slot,
                 action_tag,
-                advertised_undo,
                 on_strike_city,
             },
         )
@@ -794,19 +850,19 @@ fn choose_game_action(
     state: &GameState,
     pid: PlayerId,
     rng: &mut DetRng,
-) -> (Action, &'static str, bool, bool) {
+) -> (Action, &'static str, bool) {
     let is_current = state.current_player == pid;
     let Some(player) = state.players.get(pid as usize) else {
-        return (Action::EndTurn, "end_turn", false, false);
+        return (Action::EndTurn, "end_turn", false);
     };
 
-    // If `can_undo` is advertised, test `Undo` 20% of the time!
-    if is_current && state.turn_tracker.can_undo && rng.chance(20, 100) {
-        return (Action::Undo, "undo", true, false);
+    // If `can_undo` is advertised, test `Undo` 8% of the time!
+    if is_current && state.turn_tracker.can_undo && rng.chance(8, 100) {
+        return (Action::Undo, "undo", false);
     }
 
-    // 5% test Borrow across all phases (valid & invalid amounts, even in TrimHand/InitialBuild!).
-    if rng.chance(5, 100) {
+    // 3% test Borrow across all phases (valid & invalid amounts, even in TrimHand/InitialBuild!).
+    if rng.chance(3, 100) {
         let amount = match rng.gen_range(5) {
             0 => 0,
             1 => 25,
@@ -814,16 +870,16 @@ fn choose_game_action(
             3 => 15,
             _ => 20,
         };
-        return (Action::Borrow { amount }, "borrow", false, false);
+        return (Action::Borrow { amount }, "borrow", false);
     }
 
-    // 3% test Undo when can_undo is false (must be rejected cleanly).
-    if rng.chance(3, 100) {
-        return (Action::Undo, "undo", false, false);
+    // 2% test Undo when can_undo is false (must be rejected cleanly).
+    if rng.chance(2, 100) {
+        return (Action::Undo, "undo", false);
     }
 
     match state.phase {
-        TurnPhase::Finished => (Action::EndTurn, "end_turn", false, false),
+        TurnPhase::Finished => (Action::EndTurn, "end_turn", false),
         TurnPhase::TrimHand => {
             let hand_len = player.hand.len();
             let to_drop = hand_len.saturating_sub(3);
@@ -838,7 +894,6 @@ fn choose_game_action(
                     Action::DiscardInitialCards { indices: bad },
                     "discard_initial",
                     false,
-                    false,
                 );
             }
             let indices: Vec<usize> = (0..to_drop).collect();
@@ -846,49 +901,38 @@ fn choose_game_action(
                 Action::DiscardInitialCards { indices },
                 "discard_initial",
                 false,
-                false,
             )
         }
         TurnPhase::InitialBuild | TurnPhase::Build => {
             // Test train upgrades & crossgrades (including HeavyFreight -> FastFreight while carrying 3 cargo!).
-            if rng.chance(20, 100) {
+            if state.phase == TurnPhase::Build && rng.chance(10, 100) {
                 let target_tier = choose_upgrade_target(player.train_tier, player.cargo.len(), rng);
-                return (
-                    Action::UpgradeTrain { target_tier },
-                    "upgrade_train",
-                    false,
-                    false,
-                );
+                return (Action::UpgradeTrain { target_tier }, "upgrade_train", false);
             }
 
-            // Try building legal track toward a city or demand.
-            if rng.chance(68, 100) {
+            // Build legal track toward our best demand source/destination pair.
+            if rng.chance(90, 100) {
                 if let Some(edges) = choose_build_edges(map, state, pid, rng) {
-                    return (Action::BuildTrack { edges }, "build_track", false, false);
+                    return (Action::BuildTrack { edges }, "build_track", false);
                 }
             }
 
-            // 5% adversarial BuildTrack (empty, self-loop, out-of-bounds).
-            if rng.chance(10, 100) {
+            // Adversarial BuildTrack (empty, self-loop, out-of-bounds).
+            if rng.chance(5, 100) {
                 let bad = match rng.gen_range(3) {
                     0 => vec![],
                     1 => vec![(0, 0)],
                     _ => vec![(60000, 60001)],
                 };
-                return (
-                    Action::BuildTrack { edges: bad },
-                    "build_track",
-                    false,
-                    false,
-                );
+                return (Action::BuildTrack { edges: bad }, "build_track", false);
             }
 
-            (Action::EndTurn, "end_turn", false, false)
+            (Action::EndTurn, "end_turn", false)
         }
         TurnPhase::Operate => {
             // 1. Place train if not placed.
             if player.train_pos.is_none() {
-                if rng.chance(10, 100) {
+                if rng.chance(8, 100) {
                     // Adversarial placement: non-city milepost or out-of-bounds.
                     let mp = if rng.chance(50, 100) {
                         map.data
@@ -900,20 +944,10 @@ fn choose_game_action(
                     } else {
                         60000
                     };
-                    return (
-                        Action::PlaceTrain { milepost: mp },
-                        "place_train",
-                        false,
-                        false,
-                    );
+                    return (Action::PlaceTrain { milepost: mp }, "place_train", false);
                 }
                 let mp = choose_city_milepost(map, state, pid, rng);
-                return (
-                    Action::PlaceTrain { milepost: mp },
-                    "place_train",
-                    false,
-                    false,
-                );
+                return (Action::PlaceTrain { milepost: mp }, "place_train", false);
             }
 
             let pos = player.train_pos.unwrap();
@@ -923,7 +957,7 @@ fn choose_game_action(
             if let Some(city) = map.city_at(pos) {
                 let on_strike = hazards.strike_cities.contains(&city.id);
 
-                // Event bonus delivery (intentionally ALSO try when on_strike to test bug!).
+                // Event bonus delivery (intentionally ALSO try when on_strike to test invariant).
                 for ev in &state.active_events {
                     if let EventEffect::HeatingFuelShortage {
                         commodity,
@@ -940,7 +974,6 @@ fn choose_game_action(
                                             event_card_id: ev.card_id,
                                         },
                                         "deliver_event_bonus",
-                                        false,
                                         on_strike,
                                     );
                                 }
@@ -962,7 +995,6 @@ fn choose_game_action(
                                             demand_index: di,
                                         },
                                         "deliver_load",
-                                        false,
                                         on_strike,
                                     );
                                 }
@@ -971,44 +1003,54 @@ fn choose_game_action(
                     }
                 }
 
-                // Pick up a commodity produced here if we have room.
-                if player.cargo.len() < player.train_tier.capacity()
-                    && !city.commodities.is_empty()
-                    && rng.chance(70, 100)
+                // Pick up a demanded commodity produced here (prefer one we actually have a card for!).
+                if player.cargo.len() < player.train_tier.capacity() && !city.commodities.is_empty()
                 {
-                    let comm = city.commodities[rng.gen_range(city.commodities.len())].clone();
-                    return (
-                        Action::PickupLoad { commodity: comm },
-                        "pickup_load",
-                        false,
-                        false,
-                    );
+                    let demanded: Option<String> = city
+                        .commodities
+                        .iter()
+                        .find(|comm| {
+                            !player.cargo.contains(*comm)
+                                && player.hand.iter().any(|card| {
+                                    matches!(card, Card::Demand { demands, .. } if demands.iter().any(|d| &d.commodity == *comm))
+                                })
+                        })
+                        .cloned();
+                    if let Some(comm) = demanded {
+                        if rng.chance(92, 100) {
+                            return (Action::PickupLoad { commodity: comm }, "pickup_load", false);
+                        }
+                    } else if rng.chance(30, 100) {
+                        let comm = city.commodities[rng.gen_range(city.commodities.len())].clone();
+                        return (Action::PickupLoad { commodity: comm }, "pickup_load", false);
+                    }
                 }
 
-                // Occasionally drop a load.
-                if !player.cargo.is_empty() && rng.chance(15, 100) {
+                // Occasionally drop a load (prefer cargo we have no demand for).
+                if !player.cargo.is_empty() && rng.chance(10, 100) {
                     let slot = rng.gen_range(player.cargo.len());
-                    return (Action::DropLoad { slot }, "drop_load", false, false);
+                    return (Action::DropLoad { slot }, "drop_load", false);
                 }
             }
 
-            // 3. Pitch hand occasionally.
-            if !state.turn_tracker.has_acted_this_turn && rng.chance(12, 100) {
-                return (Action::PitchHand, "pitch_hand", false, false);
+            // 3. Pitch hand occasionally (more often in final_round to exercise resolution).
+            let pitch_pct = if state.final_round { 35 } else { 10 };
+            if !state.turn_tracker.has_acted_this_turn && rng.chance(pitch_pct, 100) {
+                return (Action::PitchHand, "pitch_hand", false);
             }
 
-            // 4. Try moving train along built track.
-            if rng.chance(60, 100) {
+            // 4. Move train toward a cargo destination or demand source city.
+            if rng.chance(88, 100) {
                 if let Some(path) = choose_move_path(map, state, pid, rng) {
-                    return (Action::MoveTrain { path }, "move_train", false, false);
+                    return (Action::MoveTrain { path }, "move_train", false);
                 }
             }
 
             // 5. Transition to Build phase (or occasionally EndTurn directly).
-            if rng.chance(85, 100) {
-                (Action::EndOperatePhase, "end_operate", false, false)
+            if rng.chance(88, 100) {
+                (Action::EndOperatePhase, "end_operate", false)
             } else {
-                (Action::EndTurn, "end_turn", false, false)
+                (Action::EndTurn, "end_turn", false)
             }
         }
     }
@@ -1042,13 +1084,21 @@ fn choose_upgrade_target(cur: TrainTier, cargo_len: usize, rng: &mut DetRng) -> 
     }
 }
 
+fn mp_dist_sq(map: &MapIndex, a: MilepostId, b: MilepostId) -> u64 {
+    let ma = &map.data.mileposts[a as usize];
+    let mb = &map.data.mileposts[b as usize];
+    let dx = (ma.x - mb.x) as f64;
+    let dy = (ma.y - mb.y) as f64;
+    ((dx * dx + dy * dy) * 100.0) as u64
+}
+
 fn choose_city_milepost(
     map: &MapIndex,
     state: &GameState,
     pid: PlayerId,
     rng: &mut DetRng,
 ) -> MilepostId {
-    // Prefer a city already connected to our track so we can immediately move/pick up.
+    // Prefer a city already connected to our track (especially one producing a demanded load!).
     let mut owned_cities: BTreeSet<MilepostId> = BTreeSet::new();
     for t in &state.tracks {
         if t.owner == pid {
@@ -1061,6 +1111,24 @@ fn choose_city_milepost(
         }
     }
     if !owned_cities.is_empty() {
+        let player = &state.players[pid as usize];
+        let mut source_cities: Vec<MilepostId> = owned_cities
+            .iter()
+            .copied()
+            .filter(|&mp| {
+                map.city_at(mp).is_some_and(|city| {
+                    city.commodities.iter().any(|comm| {
+                        player.hand.iter().any(|card| {
+                            matches!(card, Card::Demand { demands, .. } if demands.iter().any(|d| &d.commodity == comm))
+                        })
+                    })
+                })
+            })
+            .collect();
+        source_cities.sort_unstable();
+        if !source_cities.is_empty() {
+            return source_cities[0];
+        }
         let list: Vec<MilepostId> = owned_cities.into_iter().collect();
         return list[rng.gen_range(list.len())];
     }
@@ -1087,38 +1155,66 @@ fn choose_build_edges(
 
     let mut anchors = player_build_anchors(map, state, pid);
     anchors.sort_unstable();
+    let anchor_set: BTreeSet<MilepostId> = anchors.iter().copied().collect();
     let owned = player_owned_edges(state, pid);
     let mut hazards = active_hazards(map, state);
     hazards
         .blocked_edges
         .extend(opponent_occupied_edges(state, pid));
 
-    // Candidate targets: cities from our demand hand + nearby cities.
-    let mut targets: Vec<MilepostId> = Vec::new();
-    for card in &state.players[pid as usize].hand {
+    // Score (source, destination) demand pairs by distance from current anchors so
+    // players rapidly complete real source -> destination corridors!
+    let mut scored_targets: Vec<(u64, MilepostId)> = Vec::new();
+    let player = &state.players[pid as usize];
+    for card in &player.hand {
         if let Card::Demand { demands, .. } = card {
             for d in demands {
-                if let Some(c) = map.city(&d.city_id) {
-                    targets.push(c.center_mp);
-                }
+                let Some(dst_city) = map.city(&d.city_id) else {
+                    continue;
+                };
+                let dst_mp = dst_city.center_mp;
+                let dst_connected = dst_city.mileposts.iter().any(|mp| anchor_set.contains(mp));
                 if let Some(srcs) = map.commodity_sources.get(&d.commodity) {
-                    if let Some(first_src) = srcs.first() {
-                        if let Some(sc) = map.city(first_src) {
-                            targets.push(sc.center_mp);
+                    for src_id in srcs {
+                        let Some(src_city) = map.city(src_id) else {
+                            continue;
+                        };
+                        let src_mp = src_city.center_mp;
+                        let src_connected =
+                            src_city.mileposts.iter().any(|mp| anchor_set.contains(mp));
+                        if !src_connected {
+                            let d_anchor = anchors
+                                .iter()
+                                .map(|&a| mp_dist_sq(map, a, src_mp))
+                                .min()
+                                .unwrap_or(u64::MAX);
+                            let d_pair = mp_dist_sq(map, src_mp, dst_mp);
+                            scored_targets.push((d_anchor.saturating_add(d_pair / 2), src_mp));
+                        } else if !dst_connected {
+                            let d_anchor = anchors
+                                .iter()
+                                .map(|&a| mp_dist_sq(map, a, dst_mp))
+                                .min()
+                                .unwrap_or(u64::MAX);
+                            // Prioritize finishing the second leg of an already-connected source!
+                            scored_targets.push((d_anchor / 2, dst_mp));
                         }
                     }
                 }
             }
         }
     }
-    if !map.data.cities.is_empty() {
-        targets.push(map.data.cities[rng.gen_range(map.data.cities.len())].center_mp);
-    }
-    if targets.is_empty() {
-        return None;
-    }
+    scored_targets.sort_unstable();
 
-    let target = targets[rng.gen_range(targets.len())];
+    let target = if !scored_targets.is_empty() && rng.chance(85, 100) {
+        let top = scored_targets.len().min(3);
+        scored_targets[rng.gen_range(top)].1
+    } else if !map.data.cities.is_empty() {
+        map.data.cities[rng.gen_range(map.data.cities.len())].center_mp
+    } else {
+        return None;
+    };
+
     let (edges, _) = map.shortest_build_path(
         &anchors,
         target,

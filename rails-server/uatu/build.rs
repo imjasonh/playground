@@ -9,15 +9,18 @@ fn main() {
     let guest_target_dir = out_dir.join("guest-target");
 
     println!("cargo:rerun-if-changed=guest/Cargo.toml");
+    println!("cargo:rerun-if-changed=guest/Cargo.lock");
     println!("cargo:rerun-if-changed=guest/src/lib.rs");
     println!("cargo:rerun-if-changed=src/protocol.rs");
     println!("cargo:rerun-if-changed=../../uatu/src/abi.rs");
     println!("cargo:rerun-if-changed=../src");
     println!("cargo:rerun-if-changed=../Cargo.toml");
+    println!("cargo:rerun-if-changed=../Cargo.lock");
     println!("cargo:rerun-if-changed=../maps/USAMAP.EBM");
 
     let status = Command::new("cargo")
         .arg("build")
+        .arg("--locked")
         .arg("--manifest-path")
         .arg(&guest_manifest)
         .arg("--target")

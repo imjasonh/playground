@@ -61,8 +61,8 @@ pub struct SimRoom {
     pub doc_json: Option<String>,
     pub sockets: BTreeMap<WsId, SimSocket>,
     pub gate_holder: Option<u64>,
-    /// Frames sent during the current operation (cleared when a new op begins on this room).
-    pub last_op_frames: Vec<(WsId, String)>,
+    /// Frames sent by each active worker during its operation, keyed by `worker_id`.
+    pub op_frames: BTreeMap<u64, Vec<(WsId, String)>>,
 }
 
 impl SimRoom {
@@ -112,9 +112,12 @@ impl SimBackend {
         }
     }
 
-    /// Remove any closing socket whose `websocket_close` Worker crashed or ran out of fuel.
+    /// Remove any closing socket whose `websocket_close` Worker crashed or ran out of fuel,
+    /// and drop frame buffers left behind by crashed workers.
     pub fn reap_dead_closing_sockets(&mut self, current_worker_id: u64, active_worker_ids: &[u64]) {
         for r in self.rooms.values_mut() {
+            r.op_frames
+                .retain(|&wid, _| wid == current_worker_id || active_worker_ids.contains(&wid));
             let dead: Vec<WsId> = r
                 .sockets
                 .iter()
@@ -132,6 +135,14 @@ impl SimBackend {
                 }
             }
         }
+    }
+
+    /// Take the frames emitted by `worker_id` on `room` when its operation completes.
+    pub fn take_op_frames(&mut self, room: &str, worker_id: u64) -> Vec<(WsId, String)> {
+        self.rooms
+            .get_mut(room)
+            .and_then(|r| r.op_frames.remove(&worker_id))
+            .unwrap_or_default()
     }
 
     /// Execute one [`HostReq`] against the simulated Durable Object cluster.
@@ -154,7 +165,7 @@ impl SimBackend {
                     }
                 }
                 entry.gate_holder = Some(worker_id);
-                entry.last_op_frames.clear();
+                entry.op_frames.insert(worker_id, Vec::new());
                 HostResp::GateAcquired
             }
             HostReq::EndGate { room } => {
@@ -236,7 +247,10 @@ impl SimBackend {
             HostReq::SendWs { room, ws_id, text } => {
                 self.stats.ws_frames_sent += 1;
                 if let Some(r) = self.rooms.get_mut(room) {
-                    r.last_op_frames.push((*ws_id, text.clone()));
+                    r.op_frames
+                        .entry(worker_id)
+                        .or_default()
+                        .push((*ws_id, text.clone()));
                     if let Some(s) = r.sockets.get_mut(ws_id) {
                         if s.inbox.len() < 128 {
                             s.inbox.push(text.clone());
