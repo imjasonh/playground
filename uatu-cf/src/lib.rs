@@ -94,6 +94,11 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<(), String> {
+        // A config without brownouts also ends the one in progress, so a
+        // harness that turns faults off sees R2 recover on the next call.
+        if faults.brownout_start_permille == 0 {
+            self.brownout_remaining = 0;
+        }
         if self.brownout_remaining > 0 {
             self.brownout_remaining -= 1;
             self.stats.transient_injected += 1;
@@ -461,6 +466,24 @@ mod tests {
         // With brownout_start disabled, next call succeeds immediately.
         let ok_faults = R2FaultConfig::none();
         assert_eq!(r2.get("k", &ok_faults, &mut choices).unwrap(), None);
+    }
+
+    #[test]
+    fn r2_brownout_ends_when_faults_turn_off() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            brownout_start_permille: 1000,
+            brownout_len_range: (5, 5),
+            ..R2FaultConfig::none()
+        };
+        let mut choices = Choices::from_seed(42);
+        r2.get("k", &faults, &mut choices).unwrap_err();
+        assert_eq!(r2.brownout_remaining, 4);
+
+        let none = R2FaultConfig::none();
+        assert_eq!(r2.get("k", &none, &mut choices).unwrap(), None);
+        assert_eq!(r2.brownout_remaining, 0);
+        assert_eq!(r2.stats.brownout_faults, 1);
     }
 
     #[test]

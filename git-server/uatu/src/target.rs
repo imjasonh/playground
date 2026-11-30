@@ -441,7 +441,6 @@ impl Target for GitServerTarget {
 
     fn on_quiet(&mut self, step: u64, ledger: &mut PropertyLedger) {
         self.faults = FaultConfig::none();
-        self.backend.r2.brownout_remaining = 0;
         self.client.retry_push = true;
         ledger.eventually(
             PUSH_ACCEPTED_AFTER_QUIET,
