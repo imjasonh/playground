@@ -47,6 +47,8 @@ playground/
 ├── litestream/            # Go: fork of benbjohnson/litestream (git subtree + patches; see PATCHES.md)
 ├── mapvelopes/            # Rust Cloudflare Worker: envelope PDFs with a route map
 ├── tank-commander/        # Rust CLI: Tank Commander balance/fun simulator (skirmish/platoon/combined)
+├── uatu/                  # Rust: deterministic Wasm hypervisor + explorer; app harnesses live in <app>/uatu/
+├── uatu-cf/               # Rust library: simulated R2, KV, and Durable Object faults for uatu harnesses
 ├── testtrace/             # Go library: parent OpenTelemetry spans on the running test's span
 ├── gitdb/                 # Go CLI (Go module + Go tests)
 ├── gcping/                # browser HTTPS latency to GCS regional endpoints (JS + Node tests)
@@ -149,6 +151,8 @@ its root. This is the same rule used by deploy and preview workflows.
 | `git-fuse/` | no | Rust CLI (FUSE); no `index.html` |
 | `life-stl/` | no | Rust CLI (STL generator); no `index.html` |
 | `tank-commander/` | no | Rust CLI (Tank Commander balance/fun simulator); no `index.html` |
+| `uatu/` | no | Rust CLI and library (deterministic Wasm hypervisor and explorer); no `index.html` |
+| `uatu-cf/` | no | Rust library (Cloudflare models for uatu harnesses); no `index.html` |
 | `mapvelopes/` | no | Rust Cloudflare Worker; no `index.html` |
 | `rails-server/` | no | Rust Cloudflare Worker (Durable Object) + Wasm engine + AI simulator for `rails/`; no `index.html` |
 | `its-not-jaws/` | no | Cursor SDK knower/guesser guessing harness; no `index.html` |
@@ -219,6 +223,12 @@ its `rust/` subdirectory. `wehadababyitsaboy/rust` is one. CI discovers it by
 that path (`wehadababyitsaboy/rust`), a change under `rust/` selects it, and the
 Rust apps that depend on it with a path dependency (`path =
 "../wehadababyitsaboy/rust"`) are tested too.
+
+Any top-level directory can also hold a [Uatu](uatu/README.md) harness crate
+in its `uatu/` subdirectory. `git-server/uatu` is one. CI discovers it the same
+way, by its path. A change under `git-server/uatu/` selects it, and so does a
+change to any crate it names in a path dependency (`uatu`, `uatu-cf`, and
+`git-server`). Each path resolves against the `Cargo.toml` that names it.
 
 ### iOS apps
 
@@ -478,6 +488,8 @@ or the root `README.md` runs no app tests. A Go module whose `go.mod` replaces
 another top-level module with a relative path is also selected when that
 directory changes, so a change under `kube/` tests `git-k8s` too. A change under
 `wehadababyitsaboy/go/` selects that module and every Go app that replaces it.
+A change under `uatu/` selects `uatu`, `uatu-cf`, and every `<app>/uatu/`
+harness.
 `inkbot-esp32/` and `esp32-ble/` have
 a `Cargo.toml` but are excluded from Rust discovery because they need the espup
 Xtensa toolchain. `discover-esp32-apps.sh` finds them by the
@@ -1131,6 +1143,8 @@ bundle exec fastlane test
 | `git-fuse/` | read-only FUSE adapter for git-server (mount commits/refs as files) — CLI, not a Worker | `cargo test` (incl. e2e over real FUSE mounts; skips without `/dev/fuse`) + clippy |
 | `life-stl/` | Conway's Game of Life → 3D-printable STL (Z = time); self-supporting causality braces (default) or breakaway supports | `cargo test` + clippy |
 | `tank-commander/` | Monte Carlo simulator for [Tank Commander](https://github.com/imjasonh/tank-commander) — skirmish 1v1, platoon 3v3, combined arms (drama + stalemate metrics) | `cargo test` + clippy |
+| `uatu/` | Deterministic Wasm hypervisor and coverage-guided explorer. Runs many instances of a guest with fuel limits, a virtual clock, edge coverage, and exact snapshots, and checks `always`, `sometimes`, and `eventually` properties. Guests speak a poll ABI or are WASI commands, with host calls through Asyncify (`uatu.call`); `uatu fuzz-wasi` fuzzes any WASI program. Every run records its choices, so failures replay, shrink, and go to a failure database. Harnesses live in `<app>/uatu/` (`git-server/uatu`) | `cargo test` + clippy (WAT fixtures, including a hand-asyncified guest) |
+| `uatu-cf/` | Library of simulated Cloudflare services for uatu harnesses: an R2 bucket and a KV namespace with fault injection, and Durable Object storage faults | `cargo test` + clippy |
 | `mapvelopes/` | envelope PDFs with the sender-to-recipient route as the background (requires a Google Maps key; sizes #10, #9, Monarch, #6¾, A7) | `cargo test` + clippy + wasm build |
 | `y/` | One-user microblog (D1 + R2); 260-char posts, images, RSS, passkeys | `cargo test` + clippy + wasm build |
 | `app-attest/` | App Attest handshake + assertion verifier for the Playground iOS experiment — Cloudflare Worker | `cargo test` + clippy + wasm build |
