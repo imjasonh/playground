@@ -32,7 +32,7 @@ if [[ -f guest/Cargo.toml ]]; then
 fi
 
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
 cargo run --locked --release -- check-determinism --seed 42 --steps 150
 
