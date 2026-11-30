@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Discover top-level apps with a uatu harness (<app>/uatu/Cargo.toml) and emit
-# a JSON array.
+# Discover top-level apps that uatu tests and emit a JSON array. An app is
+# uatu-enabled when it has a Rust harness (<app>/uatu/Cargo.toml) or is a Go
+# module that requires the uatu Go SDK (github.com/imjasonh/playground/uatu/go).
 #
 # Usage:
 #   discover-uatu-apps.sh --all
@@ -16,7 +17,9 @@ set -euo pipefail
 
 is_uatu_app() {
   local name="$1"
-  [[ "$name" != .* && "$name" != */* ]] && [[ -f "$name/uatu/Cargo.toml" ]]
+  [[ "$name" != .* && "$name" != */* ]] || return 1
+  [[ -f "$name/uatu/Cargo.toml" ]] ||
+    { [[ -f "$name/go.mod" ]] && grep -q 'github.com/imjasonh/playground/uatu/go ' "$name/go.mod"; }
 }
 
 every_uatu_app() {

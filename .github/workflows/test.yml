@@ -324,22 +324,22 @@ jobs:
             --target wasm32-unknown-unknown
           rustup default stable
 
-      # A Go app's harness builds its guest with GOOS=wasip1 in build.rs.
+      # A Go app runs its uatu tests with GOOS=wasip1 go test -exec.
       - if: ${{ hashFiles(format('{0}/go.mod', matrix.app)) != '' }}
         uses: ./.github/actions/setup-go-cache
 
       - name: Run uatu checks for ${{ matrix.app }}
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
-          UATU_RECIPE_PATH: ${{ runner.temp }}/uatu-finding-${{ matrix.app }}.json
+          UATU_RECIPE_DIR: ${{ runner.temp }}/uatu-findings
         run: bash .github/scripts/test-uatu-app.sh "${{ matrix.app }}"
 
-      - name: Upload replay recipe on failure
+      - name: Upload replay recipes on failure
         if: ${{ failure() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: uatu-finding-${{ matrix.app }}
-          path: ${{ runner.temp }}/uatu-finding-${{ matrix.app }}.json
+          path: ${{ runner.temp }}/uatu-findings
           if-no-files-found: ignore
 
       - name: Prune the Cargo cache
@@ -349,7 +349,12 @@ jobs:
         env:
           APP: ${{ matrix.app }}
         run: |
-          locks=(-l "$APP/uatu/Cargo.lock")
+          # A Go app has no harness; its job builds uatu itself.
+          if [[ -f "$APP/uatu/Cargo.lock" ]]; then
+            locks=(-l "$APP/uatu/Cargo.lock")
+          else
+            locks=(-l uatu/Cargo.lock)
+          fi
           if [[ -f "$APP/uatu/guest/Cargo.lock" ]]; then
             locks+=(-l "$APP/uatu/guest/Cargo.lock")
           fi
