@@ -6,8 +6,8 @@
 //! calls [`cli::run_target`], with zero changes to `uatu` itself. A WASI
 //! program needs no harness: `uatu fuzz` runs it with
 //! [`command::CommandTarget`]. A `GOOS=wasip1` Go test binary needs none
-//! either: `uatu exec` ([`exec`]) runs each test many times with draws and
-//! properties from the Go SDK in `uatu/go`.
+//! either: `uatu exec` ([`exec`]) runs each test many times, with the same
+//! target, using draws and properties from the Go SDK in `uatu/go`.
 
 pub mod abi;
 pub mod choices;

@@ -36,11 +36,12 @@
 //! A relative path in `UATU_RECIPE_DIR` or `UATU_REPLAY` is resolved from
 //! the package's directory, where `go test` runs the binary.
 
-use crate::choices::Choices;
+use crate::command::{failure_detail, CommandTarget, Mode};
 use crate::properties::{PropertyLedger, Violation};
+use crate::rng::{fnv, FNV_OFFSET};
 use crate::shrink::shrink;
 use crate::sim::{ReplayRecipe, ScheduleConfig, SimConfig, Universe};
-use crate::target::{OpCtx, ReqHandled, Target, VmFaultConfig};
+use crate::target::VmFaultConfig;
 use crate::vm::{CommandOutput, DetEngine};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -50,116 +51,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_RUNS: u64 = 100;
 const DEFAULT_FUEL: u64 = 100_000_000_000;
 const DEFAULT_SHRINK_RUNS: usize = 300;
-
-/// The property that a nonzero exit fails.
-pub const EXIT_ZERO: &str = "exit_zero";
-
-/// Lines of output kept in a violation's detail.
-const DETAIL_LINES: usize = 12;
-
-/// A [`Target`] whose one operation is a run of the program with empty
-/// stdin.
-#[derive(Debug, Clone, Default)]
-pub struct ExecTarget {
-    digest: u64,
-    /// The output of the last run that finished.
-    pub last: Option<CommandOutput>,
-}
-
-fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-/// The names of the Go tests that `stdout` reports failing.
-fn failed_tests(stdout: &str) -> Vec<&str> {
-    stdout
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix("--- FAIL: "))
-        .filter_map(|rest| rest.split_whitespace().next())
-        .collect()
-}
-
-/// A short account of why a run failed: the failure and panic lines, then
-/// the last lines of output.
-fn failure_detail(out: &CommandOutput) -> String {
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let all: Vec<&str> = stdout
-        .lines()
-        .chain(stderr.lines())
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    let mut lines: Vec<&str> = all
-        .iter()
-        .copied()
-        .filter(|l| l.contains("--- FAIL") || l.starts_with("panic:"))
-        .take(DETAIL_LINES)
-        .collect();
-    if lines.is_empty() {
-        lines = all[all.len().saturating_sub(DETAIL_LINES)..].to_vec();
-    }
-    format!("exit {}: {}", out.exit_code, lines.join(" | "))
-}
-
-impl Target for ExecTarget {
-    type OpMeta = ();
-
-    fn next_op(&mut self, _choices: &mut Choices, _now_ms: i64) -> (Vec<u8>, (), String) {
-        (Vec::new(), (), "run".to_string())
-    }
-
-    fn handle_req(
-        &mut self,
-        _meta: &mut (),
-        req_bytes: &[u8],
-        _ctx: &OpCtx<'_>,
-        _choices: &mut Choices,
-        _ledger: &mut PropertyLedger,
-    ) -> ReqHandled {
-        ReqHandled {
-            resp_bytes: req_bytes.to_vec(),
-            trace_summary: format!("call[{}]", req_bytes.len()),
-            check_invariants: false,
-        }
-    }
-
-    fn on_complete(
-        &mut self,
-        _meta: &(),
-        result_bytes: &[u8],
-        ctx: &OpCtx<'_>,
-        ledger: &mut PropertyLedger,
-    ) -> String {
-        let out = match CommandOutput::decode(result_bytes) {
-            Ok(out) => out,
-            Err(e) => return format!("bad result: {e}"),
-        };
-        self.digest = fnv(self.digest, &out.exit_code.to_le_bytes());
-        self.digest = fnv(self.digest, &out.stdout);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for name in failed_tests(&stdout) {
-            ledger.always(&format!("{name} passes"), false, ctx.step, || {
-                failure_detail(&out)
-            });
-        }
-        ledger.always(EXIT_ZERO, out.exit_code == 0, ctx.step, || {
-            failure_detail(&out)
-        });
-        let summary = format!("exit {}", out.exit_code);
-        self.last = Some(out);
-        summary
-    }
-
-    fn check_invariants(&self, _step: u64, _ledger: &mut PropertyLedger) {}
-
-    fn state_fingerprint(&self) -> String {
-        format!("digest={:016x}", self.digest)
-    }
-}
 
 /// A recipe file: the run's recipe, the Go test it ran, if any, and the
 /// program's arguments, which are in its memory and so change the run.
@@ -210,7 +101,7 @@ impl Settings {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
-                fnv(0xcbf2_9ce4_8422_2325, &nanos.to_le_bytes()) & 0xffff_ffff
+                fnv(FNV_OFFSET, &nanos.to_le_bytes()) & 0xffff_ffff
             }
         };
         Ok(Self {
@@ -362,7 +253,7 @@ struct Runner {
 
 /// One finished universe.
 struct RunResult {
-    universe: Universe<ExecTarget>,
+    universe: Universe<CommandTarget>,
     /// Why the run failed, if it did.
     failure: Option<Violation>,
 }
@@ -374,7 +265,7 @@ impl Runner {
         self.compiled.clone().with_args(&argv)
     }
 
-    fn judge(universe: Universe<ExecTarget>) -> RunResult {
+    fn judge(universe: Universe<CommandTarget>) -> RunResult {
         let failure = universe.ledger.violations.first().cloned().or_else(|| {
             universe.target.last.is_none().then(|| Violation {
                 property: "program_finishes".to_string(),
@@ -392,7 +283,7 @@ impl Runner {
     fn run_seed(&self, engine: &DetEngine, seed: u64) -> Result<RunResult, String> {
         let mut u = Universe::new(
             engine.clone(),
-            ExecTarget::default(),
+            CommandTarget::new(Mode::Exec),
             seed,
             self.settings.sim(),
         )?;
@@ -435,7 +326,7 @@ impl Runner {
         let name = test.unwrap_or("run");
         let program = self.program.trim_end_matches(".wasm");
         let cwd = std::env::current_dir().unwrap_or_default();
-        let dir = fnv(0xcbf2_9ce4_8422_2325, cwd.as_os_str().as_encoded_bytes()) & 0xffff_ffff;
+        let dir = fnv(FNV_OFFSET, cwd.as_os_str().as_encoded_bytes()) & 0xffff_ffff;
         let path = self
             .settings
             .recipe_dir
@@ -542,7 +433,7 @@ impl Runner {
         &self,
         test: Option<&str>,
         args: &[String],
-        universe: Universe<ExecTarget>,
+        universe: Universe<CommandTarget>,
         violation: Violation,
         seed: u64,
         runs: u64,
@@ -560,7 +451,7 @@ impl Runner {
         if finished && universe.guest_draws > 0 {
             match shrink(
                 engine,
-                &ExecTarget::default(),
+                &CommandTarget::new(Mode::Exec),
                 &recipe,
                 Some(&violation.property),
                 self.settings.shrink_runs,
@@ -574,9 +465,10 @@ impl Runner {
                     );
                     recipe = report.recipe;
                     violation = report.violation;
-                    output = Universe::replay(engine.clone(), ExecTarget::default(), &recipe)?
-                        .target
-                        .last;
+                    output =
+                        Universe::replay(engine.clone(), CommandTarget::new(Mode::Exec), &recipe)?
+                            .target
+                            .last;
                 }
                 Err(e) => eprintln!("uatu: shrinking failed: {e}"),
             }
@@ -604,7 +496,7 @@ impl Runner {
         let engine = self.engine(&args);
         let result = Self::judge(Universe::replay(
             engine,
-            ExecTarget::default(),
+            CommandTarget::new(Mode::Exec),
             &file.recipe,
         )?);
         let out = result.universe.target.last.as_ref();
@@ -739,13 +631,6 @@ pub fn run(wasm: &Path, args: Vec<String>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_failed_tests() {
-        let out =
-            "=== RUN   TestA\n--- FAIL: TestA (0.00s)\n    --- FAIL: TestA/sub (0.00s)\nFAIL\n";
-        assert_eq!(failed_tests(out), vec!["TestA", "TestA/sub"]);
-    }
 
     #[test]
     fn rewrites_flags() {
@@ -886,7 +771,12 @@ mod tests {
         let file: ExecRecipe =
             serde_json::from_str(&std::fs::read_to_string(&entries[0]).unwrap()).unwrap();
         let result = Runner::judge(
-            Universe::replay(r.engine(&args), ExecTarget::default(), &file.recipe).unwrap(),
+            Universe::replay(
+                r.engine(&args),
+                CommandTarget::new(Mode::Exec),
+                &file.recipe,
+            )
+            .unwrap(),
         );
         assert_eq!(result.failure.unwrap().property, "below_limit");
         assert_eq!(drawn(result.universe.target.last.as_ref().unwrap()), 600);

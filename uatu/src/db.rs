@@ -6,6 +6,7 @@
 //! failed and a hash of the recipe, so saving the same failure twice writes
 //! one file.
 
+use crate::rng::{fnv, FNV_OFFSET};
 use crate::sim::ReplayRecipe;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +25,7 @@ pub fn save(dir: &Path, property: &str, recipe: &ReplayRecipe) -> Result<PathBuf
             }
         })
         .collect();
-    let file = format!("{name}-{:016x}.json", fnv64(json.as_bytes()));
+    let file = format!("{name}-{:016x}.json", fnv(FNV_OFFSET, json.as_bytes()));
     let path = dir.join(&file);
     // `load` fails on a recipe it can't parse, so write the whole file
     // before it gets its `.json` name.
@@ -58,10 +59,4 @@ pub fn load(dir: &Path) -> Result<Vec<(PathBuf, ReplayRecipe)>, String> {
             Ok((p, recipe))
         })
         .collect()
-}
-
-fn fnv64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
 }

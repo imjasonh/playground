@@ -4,7 +4,7 @@
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
-use uatu::command::CommandTarget;
+use uatu::command::{CommandTarget, Mode};
 use uatu::instrument::{instrument_wasm, is_instrumented};
 
 fn print_usage() {
@@ -53,7 +53,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             uatu::cli::run_target_args("wasi", Path::new(guest), args[2..].to_vec(), |_| {
-                CommandTarget::default()
+                CommandTarget::new(Mode::Fuzz)
             })
         }
         "exec" => {

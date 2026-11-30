@@ -244,7 +244,7 @@ harness, that runs format, clippy, tests, `check-determinism`, and a short
 | `src/explorer.rs` | Coverage-guided exploration |
 | `src/shrink.rs` | The shrinker |
 | `src/db.rs` | The failure database |
-| `src/command.rs` | `CommandTarget`, the target behind `fuzz` |
+| `src/command.rs` | `CommandTarget`, the target behind `fuzz` and `exec` |
 | `src/exec.rs` | `uatu exec`, which runs Go tests and other WASI programs |
 | `src/cli.rs` | `run_target`, the CLI for harness binaries |
 | `go/` | The Go SDK |
