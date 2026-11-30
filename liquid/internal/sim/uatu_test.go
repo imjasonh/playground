@@ -7,8 +7,10 @@ import (
 	uatu "github.com/imjasonh/playground/uatu/go"
 )
 
-// maxScriptSteps bounds the steps in one TestUatuScript run. Each step
-// costs time in proportion to the particle count.
+// maxScriptSteps bounds the steps that TestUatuScript's step operations
+// take. The script ends with one to four more, so that its last operation
+// moves particles. Each step costs time in proportion to the particle
+// count.
 const maxScriptSteps = 10
 
 // maxScriptOps bounds the operations in one TestUatuScript script.

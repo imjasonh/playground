@@ -34,6 +34,7 @@ func TestPanics(t *testing.T) {
 		"Intn(0)":        func() { Intn(0) },
 		"IntRange(1, 0)": func() { IntRange(1, 0) },
 		"Pick(nil)":      func() { Pick[int](nil) },
+		"Bytes(-1)":      func() { Bytes(-1) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {

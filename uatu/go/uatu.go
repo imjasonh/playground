@@ -64,8 +64,11 @@ func Pick[T any](items []T) T {
 	return items[Intn(len(items))]
 }
 
-// Bytes draws n bytes, one choice each.
+// Bytes draws n bytes, one choice each. It panics if n < 0.
 func Bytes(n int) []byte {
+	if n < 0 {
+		panic(fmt.Sprintf("uatu.Bytes: n = %d, want >= 0", n))
+	}
 	b := make([]byte, n)
 	for i := range b {
 		b[i] = byte(draw(256))
