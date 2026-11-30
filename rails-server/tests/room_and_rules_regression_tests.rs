@@ -838,3 +838,109 @@ fn pitch_hand_by_last_player_resolves_final_round() {
     assert_eq!(state.winner, Some(first));
     verify_invariants(map, &state).unwrap();
 }
+
+#[test]
+fn http_routes_reject_extra_segments_and_handle_options_on_ws() {
+    struct StubDoClient;
+
+    #[async_trait(?Send)]
+    impl RoomDoClient for StubDoClient {
+        async fn fetch_do(
+            &self,
+            room_code: &str,
+            _method: &str,
+            path: &str,
+            _query: Option<&str>,
+        ) -> Result<HttpReply, String> {
+            Ok(HttpReply::ok(format!("{room_code}:{path}")))
+        }
+
+        fn random_u64(&self) -> u64 {
+            1
+        }
+    }
+
+    let opt_ws = block_on(handle_worker_http(
+        &StubDoClient,
+        "OPTIONS",
+        "/api/rooms/ABCD/ws",
+        None,
+    ))
+    .unwrap();
+    assert_eq!(opt_ws.status, 204);
+
+    let extra = block_on(handle_worker_http(
+        &StubDoClient,
+        "GET",
+        "/api/rooms/ABCD/extra",
+        None,
+    ))
+    .unwrap();
+    assert_eq!(extra.status, 404);
+
+    let extra_ws = block_on(handle_worker_http(
+        &StubDoClient,
+        "GET",
+        "/api/rooms/ABCD/extra/ws",
+        None,
+    ))
+    .unwrap();
+    assert_eq!(extra_ws.status, 404);
+
+    let valid_lobby = block_on(handle_worker_http(
+        &StubDoClient,
+        "GET",
+        "/api/rooms/abcd",
+        None,
+    ))
+    .unwrap();
+    assert_eq!(valid_lobby.status, 200);
+    assert_eq!(valid_lobby.body, "ABCD:/api/rooms/abcd");
+}
+
+#[test]
+fn join_validates_color_and_rejects_mismatched_token_on_seated_socket() {
+    let backend = MemRoomBackend::new(777);
+    let handler = RoomHandler::new(&backend);
+    block_on(handler.handle_fetch("/init", Some("code=CLRT"))).unwrap();
+
+    // Fresh socket with a stale token from a prior room + invalid color still joins
+    // cleanly and falls back to a valid palette color.
+    let ws1 = block_on(backend.accept_ws(WsAttachment::default())).unwrap();
+    send_msg(
+        &handler,
+        ws1,
+        &ClientMsg::Join {
+            name: "Alice".into(),
+            color: Some("not-a-color".into()),
+            token: Some("stale-token-from-old-room".into()),
+        },
+    );
+    let doc = backend.doc();
+    assert_eq!(doc.seats.len(), 1);
+    assert_eq!(doc.seats[0].name, "Alice");
+    assert!(
+        rails_server::engine::state::PLAYER_COLORS.contains(&doc.seats[0].color.as_str()),
+        "seat color {:?} must be from PLAYER_COLORS",
+        doc.seats[0].color
+    );
+    let _ = backend.take_sent();
+
+    // Already-seated socket sending an unknown token must get Error and NOT rename its seat.
+    send_msg(
+        &handler,
+        ws1,
+        &ClientMsg::Join {
+            name: "HijackedName".into(),
+            color: None,
+            token: Some("bogus-token".into()),
+        },
+    );
+    let doc = backend.doc();
+    assert_eq!(doc.seats.len(), 1);
+    assert_eq!(doc.seats[0].name, "Alice");
+    let sent = backend.take_sent();
+    assert!(sent
+        .iter()
+        .any(|(ws, m)| *ws == ws1 && matches!(m, ServerMsg::Error { .. })));
+}

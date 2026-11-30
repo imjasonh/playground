@@ -1,6 +1,6 @@
 use crate::engine::map::{Card, CitySize, EventEffect, MapIndex, MilepostId, PlayerId};
 use crate::engine::rules::{
-    active_hazards, apply_action, can_enter_city, connected_major_cities_list, edge_owners_map,
+    active_hazards, apply_action, connected_major_cities_list, edge_owners_map,
     effective_move_limit, opponent_occupied_edges, player_owned_edges,
 };
 use crate::engine::state::{Action, GameState, TrainTier, TurnPhase};
@@ -157,12 +157,27 @@ fn choose_trim_discards(map: &MapIndex, state: &GameState, pid: PlayerId) -> Vec
         .collect()
 }
 
-/// Precompute which cities `pid` is barred from entering due to city entry limits.
+/// Precompute which cities `pid` is barred from entering due to city entry limits,
+/// in a single O(tracks) pass instead of scanning all tracks per city.
 fn full_cities_for(map: &MapIndex, state: &GameState, pid: PlayerId) -> HashSet<String> {
+    let mut masks = vec![0u8; map.data.cities.len()];
+    for t in &state.tracks {
+        let bit = 1u8 << t.owner;
+        if let Some(ci) = map.city_idx_at[t.a as usize] {
+            masks[ci] |= bit;
+        }
+        if let Some(ci) = map.city_idx_at[t.b as usize] {
+            masks[ci] |= bit;
+        }
+    }
+    let self_bit = 1u8 << pid;
     let mut blocked = HashSet::new();
-    for c in &map.data.cities {
-        if !can_enter_city(map, state, pid, &c.id) {
-            blocked.insert(c.id.clone());
+    for (ci, c) in map.data.cities.iter().enumerate() {
+        if let Some(limit) = c.size.max_players() {
+            let m = masks[ci];
+            if (m & self_bit) == 0 && (m.count_ones() as usize) >= limit {
+                blocked.insert(c.id.clone());
+            }
         }
     }
     blocked
@@ -177,14 +192,22 @@ fn evaluate_demands(map: &MapIndex, state: &GameState, pid: PlayerId) -> Vec<Dem
         .blocked_edges
         .extend(opponent_occupied_edges(state, pid));
     let blocked_cities = full_cities_for(map, state, pid);
-    let costs = map.build_costs_from(
+    let (costs, _) = map.build_tree_from(
         &anchors,
         &owned,
         &hazards.blocked_edges,
         &hazards.blocked_nodes,
-        |cid| !blocked_cities.contains(cid),
+        |cid| blocked_cities.is_empty() || !blocked_cities.contains(cid),
     );
+    evaluate_demands_from_costs(map, state, pid, &costs)
+}
 
+fn evaluate_demands_from_costs(
+    map: &MapIndex,
+    state: &GameState,
+    pid: PlayerId,
+    costs: &[u32],
+) -> Vec<DemandPlan> {
     let mut plans = Vec::new();
 
     for (ci, card) in state.players[pid as usize].hand.iter().enumerate() {
@@ -256,16 +279,15 @@ fn evaluate_demands(map: &MapIndex, state: &GameState, pid: PlayerId) -> Vec<Dem
 
 fn ai_operate_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Result<usize, String> {
     let mut steps = 0usize;
+    let mut cached_plans = evaluate_demands(map, state, pid);
 
-    // 1. Place train if not yet placed.
+    // 1. Place train if not yet placed (reusing `cached_plans` instead of re-running Dijkstra).
     if state.players[pid as usize].train_pos.is_none() {
-        let place_mp = choose_initial_train_pos(map, state, pid);
+        let place_mp = choose_initial_train_pos(map, state, pid, &cached_plans);
         apply_action(map, state, pid, Action::PlaceTrain { milepost: place_mp })
             .map_err(|e| e.message)?;
         steps += 1;
     }
-
-    let mut cached_plans = evaluate_demands(map, state, pid);
 
     // 2. Iterative deliver -> drop useless -> pickup -> move loop.
     for _ in 0..8 {
@@ -326,12 +348,16 @@ fn ai_operate_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Res
     Ok(steps)
 }
 
-fn choose_initial_train_pos(map: &MapIndex, state: &GameState, pid: PlayerId) -> MilepostId {
-    let plans = evaluate_demands(map, state, pid);
+fn choose_initial_train_pos(
+    map: &MapIndex,
+    state: &GameState,
+    pid: PlayerId,
+    plans: &[DemandPlan],
+) -> MilepostId {
     let owned_nodes: HashSet<MilepostId> =
         ai_network_anchors(map, state, pid).into_iter().collect();
 
-    for plan in &plans {
+    for plan in plans {
         if owned_nodes.contains(&plan.source_mp) {
             return plan.source_mp;
         }
@@ -565,29 +591,32 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
     }
 
     // 3. Choose build targets using connected network anchors!
+    // Compute a single Dijkstra tree and reuse it across demand scoring, major-city
+    // ranking, and target path reconstruction, only recomputing after a successful build.
     let connected_majors: HashSet<String> = connected_major_cities_list(map, state, pid)
         .into_iter()
         .collect();
     let cash = state.players[pid as usize].cash;
     let need_majors = connected_majors.len() < state.config.victory_major_cities;
 
+    let mut owned = player_owned_edges(state, pid);
+    let mut anchors = ai_network_anchors(map, state, pid);
+    let mut hazards = active_hazards(map, state);
+    hazards
+        .blocked_edges
+        .extend(opponent_occupied_edges(state, pid));
+    let mut blocked_cities = full_cities_for(map, state, pid);
+    let (mut dist, mut prev) = map.build_tree_from(
+        &anchors,
+        &owned,
+        &hazards.blocked_edges,
+        &hazards.blocked_nodes,
+        |cid| blocked_cities.is_empty() || !blocked_cities.contains(cid),
+    );
+
     let mut build_targets: Vec<MilepostId> = Vec::new();
 
-    let blocked_cities = full_cities_for(map, state, pid);
     if need_majors && cash >= 140 && state.phase == TurnPhase::Build {
-        let owned = player_owned_edges(state, pid);
-        let anchors = ai_network_anchors(map, state, pid);
-        let mut hazards = active_hazards(map, state);
-        hazards
-            .blocked_edges
-            .extend(opponent_occupied_edges(state, pid));
-        let costs = map.build_costs_from(
-            &anchors,
-            &owned,
-            &hazards.blocked_edges,
-            &hazards.blocked_nodes,
-            |cid| !blocked_cities.contains(cid),
-        );
         let mut major_cands: Vec<(u32, MilepostId)> = Vec::new();
         for mid in &map.major_city_ids {
             if connected_majors.contains(mid) {
@@ -597,7 +626,7 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
                 let cost = c
                     .mileposts
                     .iter()
-                    .map(|&m| costs[m as usize])
+                    .map(|&m| dist[m as usize])
                     .min()
                     .unwrap_or(u32::MAX);
                 if cost > 0 && cost < u32::MAX {
@@ -626,8 +655,11 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
         }
     }
 
-    // Top demand plans (source first, then destination).
-    for plan in evaluate_demands(map, state, pid).into_iter().take(4) {
+    // Top demand plans (source first, then destination), scored from the same tree.
+    for plan in evaluate_demands_from_costs(map, state, pid, &dist)
+        .into_iter()
+        .take(4)
+    {
         build_targets.push(plan.source_mp);
         build_targets.push(plan.dest_mp);
     }
@@ -636,13 +668,8 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
     let mut seen_targets = HashSet::with_capacity(build_targets.len());
     build_targets.retain(|&t| seen_targets.insert(t));
 
-    // Hazards and opponent-occupied edges do not change during a single build phase.
-    let mut hazards = active_hazards(map, state);
-    hazards
-        .blocked_edges
-        .extend(opponent_occupied_edges(state, pid));
-
     // Build greedily up to remaining turn budget and available cash.
+    let mut tree_dirty = false;
     for target in build_targets {
         let rem_budget = state
             .config
@@ -654,20 +681,25 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
             break;
         }
 
-        let owned = player_owned_edges(state, pid);
-        let anchors = ai_network_anchors(map, state, pid);
+        if tree_dirty {
+            owned = player_owned_edges(state, pid);
+            anchors = ai_network_anchors(map, state, pid);
+            blocked_cities = full_cities_for(map, state, pid);
+            (dist, prev) = map.build_tree_from(
+                &anchors,
+                &owned,
+                &hazards.blocked_edges,
+                &hazards.blocked_nodes,
+                |cid| blocked_cities.is_empty() || !blocked_cities.contains(cid),
+            );
+            tree_dirty = false;
+        }
+
         if anchors.contains(&target) {
             continue;
         }
-        let bc = full_cities_for(map, state, pid);
-        let Some((edges, _total_cost)) = map.shortest_build_path(
-            &anchors,
-            target,
-            &owned,
-            &hazards.blocked_edges,
-            &hazards.blocked_nodes,
-            |cid| !bc.contains(cid),
-        ) else {
+        let Some((edges, _total_cost)) = map.reconstruct_build_path(&dist, &prev, target, &owned)
+        else {
             continue;
         };
         if edges.is_empty() {
@@ -691,6 +723,7 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
             && apply_action(map, state, pid, Action::BuildTrack { edges: affordable }).is_ok()
         {
             steps += 1;
+            tree_dirty = true;
         }
     }
 

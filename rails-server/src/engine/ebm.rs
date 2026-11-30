@@ -199,17 +199,14 @@ fn parse_ebm_with_geography(text: &str, include_geography: bool) -> Result<MapDa
     let south_y_thresh = (max_y * 2) / 3;
     let mut is_ext = vec![false; w * h];
     let mut ext_coords = Vec::new();
-    for &(x, y, fl) in &lower_raw {
-        if ((fl & FLAG_O != 0) || ((fl & FLAG_Y != 0) && y >= south_y_thresh))
-            && x >= 0
-            && y >= 0
-            && (x as usize) < w
-            && (y as usize) < h
-        {
-            let idx = y as usize * w + x as usize;
-            if !is_ext[idx] {
-                is_ext[idx] = true;
-                ext_coords.push((x, y));
+    for y in 0..h {
+        let yi = y as i32;
+        let row_off = y * w;
+        for x in 0..w {
+            let fl = lower_flags[row_off + x];
+            if (fl & FLAG_O != 0) || ((fl & FLAG_Y != 0) && yi >= south_y_thresh) {
+                is_ext[row_off + x] = true;
+                ext_coords.push((x as i32, yi));
             }
         }
     }

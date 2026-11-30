@@ -1,4 +1,6 @@
 use crate::room::handle_worker_http;
+use crate::room::parse_room_route;
+use crate::room::valid_room_code;
 use crate::room::HttpReply;
 use crate::room::RoomBackend;
 use crate::room::RoomDoClient;
@@ -8,7 +10,11 @@ use crate::room::WsAttachment;
 use crate::room::WsId;
 use crate::room::ROOM_KEY;
 use async_trait::async_trait;
+use serde::Deserialize;
+use serde::Serialize;
 use std::cell::RefCell;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::JsValue;
 use worker::durable_object;
 use worker::event;
 use worker::Context;
@@ -38,7 +44,22 @@ fn with_cors(resp: Response) -> Response {
     resp.with_headers(cors_headers())
 }
 
+fn crypto_random_u64() -> Option<u64> {
+    let global = js_sys::global();
+    let crypto = js_sys::Reflect::get(&global, &JsValue::from_str("crypto")).ok()?;
+    let get_random = js_sys::Reflect::get(&crypto, &JsValue::from_str("getRandomValues")).ok()?;
+    let func: js_sys::Function = get_random.dyn_into().ok()?;
+    let arr = js_sys::Uint8Array::new_with_length(8);
+    func.call1(&crypto, &arr).ok()?;
+    let mut bytes = [0u8; 8];
+    arr.copy_to(&mut bytes);
+    Some(u64::from_le_bytes(bytes))
+}
+
 fn random_u64() -> u64 {
+    if let Some(v) = crypto_random_u64() {
+        return v;
+    }
     let f = js_sys::Math::random();
     let t = js_sys::Date::now() as u64;
     t.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ f.to_bits()
@@ -136,12 +157,12 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = url.path().to_string();
     let query = url.query().map(str::to_string);
 
-    // WebSocket upgrade responses must be forwarded verbatim from the DO stub.
-    if let Some(rest) = path.strip_prefix("/api/rooms/") {
-        if path.ends_with("/ws") {
-            let code = rest.split('/').next().unwrap_or("").to_uppercase();
-            if code.len() < 3 || code.len() > 8 || !code.chars().all(|c| c.is_ascii_alphanumeric())
-            {
+    // WebSocket upgrade responses must be forwarded verbatim from the DO stub;
+    // OPTIONS preflight still goes through handle_worker_http for 204 + CORS.
+    if method != "OPTIONS" {
+        if let Some((raw_code, true)) = parse_room_route(&path) {
+            let code = raw_code.to_uppercase();
+            if !valid_room_code(&code) {
                 return Ok(with_cors(Response::error("Invalid room code", 400)?));
             }
             let ns = env.durable_object(DO_BINDING)?;
@@ -160,34 +181,70 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     reply_to_response(reply)
 }
 
+/// Cloudflare Hibernatable WebSocket attachment wrapper that persists a stable
+/// `ws_id` alongside `WsAttachment` so `CfRoomBackend` can always query fresh
+/// `state.get_websockets()` across `.await` points without stale snapshots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CfWsAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ws_id: Option<WsId>,
+    #[serde(flatten)]
+    inner: WsAttachment,
+}
+
+fn read_cf_attachment(ws: &WebSocket) -> CfWsAttachment {
+    ws.deserialize_attachment::<CfWsAttachment>()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn ensure_ws_id(ws: &WebSocket) -> (WsId, WsAttachment) {
+    let att = read_cf_attachment(ws);
+    if let Some(id) = att.ws_id {
+        return (id, att.inner);
+    }
+    let id = random_u64().max(1);
+    let _ = ws.serialize_attachment(CfWsAttachment {
+        ws_id: Some(id),
+        inner: att.inner.clone(),
+    });
+    (id, att.inner)
+}
+
 struct CfRoomBackend<'a> {
     state: &'a State,
-    sockets: RefCell<Vec<WebSocket>>,
+    sender: Option<(WsId, WebSocket)>,
     accepted_client: RefCell<Option<WebSocket>>,
 }
 
 impl<'a> CfRoomBackend<'a> {
     fn new(state: &'a State, sender: Option<&WebSocket>) -> (Self, Option<WsId>) {
-        let mut sockets = state.get_websockets();
-        let sender_id = sender.map(|s| {
-            if let Some(pos) = sockets
-                .iter()
-                .position(|w| js_sys::Object::is(w.as_ref(), s.as_ref()))
-            {
-                pos as WsId
-            } else {
-                sockets.push(s.clone());
-                (sockets.len() - 1) as WsId
-            }
+        let sender_entry = sender.map(|ws| {
+            let (id, _) = ensure_ws_id(ws);
+            (id, ws.clone())
         });
+        let sender_id = sender_entry.as_ref().map(|(id, _)| *id);
         (
             Self {
                 state,
-                sockets: RefCell::new(sockets),
+                sender: sender_entry,
                 accepted_client: RefCell::new(None),
             },
             sender_id,
         )
+    }
+
+    fn find_socket(&self, ws_id: WsId) -> Option<WebSocket> {
+        for sock in self.state.get_websockets() {
+            if read_cf_attachment(&sock).ws_id == Some(ws_id) {
+                return Some(sock);
+            }
+        }
+        self.sender
+            .as_ref()
+            .filter(|(id, _)| *id == ws_id)
+            .map(|(_, ws)| ws.clone())
     }
 
     fn take_accepted_client(&self) -> Option<WebSocket> {
@@ -219,26 +276,23 @@ impl RoomBackend for CfRoomBackend<'_> {
     ) -> std::result::Result<WsId, String> {
         let pair = WebSocketPair::new().map_err(|e| e.to_string())?;
         self.state.accept_web_socket(&pair.server);
-        let _ = pair.server.serialize_attachment(initial_attachment);
+        let id = random_u64().max(1);
+        pair.server
+            .serialize_attachment(CfWsAttachment {
+                ws_id: Some(id),
+                inner: initial_attachment,
+            })
+            .map_err(|e| e.to_string())?;
         *self.accepted_client.borrow_mut() = Some(pair.client);
-        let mut sockets = self.sockets.borrow_mut();
-        sockets.push(pair.server);
-        Ok((sockets.len() - 1) as WsId)
+        Ok(id)
     }
 
     async fn list_sockets(&self) -> std::result::Result<Vec<(WsId, WsAttachment)>, String> {
-        let sockets = self.sockets.borrow();
-        Ok(sockets
-            .iter()
-            .enumerate()
-            .map(|(i, ws)| {
-                let att = ws
-                    .deserialize_attachment::<WsAttachment>()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                (i as WsId, att)
-            })
+        Ok(self
+            .state
+            .get_websockets()
+            .into_iter()
+            .map(|ws| ensure_ws_id(&ws))
             .collect())
     }
 
@@ -247,16 +301,18 @@ impl RoomBackend for CfRoomBackend<'_> {
         ws: WsId,
         attachment: WsAttachment,
     ) -> std::result::Result<(), String> {
-        let sockets = self.sockets.borrow();
-        if let Some(sock) = sockets.get(ws as usize) {
-            let _ = sock.serialize_attachment(attachment);
+        if let Some(sock) = self.find_socket(ws) {
+            sock.serialize_attachment(CfWsAttachment {
+                ws_id: Some(ws),
+                inner: attachment,
+            })
+            .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
     async fn send_ws(&self, ws: WsId, text: &str) -> std::result::Result<(), String> {
-        let sockets = self.sockets.borrow();
-        if let Some(sock) = sockets.get(ws as usize) {
+        if let Some(sock) = self.find_socket(ws) {
             let _ = sock.send_with_str(text);
         }
         Ok(())

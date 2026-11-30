@@ -186,6 +186,26 @@ pub trait RoomDoClient {
     fn random_u64(&self) -> u64;
 }
 
+pub fn valid_room_code(code: &str) -> bool {
+    code.len() >= 3 && code.len() <= 8 && code.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Parse `/api/rooms/<CODE>` or `/api/rooms/<CODE>/ws`, rejecting extra path
+/// segments. Returns `(raw_code, is_websocket)`.
+pub fn parse_room_route(path: &str) -> Option<(&str, bool)> {
+    let rest = path.strip_prefix("/api/rooms/")?;
+    let mut parts = rest.split('/');
+    let code = parts.next()?;
+    if code.is_empty() {
+        return None;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => Some((code, false)),
+        (Some("ws"), None) => Some((code, true)),
+        _ => None,
+    }
+}
+
 /// Handle a front-door Worker HTTP request.
 pub async fn handle_worker_http<C: RoomDoClient>(
     client: &C,
@@ -224,10 +244,9 @@ pub async fn handle_worker_http<C: RoomDoClient>(
     }
 
     // Routes: /api/rooms/<CODE>/ws or /api/rooms/<CODE>
-    if let Some(rest) = path.strip_prefix("/api/rooms/") {
-        let mut parts = rest.split('/');
-        let code = parts.next().unwrap_or("").to_uppercase();
-        if code.len() < 3 || code.len() > 8 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if let Some((raw_code, _is_ws)) = parse_room_route(path) {
+        let code = raw_code.to_uppercase();
+        if !valid_room_code(&code) {
             return Ok(HttpReply::error(400, "Invalid room code"));
         }
         return client.fetch_do(&code, method, path, query).await;
@@ -336,7 +355,13 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
                 break;
             }
             guard += 1;
-            if play_ai_turn(map, game).is_err() {
+            let before_player = game.current_player;
+            let before_phase = game.phase;
+            let ai_res = play_ai_turn(map, game);
+            let stalled = game.phase != TurnPhase::Finished
+                && game.current_player == before_player
+                && game.phase == before_phase;
+            if ai_res.is_err() || stalled {
                 // Fall back to a minimal legal turn-advancing action so a bot
                 // never stalls the room.
                 let pid = game.current_player;
@@ -378,12 +403,12 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
             return Ok(HttpReply::ok("initialized"));
         }
 
-        if path.ends_with("/ws") {
-            let code = path
-                .strip_prefix("/api/rooms/")
-                .and_then(|r| r.split('/').next())
-                .unwrap_or("ROOM")
-                .to_uppercase();
+        let Some((raw_code, is_ws)) = parse_room_route(path) else {
+            return Ok(HttpReply::error(404, "Not found"));
+        };
+        let code = raw_code.to_uppercase();
+
+        if is_ws {
             if self.backend.load_doc().await?.is_none() {
                 self.save_room(&RoomDoc::new(code)).await?;
             }
@@ -391,11 +416,6 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
             return Ok(HttpReply::ws_accepted());
         }
 
-        let code = path
-            .strip_prefix("/api/rooms/")
-            .and_then(|r| r.split('/').next())
-            .unwrap_or("ROOM")
-            .to_uppercase();
         let doc = self.load_room(&code).await?;
         let connected = self.connected_slots(&doc, None).await;
         let lobby = doc.lobby(&connected);
@@ -459,10 +479,9 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
                     if let Some(seat) = doc.seats.iter().find(|s| !s.is_bot && s.token == tok) {
                         let slot = seat.slot;
                         let tok_copy = seat.token.clone();
-                        let _ = self
-                            .backend
+                        self.backend
                             .set_attachment(ws, WsAttachment::seated(slot, tok_copy.clone()))
-                            .await;
+                            .await?;
                         let connected = self.connected_slots(&doc, None).await;
                         let lobby = doc.lobby(&connected);
                         self.send_msg(
@@ -479,6 +498,19 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
                         self.broadcast(&ServerMsg::LobbyUpdate { lobby }).await;
                         return Ok(());
                     }
+                    // A fresh socket may carry a stale token from a prior room in
+                    // localStorage and fall through to join normally; an already-seated
+                    // socket sending an unknown token must not silently mutate its seat.
+                    if resolved_slot.is_some() {
+                        self.send_msg(
+                            ws,
+                            &ServerMsg::Error {
+                                message: "Invalid reconnect token".into(),
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
                 }
 
                 // If this socket already holds a human seat, reuse it instead of
@@ -489,10 +521,9 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
                         doc.seats[slot as usize].name = clean_name;
                         self.save_room(&doc).await?;
                     }
-                    let _ = self
-                        .backend
+                    self.backend
                         .set_attachment(ws, WsAttachment::seated(slot, tok_copy.clone()))
-                        .await;
+                        .await?;
                     let connected = self.connected_slots(&doc, None).await;
                     let lobby = doc.lobby(&connected);
                     self.send_msg(
@@ -532,7 +563,9 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
                 let slot = doc.seats.len() as PlayerId;
                 let used_colors: Vec<&str> = doc.seats.iter().map(|s| s.color.as_str()).collect();
                 let picked_color = color
-                    .filter(|c| !used_colors.contains(&c.as_str()))
+                    .filter(|c| {
+                        PLAYER_COLORS.contains(&c.as_str()) && !used_colors.contains(&c.as_str())
+                    })
                     .unwrap_or_else(|| {
                         PLAYER_COLORS
                             .iter()
@@ -550,10 +583,9 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
                     token: new_token.clone(),
                 });
                 self.save_room(&doc).await?;
-                let _ = self
-                    .backend
+                self.backend
                     .set_attachment(ws, WsAttachment::seated(slot, new_token.clone()))
-                    .await;
+                    .await?;
 
                 let connected = self.connected_slots(&doc, None).await;
                 let lobby = doc.lobby(&connected);

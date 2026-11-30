@@ -340,21 +340,56 @@ impl MapIndex {
         visited
     }
 
-    /// Single-pass Dijkstra computing exact minimum build cost from `sources` to every milepost.
-    pub fn build_costs_from<F>(
+    /// Single-pass Dijkstra computing exact minimum build costs and predecessor
+    /// tree from `sources` to every milepost.
+    pub fn build_tree_from<F>(
         &self,
         sources: &[MilepostId],
         owned_edges: &HashSet<(MilepostId, MilepostId)>,
         blocked_edges: &HashSet<(MilepostId, MilepostId)>,
         blocked_nodes: &HashSet<MilepostId>,
         can_enter_city: F,
-    ) -> Vec<u32>
+    ) -> (Vec<u32>, Vec<Option<MilepostId>>)
     where
         F: Fn(&str) -> bool,
     {
         let n = self.data.mileposts.len();
         let mut dist = vec![u32::MAX; n];
+        let mut prev: Vec<Option<MilepostId>> = vec![None; n];
         let mut heap = BinaryHeap::new();
+
+        // Precompute O(1) bit/bool tables so the inner Dijkstra loop skips
+        // HashSet/String hashing for the ~97% of mileposts with no special flags.
+        let mut node_has_owned = vec![false; n];
+        for &(a, b) in owned_edges {
+            if (a as usize) < n {
+                node_has_owned[a as usize] = true;
+            }
+            if (b as usize) < n {
+                node_has_owned[b as usize] = true;
+            }
+        }
+        let mut node_has_blocked_edge = vec![false; n];
+        for &(a, b) in blocked_edges {
+            if (a as usize) < n {
+                node_has_blocked_edge[a as usize] = true;
+            }
+            if (b as usize) < n {
+                node_has_blocked_edge[b as usize] = true;
+            }
+        }
+        let mut node_blocked = vec![false; n];
+        for &mp in blocked_nodes {
+            if (mp as usize) < n {
+                node_blocked[mp as usize] = true;
+            }
+        }
+        let city_allowed: Vec<bool> = self
+            .data
+            .cities
+            .iter()
+            .map(|c| can_enter_city(&c.id))
+            .collect();
 
         for &s in sources {
             if (s as usize) < n {
@@ -364,32 +399,45 @@ impl MapIndex {
         }
 
         while let Some(StateCost { cost, node }) = heap.pop() {
-            if cost > dist[node as usize] {
+            let u = node as usize;
+            if cost > dist[u] {
                 continue;
             }
-            if let Some(c) = self.city_at(node) {
+            let u_city = self.city_idx_at[u];
+            if let Some(ci) = u_city {
+                let c = &self.data.cities[ci];
                 if c.size == CitySize::Major {
                     for &other in &c.mileposts {
                         if other != node && cost < dist[other as usize] {
                             dist[other as usize] = cost;
+                            prev[other as usize] = Some(node);
                             heap.push(StateCost { cost, node: other });
                         }
                     }
                 }
             }
-            for &(next, kind) in &self.adj[node as usize] {
-                let ek = edge_key(node, next);
-                let is_owned = owned_edges.contains(&ek);
-                let same_major = self.is_same_major_city(node, next);
+            let u_owned = node_has_owned[u];
+            let u_blocked_edge = node_has_blocked_edge[u];
+            let u_blocked = node_blocked[u];
+            let u_major_ci = u_city.filter(|&ci| self.data.cities[ci].size == CitySize::Major);
+
+            for &(next, kind) in &self.adj[u] {
+                let v = next as usize;
+                let is_owned =
+                    u_owned && node_has_owned[v] && owned_edges.contains(&edge_key(node, next));
+                let v_city = self.city_idx_at[v];
+                let same_major = u_major_ci.is_some() && u_major_ci == v_city;
                 if !is_owned && !same_major {
-                    if blocked_edges.contains(&ek)
-                        || blocked_nodes.contains(&node)
-                        || blocked_nodes.contains(&next)
+                    if u_blocked
+                        || node_blocked[v]
+                        || (u_blocked_edge
+                            && node_has_blocked_edge[v]
+                            && blocked_edges.contains(&edge_key(node, next)))
                     {
                         continue;
                     }
-                    if let Some(dest_city) = self.city_at(next) {
-                        if !can_enter_city(&dest_city.id) {
+                    if let Some(ci) = v_city {
+                        if !city_allowed[ci] {
                             continue;
                         }
                     }
@@ -397,11 +445,12 @@ impl MapIndex {
                 let step = if is_owned || same_major {
                     0
                 } else {
-                    self.data.mileposts[next as usize].terrain.build_cost() + kind.surcharge()
+                    self.data.mileposts[v].terrain.build_cost() + kind.surcharge()
                 };
                 let next_cost = cost.saturating_add(step);
-                if next_cost < dist[next as usize] {
-                    dist[next as usize] = next_cost;
+                if next_cost < dist[v] {
+                    dist[v] = next_cost;
+                    prev[v] = Some(node);
                     heap.push(StateCost {
                         cost: next_cost,
                         node: next,
@@ -409,7 +458,45 @@ impl MapIndex {
                 }
             }
         }
-        dist
+        (dist, prev)
+    }
+
+    /// Reconstruct the shortest build path to `target` from a tree computed by [`Self::build_tree_from`].
+    pub fn reconstruct_build_path(
+        &self,
+        dist: &[u32],
+        prev: &[Option<MilepostId>],
+        target: MilepostId,
+        owned_edges: &HashSet<(MilepostId, MilepostId)>,
+    ) -> Option<(Vec<(MilepostId, MilepostId)>, u32)> {
+        if (target as usize) >= dist.len() {
+            return None;
+        }
+        let end = match self.city_at(target) {
+            Some(c) if c.size == CitySize::Major => c
+                .mileposts
+                .iter()
+                .copied()
+                .min_by_key(|&m| dist[m as usize])?,
+            _ => target,
+        };
+        let total_cost = dist[end as usize];
+        if total_cost == u32::MAX {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut cur = end;
+        let has_owned = !owned_edges.is_empty();
+        while let Some(p) = prev[cur as usize] {
+            if !(has_owned && owned_edges.contains(&edge_key(p, cur)))
+                && !self.is_same_major_city(p, cur)
+            {
+                chain.push((p, cur));
+            }
+            cur = p;
+        }
+        chain.reverse();
+        Some((chain, total_cost))
     }
 
     /// Shortest build path from any node in `sources` to `target` using Dijkstra.
@@ -433,6 +520,9 @@ impl MapIndex {
         let mut dist = vec![u32::MAX; n];
         let mut prev: Vec<Option<MilepostId>> = vec![None; n];
         let mut heap = BinaryHeap::new();
+        let has_owned = !owned_edges.is_empty();
+        let has_blocked_edges = !blocked_edges.is_empty();
+        let has_blocked_nodes = !blocked_nodes.is_empty();
 
         for &s in sources {
             if (s as usize) < n {
@@ -476,15 +566,15 @@ impl MapIndex {
                 }
             }
 
+            let node_blocked = has_blocked_nodes && blocked_nodes.contains(&node);
             for &(next, kind) in &self.adj[node as usize] {
-                let ek = edge_key(node, next);
-                let is_owned = owned_edges.contains(&ek);
+                let is_owned = has_owned && owned_edges.contains(&edge_key(node, next));
                 let same_major = self.is_same_major_city(node, next);
 
                 if !is_owned && !same_major {
-                    if blocked_edges.contains(&ek)
-                        || blocked_nodes.contains(&node)
-                        || blocked_nodes.contains(&next)
+                    if node_blocked
+                        || (has_blocked_nodes && blocked_nodes.contains(&next))
+                        || (has_blocked_edges && blocked_edges.contains(&edge_key(node, next)))
                     {
                         continue;
                     }
@@ -517,8 +607,9 @@ impl MapIndex {
         let mut chain = Vec::new();
         let mut cur = end;
         while let Some(p) = prev[cur as usize] {
-            let ek = edge_key(p, cur);
-            if !owned_edges.contains(&ek) && !self.is_same_major_city(p, cur) {
+            if !(has_owned && owned_edges.contains(&edge_key(p, cur)))
+                && !self.is_same_major_city(p, cur)
+            {
                 chain.push((p, cur));
             }
             cur = p;
