@@ -22,9 +22,6 @@ use crate::target::Target;
 use crate::vm::DetEngine;
 use serde::{Deserialize, Serialize};
 
-/// Binary search steps per choice in the lowering pass.
-const LOWER_SEARCH_STEPS: u32 = 8;
-
 /// The outcome of [`shrink`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShrinkReport {
@@ -256,10 +253,7 @@ impl<T: Target> Shrinker<'_, T> {
             let v = self.best.choices[i];
             if v != 0 && !self.attempt_value(i, 0) {
                 let (mut lo, mut hi) = (0, v);
-                for _ in 0..LOWER_SEARCH_STEPS {
-                    if hi - lo <= 1 || self.exhausted() {
-                        break;
-                    }
+                while hi - lo > 1 && !self.exhausted() {
                     let mid = lo + (hi - lo) / 2;
                     if self.attempt_value(i, mid) {
                         hi = mid;

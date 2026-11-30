@@ -631,7 +631,9 @@ mod tests {
     /// Draws a value below 1000, writes it to stdout as 4 little-endian
     /// bytes, and asserts `always` that it is below `limit` and that argc
     /// is 2. Imports `path_unlink_file` twice, as Go's binaries do.
-    fn draw_wat(limit: i64) -> String {
+    /// A program that draws a value below `bound` (0 for any `u64`),
+    /// writes it, and asserts that it is below `limit` and that argc is 2.
+    fn draw_wat(bound: i64, limit: i64) -> String {
         format!(
             r#"(module
   (import "uatu" "draw" (func $draw (param i64) (result i64)))
@@ -645,7 +647,7 @@ mod tests {
   (data (i32.const 420) "argc_is_2")
   (func (export "_start")
     (local $v i64)
-    (local.set $v (call $draw (i64.const 1000)))
+    (local.set $v (call $draw (i64.const {bound})))
     (i64.store (i32.const 200) (local.get $v))
     (i32.store (i32.const 0) (i32.const 200))
     (i32.store (i32.const 4) (i32.const 4))
@@ -681,7 +683,7 @@ mod tests {
     #[test]
     fn exec_passes_a_program_whose_assertions_hold() {
         let dir = std::env::temp_dir().join(format!("uatu-exec-pass-{}", std::process::id()));
-        let r = runner(&draw_wat(1000), dir.clone());
+        let r = runner(&draw_wat(1000, 1000), dir.clone());
         assert!(r.search(None, &["-x".to_string()]).unwrap());
         assert!(
             !r.search(None, &[]).unwrap(),
@@ -694,7 +696,7 @@ mod tests {
     fn exec_shrinks_a_failing_draw_to_the_boundary() {
         let dir = std::env::temp_dir().join(format!("uatu-exec-shrink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let r = runner(&draw_wat(600), dir.clone());
+        let r = runner(&draw_wat(0, 600), dir.clone());
         let args = ["-x".to_string()];
         assert!(!r.search(None, &args).unwrap());
 
