@@ -12,7 +12,8 @@
 //!   There are no files, preopens, or environment variables.
 //! - `poll_oneoff` on clocks alone moves the guest's clock to the earliest
 //!   deadline and returns at once, so a sleep takes no real time. With any
-//!   file descriptor subscribed, it reports every subscription ready.
+//!   file descriptor subscribed, it reports every subscription ready, with
+//!   `EBADF` for a descriptor other than stdin, stdout, or stderr.
 //!
 //! Any other `wasi_snapshot_preview1` import returns `ENOSYS`.
 
@@ -26,12 +27,18 @@ const MODULE: &str = "wasi_snapshot_preview1";
 const ERRNO_SUCCESS: i32 = 0;
 const ERRNO_BADF: i32 = 8;
 const ERRNO_FAULT: i32 = 21;
+const ERRNO_INVAL: i32 = 28;
 const ERRNO_NOSYS: i32 = 52;
 const ERRNO_SPIPE: i32 = 70;
 
 const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 
 const EVENTTYPE_CLOCK: u8 = 0;
+/// Bytes in a WASI `subscription` and an `event`.
+const SUBSCRIPTION_SIZE: u32 = 48;
+const EVENT_SIZE: u32 = 32;
+/// The highest WASI clock ID, `thread_cputime_id`.
+const MAX_CLOCK_ID: i32 = 3;
 const SUBCLOCKFLAG_ABSTIME: u16 = 1;
 
 /// Bytes kept of each of stdout and stderr. A warm instance runs many
@@ -99,30 +106,43 @@ fn memory(caller: &mut Caller<'_, VmStoreData>) -> Option<Memory> {
     caller.get_export("memory").and_then(|e| e.into_memory())
 }
 
-fn slice(mem: &[u8], ptr: i32, len: usize) -> Option<&[u8]> {
-    let start = ptr as u32 as usize;
+fn slice(mem: &[u8], ptr: u32, len: usize) -> Option<&[u8]> {
+    let start = ptr as usize;
     mem.get(start..start.checked_add(len)?)
 }
 
-fn slice_mut(mem: &mut [u8], ptr: i32, len: usize) -> Option<&mut [u8]> {
-    let start = ptr as u32 as usize;
+fn slice_mut(mem: &mut [u8], ptr: u32, len: usize) -> Option<&mut [u8]> {
+    let start = ptr as usize;
     mem.get_mut(start..start.checked_add(len)?)
 }
 
-fn read_u32(mem: &[u8], ptr: i32) -> Option<u32> {
+/// The address `n` elements of `size` bytes past `base`.
+fn offset(base: u32, n: u32, size: u32) -> Option<u32> {
+    base.checked_add(n.checked_mul(size)?)
+}
+
+fn read_u16(mem: &[u8], ptr: u32) -> Option<u16> {
+    Some(u16::from_le_bytes(slice(mem, ptr, 2)?.try_into().ok()?))
+}
+
+fn read_u32(mem: &[u8], ptr: u32) -> Option<u32> {
     Some(u32::from_le_bytes(slice(mem, ptr, 4)?.try_into().ok()?))
 }
 
-fn write_bytes(mem: &mut [u8], ptr: i32, bytes: &[u8]) -> Option<()> {
+fn read_u64(mem: &[u8], ptr: u32) -> Option<u64> {
+    Some(u64::from_le_bytes(slice(mem, ptr, 8)?.try_into().ok()?))
+}
+
+fn write_bytes(mem: &mut [u8], ptr: u32, bytes: &[u8]) -> Option<()> {
     slice_mut(mem, ptr, bytes.len())?.copy_from_slice(bytes);
     Some(())
 }
 
-fn write_u32(mem: &mut [u8], ptr: i32, v: u32) -> Option<()> {
+fn write_u32(mem: &mut [u8], ptr: u32, v: u32) -> Option<()> {
     write_bytes(mem, ptr, &v.to_le_bytes())
 }
 
-fn write_u64(mem: &mut [u8], ptr: i32, v: u64) -> Option<()> {
+fn write_u64(mem: &mut [u8], ptr: u32, v: u64) -> Option<()> {
     write_bytes(mem, ptr, &v.to_le_bytes())
 }
 
@@ -140,11 +160,12 @@ fn with_memory(
 }
 
 /// Reads an `iovec` array: `(buf, buf_len)` pairs of `u32`.
-fn iovecs(mem: &[u8], iovs: i32, count: i32) -> Option<Vec<(i32, usize)>> {
-    (0..count as u32)
+fn iovecs(mem: &[u8], iovs: u32, count: u32) -> Option<Vec<(u32, usize)>> {
+    slice(mem, iovs, offset(0, count, 8)? as usize)?;
+    (0..count)
         .map(|i| {
-            let at = (iovs as u32).checked_add(i.checked_mul(8)?)? as i32;
-            Some((read_u32(mem, at)? as i32, read_u32(mem, at + 4)? as usize))
+            let at = offset(iovs, i, 8)?;
+            Some((read_u32(mem, at)?, read_u32(mem, at + 4)? as usize))
         })
         .collect()
 }
@@ -157,8 +178,16 @@ fn virtual_ns(store: &VmStoreData) -> u64 {
     ((store.now_ms.max(0.0) * 1_000_000.0) as u64).saturating_add(store.wasi.slept_ns)
 }
 
-fn read_u64(mem: &[u8], ptr: i32) -> Option<u64> {
-    Some(u64::from_le_bytes(slice(mem, ptr, 8)?.try_into().ok()?))
+/// Reads the deadline of the clock subscription at `sub`, in the guest's
+/// virtual nanoseconds.
+fn clock_deadline(mem: &[u8], sub: u32, now: u64) -> Option<u64> {
+    let timeout = read_u64(mem, sub + 24)?;
+    let flags = read_u16(mem, sub + 40)?;
+    Some(if flags & SUBCLOCKFLAG_ABSTIME != 0 {
+        timeout
+    } else {
+        now.saturating_add(timeout)
+    })
 }
 
 /// Defines the shim in `linker`, plus an `ENOSYS` stub for each other
@@ -182,10 +211,10 @@ pub(crate) fn add_to_linker(
             |mut caller: Caller<'_, VmStoreData>, argc: i32, size: i32| -> i32 {
                 with_memory(&mut caller, |mem, store| {
                     let argv = store.wasi.argv();
-                    write_u32(mem, argc, argv.len() as u32)?;
+                    write_u32(mem, argc as u32, argv.len() as u32)?;
                     write_u32(
                         mem,
-                        size,
+                        size as u32,
                         argv.iter().map(|a| a.len()).sum::<usize>() as u32,
                     )?;
                     Some(ERRNO_SUCCESS)
@@ -203,8 +232,8 @@ pub(crate) fn add_to_linker(
                 with_memory(&mut caller, |mem, store| {
                     let mut at = buf as u32;
                     for (i, arg) in store.wasi.argv().into_iter().enumerate() {
-                        write_u32(mem, (argv as u32).checked_add(4 * i as u32)? as i32, at)?;
-                        write_bytes(mem, at as i32, arg)?;
+                        write_u32(mem, offset(argv as u32, i as u32, 4)?, at)?;
+                        write_bytes(mem, at, arg)?;
                         at = at.checked_add(arg.len() as u32)?;
                     }
                     Some(ERRNO_SUCCESS)
@@ -220,8 +249,8 @@ pub(crate) fn add_to_linker(
             name,
             |mut caller: Caller<'_, VmStoreData>, count: i32, size: i32| -> i32 {
                 with_memory(&mut caller, |mem, _| {
-                    write_u32(mem, count, 0)?;
-                    write_u32(mem, size, 0)?;
+                    write_u32(mem, count as u32, 0)?;
+                    write_u32(mem, size as u32, 0)?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -238,9 +267,12 @@ pub(crate) fn add_to_linker(
         .func_wrap(
             MODULE,
             name,
-            |mut caller: Caller<'_, VmStoreData>, _id: i32, res: i32| -> i32 {
+            |mut caller: Caller<'_, VmStoreData>, id: i32, res: i32| -> i32 {
+                if !(0..=MAX_CLOCK_ID).contains(&id) {
+                    return ERRNO_INVAL;
+                }
                 with_memory(&mut caller, |mem, _| {
-                    write_u64(mem, res, 1_000_000)?;
+                    write_u64(mem, res as u32, 1_000_000)?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -252,9 +284,12 @@ pub(crate) fn add_to_linker(
         .func_wrap(
             MODULE,
             name,
-            |mut caller: Caller<'_, VmStoreData>, _id: i32, _precision: i64, out: i32| -> i32 {
+            |mut caller: Caller<'_, VmStoreData>, id: i32, _precision: i64, out: i32| -> i32 {
+                if !(0..=MAX_CLOCK_ID).contains(&id) {
+                    return ERRNO_INVAL;
+                }
                 with_memory(&mut caller, |mem, store| {
-                    write_u64(mem, out, virtual_ns(store))?;
+                    write_u64(mem, out as u32, virtual_ns(store))?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -268,7 +303,7 @@ pub(crate) fn add_to_linker(
             name,
             |mut caller: Caller<'_, VmStoreData>, buf: i32, len: i32| -> i32 {
                 with_memory(&mut caller, |mem, store| {
-                    let out = slice_mut(mem, buf, len as u32 as usize)?;
+                    let out = slice_mut(mem, buf as u32, len as u32 as usize)?;
                     for chunk in out.chunks_mut(8) {
                         let r = store.wasi.next_random().to_le_bytes();
                         chunk.copy_from_slice(&r[..chunk.len()]);
@@ -295,7 +330,7 @@ pub(crate) fn add_to_linker(
                 }
                 with_memory(&mut caller, |mem, store| {
                     let mut total = 0usize;
-                    for (buf, len) in iovecs(mem, iovs, count)? {
+                    for (buf, len) in iovecs(mem, iovs as u32, count as u32)? {
                         let bytes = slice(mem, buf, len)?;
                         let sink = if fd == 1 {
                             &mut store.wasi.stdout
@@ -303,9 +338,13 @@ pub(crate) fn add_to_linker(
                             &mut store.wasi.stderr
                         };
                         capture(sink, bytes);
-                        total += len;
+                        total = total.saturating_add(len);
                     }
-                    write_u32(mem, nwritten, total as u32)?;
+                    write_u32(
+                        mem,
+                        nwritten as u32,
+                        u32::try_from(total).unwrap_or(u32::MAX),
+                    )?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -327,19 +366,21 @@ pub(crate) fn add_to_linker(
                     return ERRNO_BADF;
                 }
                 with_memory(&mut caller, |mem, store| {
-                    let mut total = 0usize;
-                    for (buf, len) in iovecs(mem, iovs, count)? {
-                        let wasi = &mut store.wasi;
-                        let rest = &wasi.stdin[wasi.stdin_pos..];
+                    let wasi = &mut store.wasi;
+                    let mut pos = wasi.stdin_pos;
+                    for (buf, len) in iovecs(mem, iovs as u32, count as u32)? {
+                        let rest = &wasi.stdin[pos..];
                         let n = rest.len().min(len);
                         slice_mut(mem, buf, n)?.copy_from_slice(&rest[..n]);
-                        wasi.stdin_pos += n;
-                        total += n;
+                        pos += n;
                         if n < len {
                             break;
                         }
                     }
-                    write_u32(mem, nread, total as u32)?;
+                    let total = pos - wasi.stdin_pos;
+                    write_u32(mem, nread as u32, u32::try_from(total).ok()?)?;
+                    // A fault above leaves stdin unread, so commit only now.
+                    wasi.stdin_pos = pos;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -359,7 +400,7 @@ pub(crate) fn add_to_linker(
                     let mut stat = [0u8; 24];
                     stat[0] = FILETYPE_CHARACTER_DEVICE;
                     stat[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-                    write_bytes(mem, out, &stat)?;
+                    write_bytes(mem, out as u32, &stat)?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -378,7 +419,7 @@ pub(crate) fn add_to_linker(
                 with_memory(&mut caller, |mem, _| {
                     let mut stat = [0u8; 64];
                     stat[16] = FILETYPE_CHARACTER_DEVICE;
-                    write_bytes(mem, out, &stat)?;
+                    write_bytes(mem, out as u32, &stat)?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -428,31 +469,31 @@ pub(crate) fn add_to_linker(
              count: i32,
              nevents: i32|
              -> i32 {
+                let (subs, events, count) = (subs as u32, events as u32, count as u32);
+                if count == 0 {
+                    return ERRNO_INVAL;
+                }
                 with_memory(&mut caller, |mem, store| {
+                    slice(mem, subs, offset(0, count, SUBSCRIPTION_SIZE)? as usize)?;
+                    slice(mem, events, offset(0, count, EVENT_SIZE)? as usize)?;
                     let now = virtual_ns(store);
-                    // (userdata, tag, deadline for a clock)
-                    let mut parsed = Vec::with_capacity(count as u32 as usize);
-                    for i in 0..count as u32 {
-                        let sub = (subs as u32).checked_add(i.checked_mul(48)?)? as i32;
+                    // (userdata, tag, deadline for a clock, error for an fd)
+                    let mut parsed = Vec::with_capacity(count as usize);
+                    for i in 0..count {
+                        let sub = offset(subs, i, SUBSCRIPTION_SIZE)?;
                         let userdata = read_u64(mem, sub)?;
                         let tag = *slice(mem, sub + 8, 1)?.first()?;
-                        let deadline = (tag == EVENTTYPE_CLOCK)
-                            .then(|| {
-                                let timeout = read_u64(mem, sub + 24)?;
-                                let flags =
-                                    u16::from_le_bytes(slice(mem, sub + 40, 2)?.try_into().ok()?);
-                                Some(if flags & SUBCLOCKFLAG_ABSTIME != 0 {
-                                    timeout
-                                } else {
-                                    now.saturating_add(timeout)
-                                })
-                            })
-                            .flatten();
-                        parsed.push((userdata, tag, deadline));
+                        let (deadline, error) = if tag == EVENTTYPE_CLOCK {
+                            (Some(clock_deadline(mem, sub, now)?), 0)
+                        } else {
+                            let fd = read_u32(mem, sub + 16)? as i32;
+                            (None, if is_stdio(fd) { 0 } else { ERRNO_BADF as u16 })
+                        };
+                        parsed.push((userdata, tag, deadline, error));
                     }
-                    let only_clocks = parsed.iter().all(|&(_, tag, _)| tag == EVENTTYPE_CLOCK);
+                    let only_clocks = parsed.iter().all(|&(_, tag, _, _)| tag == EVENTTYPE_CLOCK);
                     let wake = if only_clocks {
-                        parsed.iter().filter_map(|&(_, _, d)| d).min()
+                        parsed.iter().filter_map(|&(_, _, d, _)| d).min()
                     } else {
                         None
                     };
@@ -460,18 +501,18 @@ pub(crate) fn add_to_linker(
                         store.wasi.slept_ns += wake.saturating_sub(now);
                     }
                     let mut n = 0u32;
-                    for (userdata, tag, deadline) in parsed {
+                    for (userdata, tag, deadline, error) in parsed {
                         if wake.is_some_and(|w| deadline.is_some_and(|d| d > w)) {
                             continue;
                         }
-                        let mut event = [0u8; 32];
+                        let mut event = [0u8; EVENT_SIZE as usize];
                         event[..8].copy_from_slice(&userdata.to_le_bytes());
+                        event[8..10].copy_from_slice(&error.to_le_bytes());
                         event[10] = tag;
-                        let at = (events as u32).checked_add(n.checked_mul(32)?)? as i32;
-                        write_bytes(mem, at, &event)?;
+                        write_bytes(mem, offset(events, n, EVENT_SIZE)?, &event)?;
                         n += 1;
                     }
-                    write_u32(mem, nevents, n)?;
+                    write_u32(mem, nevents as u32, n)?;
                     Some(ERRNO_SUCCESS)
                 })
             },

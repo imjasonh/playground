@@ -85,13 +85,47 @@ fn read_cov_section(raw_wasm: &[u8]) -> Result<Option<CovSection>, String> {
         let payload = payload.map_err(|e| format!("wasm parse error: {e}"))?;
         if let Payload::CustomSection(c) = payload {
             if c.name() == COV_SECTION {
-                let cov = serde_json::from_slice(c.data())
+                let cov: CovSection = serde_json::from_slice(c.data())
                     .map_err(|e| format!("bad {COV_SECTION} section: {e}"))?;
+                check_cov_section(&cov, raw_wasm.len())?;
                 return Ok(Some(cov));
             }
         }
     }
     Ok(None)
+}
+
+/// Checks that `cov` numbers its sites from 1 with no gaps, as
+/// [`instrument_fresh`] does, and has no more sites than the module has
+/// bytes. The host sizes each VM's site table from `num_sites`, so a
+/// corrupt count could ask for gigabytes.
+fn check_cov_section(cov: &CovSection, module_len: usize) -> Result<(), String> {
+    let mut next = 1u32;
+    for f in &cov.funcs {
+        if f.start_site != next {
+            return Err(format!(
+                "bad {COV_SECTION} section: {} starts at site {}, not {next}",
+                f.name, f.start_site
+            ));
+        }
+        next = next
+            .checked_add(f.num_sites)
+            .ok_or_else(|| format!("bad {COV_SECTION} section: too many sites"))?;
+    }
+    if cov.num_sites as usize > module_len {
+        return Err(format!(
+            "bad {COV_SECTION} section: {} sites in a {module_len}-byte module",
+            cov.num_sites
+        ));
+    }
+    if cov.num_sites != next - 1 {
+        return Err(format!(
+            "bad {COV_SECTION} section: {} sites, but its functions have {}",
+            cov.num_sites,
+            next - 1
+        ));
+    }
+    Ok(())
 }
 
 fn instrument_fresh(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
@@ -392,6 +426,29 @@ impl Reencode for CovReencoder {
 mod tests {
     use super::*;
     use wasm_encoder::{BlockType, FunctionSection, NameMap, NameSection, TypeSection};
+
+    fn cov(num_sites: u32, funcs: &[(u32, u32)]) -> CovSection {
+        CovSection {
+            num_sites,
+            funcs: funcs
+                .iter()
+                .map(|&(start_site, num_sites)| FuncCovInfo {
+                    name: "f".into(),
+                    start_site,
+                    num_sites,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_cov_section_must_match_its_functions() {
+        assert!(check_cov_section(&cov(5, &[(1, 3), (4, 2)]), 100).is_ok());
+        assert!(check_cov_section(&cov(6, &[(1, 3), (4, 2)]), 100).is_err());
+        assert!(check_cov_section(&cov(5, &[(1, 3), (5, 2)]), 100).is_err());
+        assert!(check_cov_section(&cov(u32::MAX, &[(1, u32::MAX)]), 100).is_err());
+        assert!(check_cov_section(&cov(5, &[(1, 3), (4, 2)]), 4).is_err());
+    }
 
     #[test]
     fn parses_name_section_demangles_rust_symbols_and_counts_sites() {

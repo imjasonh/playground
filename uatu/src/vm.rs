@@ -125,6 +125,10 @@ impl DetEngine {
     /// Compiles a guest without coverage instrumentation, for runs that
     /// don't steer by coverage. Coverage calls cost fuel and time at every
     /// branch.
+    ///
+    /// Instrumentation also exports the guest's mutable globals, so a
+    /// snapshot of a VM from this engine holds its memory and host state
+    /// but no globals. Don't fork such a VM.
     pub fn without_coverage(raw_wasm: &[u8]) -> Result<Self, String> {
         Self::compile(raw_wasm, 0, Vec::new())
     }
@@ -133,6 +137,9 @@ impl DetEngine {
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
         cfg.cranelift_nan_canonicalization(true);
+        // Relaxed SIMD may otherwise give different results on x86-64 and
+        // AArch64, so a recipe saved on one wouldn't replay on the other.
+        cfg.relaxed_simd_deterministic(true);
         // Trap messages go into traces, so they can't depend on the
         // environment, as `WASMTIME_BACKTRACE_DETAILS` would make them.
         cfg.wasm_backtrace_details(WasmBacktraceDetails::Disable);
@@ -383,6 +390,7 @@ fn uatu_call(mut caller: Caller<'_, VmStoreData>, ptr: i32, len: i32) -> wasmtim
         .get(start..start + len as u32 as usize)
         .ok_or_else(|| wasmtime::Error::msg(format!("uatu.call out of bounds: {ptr}+{len}")))?
         .to_vec();
+    // `GuestVm::new` checked that the stack fits below 4 GiB.
     let data = caller.data().cmd.asyncify_data;
     let header = [
         (data + 8).to_le_bytes(),
@@ -601,7 +609,11 @@ impl GuestVm {
                     let pages = memory
                         .grow(&mut store, u64::from(ASYNCIFY_STACK_BYTES.div_ceil(65536)))
                         .map_err(|e| format!("grow memory for the Asyncify stack: {e}"))?;
-                    store.data_mut().cmd.asyncify_data = (pages * 65536) as u32;
+                    let data = u32::try_from(pages * 65536)
+                        .ok()
+                        .filter(|d| d.checked_add(ASYNCIFY_STACK_BYTES).is_some())
+                        .ok_or("no room below 4 GiB for the Asyncify stack")?;
+                    store.data_mut().cmd.asyncify_data = data;
                     Some((
                         typed(&instance, &mut store, "asyncify_start_rewind")?,
                         typed(&instance, &mut store, "asyncify_stop_unwind")?,
@@ -672,9 +684,18 @@ impl GuestVm {
         vm.memory.data_mut(&mut vm.store)[..snap.memory.len()].copy_from_slice(&snap.memory);
 
         // Restore all mutable globals.
+        if vm.mutable_globals.len() != snap.globals.len() {
+            return Err(format!(
+                "snapshot has {} globals, but the guest exports {}",
+                snap.globals.len(),
+                vm.mutable_globals.len()
+            ));
+        }
         for ((name, g), (snap_name, snap_val)) in vm.mutable_globals.iter().zip(snap.globals.iter())
         {
-            debug_assert_eq!(name, snap_name);
+            if name != snap_name {
+                return Err(format!("snapshot global {snap_name} doesn't match {name}"));
+            }
             let val = match *snap_val {
                 GlobalVal::I32(v) => Val::I32(v),
                 GlobalVal::I64(v) => Val::I64(v),

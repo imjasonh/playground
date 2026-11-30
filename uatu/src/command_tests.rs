@@ -233,3 +233,31 @@ fn command_guests_cannot_be_nodes() {
         .expect("nodes should be refused");
     assert!(err.contains("command guest"), "{err}");
 }
+
+/// Calls `poll_oneoff` with subscription pointer `subs`, event pointer
+/// `events`, and count `n`, and exits with the errno.
+fn poll_oneoff_errno(subs: u32, events: u32, n: u32) -> i32 {
+    let wat_src = format!(
+        r#"(module
+  (import "{WASI}" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+  (import "{WASI}" "proc_exit" (func $proc_exit (param i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (call $proc_exit
+      (call $poll (i32.const {subs}) (i32.const {events}) (i32.const {n}) (i32.const 0)))))"#,
+        subs = subs as i32,
+        events = events as i32,
+        n = n as i32,
+    );
+    run(&engine(&wat_src), b"", 0.0).exit_code
+}
+
+#[test]
+fn poll_oneoff_rejects_bad_buffers_without_allocating() {
+    const FAULT: i32 = 21;
+    const INVAL: i32 = 28;
+    assert_eq!(poll_oneoff_errno(0, 0, 0x7fff_ffff), FAULT);
+    assert_eq!(poll_oneoff_errno(0xffff_ff00, 0, 1), FAULT);
+    assert_eq!(poll_oneoff_errno(0, 0xffff_fff0, 1), FAULT);
+    assert_eq!(poll_oneoff_errno(0, 0, 0), INVAL);
+}
