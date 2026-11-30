@@ -14,7 +14,7 @@ fn print_usage() {
         "Usage:
   uatu list [root-dir]
   uatu instrument <in.wasm> <out.wasm>
-  uatu fuzz-wasi <guest.wasm> <explore|replay|shrink|check-determinism> [flags]
+  uatu fuzz <guest.wasm> <explore|replay|shrink|check-determinism> [flags]
   uatu explore <target-dir> [explore flags; see the harness's help]
   uatu replay <target-dir> <recipe.json>
   uatu shrink <target-dir> <recipe.json> [--property NAME] [--runs N] [--out PATH]
@@ -40,9 +40,9 @@ fn main() -> ExitCode {
             };
             cmd_instrument(Path::new(input), Path::new(output))
         }
-        "fuzz-wasi" => {
+        "fuzz" => {
             let Some(guest) = args.get(1) else {
-                eprintln!("fuzz-wasi requires a <guest.wasm>");
+                eprintln!("fuzz requires a <guest.wasm>");
                 print_usage();
                 return ExitCode::from(2);
             };

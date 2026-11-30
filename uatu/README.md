@@ -111,8 +111,8 @@ Run these from the repository root.
 
 ```bash
 # Fuzz any WASI program with generated stdin. uatu.call echoes the request.
-cargo run --manifest-path uatu/Cargo.toml -- fuzz-wasi guest.wasm explore --branches 200 --shrink --db /tmp/uatu-db
-cargo run --manifest-path uatu/Cargo.toml -- fuzz-wasi guest.wasm replay /tmp/uatu-db/no_guest_panic-<hash>.json
+cargo run --manifest-path uatu/Cargo.toml -- fuzz guest.wasm explore --branches 200 --shrink --db /tmp/uatu-db
+cargo run --manifest-path uatu/Cargo.toml -- fuzz guest.wasm replay /tmp/uatu-db/no_guest_panic-<hash>.json
 
 # Instrument a guest once, ahead of time.
 cargo run --manifest-path uatu/Cargo.toml -- instrument guest.wasm guest.inst.wasm
@@ -134,7 +134,7 @@ one built by another toolchain.
 
 ## Adding a harness to an app
 
-`fuzz-wasi` generates stdin and checks only that the guest doesn't trap. To
+`fuzz` generates stdin and checks only that the guest doesn't trap. To
 model the environment behind `uatu.call` or check what the program
 returns, write a harness: a crate in `<app>/uatu/` that implements
 `uatu::target::Target` and calls `uatu::cli::run_target`.
@@ -167,7 +167,7 @@ CI tests `<app>/uatu/` crates with the other Rust apps.
 | `src/explorer.rs` | Coverage-guided exploration |
 | `src/shrink.rs` | The shrinker |
 | `src/db.rs` | The failure database |
-| `src/command.rs` | `CommandTarget`, the target behind `fuzz-wasi` |
+| `src/command.rs` | `CommandTarget`, the target behind `fuzz` |
 | `src/cli.rs` | `run_target`, the CLI for harness binaries |
 | `src/main.rs` | The `uatu` command |
 

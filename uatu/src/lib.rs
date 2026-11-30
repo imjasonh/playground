@@ -4,7 +4,7 @@
 //! Completely target-agnostic: any Wasm application can plug in by adding a
 //! `<app>/uatu/` harness crate that implements [`target::Target`] and
 //! calls [`cli::run_target`], with zero changes to `uatu` itself. A WASI
-//! program needs no harness: `uatu fuzz-wasi` runs it with
+//! program needs no harness: `uatu fuzz` runs it with
 //! [`command::CommandTarget`].
 
 pub mod abi;
