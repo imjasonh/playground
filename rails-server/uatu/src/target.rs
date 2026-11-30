@@ -23,8 +23,9 @@ use rails_server::engine::state::TurnPhase;
 use rails_server::engine::state::PLAYER_COLORS;
 use rails_server::room::RoomDoc;
 use std::collections::BTreeSet;
+use uatu::choices::Choices;
 use uatu::properties::PropertyLedger;
-use uatu::rng::DetRng;
+use uatu::target::OpCtx;
 use uatu::target::ReqHandled;
 use uatu::target::Target;
 
@@ -74,8 +75,8 @@ impl Default for RailsServerTarget {
 impl Target for RailsServerTarget {
     type OpMeta = WorkerOpMeta;
 
-    fn next_op(&mut self, rng: &mut DetRng, now_ms: i64) -> (Vec<u8>, Self::OpMeta, String) {
-        let (op, meta) = self.client.next_op(&self.backend, rng, now_ms);
+    fn next_op(&mut self, choices: &mut Choices, now_ms: i64) -> (Vec<u8>, Self::OpMeta, String) {
+        let (op, meta) = self.client.next_op(&self.backend, choices, now_ms);
         let rng_seed = match &op {
             GuestOp::Http { rng_seed, .. }
             | GuestOp::WsMessage { rng_seed, .. }
@@ -145,15 +146,13 @@ impl Target for RailsServerTarget {
 
     fn handle_req(
         &mut self,
-        worker_id: u64,
         meta: &mut Self::OpMeta,
         req_bytes: &[u8],
-        active_worker_ids: &[u64],
-        rng: &mut DetRng,
-        _now_ms: i64,
-        step: u64,
+        ctx: &OpCtx<'_>,
+        choices: &mut Choices,
         ledger: &mut PropertyLedger,
     ) -> ReqHandled {
+        let (worker_id, active_worker_ids, step) = (ctx.op_id, ctx.active_ops, ctx.step);
         let req: HostReq = serde_json::from_slice(req_bytes).expect("valid HostReq json");
         let req_tag = host_req_tag(&req);
         if let OpMeta::WsClose { room, ws_id, .. } = &meta.op {
@@ -166,7 +165,7 @@ impl Target for RailsServerTarget {
 
         let resp = self
             .backend
-            .execute(worker_id, active_worker_ids, &req, &self.faults, rng);
+            .execute(worker_id, active_worker_ids, &req, &self.faults, choices);
 
         // Snapshot room state at the exact DO serialization point (`BeginGate -> GateAcquired`).
         if let (HostReq::BeginGate { room }, HostResp::GateAcquired) = (&req, &resp) {
@@ -255,12 +254,12 @@ impl Target for RailsServerTarget {
 
     fn on_complete(
         &mut self,
-        worker_id: u64,
         meta: &Self::OpMeta,
         result_bytes: &[u8],
-        step: u64,
+        ctx: &OpCtx<'_>,
         ledger: &mut PropertyLedger,
     ) -> String {
+        let (worker_id, step) = (ctx.op_id, ctx.step);
         let res: GuestResult =
             serde_json::from_slice(result_bytes).expect("valid GuestResult json");
         let op_frames = op_room(&meta.op)
@@ -755,6 +754,10 @@ impl Target for RailsServerTarget {
 
     fn op_label(&self, meta: &Self::OpMeta) -> String {
         meta_label(&meta.op)
+    }
+
+    fn on_quiet(&mut self, _step: u64, _ledger: &mut PropertyLedger) {
+        self.faults = FaultConfig::none();
     }
 
     fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {

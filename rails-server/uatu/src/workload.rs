@@ -33,7 +33,7 @@ use rails_server::room::RoomDoc;
 use rails_server::room::WsId;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use uatu::rng::DetRng;
+use uatu::choices::Choices;
 
 const PLAYER_NAMES: &[&str] = &[
     "Alice",
@@ -144,11 +144,11 @@ impl RailsClientModel {
     pub fn next_op(
         &mut self,
         backend: &SimBackend,
-        rng: &mut DetRng,
+        choices: &mut Choices,
         now_ms: i64,
     ) -> (GuestOp, OpMeta) {
         self.seq += 1;
-        let op_seed = rng.next_u64() ^ (now_ms as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let op_seed = choices.next_u64() ^ (now_ms as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
         let room_codes: Vec<String> = backend.rooms.keys().cloned().collect();
 
@@ -174,7 +174,7 @@ impl RailsClientModel {
                 .and_then(|d| d.game)
                 .is_some_and(|g| g.phase != TurnPhase::Finished)
         });
-        if room_codes.len() < 2 && rng.chance(if any_active_game { 4 } else { 12 }, 100) {
+        if room_codes.len() < 2 && choices.chance(if any_active_game { 4 } else { 12 }, 100) {
             return (
                 GuestOp::Http {
                     method: "POST".to_string(),
@@ -189,9 +189,9 @@ impl RailsClientModel {
         }
 
         // 2% room-code collision test: reuse the exact rng_seed of an existing active room.
-        if !self.created_room_seeds.is_empty() && rng.chance(2, 100) {
+        if !self.created_room_seeds.is_empty() && choices.chance(2, 100) {
             let entries: Vec<(&String, &u64)> = self.created_room_seeds.iter().collect();
-            let (_, &colliding_seed) = entries[rng.gen_range(entries.len())];
+            let (_, &colliding_seed) = entries[choices.gen_range(entries.len())];
             return (
                 GuestOp::Http {
                     method: "POST".to_string(),
@@ -206,8 +206,8 @@ impl RailsClientModel {
         }
 
         // 3% HTTP probes (health, OPTIONS, invalid room codes, 404, GET lobby).
-        if rng.chance(3, 100) {
-            return self.make_http_probe(&room_codes, rng, op_seed);
+        if choices.chance(3, 100) {
+            return self.make_http_probe(&room_codes, choices, op_seed);
         }
 
         // Pick a room to interact with, biasing toward an active in-progress game
@@ -221,10 +221,10 @@ impl RailsClientModel {
                     .is_some_and(|g| g.phase != TurnPhase::Finished)
             })
             .collect();
-        let room = if !active_game_rooms.is_empty() && rng.chance(85, 100) {
-            active_game_rooms[rng.gen_range(active_game_rooms.len())].clone()
+        let room = if !active_game_rooms.is_empty() && choices.chance(85, 100) {
+            active_game_rooms[choices.gen_range(active_game_rooms.len())].clone()
         } else {
-            room_codes[rng.gen_range(room_codes.len())].clone()
+            room_codes[choices.gen_range(room_codes.len())].clone()
         };
         let sim_room = &backend.rooms[&room];
         let open_sockets: Vec<WsId> = sim_room
@@ -238,7 +238,8 @@ impl RailsClientModel {
         let doc = sim_room.parsed_doc();
         let in_game = doc.as_ref().is_some_and(|d| d.game.is_some());
         let extra_ws_pct = if in_game { 4 } else { 14 };
-        if open_sockets.is_empty() || (open_sockets.len() < 3 && rng.chance(extra_ws_pct, 100)) {
+        if open_sockets.is_empty() || (open_sockets.len() < 3 && choices.chance(extra_ws_pct, 100))
+        {
             return (
                 GuestOp::Http {
                     method: "GET".to_string(),
@@ -251,8 +252,8 @@ impl RailsClientModel {
         }
 
         // 3% close an open socket (tests disconnect/reconnect + lobby connected flag).
-        if open_sockets.len() >= 2 && rng.chance(3, 100) {
-            let ws_id = open_sockets[rng.gen_range(open_sockets.len())];
+        if open_sockets.len() >= 2 && choices.chance(3, 100) {
+            let ws_id = open_sockets[choices.gen_range(open_sockets.len())];
             return (
                 GuestOp::WsClose {
                     room: room.clone(),
@@ -263,11 +264,11 @@ impl RailsClientModel {
             );
         }
 
-        let ws_id = open_sockets[rng.gen_range(open_sockets.len())];
+        let ws_id = open_sockets[choices.gen_range(open_sockets.len())];
         let sender_slot = socket_slot(sim_room, doc.as_ref(), ws_id);
 
         // 2% Ping or Malformed message.
-        let misc = rng.gen_range(100);
+        let misc = choices.gen_range(100);
         if misc < 1 {
             return (
                 GuestOp::WsMessage {
@@ -280,7 +281,7 @@ impl RailsClientModel {
             );
         }
         if misc < 2 {
-            let bad = match rng.gen_range(3) {
+            let bad = match choices.gen_range(3) {
                 0 => "{not valid json".to_string(),
                 1 => r#"{"type":"nonexistent_msg"}"#.to_string(),
                 _ => r#"{"type":"game_action","action":{"type":"bogus"}}"#.to_string(),
@@ -298,7 +299,7 @@ impl RailsClientModel {
 
         match doc {
             Some(ref d) if d.game.is_some() => {
-                self.next_in_game_op(&room, d, sim_room, &open_sockets, rng, op_seed)
+                self.next_in_game_op(&room, d, sim_room, &open_sockets, choices, op_seed)
             }
             opt_doc => self.next_lobby_op(
                 &room,
@@ -307,7 +308,7 @@ impl RailsClientModel {
                 sender_slot,
                 &open_sockets,
                 sim_room,
-                rng,
+                choices,
                 op_seed,
             ),
         }
@@ -316,10 +317,10 @@ impl RailsClientModel {
     fn make_http_probe(
         &self,
         room_codes: &[String],
-        rng: &mut DetRng,
+        choices: &mut Choices,
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
-        match rng.gen_range(9) {
+        match choices.gen_range(9) {
             0 => (
                 GuestOp::Http {
                     method: "GET".to_string(),
@@ -393,7 +394,7 @@ impl RailsClientModel {
                 OpMeta::HttpProbe { kind: "not_found" },
             ),
             _ => {
-                let room = room_codes[rng.gen_range(room_codes.len())].clone();
+                let room = room_codes[choices.gen_range(room_codes.len())].clone();
                 (
                     GuestOp::Http {
                         method: "GET".to_string(),
@@ -416,7 +417,7 @@ impl RailsClientModel {
         sender_slot: Option<PlayerId>,
         open_sockets: &[WsId],
         sim_room: &crate::services::SimRoom,
-        rng: &mut DetRng,
+        choices: &mut Choices,
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
         let seat_count = doc.map_or(0, |d| d.seats.len());
@@ -426,27 +427,27 @@ impl RailsClientModel {
 
         // If this socket hasn't joined yet, usually join (but 18% of the time let an
         // unjoined socket probe lobby mutation endpoints to test authorization!).
-        if sender_slot.is_none() && rng.chance(82, 100) {
-            return self.make_join_msg(room, ws_id, rng, op_seed);
+        if sender_slot.is_none() && choices.chance(82, 100) {
+            return self.make_join_msg(room, ws_id, choices, op_seed);
         }
 
-        let roll = rng.gen_range(100);
+        let roll = choices.gen_range(100);
         if seat_count < 2 && roll < 65 {
             // Prioritize getting players/bots into the lobby so games start quickly.
-            if seat_count == 0 || rng.chance(45, 100) {
+            if seat_count == 0 || choices.chance(45, 100) {
                 let unjoined = open_sockets
                     .iter()
                     .copied()
                     .find(|&id| socket_slot(sim_room, doc, id).is_none());
                 let target_ws = unjoined.unwrap_or(ws_id);
-                return self.make_join_msg(room, target_ws, rng, op_seed);
+                return self.make_join_msg(room, target_ws, choices, op_seed);
             }
             return (
                 GuestOp::WsMessage {
                     room: room.to_string(),
                     ws_id,
                     text: serde_json::to_string(&ClientMsg::AddBot {
-                        name: if rng.chance(40, 100) {
+                        name: if choices.chance(40, 100) {
                             Some(format!("Bot{}", self.seq))
                         } else {
                             None
@@ -465,8 +466,8 @@ impl RailsClientModel {
         // Before starting a game on default config, frequently configure Fast mode +
         // events + attainable victory thresholds so games reach TrimHand, deliveries,
         // events, final_round, and Finished within exploration budgets.
-        if sender_slot.is_some() && is_default_config && rng.chance(65, 100) {
-            let config = self.make_config(rng);
+        if sender_slot.is_some() && is_default_config && choices.chance(65, 100) {
+            let config = self.make_config(choices);
             return (
                 GuestOp::WsMessage {
                     room: room.to_string(),
@@ -487,11 +488,11 @@ impl RailsClientModel {
 
         if roll < 10 {
             // Join (may be duplicate join on already-seated socket or token reconnect!).
-            return self.make_join_msg(room, ws_id, rng, op_seed);
+            return self.make_join_msg(room, ws_id, choices, op_seed);
         }
         if roll < 24 {
             // UpdateConfig (fast, standard, events, and occasional adversarial values).
-            let config = self.make_config(rng);
+            let config = self.make_config(choices);
             return (
                 GuestOp::WsMessage {
                     room: room.to_string(),
@@ -524,7 +525,7 @@ impl RailsClientModel {
                 },
             );
         }
-        if roll < 48 && (has_bots || rng.chance(15, 100)) {
+        if roll < 48 && (has_bots || choices.chance(15, 100)) {
             let target_slot = doc
                 .and_then(|d| {
                     // Prefer removing a bot that sits before a human seat to expose slot-shift bugs!
@@ -534,10 +535,10 @@ impl RailsClientModel {
                         .filter(|s| s.is_bot)
                         .map(|s| s.slot)
                         .collect();
-                    if !bots.is_empty() && rng.chance(80, 100) {
-                        Some(bots[rng.gen_range(bots.len())])
+                    if !bots.is_empty() && choices.chance(80, 100) {
+                        Some(bots[choices.gen_range(bots.len())])
                     } else if !d.seats.is_empty() {
-                        Some(d.seats[rng.gen_range(d.seats.len())].slot)
+                        Some(d.seats[choices.gen_range(d.seats.len())].slot)
                     } else {
                         None
                     }
@@ -578,18 +579,18 @@ impl RailsClientModel {
         &self,
         room: &str,
         ws_id: WsId,
-        rng: &mut DetRng,
+        choices: &mut Choices,
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
-        let name = PLAYER_NAMES[rng.gen_range(PLAYER_NAMES.len())].to_string();
-        let color = if rng.chance(30, 100) {
-            if rng.chance(15, 100) {
+        let name = PLAYER_NAMES[choices.gen_range(PLAYER_NAMES.len())].to_string();
+        let color = if choices.chance(30, 100) {
+            if choices.chance(15, 100) {
                 // Adversarial invalid color (must fall back to a valid palette entry).
                 Some("javascript:alert(1)".to_string())
             } else {
                 Some(
                     rails_server::engine::state::PLAYER_COLORS
-                        [rng.gen_range(rails_server::engine::state::PLAYER_COLORS.len())]
+                        [choices.gen_range(rails_server::engine::state::PLAYER_COLORS.len())]
                     .to_string(),
                 )
             }
@@ -598,10 +599,10 @@ impl RailsClientModel {
         };
 
         let reconnect_token = if let Some(tokens) = self.saved_tokens.get(room) {
-            if !tokens.is_empty() && rng.chance(35, 100) {
+            if !tokens.is_empty() && choices.chance(35, 100) {
                 let list: Vec<&String> = tokens.keys().collect();
-                Some(list[rng.gen_range(list.len())].clone())
-            } else if rng.chance(10, 100) {
+                Some(list[choices.gen_range(list.len())].clone())
+            } else if choices.chance(10, 100) {
                 Some("bogus-token-0000".to_string())
             } else {
                 None
@@ -630,16 +631,16 @@ impl RailsClientModel {
         )
     }
 
-    fn make_config(&self, rng: &mut DetRng) -> GameConfig {
-        let mode = if rng.chance(70, 100) {
+    fn make_config(&self, choices: &mut Choices) -> GameConfig {
+        let mode = if choices.chance(70, 100) {
             GameMode::Fast
         } else {
             GameMode::Standard
         };
-        let events_enabled = rng.chance(75, 100);
+        let events_enabled = choices.chance(75, 100);
         // Mix fast-completing thresholds (so exploration reaches deliveries,
         // final_round, and Finished), standard (250, 5), and invalid configs.
-        let (victory_cash, victory_major_cities) = match rng.gen_range(20) {
+        let (victory_cash, victory_major_cities) = match choices.gen_range(20) {
             0 => (0, 5),
             1 => (250, 0),
             2 => (250, 99),
@@ -662,7 +663,7 @@ impl RailsClientModel {
         doc: &RoomDoc,
         sim_room: &crate::services::SimRoom,
         open_sockets: &[WsId],
-        rng: &mut DetRng,
+        choices: &mut Choices,
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
         let game = doc.game.as_ref().expect("game is Some");
@@ -675,13 +676,14 @@ impl RailsClientModel {
             .find(|&id| socket_slot(sim_room, Some(doc), id) == Some(cur_pid));
 
         // 8% non-action in-game traffic: spectator Join, token reconnect, Draft, post-start lobby mutation.
-        let side_roll = rng.gen_range(100);
+        let side_roll = choices.gen_range(100);
         if side_roll < 3 {
-            let ws_id = open_sockets[rng.gen_range(open_sockets.len())];
-            return self.make_join_msg(room, ws_id, rng, op_seed);
+            let ws_id = open_sockets[choices.gen_range(open_sockets.len())];
+            return self.make_join_msg(room, ws_id, choices, op_seed);
         }
         if side_roll < 5 {
-            let ws_id = cur_ws.unwrap_or_else(|| open_sockets[rng.gen_range(open_sockets.len())]);
+            let ws_id =
+                cur_ws.unwrap_or_else(|| open_sockets[choices.gen_range(open_sockets.len())]);
             let msg = ClientMsg::Draft {
                 build_edges: vec![(0, 1)],
                 move_path: vec![0, 1],
@@ -701,8 +703,8 @@ impl RailsClientModel {
         }
         if side_roll < 8 {
             // Try post-start UpdateConfig / AddBot / RemoveBot / StartGame (must be rejected/no-op).
-            let ws_id = open_sockets[rng.gen_range(open_sockets.len())];
-            match rng.gen_range(4) {
+            let ws_id = open_sockets[choices.gen_range(open_sockets.len())];
+            match choices.gen_range(4) {
                 0 => {
                     let config = GameConfig::fast();
                     return (
@@ -816,14 +818,14 @@ impl RailsClientModel {
 
         // 6% send an action from a wrong player or spectator socket (must be rejected!).
         let ws_id = match cur_ws {
-            Some(ws) if !rng.chance(6, 100) => ws,
-            _ => open_sockets[rng.gen_range(open_sockets.len())],
+            Some(ws) if !choices.chance(6, 100) => ws,
+            _ => open_sockets[choices.gen_range(open_sockets.len())],
         };
         let sender_slot = socket_slot(sim_room, Some(doc), ws_id);
 
         let map = default_server_map();
         let (action, action_tag, on_strike_city) =
-            choose_game_action(map, game, sender_slot.unwrap_or(cur_pid), rng);
+            choose_game_action(map, game, sender_slot.unwrap_or(cur_pid), choices);
 
         (
             GuestOp::WsMessage {
@@ -849,7 +851,7 @@ fn choose_game_action(
     map: &MapIndex,
     state: &GameState,
     pid: PlayerId,
-    rng: &mut DetRng,
+    choices: &mut Choices,
 ) -> (Action, &'static str, bool) {
     let is_current = state.current_player == pid;
     let Some(player) = state.players.get(pid as usize) else {
@@ -857,13 +859,13 @@ fn choose_game_action(
     };
 
     // If `can_undo` is advertised, test `Undo` 8% of the time!
-    if is_current && state.turn_tracker.can_undo && rng.chance(8, 100) {
+    if is_current && state.turn_tracker.can_undo && choices.chance(8, 100) {
         return (Action::Undo, "undo", false);
     }
 
     // 3% test Borrow across all phases (valid & invalid amounts, even in TrimHand/InitialBuild!).
-    if rng.chance(3, 100) {
-        let amount = match rng.gen_range(5) {
+    if choices.chance(3, 100) {
+        let amount = match choices.gen_range(5) {
             0 => 0,
             1 => 25,
             2 => 5,
@@ -874,7 +876,7 @@ fn choose_game_action(
     }
 
     // 2% test Undo when can_undo is false (must be rejected cleanly).
-    if rng.chance(2, 100) {
+    if choices.chance(2, 100) {
         return (Action::Undo, "undo", false);
     }
 
@@ -883,9 +885,9 @@ fn choose_game_action(
         TurnPhase::TrimHand => {
             let hand_len = player.hand.len();
             let to_drop = hand_len.saturating_sub(3);
-            if rng.chance(15, 100) {
+            if choices.chance(15, 100) {
                 // Adversarial discard indices (duplicate or out-of-bounds).
-                let bad = match rng.gen_range(3) {
+                let bad = match choices.gen_range(3) {
                     0 => vec![0, 0],
                     1 => vec![99],
                     _ => vec![],
@@ -905,21 +907,22 @@ fn choose_game_action(
         }
         TurnPhase::InitialBuild | TurnPhase::Build => {
             // Test train upgrades & crossgrades (including HeavyFreight -> FastFreight while carrying 3 cargo!).
-            if state.phase == TurnPhase::Build && rng.chance(10, 100) {
-                let target_tier = choose_upgrade_target(player.train_tier, player.cargo.len(), rng);
+            if state.phase == TurnPhase::Build && choices.chance(10, 100) {
+                let target_tier =
+                    choose_upgrade_target(player.train_tier, player.cargo.len(), choices);
                 return (Action::UpgradeTrain { target_tier }, "upgrade_train", false);
             }
 
             // Build legal track toward our best demand source/destination pair.
-            if rng.chance(90, 100) {
-                if let Some(edges) = choose_build_edges(map, state, pid, rng) {
+            if choices.chance(90, 100) {
+                if let Some(edges) = choose_build_edges(map, state, pid, choices) {
                     return (Action::BuildTrack { edges }, "build_track", false);
                 }
             }
 
             // Adversarial BuildTrack (empty, self-loop, out-of-bounds).
-            if rng.chance(5, 100) {
-                let bad = match rng.gen_range(3) {
+            if choices.chance(5, 100) {
+                let bad = match choices.gen_range(3) {
                     0 => vec![],
                     1 => vec![(0, 0)],
                     _ => vec![(60000, 60001)],
@@ -932,9 +935,9 @@ fn choose_game_action(
         TurnPhase::Operate => {
             // 1. Place train if not placed.
             if player.train_pos.is_none() {
-                if rng.chance(8, 100) {
+                if choices.chance(8, 100) {
                     // Adversarial placement: non-city milepost or out-of-bounds.
-                    let mp = if rng.chance(50, 100) {
+                    let mp = if choices.chance(50, 100) {
                         map.data
                             .mileposts
                             .iter()
@@ -946,7 +949,7 @@ fn choose_game_action(
                     };
                     return (Action::PlaceTrain { milepost: mp }, "place_train", false);
                 }
-                let mp = choose_city_milepost(map, state, pid, rng);
+                let mp = choose_city_milepost(map, state, pid, choices);
                 return (Action::PlaceTrain { milepost: mp }, "place_train", false);
             }
 
@@ -1017,37 +1020,38 @@ fn choose_game_action(
                         })
                         .cloned();
                     if let Some(comm) = demanded {
-                        if rng.chance(92, 100) {
+                        if choices.chance(92, 100) {
                             return (Action::PickupLoad { commodity: comm }, "pickup_load", false);
                         }
-                    } else if rng.chance(30, 100) {
-                        let comm = city.commodities[rng.gen_range(city.commodities.len())].clone();
+                    } else if choices.chance(30, 100) {
+                        let comm =
+                            city.commodities[choices.gen_range(city.commodities.len())].clone();
                         return (Action::PickupLoad { commodity: comm }, "pickup_load", false);
                     }
                 }
 
                 // Occasionally drop a load (prefer cargo we have no demand for).
-                if !player.cargo.is_empty() && rng.chance(10, 100) {
-                    let slot = rng.gen_range(player.cargo.len());
+                if !player.cargo.is_empty() && choices.chance(10, 100) {
+                    let slot = choices.gen_range(player.cargo.len());
                     return (Action::DropLoad { slot }, "drop_load", false);
                 }
             }
 
             // 3. Pitch hand occasionally (more often in final_round to exercise resolution).
             let pitch_pct = if state.final_round { 35 } else { 10 };
-            if !state.turn_tracker.has_acted_this_turn && rng.chance(pitch_pct, 100) {
+            if !state.turn_tracker.has_acted_this_turn && choices.chance(pitch_pct, 100) {
                 return (Action::PitchHand, "pitch_hand", false);
             }
 
             // 4. Move train toward a cargo destination or demand source city.
-            if rng.chance(88, 100) {
-                if let Some(path) = choose_move_path(map, state, pid, rng) {
+            if choices.chance(88, 100) {
+                if let Some(path) = choose_move_path(map, state, pid, choices) {
                     return (Action::MoveTrain { path }, "move_train", false);
                 }
             }
 
             // 5. Transition to Build phase (or occasionally EndTurn directly).
-            if rng.chance(88, 100) {
+            if choices.chance(88, 100) {
                 (Action::EndOperatePhase, "end_operate", false)
             } else {
                 (Action::EndTurn, "end_turn", false)
@@ -1056,10 +1060,10 @@ fn choose_game_action(
     }
 }
 
-fn choose_upgrade_target(cur: TrainTier, cargo_len: usize, rng: &mut DetRng) -> TrainTier {
+fn choose_upgrade_target(cur: TrainTier, cargo_len: usize, choices: &mut Choices) -> TrainTier {
     match cur {
         TrainTier::Freight => {
-            if rng.chance(55, 100) {
+            if choices.chance(55, 100) {
                 TrainTier::HeavyFreight
             } else {
                 TrainTier::FastFreight
@@ -1067,14 +1071,14 @@ fn choose_upgrade_target(cur: TrainTier, cargo_len: usize, rng: &mut DetRng) -> 
         }
         TrainTier::HeavyFreight => {
             // Deliberately prioritize crossgrading to FastFreight when carrying 3 cargo!
-            if cargo_len >= 3 || rng.chance(50, 100) {
+            if cargo_len >= 3 || choices.chance(50, 100) {
                 TrainTier::FastFreight
             } else {
                 TrainTier::Superfreight
             }
         }
         TrainTier::FastFreight => {
-            if rng.chance(40, 100) {
+            if choices.chance(40, 100) {
                 TrainTier::HeavyFreight
             } else {
                 TrainTier::Superfreight
@@ -1096,7 +1100,7 @@ fn choose_city_milepost(
     map: &MapIndex,
     state: &GameState,
     pid: PlayerId,
-    rng: &mut DetRng,
+    choices: &mut Choices,
 ) -> MilepostId {
     // Prefer a city already connected to our track (especially one producing a demanded load!).
     let mut owned_cities: BTreeSet<MilepostId> = BTreeSet::new();
@@ -1130,9 +1134,9 @@ fn choose_city_milepost(
             return source_cities[0];
         }
         let list: Vec<MilepostId> = owned_cities.into_iter().collect();
-        return list[rng.gen_range(list.len())];
+        return list[choices.gen_range(list.len())];
     }
-    let idx = rng.gen_range(map.major_city_ids.len());
+    let idx = choices.gen_range(map.major_city_ids.len());
     map.city(&map.major_city_ids[idx])
         .map(|c| c.center_mp)
         .unwrap_or(0)
@@ -1142,7 +1146,7 @@ fn choose_build_edges(
     map: &MapIndex,
     state: &GameState,
     pid: PlayerId,
-    rng: &mut DetRng,
+    choices: &mut Choices,
 ) -> Option<Vec<(MilepostId, MilepostId)>> {
     let rem_budget = state
         .config
@@ -1206,11 +1210,11 @@ fn choose_build_edges(
     }
     scored_targets.sort_unstable();
 
-    let target = if !scored_targets.is_empty() && rng.chance(85, 100) {
+    let target = if !scored_targets.is_empty() && choices.chance(85, 100) {
         let top = scored_targets.len().min(3);
-        scored_targets[rng.gen_range(top)].1
+        scored_targets[choices.gen_range(top)].1
     } else if !map.data.cities.is_empty() {
-        map.data.cities[rng.gen_range(map.data.cities.len())].center_mp
+        map.data.cities[choices.gen_range(map.data.cities.len())].center_mp
     } else {
         return None;
     };
@@ -1248,7 +1252,7 @@ fn choose_move_path(
     map: &MapIndex,
     state: &GameState,
     pid: PlayerId,
-    rng: &mut DetRng,
+    choices: &mut Choices,
 ) -> Option<Vec<MilepostId>> {
     let p = &state.players[pid as usize];
     let start = p.train_pos?;
@@ -1341,6 +1345,6 @@ fn choose_move_path(
     if nbs.is_empty() {
         return None;
     }
-    let next = nbs[rng.gen_range(nbs.len())];
+    let next = nbs[choices.gen_range(nbs.len())];
     Some(vec![start, next])
 }
