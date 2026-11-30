@@ -157,9 +157,7 @@ pub fn explore<T: Target>(
                 }
             }
             let drained = i >= steps
-                && (cfg.quiet_ticks == 0
-                    || universe.settled()
-                    || i - steps >= cfg.max_drain_ticks);
+                && (cfg.quiet_ticks == 0 || universe.settled() || i - steps >= cfg.max_drain_ticks);
             if drained {
                 break;
             }

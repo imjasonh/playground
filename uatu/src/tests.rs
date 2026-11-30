@@ -1,7 +1,9 @@
 use crate::abi::{RawDelivery, RawPollOutcome};
 use crate::choices::Choices;
+use crate::db;
 use crate::explorer::{explore, ExploreConfig};
 use crate::properties::PropertyLedger;
+use crate::shrink::shrink;
 use crate::sim::{SimConfig, Universe, OP_COMPLETES};
 use crate::target::{Envelope, OpCtx, ReqHandled, Target, VmFaultConfig};
 use crate::vm::{DetEngine, GuestVm, DEFAULT_STEP_FUEL};
@@ -589,4 +591,128 @@ fn explorer_finds_and_deterministically_replays_planted_concurrency_bug() {
     assert_eq!(replayed.ledger.violations.len(), 1);
     assert_eq!(replayed.ledger.violations[0].property, "planted_race_bug");
     assert_eq!(replayed.ledger.violations[0].step, finding.violation.step);
+}
+
+#[test]
+fn shrinking_keeps_the_failure_and_makes_the_run_smaller() {
+    let engine = toy_engine();
+    let mut u = Universe::new(
+        engine.clone(),
+        PlantedBugTarget::default(),
+        11,
+        SimConfig::default(),
+    )
+    .unwrap();
+    while !u.ledger.has_violations() {
+        assert!(u.step < 2_000, "the planted bug never fired");
+        u.tick().unwrap();
+    }
+    let original = u.recipe();
+
+    let report = shrink(
+        &engine,
+        &PlantedBugTarget::default(),
+        &original,
+        None,
+        2_000,
+    )
+    .unwrap();
+    assert_eq!(report.violation.property, "planted_race_bug");
+    assert_eq!(report.original_steps, original.total_steps);
+    let shrunk = report
+        .recipe
+        .choices
+        .as_ref()
+        .expect("a shrunk recipe has choices");
+    assert!(report.recipe.total_steps <= original.total_steps);
+    assert!(shrunk.len() < report.original_choices, "{report:?}");
+    assert!(
+        !report.trace.iter().any(|l| l.contains("CRASHED")),
+        "a shrunk run needs no crash to overlap operations: {:#?}",
+        report.trace
+    );
+
+    let replayed =
+        Universe::replay(engine.clone(), PlantedBugTarget::default(), &report.recipe).unwrap();
+    assert_eq!(replayed.ledger.violations[0], report.violation);
+    assert_eq!(replayed.trace, report.trace);
+
+    let again = shrink(
+        &engine,
+        &PlantedBugTarget::default(),
+        &original,
+        None,
+        2_000,
+    )
+    .unwrap();
+    assert_eq!(again.recipe, report.recipe, "shrinking is deterministic");
+}
+
+#[test]
+fn shrinking_an_eventually_failure_keeps_the_quiet_phase() {
+    let engine = toy_engine();
+    let sim = SimConfig::default();
+    let mut u = Universe::new(engine.clone(), StuckAfterQuietTarget::default(), 5, sim).unwrap();
+    for _ in 0..30 {
+        u.tick().unwrap();
+    }
+    u.begin_quiet();
+    while !u.ledger.has_violations() {
+        assert!(u.step < 500, "the obligation never failed");
+        u.tick().unwrap();
+    }
+    let report = shrink(
+        &engine,
+        &StuckAfterQuietTarget::default(),
+        &u.recipe(),
+        Some("toy_quiet_completion"),
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(report.violation.property, "toy_quiet_completion");
+    assert!(report.recipe.total_steps <= u.step);
+    assert_eq!(report.recipe.quiet_from_step, Some(30));
+    let replayed =
+        Universe::replay(engine, StuckAfterQuietTarget::default(), &report.recipe).unwrap();
+    assert_eq!(replayed.ledger.violations[0], report.violation);
+}
+
+#[test]
+fn shrinking_a_passing_recipe_is_an_error() {
+    let engine = toy_engine();
+    let mut u = Universe::new(
+        engine.clone(),
+        ToyTarget::default(),
+        1,
+        SimConfig::default(),
+    )
+    .unwrap();
+    for _ in 0..20 {
+        u.tick().unwrap();
+    }
+    assert!(shrink(&engine, &ToyTarget::default(), &u.recipe(), None, 10).is_err());
+}
+
+#[test]
+fn the_recipe_database_saves_each_failure_once() {
+    let dir = std::env::temp_dir().join(format!("uatu-db-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(db::load(&dir).unwrap().is_empty());
+
+    let engine = toy_engine();
+    let mut u = Universe::new(engine, ToyTarget::default(), 1, SimConfig::default()).unwrap();
+    u.tick().unwrap();
+    let recipe = u.recipe();
+    let a = db::save(&dir, "some/property", &recipe).unwrap();
+    let b = db::save(&dir, "some/property", &recipe).unwrap();
+    assert_eq!(a, b);
+    assert!(a
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("some_property-"));
+    let loaded = db::load(&dir).unwrap();
+    assert_eq!(loaded, vec![(a, recipe)]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

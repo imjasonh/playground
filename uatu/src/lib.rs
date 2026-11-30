@@ -8,10 +8,12 @@
 pub mod abi;
 pub mod choices;
 pub mod cli;
+pub mod db;
 pub mod explorer;
 pub mod instrument;
 pub mod properties;
 pub mod rng;
+pub mod shrink;
 pub mod sim;
 pub mod target;
 pub mod vm;

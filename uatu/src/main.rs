@@ -11,9 +11,10 @@ fn print_usage() {
     eprintln!(
         "Usage:
   uatu list [root-dir]
-  uatu explore <target-dir> [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--save-recipe PATH]
+  uatu explore <target-dir> [explore flags; see the harness's help]
   uatu replay <target-dir> <recipe.json>
-  uatu check-determinism <target-dir> [--seed N] [--steps N]
+  uatu shrink <target-dir> <recipe.json> [--property NAME] [--runs N] [--out PATH]
+  uatu check-determinism <target-dir> [--seed N] [--steps N] [--nodes N]
   uatu test <target-dir>"
     );
 }
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "list" => cmd_list(args.get(1).map(Path::new)),
-        "explore" | "replay" | "check-determinism" => {
+        "explore" | "replay" | "shrink" | "check-determinism" => {
             let Some(target) = args.get(1) else {
                 eprintln!("{} requires a <target-dir>", args[0]);
                 print_usage();
