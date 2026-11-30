@@ -237,11 +237,7 @@ impl Reencode for CovReencoder {
             self.parse_import(imports, imp)?;
         }
         if !self.added_import {
-            imports.import(
-                "uatu",
-                "cov_hit",
-                EntityType::Function(self.cov_type_idx),
-            );
+            imports.import("uatu", "cov_hit", EntityType::Function(self.cov_type_idx));
             self.added_import = true;
         }
         Ok(())

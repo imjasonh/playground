@@ -4,10 +4,10 @@
 
 use crate::protocol::{HostReq, HostResp};
 use git_server::refs::{PushDelta, RepackSwap, RepoState};
-use uatu::cf::{DoFaultConfig, R2FaultConfig, SimR2};
-use uatu::rng::DetRng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use uatu::cf::{DoFaultConfig, R2FaultConfig, SimR2};
+use uatu::rng::DetRng;
 
 /// Combined R2 + Durable Object fault configuration for `git-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

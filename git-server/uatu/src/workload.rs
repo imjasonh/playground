@@ -13,10 +13,10 @@ use git_server::pack::delta::encode_entry_header;
 use git_server::pack::write::{deflate, PackWriter};
 use git_server::pack::TYPE_OFS_DELTA;
 use git_server::pktline::{delim_pkt, flush_pkt, parse_all, text_pkt, Pkt};
-use uatu::rng::DetRng;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::Write;
+use uatu::rng::DetRng;
 
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 pub const REPO_NAME: &str = "demo";

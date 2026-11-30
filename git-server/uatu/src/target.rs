@@ -10,13 +10,13 @@ use crate::workload::{GitClientModel, OpMeta, PushStatus, REPO_NAME};
 use git_server::object::{parse_commit, parse_tree, ObjType, Oid};
 use git_server::odb::{index_key, pack_key, Odb};
 use git_server::storage::{MemStore, Store};
-use uatu::properties::PropertyLedger;
-use uatu::rng::DetRng;
-use uatu::target::{ReqHandled, Target};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use uatu::properties::PropertyLedger;
+use uatu::rng::DetRng;
+use uatu::target::{ReqHandled, Target};
 
 /// Per-worker metadata tracked alongside each `git-server` Worker VM.
 #[derive(Debug, Clone)]
