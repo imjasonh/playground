@@ -6,7 +6,7 @@ use crate::protocol::{HostReq, HostResp};
 use git_server::refs::{PushDelta, RepackSwap, RepoState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use uatu::cf::{DoFaultConfig, R2FaultConfig, SimR2};
+use uatu_cf::{DoFaultConfig, R2FaultConfig, SimR2};
 use uatu::rng::DetRng;
 
 /// Combined R2 + Durable Object fault configuration for `git-server`.
@@ -56,7 +56,7 @@ pub struct SimDurableObject {
     pub repos: BTreeMap<String, DoRepoEntry>,
 }
 
-/// Combined simulated backend state (reusable `uatu::cf::SimR2` +
+/// Combined simulated backend state (reusable `uatu_cf::SimR2` +
 /// `git-server` Durable Object state).
 #[derive(Debug, Clone, Default)]
 pub struct SimBackend {

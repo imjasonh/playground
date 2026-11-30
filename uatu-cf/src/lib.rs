@@ -1,13 +1,14 @@
-//! Reusable deterministic Cloudflare platform simulations (R2, KV, and
-//! Durable Object fault injection) for any Cloudflare Worker Wasm target
-//! (`git-server`, `rails-server`, `web-push`, etc.).
+//! Deterministic simulations of Cloudflare platform services (R2, KV, and
+//! Durable Object fault injection) for Uatu harnesses of Cloudflare Worker
+//! apps. The core `uatu` crate knows nothing about Cloudflare.
 //!
-//! All state uses `BTreeMap` and derives `Clone` so capturing and forking a
-//! full-universe snapshot in [`crate::sim::Universe`] is deterministic and fast.
+//! All state uses `BTreeMap` and derives `Clone`, so a harness can keep it in
+//! its [`uatu::target::Target`] and Uatu snapshots and forks it with the rest
+//! of the universe.
 
-use crate::rng::DetRng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use uatu::rng::DetRng;
 
 // ---------------------------------------------------------------------------
 // Simulated Cloudflare R2

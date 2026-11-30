@@ -6,7 +6,6 @@
 //! calls [`cli::run_target`], with zero changes to `uatu` itself.
 
 pub mod abi;
-pub mod cf;
 pub mod cli;
 pub mod explorer;
 pub mod instrument;
