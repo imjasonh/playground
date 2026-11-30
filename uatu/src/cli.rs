@@ -1,4 +1,4 @@
-//! Reusable CLI runner for any target harness crate (`<app>/omniscience/`).
+//! Reusable CLI runner for any target harness crate (`<app>/uatu/`).
 //!
 //! A target's `src/main.rs` only needs to load its compiled guest `.wasm` and
 //! call [`run_target`]; all argument parsing, exploration reporting, replay,
@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 fn print_usage(target_name: &str) {
     eprintln!(
-        "Usage ({target_name} omniscience harness):
+        "Usage ({target_name} uatu harness):
   explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--stop-first] [--save-recipe PATH] [--cov-report] [--cov-filter SUBSTR]
   replay <recipe.json>
   check-determinism [--seed N] [--steps N]"
@@ -124,7 +124,7 @@ where
     }
 
     println!(
-        "omniscience: exploring target={target_name} (seed={}, branches={}, steps/branch={}, workers={}, cov_sites={})",
+        "uatu: exploring target={target_name} (seed={}, branches={}, steps/branch={}, workers={}, cov_sites={})",
         cfg.root_seed, cfg.branches, cfg.steps_per_branch, cfg.max_workers, engine.num_cov_sites
     );
 

@@ -1,9 +1,9 @@
-//! `omniscience`: general-purpose deterministic multi-VM Wasm hypervisor and
+//! `uatu`: general-purpose deterministic multi-VM Wasm hypervisor and
 //! coverage-guided multiverse explorer (Antithesis-style).
 //!
 //! Completely target-agnostic: any Wasm application can plug in by adding a
-//! `<app>/omniscience/` harness crate that implements [`target::Target`] and
-//! calls [`cli::run_target`], with zero changes to `omniscience` itself.
+//! `<app>/uatu/` harness crate that implements [`target::Target`] and
+//! calls [`cli::run_target`], with zero changes to `uatu` itself.
 
 pub mod abi;
 pub mod cf;
@@ -32,7 +32,7 @@ mod tests {
     };
 
     /// Build a minimal valid Wasm guest that exports the 5-function
-    /// `omniscience` ABI (`guest_alloc`, `guest_dealloc`, `guest_start`,
+    /// `uatu` ABI (`guest_alloc`, `guest_dealloc`, `guest_start`,
     /// `guest_deliver`, `guest_poll`), uses a mutable global counter and
     /// branches on it (so instrumentation + mutable-global snapshotting are
     /// both exercised), and returns `RawPollOutcome::Ready([counter])`.

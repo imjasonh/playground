@@ -1,4 +1,4 @@
-//! `git-server` target adapter for `omniscience`.
+//! `git-server` target adapter for `uatu`.
 //!
 //! Encapsulates all `git-server`-specific concerns—simulated Cloudflare R2 and
 //! Durable Objects, Git pack/push/fetch/repack workload generation, and
@@ -10,9 +10,9 @@ use crate::workload::{GitClientModel, OpMeta, PushStatus, REPO_NAME};
 use git_server::object::{parse_commit, parse_tree, ObjType, Oid};
 use git_server::odb::{index_key, pack_key, Odb};
 use git_server::storage::{MemStore, Store};
-use omniscience::properties::PropertyLedger;
-use omniscience::rng::DetRng;
-use omniscience::target::{ReqHandled, Target};
+use uatu::properties::PropertyLedger;
+use uatu::rng::DetRng;
+use uatu::target::{ReqHandled, Target};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;

@@ -1,4 +1,4 @@
-//! Generic, target-agnostic wire ABI between `omniscience`'s Wasm host VM
+//! Generic, target-agnostic wire ABI between `uatu`'s Wasm host VM
 //! and any `wasm32-unknown-unknown` guest.
 //!
 //! The host VM treats operation payloads, hostcall requests, hostcall

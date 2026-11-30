@@ -1,12 +1,12 @@
 //! Deterministic Wasm guest adapter for `git-server`.
 //!
-//! Compiled to `wasm32-unknown-unknown` and executed inside `omniscience`'s
+//! Compiled to `wasm32-unknown-unknown` and executed inside `uatu`'s
 //! multi-VM `wasmtime` cluster. Every external I/O call (R2 byte store,
 //! Durable Object state store) suspends the guest future cleanly at the Wasm
 //! boundary, so the entire Worker state lives in Wasm linear memory and can be
 //! snapshotted and forked at any I/O step.
 
-#[path = "../../../../omniscience/src/abi.rs"]
+#[path = "../../../../uatu/src/abi.rs"]
 mod abi;
 #[path = "../../src/protocol.rs"]
 mod protocol;

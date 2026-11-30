@@ -13,7 +13,7 @@ use git_server::pack::delta::encode_entry_header;
 use git_server::pack::write::{deflate, PackWriter};
 use git_server::pack::TYPE_OFS_DELTA;
 use git_server::pktline::{delim_pkt, flush_pkt, parse_all, text_pkt, Pkt};
-use omniscience::rng::DetRng;
+use uatu::rng::DetRng;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -251,7 +251,7 @@ impl GitClientModel {
             let has_have = have_oid.is_some();
             let mut body = Vec::new();
             body.extend_from_slice(&text_pkt("command=fetch"));
-            body.extend_from_slice(&text_pkt("agent=omniscience/0.1"));
+            body.extend_from_slice(&text_pkt("agent=uatu/0.1"));
             body.extend_from_slice(delim_pkt());
             if has_have && rng.chance(60, 100) {
                 body.extend_from_slice(&text_pkt("thin-pack"));

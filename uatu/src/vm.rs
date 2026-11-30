@@ -5,7 +5,7 @@
 //! - deterministic fuel metering (instruction counting + CPU-limit fault injection),
 //! - canonical NaN arithmetic,
 //! - virtual wall clock (`env::host_now_ms`),
-//! - AFL-style edge-coverage bitmap (`omniscience::cov_hit`),
+//! - AFL-style edge-coverage bitmap (`uatu::cov_hit`),
 //! - exact snapshot/restore of linear memory and all mutable Wasm globals.
 
 use crate::abi::{RawDelivery, RawPollOutcome};
@@ -41,7 +41,7 @@ impl DetEngine {
         Self::from_raw_wasm(&raw)
     }
 
-    /// Instrument and compile an arbitrary `omniscience` guest Wasm module.
+    /// Instrument and compile an arbitrary `uatu` guest Wasm module.
     pub fn from_raw_wasm(raw_wasm: &[u8]) -> Result<Self, String> {
         let InstrumentedWasm {
             bytes,
@@ -65,7 +65,7 @@ impl DetEngine {
             .map_err(|e| format!("link host_now_ms: {e}"))?;
         linker
             .func_wrap(
-                "omniscience",
+                "uatu",
                 "cov_hit",
                 |mut caller: Caller<'_, VmStoreData>, site_id: i32| {
                     caller.data_mut().record_site(site_id as u32);

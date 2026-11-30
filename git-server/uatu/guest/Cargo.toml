@@ -1,5 +1,5 @@
 [package]
-name = "git-server-omniscience-guest"
+name = "git-server-uatu-guest"
 version = "0.1.0"
 edition = "2021"
 publish = false

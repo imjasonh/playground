@@ -1,4 +1,4 @@
-# Toolchain pin for omniscience (matches git-server's channel + wasm32 target).
+# Toolchain pin for uatu (matches git-server's channel + wasm32 target).
 [toolchain]
 channel = "1.100.1"
 components = ["clippy", "rustfmt"]
