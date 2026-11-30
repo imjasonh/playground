@@ -150,7 +150,9 @@ returns, write a harness: a crate in `<app>/uatu/` that implements
 3. In `<app>/uatu/src/main.rs`, implement `Target` and pass the default
    guest path to `uatu::cli::run_target`.
 
-CI tests `<app>/uatu/` crates with the other Rust apps.
+The `uatu` job in CI finds each `<app>/uatu/` crate and runs
+`.github/scripts/test-uatu-app.sh` on it: format, clippy, tests,
+`check-determinism`, and a short `explore`.
 
 ## Source layout
 

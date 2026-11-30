@@ -225,10 +225,9 @@ Rust apps that depend on it with a path dependency (`path =
 "../wehadababyitsaboy/rust"`) are tested too.
 
 Any top-level directory can also hold a [Uatu](uatu/README.md) harness crate
-in its `uatu/` subdirectory. `git-server/uatu` is one. CI discovers it the same
-way, by its path. A change under `git-server/uatu/` selects it, and so does a
-change to any crate it names in a path dependency (`uatu`, `uatu-cf`, and
-`git-server`). Each path resolves against the `Cargo.toml` that names it.
+in its `uatu/` subdirectory. `git-server/uatu` and `rails-server/uatu` are two.
+Rust discovery skips them. The `uatu` job in `test.yml` tests each one, and a
+change under its app, `uatu/`, or `uatu-cf/` selects it.
 
 ### iOS apps
 
@@ -489,7 +488,7 @@ another top-level module with a relative path is also selected when that
 directory changes, so a change under `kube/` tests `git-k8s` too. A change under
 `wehadababyitsaboy/go/` selects that module and every Go app that replaces it.
 A change under `uatu/` selects `uatu`, `uatu-cf`, and every `<app>/uatu/`
-harness.
+harness, and a change under `uatu-cf/` selects `uatu-cf` and every harness.
 `inkbot-esp32/` and `esp32-ble/` have
 a `Cargo.toml` but are excluded from Rust discovery because they need the espup
 Xtensa toolchain. `discover-esp32-apps.sh` finds them by the
@@ -506,7 +505,7 @@ pinned Wrangler version) selects every Cloudflare Worker app, and a change to
 | Browser | `index.html` **and** `package.json` with a `test` script | `npm ci` → `npm test` → `npm run test:e2e` (if defined; installs Playwright Chromium first) |
 | Go | `go.mod` | `gofmt` (`.github/scripts/check-gofmt.sh` fails the Go job when `gofmt` would change a `.go` file outside `vendor` and `testdata`) → `go build ./...` → `go test -race ./...`. `cloudrun-sqlite` builds and tests with `GOFLAGS=-tags=vfs`, and `litestream` runs the packages that upstream's CI unit-tests, with `-tags vfs` for the root package |
 | Rust | `Cargo.toml` | `cargo fmt --check` → `cargo clippy --locked --all-targets -D warnings` → `cargo test --locked`; Cloudflare Worker apps (with `wrangler.toml`) also run wasm clippy + a release `wasm32-unknown-unknown` build, then `wrangler deploy --dry-run` with the Wrangler version pinned in `.github/wrangler/package.json` (`.github/scripts/check-worker-deploy-build.sh`, with a decoy `package.json` like wrangler-action creates) so Test covers the deploy artifact path. It fails when that Wrangler doesn't recognize a `wrangler.toml` key. Crates set `[lints.rust] unused = "deny"` so unused methods fail even without clippy. |
-| uatu | `<app>/uatu/Cargo.toml` (or any change under `uatu/` or `.github/scripts/*uatu*`) via `discover-uatu-apps.sh` | `test-uatu-app.sh`: `cargo fmt --check` and `cargo clippy --locked` on `guest/` (wasm32) and the harness → `cargo test --locked --release` → `check-determinism` → `explore` (uploads replay recipe artifact on failure) |
+| uatu | `<app>/uatu/Cargo.toml` (or any change under `uatu/`, `uatu-cf/`, or `.github/scripts/*uatu*`) via `discover-uatu-apps.sh` | `test-uatu-app.sh`: `cargo fmt --check` and `cargo clippy --locked` on `guest/` (wasm32) and the harness → `cargo test --locked --release` → `check-determinism` → `explore` (uploads replay recipe artifact on failure) |
 | pasta | `pasta/` / `.pasta/` / lintable sources (`.go`, `.js`, `.ts`, `.tsx`, `.jsx`, `.rs`, `.swift`, `.sh`, `.yml`, `.yaml`, `.html`, `.css`, `.toml`, `.tf`, `.tfvars`, `.hcl`, …) via `discover-pasta.sh` | `go build ./pasta/cmd/pasta` → `pasta test .pasta` → `pasta -fail-on=warning ./...` |
 | posts | any file under `posts/`, or `.github/scripts/build-blog*` / `test-blog.sh` / `discover-blog*` / the blog page templates, via `discover-blog.sh` | `python3 .github/scripts/build-blog_test.py` and `bash .github/scripts/discover-blog_test.sh` |
 | site index | `.github/pages/index.html.tmpl`, `render-index.py`, `publish-site-index.sh`, or the index discovery/test scripts, via `discover-index.sh` | `python3 .github/scripts/render-index_test.py` and `bash .github/scripts/discover-index_test.sh` |
@@ -1143,7 +1142,7 @@ bundle exec fastlane test
 | `git-fuse/` | read-only FUSE adapter for git-server (mount commits/refs as files) — CLI, not a Worker | `cargo test` (incl. e2e over real FUSE mounts; skips without `/dev/fuse`) + clippy |
 | `life-stl/` | Conway's Game of Life → 3D-printable STL (Z = time); self-supporting causality braces (default) or breakaway supports | `cargo test` + clippy |
 | `tank-commander/` | Monte Carlo simulator for [Tank Commander](https://github.com/imjasonh/tank-commander) — skirmish 1v1, platoon 3v3, combined arms (drama + stalemate metrics) | `cargo test` + clippy |
-| `uatu/` | Deterministic Wasm hypervisor and coverage-guided explorer. Runs many instances of a guest with fuel limits, a virtual clock, edge coverage, and exact snapshots, and checks `always`, `sometimes`, and `eventually` properties. Guests speak a poll ABI or are WASI commands, with host calls through Asyncify (`uatu.call`); `uatu fuzz` fuzzes any WASI program. Every run records its choices, so failures replay, shrink, and go to a failure database. Harnesses live in `<app>/uatu/` (`git-server/uatu`) | `cargo test` + clippy (WAT fixtures, including a hand-asyncified guest) |
+| `uatu/` | Deterministic Wasm hypervisor and coverage-guided explorer. Runs many instances of a guest with fuel limits, a virtual clock, edge coverage, and exact snapshots, and checks `always`, `sometimes`, and `eventually` properties. Guests speak a poll ABI or are WASI commands, with host calls through Asyncify (`uatu.call`); `uatu fuzz` fuzzes any WASI program. Every run records its choices, so failures replay, shrink, and go to a failure database. Harnesses live in `<app>/uatu/` (`git-server/uatu`, `rails-server/uatu`) | `cargo test` + clippy (WAT fixtures, including a hand-asyncified guest) |
 | `uatu-cf/` | Library of simulated Cloudflare services for uatu harnesses: an R2 bucket and a KV namespace with fault injection, and Durable Object storage faults | `cargo test` + clippy |
 | `mapvelopes/` | envelope PDFs with the sender-to-recipient route as the background (requires a Google Maps key; sizes #10, #9, Monarch, #6¾, A7) | `cargo test` + clippy + wasm build |
 | `y/` | One-user microblog (D1 + R2); 260-char posts, images, RSS, passkeys | `cargo test` + clippy + wasm build |
