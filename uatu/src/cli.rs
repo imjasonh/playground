@@ -1,8 +1,8 @@
 //! Reusable CLI runner for any target harness crate (`<app>/uatu/`).
 //!
-//! A target's `src/main.rs` only needs to load its compiled guest `.wasm` and
-//! call [`run_target`]; all argument parsing, exploration reporting, replay,
-//! and determinism checking are provided here.
+//! A target's `src/main.rs` only needs to call [`run_target`] with the path of
+//! its compiled guest `.wasm`; argument parsing, guest loading, exploration
+//! reporting, replay, shrinking, and determinism checking are provided here.
 
 use crate::db;
 use crate::explorer::{explore, ExploreConfig};
@@ -17,38 +17,68 @@ use std::process::ExitCode;
 /// Replays a shrink may run unless `--runs` or `--shrink-runs` says otherwise.
 const DEFAULT_SHRINK_RUNS: usize = 500;
 
+/// Environment variable that names a guest `.wasm` to load in place of the
+/// harness's default. `--guest PATH` takes precedence.
+pub const GUEST_ENV: &str = "UATU_GUEST";
+
 fn print_usage(target_name: &str) {
     eprintln!(
-        "Usage ({target_name} uatu harness):
+        "Usage ({target_name} uatu harness) [--guest PATH]:
   explore [--seed N] [--branches N] [--steps N] [--workers N | --nodes N] [--no-faults] [--quiet N] [--stop-first] [--shrink] [--shrink-runs N] [--db DIR] [--save-recipe PATH] [--cov-report] [--cov-filter SUBSTR]
   replay <recipe.json>
   shrink <recipe.json> [--property NAME] [--runs N] [--out PATH]
-  check-determinism [--seed N] [--steps N] [--nodes N]"
+  check-determinism [--seed N] [--steps N] [--nodes N]
+
+--guest PATH (or {GUEST_ENV}=PATH) loads that .wasm in place of the harness's
+build. A module that `uatu instrument` already instrumented loads as is."
     );
 }
 
-/// Entry point for a target harness binary. `make_target(faults_enabled)`
-/// constructs a fresh [`Target`] instance for each run/replay.
-pub fn run_target<T, F>(target_name: &str, engine: DetEngine, make_target: F) -> ExitCode
+/// Entry point for a target harness binary. It loads the guest from
+/// `--guest PATH`, then [`GUEST_ENV`], then `default_guest`.
+/// `make_target(faults_enabled)` constructs a fresh [`Target`] instance for
+/// each run/replay.
+pub fn run_target<T, F>(target_name: &str, default_guest: &Path, make_target: F) -> ExitCode
 where
     T: Target,
     F: Fn(bool) -> T,
 {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let mut guest = env::var_os(GUEST_ENV).map(PathBuf::from);
+    if let Some(i) = args.iter().position(|a| a == "--guest") {
+        let Some(path) = args.get(i + 1).cloned() else {
+            eprintln!("--guest requires a path");
+            return ExitCode::from(2);
+        };
+        guest = Some(PathBuf::from(path));
+        args.drain(i..i + 2);
+    }
     if args.is_empty() {
         print_usage(target_name);
         return ExitCode::from(2);
     }
+    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage(target_name);
+        return ExitCode::SUCCESS;
+    }
+
+    let guest = guest.unwrap_or_else(|| default_guest.to_path_buf());
+    let engine = match DetEngine::from_wasm_file(&guest) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!(
+                "failed to load {target_name} guest {}: {e}",
+                guest.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
     match args[0].as_str() {
         "explore" => cmd_explore(target_name, &engine, &make_target, &args[1..]),
         "replay" => cmd_replay(&engine, &make_target, &args[1..]),
         "shrink" => cmd_shrink(&engine, &make_target, &args[1..]),
         "check-determinism" => cmd_check_det(&engine, &make_target, &args[1..]),
-        "-h" | "--help" | "help" => {
-            print_usage(target_name);
-            ExitCode::SUCCESS
-        }
         other => {
             eprintln!("unknown subcommand: {other}");
             print_usage(target_name);

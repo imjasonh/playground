@@ -8,19 +8,30 @@
 //! (`edge = (prev_loc ^ site_id) & MASK`), giving the multiverse explorer
 //! real code-coverage feedback from inside the guest VM without modifying
 //! guest linear memory.
+//!
+//! The output carries a [`COV_SECTION`] custom section that records the
+//! coverage sites. A module that already has one passes through unchanged, so
+//! a guest can be instrumented once with `uatu instrument` and then loaded
+//! from any toolchain's build.
 
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
-    CodeSection, EntityType, Function, FunctionSection, ImportSection, Instruction, Module,
-    TypeSection, ValType,
+    CodeSection, CustomSection, EntityType, Function, FunctionSection, ImportSection, Instruction,
+    Module, TypeSection, ValType,
 };
 use wasmparser::{
     BinaryReader, FuncType, Name, NameSectionReader, Operator, Parser, Payload, Validator,
 };
 
+/// Name of the custom section that marks a module as instrumented. It holds
+/// the coverage sites as JSON.
+pub const COV_SECTION: &str = "uatu.cov";
+
 /// Coverage metadata for one defined Wasm function.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FuncCovInfo {
     /// Human-readable function name (demangled from the Wasm `name` section if present).
     pub name: String,
@@ -40,8 +51,50 @@ pub struct InstrumentedWasm {
     pub funcs: Vec<FuncCovInfo>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CovSection {
+    num_sites: u32,
+    funcs: Vec<FuncCovInfo>,
+}
+
 /// Instrument `raw_wasm` with edge-coverage calls to `uatu::cov_hit(i32)`.
+///
+/// A module that already has a [`COV_SECTION`] is validated and returned
+/// as is, with the coverage sites that section records.
 pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
+    if let Some(cov) = read_cov_section(raw_wasm)? {
+        Validator::new()
+            .validate_all(raw_wasm)
+            .map_err(|e| format!("instrumented wasm failed validation: {e}"))?;
+        return Ok(InstrumentedWasm {
+            bytes: raw_wasm.to_vec(),
+            num_sites: cov.num_sites,
+            funcs: cov.funcs,
+        });
+    }
+    instrument_fresh(raw_wasm)
+}
+
+/// Reports whether `raw_wasm` has a [`COV_SECTION`].
+pub fn is_instrumented(raw_wasm: &[u8]) -> Result<bool, String> {
+    Ok(read_cov_section(raw_wasm)?.is_some())
+}
+
+fn read_cov_section(raw_wasm: &[u8]) -> Result<Option<CovSection>, String> {
+    for payload in Parser::new(0).parse_all(raw_wasm) {
+        let payload = payload.map_err(|e| format!("wasm parse error: {e}"))?;
+        if let Payload::CustomSection(c) = payload {
+            if c.name() == COV_SECTION {
+                let cov = serde_json::from_slice(c.data())
+                    .map_err(|e| format!("bad {COV_SECTION} section: {e}"))?;
+                return Ok(Some(cov));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn instrument_fresh(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
     // First pass: count existing types and imported functions so we know the
     // exact index of our appended type and appended function import, and
     // extract function names from the optional `name` custom section.
@@ -157,6 +210,16 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
         .parse_core_module(&mut out, Parser::new(0), input_wasm)
         .map_err(|e| format!("wasm reencode error: {e}"))?;
 
+    let num_sites = reencoder.next_site_id.saturating_sub(1);
+    let cov = CovSection {
+        num_sites,
+        funcs: reencoder.funcs,
+    };
+    let cov_json = serde_json::to_vec(&cov).map_err(|e| format!("encode {COV_SECTION}: {e}"))?;
+    out.section(&CustomSection {
+        name: Cow::Borrowed(COV_SECTION),
+        data: Cow::Owned(cov_json),
+    });
     let bytes = out.finish();
 
     Validator::new()
@@ -165,8 +228,8 @@ pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
 
     Ok(InstrumentedWasm {
         bytes,
-        num_sites: reencoder.next_site_id.saturating_sub(1),
-        funcs: reencoder.funcs,
+        num_sites,
+        funcs: cov.funcs,
     })
 }
 
@@ -328,9 +391,7 @@ impl Reencode for CovReencoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasm_encoder::{
-        BlockType, CustomSection, FunctionSection, NameMap, NameSection, TypeSection,
-    };
+    use wasm_encoder::{BlockType, FunctionSection, NameMap, NameSection, TypeSection};
 
     #[test]
     fn parses_name_section_demangles_rust_symbols_and_counts_sites() {
@@ -389,5 +450,15 @@ mod tests {
         assert_eq!(inst.funcs[1].name, "myapp::pack::resolve");
         assert_eq!(inst.funcs[1].start_site, 4);
         assert_eq!(inst.funcs[1].num_sites, 2);
+
+        assert!(!is_instrumented(&raw).unwrap());
+        assert!(is_instrumented(&inst.bytes).unwrap());
+        let again = instrument_wasm(&inst.bytes).expect("instrument twice");
+        assert_eq!(
+            again.bytes, inst.bytes,
+            "an instrumented module passes through"
+        );
+        assert_eq!(again.num_sites, 5);
+        assert_eq!(again.funcs[1].name, "myapp::pack::resolve");
     }
 }

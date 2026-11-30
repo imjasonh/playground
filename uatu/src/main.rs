@@ -6,11 +6,13 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use uatu::instrument::{instrument_wasm, is_instrumented};
 
 fn print_usage() {
     eprintln!(
         "Usage:
   uatu list [root-dir]
+  uatu instrument <in.wasm> <out.wasm>
   uatu explore <target-dir> [explore flags; see the harness's help]
   uatu replay <target-dir> <recipe.json>
   uatu shrink <target-dir> <recipe.json> [--property NAME] [--runs N] [--out PATH]
@@ -28,6 +30,14 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "list" => cmd_list(args.get(1).map(Path::new)),
+        "instrument" => {
+            let (Some(input), Some(output)) = (args.get(1), args.get(2)) else {
+                eprintln!("instrument requires <in.wasm> <out.wasm>");
+                print_usage();
+                return ExitCode::from(2);
+            };
+            cmd_instrument(Path::new(input), Path::new(output))
+        }
         "explore" | "replay" | "shrink" | "check-determinism" => {
             let Some(target) = args.get(1) else {
                 eprintln!("{} requires a <target-dir>", args[0]);
@@ -131,6 +141,47 @@ fn cmd_list(root: Option<&Path>) -> ExitCode {
             println!("{name}");
         }
     }
+    ExitCode::SUCCESS
+}
+
+fn cmd_instrument(input: &Path, output: &Path) -> ExitCode {
+    let raw = match std::fs::read(input) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("failed to read {}: {e}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let already = match is_instrumented(&raw) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{}: {e}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let inst = match instrument_wasm(&raw) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{}: {e}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = std::fs::write(output, &inst.bytes) {
+        eprintln!("failed to write {}: {e}", output.display());
+        return ExitCode::FAILURE;
+    }
+    let note = if already {
+        " (already instrumented)"
+    } else {
+        ""
+    };
+    println!(
+        "{} -> {}: {} coverage sites in {} functions{note}",
+        input.display(),
+        output.display(),
+        inst.num_sites,
+        inst.funcs.len()
+    );
     ExitCode::SUCCESS
 }
 
