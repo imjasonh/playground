@@ -225,15 +225,6 @@ fn fuzzing_a_command_guest_finds_and_shrinks_a_trap() {
     assert_eq!(replayed.ledger.violations[0], shrunk.violation);
 }
 
-#[test]
-fn command_guests_cannot_be_nodes() {
-    let engine = engine(&reverse_wat());
-    let err = Universe::new(engine, CommandTarget::default(), 1, SimConfig::nodes(2))
-        .err()
-        .expect("nodes should be refused");
-    assert!(err.contains("command guest"), "{err}");
-}
-
 /// Calls `poll_oneoff` with subscription pointer `subs`, event pointer
 /// `events`, and count `n`, and exits with the errno.
 fn poll_oneoff_errno(subs: u32, events: u32, n: u32) -> i32 {

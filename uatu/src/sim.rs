@@ -5,16 +5,10 @@
 //! workload does) from one [`Choices`] stream. The same seed, or the same
 //! recorded choice sequence, always produces the same run.
 //!
-//! Two topologies are supported:
-//!
-//! - [`Topology::RequestScoped`]: each operation runs in its own short-lived
-//!   instance, the way a serverless platform runs requests. Completed
-//!   instances can be kept warm and reused, so state left in globals leaks
-//!   into later requests as it does on a real platform.
-//! - [`Topology::Nodes`]: a fixed set of long-lived instances (nodes), each
-//!   running one operation at a time from its inbox. Targets send operations
-//!   between nodes as [`Envelope`]s, and the network can drop, duplicate,
-//!   reorder, and partition them. A crash restarts a node with fresh memory.
+//! Each operation runs in its own short-lived instance, the way a serverless
+//! platform runs requests. Completed instances can be kept warm and reused,
+//! so state left in globals leaks into later requests as it does on a real
+//! platform.
 //!
 //! A run can end in two phases that check `eventually` properties. In the
 //! quiet phase the simulator stops injecting faults and obligations get
@@ -28,12 +22,10 @@
 use crate::abi::{RawDelivery, RawPollOutcome};
 use crate::choices::Choices;
 use crate::properties::{PropertyLedger, Violation};
-use crate::target::{Envelope, OpCtx, Target, VmFaultConfig};
-use crate::vm::{
-    AssertKind, DetEngine, GuestAbi, GuestSnapshot, GuestVm, VmTrap, DEFAULT_STEP_FUEL,
-};
+use crate::target::{OpCtx, Target, VmFaultConfig};
+use crate::vm::{AssertKind, DetEngine, GuestSnapshot, GuestVm, VmTrap, DEFAULT_STEP_FUEL};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 
 /// Initial virtual clock value (Unix epoch milliseconds, mid-Nov 2023).
 pub const INITIAL_CLOCK_MS: i64 = 1_700_000_000_000;
@@ -44,20 +36,6 @@ pub const OP_COMPLETES: &str = "op_completes";
 
 /// Fuel budget for a poll that the scheduler starves to simulate a CPU limit.
 const STARVED_FUEL: u64 = 2_000;
-
-/// How guest instances are arranged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Topology {
-    /// One short-lived instance per operation, at most `max_concurrent` at a
-    /// time, keeping up to `warm_pool` completed instances for reuse.
-    RequestScoped {
-        max_concurrent: usize,
-        warm_pool: usize,
-    },
-    /// `count` long-lived instances that each run one operation at a time.
-    Nodes { count: usize },
-}
 
 /// Scheduler knobs that aren't faults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +78,10 @@ impl Default for ScheduleConfig {
 /// Everything about a simulation except the target and the seed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimConfig {
-    pub topology: Topology,
+    /// Most operations in flight at once, each in its own instance.
+    pub max_concurrent: usize,
+    /// Most completed instances kept warm for reuse.
+    pub warm_pool: usize,
     pub faults: VmFaultConfig,
     #[serde(default)]
     pub schedule: ScheduleConfig,
@@ -110,21 +91,8 @@ impl SimConfig {
     /// Request-scoped instances with a warm pool of 3 and default faults.
     pub fn request_scoped(max_concurrent: usize) -> Self {
         Self {
-            topology: Topology::RequestScoped {
-                max_concurrent: max_concurrent.max(1),
-                warm_pool: 3,
-            },
-            faults: VmFaultConfig::default(),
-            schedule: ScheduleConfig::default(),
-        }
-    }
-
-    /// `count` long-lived nodes with default faults.
-    pub fn nodes(count: usize) -> Self {
-        Self {
-            topology: Topology::Nodes {
-                count: count.max(1),
-            },
+            max_concurrent: max_concurrent.max(1),
+            warm_pool: 3,
             faults: VmFaultConfig::default(),
             schedule: ScheduleConfig::default(),
         }
@@ -138,13 +106,10 @@ impl SimConfig {
     /// Rejects a configuration under which no operation could run, such as
     /// one read from a recipe someone edited.
     pub fn validate(&self) -> Result<(), String> {
-        match self.topology {
-            Topology::RequestScoped {
-                max_concurrent: 0, ..
-            } => Err("max_concurrent must be at least 1".into()),
-            Topology::Nodes { count: 0 } => Err("a nodes topology needs at least 1 node".into()),
-            _ => Ok(()),
+        if self.max_concurrent == 0 {
+            return Err("max_concurrent must be at least 1".into());
         }
+        Ok(())
     }
 }
 
@@ -193,40 +158,10 @@ struct OpState<M> {
     pending: Vec<(u64, Vec<u8>)>,
 }
 
-#[derive(Debug, Clone)]
-struct Queued<M> {
-    id: u64,
-    bytes: Vec<u8>,
-    meta: M,
-    label: String,
-}
-
-#[derive(Debug, Clone)]
-struct InFlight<M> {
-    from: Option<u64>,
-    to: u64,
-    bytes: Vec<u8>,
-    meta: M,
-    label: String,
-}
-
-#[derive(Debug, Clone)]
-struct Partition {
-    side_a: BTreeSet<u64>,
-    until_step: u64,
-}
-
-impl Partition {
-    fn blocks(&self, from: Option<u64>, to: u64) -> bool {
-        from.is_some_and(|f| self.side_a.contains(&f) != self.side_a.contains(&to))
-    }
-}
-
 struct Instance<M> {
     vm: GuestVm,
     skew_ms: i64,
-    op: Option<OpState<M>>,
-    inbox: VecDeque<Queued<M>>,
+    op: OpState<M>,
 }
 
 #[derive(Clone)]
@@ -234,8 +169,7 @@ struct InstanceSnapshot<M> {
     id: u64,
     vm: GuestSnapshot,
     skew_ms: i64,
-    op: Option<OpState<M>>,
-    inbox: VecDeque<Queued<M>>,
+    op: OpState<M>,
 }
 
 /// A pure-data, cloneable snapshot of an entire universe.
@@ -252,9 +186,6 @@ pub struct UniverseSnapshot<T: Target> {
     next_id: u64,
     instances: Vec<InstanceSnapshot<T::OpMeta>>,
     idle: Vec<GuestSnapshot>,
-    backlog: VecDeque<Queued<T::OpMeta>>,
-    network: Vec<InFlight<T::OpMeta>>,
-    partition: Option<Partition>,
     tick_starts: Vec<usize>,
     guest_draws: u64,
     target: T,
@@ -295,9 +226,6 @@ pub struct Universe<T: Target> {
     next_id: u64,
     instances: BTreeMap<u64, Instance<T::OpMeta>>,
     idle: Vec<GuestVm>,
-    backlog: VecDeque<Queued<T::OpMeta>>,
-    network: Vec<InFlight<T::OpMeta>>,
-    partition: Option<Partition>,
     /// `choices.len()` at the start of each tick, for the shrinker.
     pub tick_starts: Vec<usize>,
     /// How many values guests have drawn with `uatu.draw`.
@@ -327,16 +255,11 @@ impl<T: Target> Universe<T> {
         choices: Choices,
     ) -> Result<Self, String> {
         sim.validate()?;
-        if matches!(sim.topology, Topology::Nodes { .. }) && engine.abi() == GuestAbi::Command {
-            return Err(
-                "a command guest runs one operation per instance, so it can't be a node".into(),
-            );
-        }
         let ledger = PropertyLedger {
             now_ms: INITIAL_CLOCK_MS,
             ..PropertyLedger::default()
         };
-        let mut u = Self {
+        Ok(Self {
             engine,
             sim,
             root_seed: 0,
@@ -349,31 +272,12 @@ impl<T: Target> Universe<T> {
             next_id: 0,
             instances: BTreeMap::new(),
             idle: Vec::new(),
-            backlog: VecDeque::new(),
-            network: Vec::new(),
-            partition: None,
             tick_starts: Vec::new(),
             guest_draws: 0,
             target,
             ledger,
             trace: Vec::new(),
-        };
-        if let Topology::Nodes { count } = u.sim.topology {
-            for id in 0..count as u64 {
-                let vm = u.new_vm(INITIAL_CLOCK_MS as f64)?;
-                u.instances.insert(
-                    id,
-                    Instance {
-                        vm,
-                        skew_ms: 0,
-                        op: None,
-                        inbox: VecDeque::new(),
-                    },
-                );
-            }
-            u.next_id = count as u64;
-        }
-        Ok(u)
+        })
     }
 
     /// Instantiates the guest with its clock at `now_ms` and seeds its WASI
@@ -405,13 +309,9 @@ impl<T: Target> Universe<T> {
                     vm: inst.vm.snapshot(),
                     skew_ms: inst.skew_ms,
                     op: inst.op.clone(),
-                    inbox: inst.inbox.clone(),
                 })
                 .collect(),
             idle: self.idle.iter_mut().map(GuestVm::snapshot).collect(),
-            backlog: self.backlog.clone(),
-            network: self.network.clone(),
-            partition: self.partition.clone(),
             tick_starts: self.tick_starts.clone(),
             guest_draws: self.guest_draws,
             target: self.target.clone(),
@@ -435,7 +335,6 @@ impl<T: Target> Universe<T> {
                     vm: GuestVm::restore(&engine, &s.vm, (snap.now_ms + s.skew_ms) as f64)?,
                     skew_ms: s.skew_ms,
                     op: s.op.clone(),
-                    inbox: s.inbox.clone(),
                 },
             );
         }
@@ -461,9 +360,6 @@ impl<T: Target> Universe<T> {
             next_id: snap.next_id,
             instances,
             idle,
-            backlog: snap.backlog.clone(),
-            network: snap.network.clone(),
-            partition: snap.partition.clone(),
             tick_starts: snap.tick_starts.clone(),
             guest_draws: snap.guest_draws,
             target: snap.target.clone(),
@@ -545,13 +441,12 @@ impl<T: Target> Universe<T> {
     }
 
     /// Starts the quiet phase: from the next tick, the simulator injects no
-    /// faults, partitions heal, and `eventually` obligations get deadlines.
+    /// faults and `eventually` obligations get deadlines.
     pub fn begin_quiet(&mut self) {
         if self.quiet_from_step.is_some() {
             return;
         }
         self.quiet_from_step = Some(self.step);
-        self.partition = None;
         self.ledger.now_ms = self.now_ms;
         self.ledger.begin_quiet();
         self.target.on_quiet(self.step, &mut self.ledger);
@@ -570,10 +465,9 @@ impl<T: Target> Universe<T> {
     }
 
     /// Reports whether every `eventually` obligation has been discharged or
-    /// has failed and no message is in flight. A message opens its
-    /// operation's obligation only when it's delivered.
+    /// has failed.
     pub fn settled(&self) -> bool {
-        self.ledger.open_count() == 0 && self.network.is_empty()
+        self.ledger.open_count() == 0
     }
 
     /// Reports whether the scheduler may start a new operation from the
@@ -604,13 +498,7 @@ impl<T: Target> Universe<T> {
         self.ledger.now_ms = self.now_ms;
 
         let mut out = TickOut::default();
-        match self.sim.topology {
-            Topology::RequestScoped {
-                max_concurrent,
-                warm_pool,
-            } => self.tick_request_scoped(max_concurrent, warm_pool, &faults, &mut out)?,
-            Topology::Nodes { count } => self.tick_nodes(count, &faults, &mut out)?,
-        }
+        self.schedule(&faults, &mut out)?;
 
         self.target.record_tick_assertions(&mut self.ledger);
         if out.check {
@@ -625,29 +513,20 @@ impl<T: Target> Universe<T> {
         })
     }
 
-    fn tick_request_scoped(
-        &mut self,
-        max_concurrent: usize,
-        warm_pool: usize,
-        faults: &VmFaultConfig,
-        out: &mut TickOut,
-    ) -> Result<(), String> {
+    /// Spawns a new operation or advances a running one.
+    fn schedule(&mut self, faults: &VmFaultConfig, out: &mut TickOut) -> Result<(), String> {
         let runnable: Vec<u64> = self
             .instances
             .iter()
-            .filter(|(_, i)| i.op.as_ref().is_some_and(|o| !o.pending.is_empty()))
+            .filter(|(_, i)| !i.op.pending.is_empty())
             .map(|(&id, _)| id)
             .collect();
-        let room = self.instances.len() < max_concurrent
-            && (!self.backlog.is_empty() || self.may_start_ops());
+        let room = self.instances.len() < self.sim.max_concurrent && self.may_start_ops();
         let spawn = room
             && (runnable.is_empty() || self.choices.chance(self.sim.schedule.spawn_permille, 1000));
 
         if spawn {
-            let q = match self.backlog.pop_front() {
-                Some(q) => q,
-                None => self.new_op(),
-            };
+            let (id, bytes, meta, label) = self.new_op();
             let skew_ms = self.draw_skew(faults);
             let now = (self.now_ms + skew_ms) as f64;
             let vm = if !self.idle.is_empty()
@@ -660,27 +539,22 @@ impl<T: Target> Universe<T> {
             } else {
                 self.new_vm(now)?
             };
-            self.log_event(format!("w{} spawn {}", q.id, q.label));
+            self.log_event(format!("w{id} spawn {label}"));
             let mut inst = Instance {
                 vm,
                 skew_ms,
-                op: Some(OpState {
-                    id: q.id,
-                    meta: q.meta,
+                op: OpState {
+                    id,
+                    meta,
                     pending: Vec::new(),
-                }),
-                inbox: VecDeque::new(),
+                },
             };
-            match self.run(q.id, None, &mut inst, Run::Start(q.bytes), out) {
+            match self.run(&mut inst, Run::Start(bytes), out) {
                 Outcome::Pending => {
-                    self.instances.insert(q.id, inst);
+                    self.instances.insert(id, inst);
                     self.notify_spawn();
                 }
-                Outcome::Completed => {
-                    if self.idle.len() < warm_pool && inst.vm.reusable() {
-                        self.idle.push(inst.vm);
-                    }
-                }
+                Outcome::Completed => self.keep_warm(inst.vm),
                 Outcome::Died => {}
             }
             return Ok(());
@@ -692,237 +566,60 @@ impl<T: Target> Universe<T> {
         let id = runnable[self.choices.gen_range(runnable.len())];
         let mut inst = self.instances.remove(&id).expect("runnable instance");
         if self.choices.chance(faults.worker_crash_permille, 1000) {
-            let op = inst.op.take().expect("runnable instance has an op");
-            let lbl = self.target.op_label(&op.meta);
+            let lbl = self.target.op_label(&inst.op.meta);
             self.log_event(format!("w{id} CRASHED mid-{lbl}"));
             self.ledger.sometimes("worker_crashed_mid_op", true);
-            self.ledger.discharge(OP_COMPLETES, &op_key(op.id));
+            self.ledger.discharge(OP_COMPLETES, &op_key(id));
             out.check = true;
             return Ok(());
         }
-        let delivery = self.handle_next_req(id, None, &mut inst, out);
+        let delivery = self.handle_next_req(&mut inst, out);
         let fuel = self.draw_fuel(faults);
-        match self.run(id, None, &mut inst, Run::Deliver(delivery, fuel), out) {
+        match self.run(&mut inst, Run::Deliver(delivery, fuel), out) {
             Outcome::Pending => {
                 self.instances.insert(id, inst);
             }
-            Outcome::Completed => {
-                if self.idle.len() < warm_pool && inst.vm.reusable() {
-                    self.idle.push(inst.vm);
-                }
-            }
+            Outcome::Completed => self.keep_warm(inst.vm),
             Outcome::Died => {}
         }
         Ok(())
     }
 
-    fn tick_nodes(
-        &mut self,
-        count: usize,
-        faults: &VmFaultConfig,
-        out: &mut TickOut,
-    ) -> Result<(), String> {
-        if self
-            .partition
-            .as_ref()
-            .is_some_and(|p| p.until_step <= self.step)
-        {
-            self.partition = None;
-            self.log_event("partition healed".to_string());
+    fn keep_warm(&mut self, vm: GuestVm) {
+        if self.idle.len() < self.sim.warm_pool && vm.reusable() {
+            self.idle.push(vm);
         }
-        if count >= 2
-            && self.partition.is_none()
-            && self.choices.chance(faults.net.partition_permille, 1000)
-        {
-            let mut side_a: BTreeSet<u64> = (0..count as u64)
-                .filter(|_| self.choices.chance(1, 2))
-                .collect();
-            if side_a.is_empty() || side_a.len() == count {
-                side_a = BTreeSet::from([0]);
-            }
-            let (lo, hi) = faults.net.partition_ticks;
-            let ticks = self.choices.gen_range_i64(lo.max(1), hi.max(1)) as u64;
-            self.log_event(format!("partition {side_a:?} for {ticks} ticks"));
-            self.ledger.sometimes("network_partitioned", true);
-            self.partition = Some(Partition {
-                side_a,
-                until_step: self.step.saturating_add(ticks),
-            });
-        }
-
-        enum Action {
-            Deliver(u64),
-            Start(u64),
-            Net(usize),
-        }
-        let mut actions = Vec::new();
-        for (&id, inst) in &self.instances {
-            match &inst.op {
-                Some(op) if !op.pending.is_empty() => actions.push(Action::Deliver(id)),
-                None if !inst.inbox.is_empty() => actions.push(Action::Start(id)),
-                _ => {}
-            }
-        }
-        for (idx, m) in self.network.iter().enumerate() {
-            if !self
-                .partition
-                .as_ref()
-                .is_some_and(|p| p.blocks(m.from, m.to))
-            {
-                actions.push(Action::Net(idx));
-            }
-        }
-
-        let may_start = self.may_start_ops();
-        if may_start
-            && (actions.is_empty() || self.choices.chance(self.sim.schedule.spawn_permille, 1000))
-        {
-            let q = self.new_op();
-            let node = self.choices.gen_range(count) as u64;
-            self.log_event(format!("n{node} <- {}", q.label));
-            self.instances
-                .get_mut(&node)
-                .expect("node exists")
-                .inbox
-                .push_back(q);
-            return Ok(());
-        }
-        if actions.is_empty() {
-            return Ok(());
-        }
-
-        match actions.swap_remove(self.choices.gen_range(actions.len())) {
-            Action::Net(idx) => {
-                let m = self.network.remove(idx);
-                if self.choices.chance(faults.net.drop_permille, 1000) {
-                    self.log_event(format!("n{} message dropped: {}", m.to, m.label));
-                    self.ledger.sometimes("message_dropped", true);
-                    return Ok(());
-                }
-                if self.choices.chance(faults.net.duplicate_permille, 1000) {
-                    self.ledger.sometimes("message_duplicated", true);
-                    self.network.push(m.clone());
-                }
-                let Some(inst) = self.instances.get_mut(&m.to) else {
-                    self.log_event(format!("message to unknown node n{}: {}", m.to, m.label));
-                    return Ok(());
-                };
-                let id = self.next_id;
-                self.next_id += 1;
-                inst.inbox.push_back(Queued {
-                    id,
-                    bytes: m.bytes,
-                    meta: m.meta,
-                    label: m.label.clone(),
-                });
-                self.open_op(id, &m.label);
-                self.log_event(format!("n{} <- {}", m.to, m.label));
-            }
-            Action::Start(node) | Action::Deliver(node) => {
-                let mut inst = self.instances.remove(&node).expect("node exists");
-                if self.choices.chance(faults.worker_crash_permille, 1000) {
-                    self.restart_node(node, &mut inst, "CRASHED")?;
-                    self.instances.insert(node, inst);
-                    out.check = true;
-                    return Ok(());
-                }
-                let run = if let Some(op_id) = inst.op.as_ref().map(|o| o.id) {
-                    let delivery = self.handle_next_req(op_id, Some(node), &mut inst, out);
-                    Run::Deliver(delivery, self.draw_fuel(faults))
-                } else {
-                    let q = inst.inbox.pop_front().expect("start action has inbox");
-                    self.log_event(format!("n{node} start w{} {}", q.id, q.label));
-                    inst.op = Some(OpState {
-                        id: q.id,
-                        meta: q.meta,
-                        pending: Vec::new(),
-                    });
-                    Run::Start(q.bytes)
-                };
-                let started = matches!(run, Run::Start(_));
-                let op_id = inst.op.as_ref().map_or(0, |o| o.id);
-                match self.run(op_id, Some(node), &mut inst, run, out) {
-                    Outcome::Pending => {
-                        self.instances.insert(node, inst);
-                        if started {
-                            self.notify_spawn();
-                        }
-                    }
-                    Outcome::Completed => {
-                        self.instances.insert(node, inst);
-                    }
-                    Outcome::Died => {
-                        self.restart_node(node, &mut inst, "restarted after trap")?;
-                        self.instances.insert(node, inst);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Replaces a node's VM with a fresh one, losing its memory and any
-    /// operation in flight. Its inbox survives.
-    fn restart_node(
-        &mut self,
-        node: u64,
-        inst: &mut Instance<T::OpMeta>,
-        why: &str,
-    ) -> Result<(), String> {
-        if let Some(op) = inst.op.take() {
-            let lbl = self.target.op_label(&op.meta);
-            self.log_event(format!("n{node} {why} mid-{lbl}"));
-            self.ledger.sometimes("worker_crashed_mid_op", true);
-            self.ledger.discharge(OP_COMPLETES, &op_key(op.id));
-        } else {
-            self.log_event(format!("n{node} {why}"));
-        }
-        self.ledger.sometimes("node_restarted", true);
-        inst.vm = self.new_vm((self.now_ms + inst.skew_ms) as f64)?;
-        Ok(())
     }
 
     /// Generates a new operation from the target and opens its
     /// [`OP_COMPLETES`] obligation.
-    fn new_op(&mut self) -> Queued<T::OpMeta> {
+    fn new_op(&mut self) -> (u64, Vec<u8>, T::OpMeta, String) {
         let (bytes, meta, label) = self.target.next_op(&mut self.choices, self.now_ms);
         let id = self.next_id;
         self.next_id += 1;
-        self.open_op(id, &label);
-        Queued {
-            id,
-            bytes,
-            meta,
-            label,
-        }
-    }
-
-    fn open_op(&mut self, id: u64, label: &str) {
         self.ledger.eventually(
             OP_COMPLETES,
             &op_key(id),
             self.sim.schedule.op_deadline_ms,
             self.step,
-            || label.to_string(),
+            || label.clone(),
         );
+        (id, bytes, meta, label)
     }
 
     /// Takes one pending host call from `inst`'s operation, runs it against
     /// the target, and returns the delivery for the guest.
     fn handle_next_req(
         &mut self,
-        op_id: u64,
-        node: Option<u64>,
         inst: &mut Instance<T::OpMeta>,
         out: &mut TickOut,
     ) -> RawDelivery {
         let active = self.active_ops();
-        let op = inst.op.as_mut().expect("instance has an op");
+        let op = &mut inst.op;
         let idx = self.choices.gen_range(op.pending.len());
         let (req_id, req) = op.pending.remove(idx);
         let ctx = OpCtx {
-            op_id,
-            node,
+            op_id: op.id,
             active_ops: &active,
             now_ms: self.now_ms + inst.skew_ms,
             step: self.step,
@@ -935,8 +632,8 @@ impl<T: Target> Universe<T> {
             &mut self.ledger,
         );
         out.check |= handled.check_invariants;
-        self.log_event(format!("{} {}", who(op_id, node), handled.trace_summary));
-        self.route_outbox(node);
+        let op_id = op.id;
+        self.log_event(format!("{} {}", op_key(op_id), handled.trace_summary));
         RawDelivery {
             req_id,
             resp: handled.resp_bytes,
@@ -944,14 +641,9 @@ impl<T: Target> Universe<T> {
     }
 
     /// Runs one start or delivery on `inst` and polls it.
-    fn run(
-        &mut self,
-        op_id: u64,
-        node: Option<u64>,
-        inst: &mut Instance<T::OpMeta>,
-        run: Run,
-        out: &mut TickOut,
-    ) -> Outcome {
+    fn run(&mut self, inst: &mut Instance<T::OpMeta>, run: Run, out: &mut TickOut) -> Outcome {
+        let op_id = inst.op.id;
+        let who = op_key(op_id);
         let now = (self.now_ms + inst.skew_ms) as f64;
         let fuel = self.sim.schedule.poll_fuel;
         inst.vm.lend_choices(std::mem::replace(
@@ -979,7 +671,6 @@ impl<T: Target> Universe<T> {
         for a in assertions {
             match a.kind {
                 AssertKind::Always => {
-                    let who = who(op_id, node);
                     self.ledger
                         .always(&a.name, a.ok, self.step, || format!("{who}: {}", a.detail));
                 }
@@ -988,87 +679,41 @@ impl<T: Target> Universe<T> {
         }
         match result {
             Ok(RawPollOutcome::Pending(reqs)) => {
-                inst.op
-                    .as_mut()
-                    .expect("instance has an op")
-                    .pending
-                    .extend(reqs);
+                inst.op.pending.extend(reqs);
                 Outcome::Pending
             }
             Ok(RawPollOutcome::Ready(res)) => {
-                let op = inst.op.take().expect("instance has an op");
                 let active = self.active_ops();
                 let ctx = OpCtx {
                     op_id,
-                    node,
                     active_ops: &active,
                     now_ms: self.now_ms + inst.skew_ms,
                     step: self.step,
                 };
                 let line = self
                     .target
-                    .on_complete(&op.meta, &res, &ctx, &mut self.ledger);
-                self.ledger.discharge(OP_COMPLETES, &op_key(op_id));
-                self.log_event(format!("{} {line}", who(op_id, node)));
-                self.route_outbox(node);
+                    .on_complete(&inst.op.meta, &res, &ctx, &mut self.ledger);
+                self.ledger.discharge(OP_COMPLETES, &who);
+                self.log_event(format!("{who} {line}"));
                 out.check = true;
                 Outcome::Completed
             }
             Err(trap) => {
-                let op = inst.op.take().expect("instance has an op");
-                self.handle_trap(op_id, node, &op.meta, trap);
-                self.ledger.discharge(OP_COMPLETES, &op_key(op_id));
+                self.handle_trap(op_id, &inst.op.meta, trap);
+                self.ledger.discharge(OP_COMPLETES, &who);
                 out.check = true;
                 Outcome::Died
             }
         }
     }
 
-    fn route_outbox(&mut self, from: Option<u64>) {
-        for env in self.target.drain_outbox() {
-            let Envelope {
-                to,
-                bytes,
-                meta,
-                label,
-            } = env;
-            match self.sim.topology {
-                Topology::RequestScoped { .. } => {
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    self.open_op(id, &label);
-                    self.backlog.push_back(Queued {
-                        id,
-                        bytes,
-                        meta,
-                        label,
-                    });
-                }
-                Topology::Nodes { .. } => self.network.push(InFlight {
-                    from,
-                    to,
-                    bytes,
-                    meta,
-                    label,
-                }),
-            }
-        }
-    }
-
     fn notify_spawn(&mut self) {
-        let metas: Vec<&T::OpMeta> = self
-            .instances
-            .values()
-            .filter_map(|i| i.op.as_ref().map(|o| &o.meta))
-            .collect();
+        let metas: Vec<&T::OpMeta> = self.instances.values().map(|i| &i.op.meta).collect();
         self.target.on_spawn_active(&metas, &mut self.ledger);
     }
 
     fn active_ops(&self) -> Vec<u64> {
-        self.instances
-            .values()
-            .filter_map(|i| i.op.as_ref().map(|o| o.id))
-            .collect()
+        self.instances.keys().copied().collect()
     }
 
     /// Draws a clock skew in `[-max, max]` that shrinks toward 0.
@@ -1093,9 +738,9 @@ impl<T: Target> Universe<T> {
         }
     }
 
-    fn handle_trap(&mut self, op_id: u64, node: Option<u64>, meta: &T::OpMeta, trap: VmTrap) {
+    fn handle_trap(&mut self, op_id: u64, meta: &T::OpMeta, trap: VmTrap) {
         let lbl = self.target.op_label(meta);
-        let who = who(op_id, node);
+        let who = op_key(op_id);
         match trap {
             VmTrap::OutOfFuel => {
                 self.log_event(format!("{who} OUT_OF_FUEL ({lbl})"));
@@ -1132,11 +777,4 @@ impl<T: Target> Universe<T> {
 
 fn op_key(id: u64) -> String {
     format!("w{id}")
-}
-
-fn who(op_id: u64, node: Option<u64>) -> String {
-    match node {
-        Some(n) => format!("n{n}/w{op_id}"),
-        None => format!("w{op_id}"),
-    }
 }

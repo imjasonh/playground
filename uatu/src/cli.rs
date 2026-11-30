@@ -7,7 +7,7 @@
 use crate::db;
 use crate::explorer::{explore, ExploreConfig};
 use crate::shrink::shrink;
-use crate::sim::{ReplayRecipe, SimConfig, Topology, Universe};
+use crate::sim::{ReplayRecipe, SimConfig, Universe};
 use crate::target::{Target, VmFaultConfig};
 use crate::vm::DetEngine;
 use std::env;
@@ -24,10 +24,10 @@ pub const GUEST_ENV: &str = "UATU_GUEST";
 fn print_usage(target_name: &str) {
     eprintln!(
         "Usage ({target_name} uatu harness) [--guest PATH]:
-  explore [--seed N] [--branches N] [--steps N] [--workers N | --nodes N] [--no-faults] [--quiet N] [--stop-first] [--shrink] [--shrink-runs N] [--db DIR] [--save-recipe PATH] [--cov-report] [--cov-filter SUBSTR]
+  explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--quiet N] [--stop-first] [--shrink] [--shrink-runs N] [--db DIR] [--save-recipe PATH] [--cov-report] [--cov-filter SUBSTR]
   replay <recipe.json>
   shrink <recipe.json> [--property NAME] [--runs N] [--out PATH]
-  check-determinism [--seed N] [--steps N] [--nodes N]
+  check-determinism [--seed N] [--steps N]
 
 --guest PATH (or {GUEST_ENV}=PATH) loads that .wasm in place of the harness's
 build. A module that `uatu instrument` already instrumented loads as is."
@@ -115,7 +115,6 @@ where
     let mut cfg = ExploreConfig::default();
     let mut faults_enabled = true;
     let mut workers: Option<usize> = None;
-    let mut nodes: Option<usize> = None;
     let mut save_recipe: Option<String> = None;
     let mut shrink_runs: Option<usize> = None;
     let mut db_dir: Option<PathBuf> = None;
@@ -149,10 +148,6 @@ where
             "--workers" => {
                 i += 1;
                 workers = args.get(i).and_then(|s| s.parse().ok());
-            }
-            "--nodes" => {
-                i += 1;
-                nodes = args.get(i).and_then(|s| s.parse().ok());
             }
             "--no-faults" => {
                 faults_enabled = false;
@@ -198,21 +193,16 @@ where
         i += 1;
     }
 
-    cfg.sim = match sim_config(workers, nodes, faults_enabled) {
-        Ok(sim) => sim,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(2);
-        }
-    };
+    cfg.sim = sim_config(workers, faults_enabled);
 
     println!(
-        "uatu: exploring target={target_name} (seed={}, branches={}, steps/branch={}, quiet={}, {}, cov_sites={})",
+        "uatu: exploring target={target_name} (seed={}, branches={}, steps/branch={}, quiet={}, workers={}, warm_pool={}, cov_sites={})",
         cfg.root_seed,
         cfg.branches,
         cfg.steps_per_branch,
         cfg.quiet_ticks,
-        describe_topology(&cfg.sim.topology),
+        cfg.sim.max_concurrent,
+        cfg.sim.warm_pool,
         engine.num_cov_sites
     );
 
@@ -526,7 +516,6 @@ where
 {
     let mut seed: u64 = 12345;
     let mut steps: u64 = 120;
-    let mut nodes: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -538,22 +527,12 @@ where
                 i += 1;
                 steps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(steps);
             }
-            "--nodes" => {
-                i += 1;
-                nodes = args.get(i).and_then(|s| s.parse().ok());
-            }
             _ => {}
         }
         i += 1;
     }
 
-    let sim = match sim_config(None, nodes, true) {
-        Ok(sim) => sim,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(2);
-        }
-    };
+    let sim = sim_config(None, true);
     let run = || -> Result<(String, Vec<String>), String> {
         let mut u = Universe::new(engine.clone(), make_target(true), seed, sim.clone())?;
         for _ in 0..steps {
@@ -579,31 +558,12 @@ where
     }
 }
 
-fn sim_config(
-    workers: Option<usize>,
-    nodes: Option<usize>,
-    faults_enabled: bool,
-) -> Result<SimConfig, String> {
-    let sim = match (workers, nodes) {
-        (Some(_), Some(_)) => return Err("--workers and --nodes are exclusive".to_string()),
-        (_, Some(n)) => SimConfig::nodes(n),
-        (Some(w), None) => SimConfig::request_scoped(w),
-        (None, None) => SimConfig::default(),
-    };
-    Ok(if faults_enabled {
+fn sim_config(workers: Option<usize>, faults_enabled: bool) -> SimConfig {
+    let sim = workers.map_or_else(SimConfig::default, SimConfig::request_scoped);
+    if faults_enabled {
         sim
     } else {
         sim.with_faults(VmFaultConfig::none())
-    })
-}
-
-fn describe_topology(t: &Topology) -> String {
-    match t {
-        Topology::RequestScoped {
-            max_concurrent,
-            warm_pool,
-        } => format!("workers={max_concurrent}, warm_pool={warm_pool}"),
-        Topology::Nodes { count } => format!("nodes={count}"),
     }
 }
 

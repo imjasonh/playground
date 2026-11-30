@@ -1,5 +1,5 @@
 //! Target-agnostic interface for plugging any Wasm system under test into
-//! `uatu`'s deterministic multi-VM universe and multiverse explorer.
+//! `uatu`'s deterministic universe and explorer.
 
 use crate::choices::Choices;
 use crate::properties::PropertyLedger;
@@ -23,10 +23,6 @@ pub struct VmFaultConfig {
     /// Probability (per 1000) of starving a guest's fuel budget to simulate
     /// deterministic CPU-limit termination.
     pub fuel_kill_permille: u32,
-    /// Faults for messages between nodes in the [`crate::sim::Topology::Nodes`]
-    /// topology.
-    #[serde(default)]
-    pub net: NetFaultConfig,
 }
 
 impl Default for VmFaultConfig {
@@ -37,7 +33,6 @@ impl Default for VmFaultConfig {
             clock_jump_range_ms: (5_500, 150_000),
             clock_skew_ms: 3_000,
             fuel_kill_permille: 10,
-            net: NetFaultConfig::default(),
         }
     }
 }
@@ -50,45 +45,6 @@ impl VmFaultConfig {
             clock_jump_range_ms: (0, 0),
             clock_skew_ms: 0,
             fuel_kill_permille: 0,
-            net: NetFaultConfig::none(),
-        }
-    }
-}
-
-/// Network faults between nodes (probabilities per 1000). Messages are always
-/// delivered in an order the scheduler picks, so reordering needs no knob.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetFaultConfig {
-    /// Probability (per 1000) that a message is lost.
-    pub drop_permille: u32,
-    /// Probability (per 1000) that a delivered message is delivered again
-    /// later.
-    pub duplicate_permille: u32,
-    /// Probability (per 1000) per tick of splitting the nodes into two sides
-    /// that can't reach each other.
-    pub partition_permille: u32,
-    /// Inclusive `(min, max)` number of ticks a partition lasts.
-    pub partition_ticks: (i64, i64),
-}
-
-impl Default for NetFaultConfig {
-    fn default() -> Self {
-        Self {
-            drop_permille: 20,
-            duplicate_permille: 10,
-            partition_permille: 5,
-            partition_ticks: (10, 60),
-        }
-    }
-}
-
-impl NetFaultConfig {
-    pub fn none() -> Self {
-        Self {
-            drop_permille: 0,
-            duplicate_permille: 0,
-            partition_permille: 0,
-            partition_ticks: (0, 0),
         }
     }
 }
@@ -109,25 +65,11 @@ pub struct ReqHandled {
 pub struct OpCtx<'a> {
     /// The operation's ID, unique within a universe.
     pub op_id: u64,
-    /// The node running the operation, in the
-    /// [`crate::sim::Topology::Nodes`] topology.
-    pub node: Option<u64>,
     /// The IDs of the other operations in flight.
     pub active_ops: &'a [u64],
     /// The universe clock, before the instance's skew.
     pub now_ms: i64,
     pub step: u64,
-}
-
-/// An operation that a target sends to a node, for example a reply from one
-/// node to another. In the request-scoped topology the `to` field is ignored
-/// and the operation joins the queue of operations to start.
-#[derive(Debug, Clone)]
-pub struct Envelope<M> {
-    pub to: u64,
-    pub bytes: Vec<u8>,
-    pub meta: M,
-    pub label: String,
 }
 
 /// A pluggable system under test (workload generator + simulated environment +
@@ -171,12 +113,6 @@ pub trait Target: Clone {
         ctx: &OpCtx<'_>,
         ledger: &mut PropertyLedger,
     ) -> String;
-
-    /// Operations to send to nodes, collected after each call to
-    /// [`Target::handle_req`] and [`Target::on_complete`].
-    fn drain_outbox(&mut self) -> Vec<Envelope<Self::OpMeta>> {
-        Vec::new()
-    }
 
     /// Called once when the run enters its quiet phase. Turn off
     /// target-level faults here, and open `eventually` obligations for

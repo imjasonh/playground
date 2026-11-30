@@ -25,9 +25,9 @@ A poll guest exports `memory`, `guest_alloc`, `guest_dealloc`,
 `guest_start`, `guest_deliver`, and `guest_poll`. The host starts an
 operation with its bytes, polls the guest until it returns
 `RawPollOutcome::Pending` with host requests or `Ready` with a result, and
-delivers each response with `guest_deliver` (`src/abi.rs`). One instance
-can run many operations, like a warm serverless isolate or a long-lived
-node. [`git-server/uatu/guest`](../git-server/uatu/guest) wraps a
+delivers each response with `guest_deliver` (`src/abi.rs`). A finished
+instance can be kept warm and run later operations, like a warm serverless
+isolate. [`git-server/uatu/guest`](../git-server/uatu/guest) wraps a
 Cloudflare Worker this way.
 
 ### Command guests
@@ -91,12 +91,11 @@ A harness records properties in a `PropertyLedger` (`src/properties.rs`):
   every operation.
 
 Each explored run ends in two phases. In the quiet phase (the last
-`--quiet` ticks, 20 by default), the simulator injects no faults and heals
-partitions, and every open obligation must close within its `within_ms` of
-virtual time. In the drain phase, the simulator starts new operations only
-while an obligation other than `op_completes` is open, because closing it
-may take more work. It runs until every obligation closes or fails and no
-message is in flight. An obligation still open
+`--quiet` ticks, 20 by default), the simulator injects no faults, and every
+open obligation must close within its `within_ms` of virtual time. In the
+drain phase, the simulator starts new operations only while an obligation
+other than `op_completes` is open, because closing it may take more work.
+It runs until every obligation closes or fails. An obligation still open
 at the end of a run counts as inconclusive, not failed. `--quiet 0` skips
 both phases.
 
@@ -213,8 +212,7 @@ requires the SDK and runs the packages that import it under
 `uatu exec`.
 
 `fuzz` generates stdin and checks only that the guest doesn't trap. To
-model the environment behind `uatu.call`, run many nodes at once, or
-inject faults, write a harness: a crate in `<app>/uatu/` that implements
+model the environment behind `uatu.call` or inject faults, write a harness: a crate in `<app>/uatu/` that implements
 `uatu::target::Target` and calls `uatu::cli::run_target`.
 [`git-server/uatu`](../git-server/uatu) is an example, and
 `src/command.rs` is a small one for command guests.
@@ -244,7 +242,7 @@ harness, that runs format, clippy, tests, `check-determinism`, and a short
 | `src/instrument.rs` | Coverage instrumentation and the `uatu.cov` section |
 | `src/choices.rs` | Recorded and replayed choice streams |
 | `src/target.rs` | The `Target` trait and VM fault settings |
-| `src/sim.rs` | `Universe`: the scheduler, faults, topologies, and replay |
+| `src/sim.rs` | `Universe`: the scheduler, faults, and replay |
 | `src/properties.rs` | `always`, `sometimes`, and `eventually` |
 | `src/explorer.rs` | Coverage-guided exploration |
 | `src/shrink.rs` | The shrinker |

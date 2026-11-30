@@ -39,7 +39,7 @@
 use crate::choices::Choices;
 use crate::properties::{PropertyLedger, Violation};
 use crate::shrink::shrink;
-use crate::sim::{ReplayRecipe, ScheduleConfig, SimConfig, Topology, Universe};
+use crate::sim::{ReplayRecipe, ScheduleConfig, SimConfig, Universe};
 use crate::target::{OpCtx, ReqHandled, Target, VmFaultConfig};
 use crate::vm::{CommandOutput, DetEngine};
 use serde::{Deserialize, Serialize};
@@ -235,10 +235,8 @@ impl Settings {
 
     fn sim(&self) -> SimConfig {
         SimConfig {
-            topology: Topology::RequestScoped {
-                max_concurrent: 1,
-                warm_pool: 0,
-            },
+            max_concurrent: 1,
+            warm_pool: 0,
             faults: VmFaultConfig::none(),
             schedule: ScheduleConfig {
                 spawn_permille: 1000,
