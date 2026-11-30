@@ -1,4 +1,4 @@
-//! `git-server`-specific wire protocol layered over `omniscience`'s generic
+//! `git-server`-specific wire protocol layered over `uatu`'s generic
 //! opaque-bytes guest ABI (`src/abi.rs`).
 
 use serde::{Deserialize, Serialize};

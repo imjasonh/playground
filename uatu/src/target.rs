@@ -1,5 +1,5 @@
 //! Target-agnostic interface for plugging any Wasm system under test into
-//! `omniscience`'s deterministic multi-VM universe and multiverse explorer.
+//! `uatu`'s deterministic multi-VM universe and multiverse explorer.
 
 use crate::properties::PropertyLedger;
 use crate::rng::DetRng;
@@ -68,7 +68,7 @@ pub struct ReqHandled {
 }
 
 /// A pluggable system under test (workload generator + simulated environment +
-/// domain-specific invariants) driven by `omniscience`'s deterministic Wasm VM.
+/// domain-specific invariants) driven by `uatu`'s deterministic Wasm VM.
 ///
 /// Implementing `Clone` allows [`crate::sim::Universe`] to capture and fork
 /// complete full-universe snapshots at any scheduling step.

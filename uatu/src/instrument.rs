@@ -1,7 +1,7 @@
 //! Wasm bytecode edge-coverage instrumentation pass.
 //!
 //! Takes any compiled `wasm32-unknown-unknown` module and rewrites it to call
-//! an imported host hook `("omniscience", "cov_hit")(site_id: i32)` at every
+//! an imported host hook `("uatu", "cov_hit")(site_id: i32)` at every
 //! function entry and control-flow branch (`if`, `else`, `loop`).
 //!
 //! The host uses these `site_id` callbacks to update an AFL-style edge bitmap
@@ -40,7 +40,7 @@ pub struct InstrumentedWasm {
     pub funcs: Vec<FuncCovInfo>,
 }
 
-/// Instrument `raw_wasm` with edge-coverage calls to `omniscience::cov_hit(i32)`.
+/// Instrument `raw_wasm` with edge-coverage calls to `uatu::cov_hit(i32)`.
 pub fn instrument_wasm(raw_wasm: &[u8]) -> Result<InstrumentedWasm, String> {
     // First pass: count existing types and imported functions so we know the
     // exact index of our appended type and appended function import, and
@@ -237,11 +237,7 @@ impl Reencode for CovReencoder {
             self.parse_import(imports, imp)?;
         }
         if !self.added_import {
-            imports.import(
-                "omniscience",
-                "cov_hit",
-                EntityType::Function(self.cov_type_idx),
-            );
+            imports.import("uatu", "cov_hit", EntityType::Function(self.cov_type_idx));
             self.added_import = true;
         }
         Ok(())

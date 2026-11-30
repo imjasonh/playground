@@ -1,7 +1,7 @@
-//! `omniscience` dispatcher CLI.
+//! `uatu` dispatcher CLI.
 //!
-//! Discovers and runs `<target>/omniscience/Cargo.toml` harnesses without
-//! coupling `omniscience` to any specific application in the repository.
+//! Discovers and runs `<target>/uatu/Cargo.toml` harnesses without
+//! coupling `uatu` to any specific application in the repository.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,11 @@ use std::process::{Command, ExitCode};
 fn print_usage() {
     eprintln!(
         "Usage:
-  omniscience list [root-dir]
-  omniscience explore <target-dir> [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--save-recipe PATH]
-  omniscience replay <target-dir> <recipe.json>
-  omniscience check-determinism <target-dir> [--seed N] [--steps N]
-  omniscience test <target-dir>"
+  uatu list [root-dir]
+  uatu explore <target-dir> [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--save-recipe PATH]
+  uatu replay <target-dir> <recipe.json>
+  uatu check-determinism <target-dir> [--seed N] [--steps N]
+  uatu test <target-dir>"
     );
 }
 
@@ -83,19 +83,19 @@ fn main() -> ExitCode {
     }
 }
 
-/// Resolve `<dir>/omniscience/Cargo.toml` (or `<dir>/Cargo.toml` if `<dir>` is
-/// already an `omniscience/` harness directory).
+/// Resolve `<dir>/uatu/Cargo.toml` (or `<dir>/Cargo.toml` if `<dir>` is
+/// already an `uatu/` harness directory).
 fn resolve_harness_manifest(dir: &Path) -> Result<PathBuf, String> {
-    let nested = dir.join("omniscience/Cargo.toml");
+    let nested = dir.join("uatu/Cargo.toml");
     if nested.is_file() {
         return Ok(nested);
     }
     let direct = dir.join("Cargo.toml");
-    if dir.file_name().is_some_and(|n| n == "omniscience") && direct.is_file() {
+    if dir.file_name().is_some_and(|n| n == "uatu") && direct.is_file() {
         return Ok(direct);
     }
     Err(format!(
-        "no omniscience harness found under {} (expected {})",
+        "no uatu harness found under {} (expected {})",
         dir.display(),
         nested.display()
     ))
@@ -113,7 +113,7 @@ fn cmd_list(root: Option<&Path>) -> ExitCode {
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() && path.join("omniscience/Cargo.toml").is_file() {
+        if path.is_dir() && path.join("uatu/Cargo.toml").is_file() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 found.push(name.to_string());
             }
@@ -122,7 +122,7 @@ fn cmd_list(root: Option<&Path>) -> ExitCode {
     found.sort();
     if found.is_empty() {
         println!(
-            "No omniscience harnesses found under {} (looking for <app>/omniscience/Cargo.toml).",
+            "No uatu harnesses found under {} (looking for <app>/uatu/Cargo.toml).",
             root.display()
         );
     } else {

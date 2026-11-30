@@ -11,7 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=guest/Cargo.toml");
     println!("cargo:rerun-if-changed=guest/src/lib.rs");
     println!("cargo:rerun-if-changed=src/protocol.rs");
-    println!("cargo:rerun-if-changed=../../omniscience/src/abi.rs");
+    println!("cargo:rerun-if-changed=../../uatu/src/abi.rs");
     println!("cargo:rerun-if-changed=../src");
     println!("cargo:rerun-if-changed=../Cargo.toml");
 
@@ -27,15 +27,15 @@ fn main() {
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
         .status()
-        .expect("failed to invoke cargo for git-server omniscience guest wasm build");
+        .expect("failed to invoke cargo for git-server uatu guest wasm build");
 
     assert!(
         status.success(),
-        "git-server omniscience guest wasm32-unknown-unknown build failed"
+        "git-server uatu guest wasm32-unknown-unknown build failed"
     );
 
     let wasm_path =
-        guest_target_dir.join("wasm32-unknown-unknown/release/git_server_omniscience_guest.wasm");
+        guest_target_dir.join("wasm32-unknown-unknown/release/git_server_uatu_guest.wasm");
     assert!(
         wasm_path.exists(),
         "expected guest wasm at {}",

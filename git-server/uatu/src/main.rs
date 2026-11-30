@@ -1,9 +1,9 @@
-//! Entry point for `git-server`'s `omniscience` harness (invoked directly or
-//! discovered automatically by the top-level `omniscience` CLI).
+//! Entry point for `git-server`'s `uatu` harness (invoked directly or
+//! discovered automatically by the top-level `uatu` CLI).
 
-use git_server_omniscience::load_engine;
-use git_server_omniscience::services::FaultConfig;
-use git_server_omniscience::target::GitServerTarget;
+use git_server_uatu::load_engine;
+use git_server_uatu::services::FaultConfig;
+use git_server_uatu::target::GitServerTarget;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -14,7 +14,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    omniscience::cli::run_target("git-server", engine, |faults_enabled| {
+    uatu::cli::run_target("git-server", engine, |faults_enabled| {
         if faults_enabled {
             GitServerTarget::new(FaultConfig::default())
         } else {

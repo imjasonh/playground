@@ -1,13 +1,13 @@
-//! `git-server` simulated backend composing `omniscience::cf`'s reusable
+//! `git-server` simulated backend composing `uatu::cf`'s reusable
 //! Cloudflare R2 and Durable Object fault helpers with `git-server`'s
 //! `RepoState` Durable Object logic.
 
 use crate::protocol::{HostReq, HostResp};
 use git_server::refs::{PushDelta, RepackSwap, RepoState};
-use omniscience::cf::{DoFaultConfig, R2FaultConfig, SimR2};
-use omniscience::rng::DetRng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use uatu::cf::{DoFaultConfig, R2FaultConfig, SimR2};
+use uatu::rng::DetRng;
 
 /// Combined R2 + Durable Object fault configuration for `git-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -56,7 +56,7 @@ pub struct SimDurableObject {
     pub repos: BTreeMap<String, DoRepoEntry>,
 }
 
-/// Combined simulated backend state (reusable `omniscience::cf::SimR2` +
+/// Combined simulated backend state (reusable `uatu::cf::SimR2` +
 /// `git-server` Durable Object state).
 #[derive(Debug, Clone, Default)]
 pub struct SimBackend {

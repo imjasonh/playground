@@ -1,11 +1,11 @@
-//! `git-server` deterministic Wasm VM test harness powered by `omniscience`.
+//! `git-server` deterministic Wasm VM test harness powered by `uatu`.
 
 pub mod protocol;
 pub mod services;
 pub mod target;
 pub mod workload;
 
-use omniscience::vm::DetEngine;
+use uatu::vm::DetEngine;
 
 /// Path to the compiled `git-server` guest `.wasm` (produced by `build.rs`).
 pub const GUEST_WASM_PATH: &str = env!("GIT_SERVER_GUEST_WASM");
@@ -18,9 +18,9 @@ pub fn load_engine() -> Result<DetEngine, String> {
 mod tests {
     use crate::load_engine;
     use crate::target::GitServerTarget;
-    use omniscience::explorer::{explore, ExploreConfig};
-    use omniscience::sim::Universe;
-    use omniscience::target::VmFaultConfig;
+    use uatu::explorer::{explore, ExploreConfig};
+    use uatu::sim::Universe;
+    use uatu::target::VmFaultConfig;
 
     #[test]
     fn deterministic_same_seed_produces_identical_trace_and_state() {
