@@ -324,6 +324,10 @@ jobs:
             --target wasm32-unknown-unknown
           rustup default stable
 
+      # A Go app's harness builds its guest with GOOS=wasip1 in build.rs.
+      - if: ${{ hashFiles(format('{0}/go.mod', matrix.app)) != '' }}
+        uses: ./.github/actions/setup-go-cache
+
       - name: Run uatu checks for ${{ matrix.app }}
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
