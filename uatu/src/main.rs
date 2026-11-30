@@ -6,6 +6,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use uatu::command::CommandTarget;
 use uatu::instrument::{instrument_wasm, is_instrumented};
 
 fn print_usage() {
@@ -13,6 +14,7 @@ fn print_usage() {
         "Usage:
   uatu list [root-dir]
   uatu instrument <in.wasm> <out.wasm>
+  uatu fuzz-wasi <guest.wasm> <explore|replay|shrink|check-determinism> [flags]
   uatu explore <target-dir> [explore flags; see the harness's help]
   uatu replay <target-dir> <recipe.json>
   uatu shrink <target-dir> <recipe.json> [--property NAME] [--runs N] [--out PATH]
@@ -37,6 +39,16 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             cmd_instrument(Path::new(input), Path::new(output))
+        }
+        "fuzz-wasi" => {
+            let Some(guest) = args.get(1) else {
+                eprintln!("fuzz-wasi requires a <guest.wasm>");
+                print_usage();
+                return ExitCode::from(2);
+            };
+            uatu::cli::run_target_args("wasi", Path::new(guest), args[2..].to_vec(), |_| {
+                CommandTarget::default()
+            })
         }
         "explore" | "replay" | "shrink" | "check-determinism" => {
             let Some(target) = args.get(1) else {

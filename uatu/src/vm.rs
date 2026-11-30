@@ -3,14 +3,26 @@
 //! Each guest instance is a [`GuestVm`] with:
 //! - deterministic fuel metering (instruction counting + CPU-limit fault injection),
 //! - canonical NaN arithmetic,
-//! - virtual wall clock (`env::host_now_ms`),
+//! - virtual wall clock (`env::host_now_ms` and the WASI clocks),
 //! - AFL-style edge-coverage bitmap (`uatu::cov_hit`),
-//! - exact snapshot/restore of linear memory and all mutable Wasm globals.
+//! - a deterministic WASI preview1 shim (see [`crate::wasi`]),
+//! - exact snapshot/restore of linear memory, all mutable Wasm globals, and
+//!   host-side state.
+//!
+//! A guest speaks one of two ABIs ([`GuestAbi`]). A poll guest exports
+//! `guest_start`, `guest_deliver`, and `guest_poll`. A command guest is an
+//! ordinary WASI program: it reads its operation from stdin, makes host
+//! calls with `uatu.call`, and its exit code and output are the result.
 
 use crate::abi::{RawDelivery, RawPollOutcome};
 use crate::instrument::{instrument_wasm, FuncCovInfo, InstrumentedWasm};
+use crate::wasi::{self, ProcExit, WasiState};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use wasmtime::{Caller, Config, Engine, Global, Linker, Memory, Module, Store, Trap, Val};
+use wasmtime::{
+    Caller, Config, Engine, Global, Linker, Memory, Module, Store, Trap, TypedFunc, Val,
+    WasmBacktraceDetails,
+};
 
 /// Size of the per-VM AFL-style edge-coverage bitmap (must be a power of 2).
 pub const COV_MAP_SIZE: usize = 1 << 14;
@@ -19,12 +31,48 @@ const COV_MAP_MASK: usize = COV_MAP_SIZE - 1;
 /// Default generous fuel budget per poll step (can be lowered to inject CPU OOMs).
 pub const DEFAULT_STEP_FUEL: u64 = 50_000_000;
 
+/// Bytes the host adds to a command guest's memory for Asyncify to save
+/// its stack in while a `uatu.call` is suspended.
+const ASYNCIFY_STACK_BYTES: u32 = 64 * 1024;
+
+const ASYNCIFY_HINT: &str = "run `wasm-opt --asyncify --pass-arg=asyncify-imports@uatu.call` \
+     on the guest, then `uatu instrument`";
+
+/// How the host drives a guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestAbi {
+    /// Exports `guest_alloc`, `guest_dealloc`, `guest_start`,
+    /// `guest_deliver`, and `guest_poll`. One instance can run many
+    /// operations.
+    Poll,
+    /// A WASI command that exports `_start`. Each instance runs one
+    /// operation.
+    Command,
+}
+
+/// Result of a command guest's operation, JSON-encoded in
+/// [`RawPollOutcome::Ready`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl CommandOutput {
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid CommandOutput json: {e}"))
+    }
+}
+
 /// Shared, immutable deterministic Wasm engine and compiled guest module.
 #[derive(Clone)]
 pub struct DetEngine {
     engine: Engine,
     module: Module,
     linker: Arc<Linker<VmStoreData>>,
+    abi: GuestAbi,
+    asyncify: bool,
     pub num_cov_sites: u32,
     pub cov_funcs: Arc<Vec<FuncCovInfo>>,
 }
@@ -49,10 +97,40 @@ impl DetEngine {
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
         cfg.cranelift_nan_canonicalization(true);
+        // Trap messages go into traces, so they can't depend on the
+        // environment, as `WASMTIME_BACKTRACE_DETAILS` would make them.
+        cfg.wasm_backtrace_details(WasmBacktraceDetails::Disable);
 
         let engine = Engine::new(&cfg).map_err(|e| format!("wasmtime engine error: {e}"))?;
         let module =
             Module::new(&engine, &bytes).map_err(|e| format!("wasmtime module error: {e}"))?;
+
+        let exports = |name: &str| module.get_export(name).is_some();
+        let abi = if exports("guest_poll") {
+            GuestAbi::Poll
+        } else if exports("_start") {
+            GuestAbi::Command
+        } else {
+            return Err(
+                "guest exports neither `guest_poll` (poll ABI) nor `_start` (WASI command)".into(),
+            );
+        };
+        let asyncify = [
+            "asyncify_start_unwind",
+            "asyncify_stop_unwind",
+            "asyncify_start_rewind",
+            "asyncify_stop_rewind",
+        ]
+        .into_iter()
+        .all(exports);
+        let imports_call = module
+            .imports()
+            .any(|i| i.module() == "uatu" && i.name() == "call");
+        if imports_call && (abi != GuestAbi::Command || !asyncify) {
+            return Err(format!(
+                "guest imports `uatu.call`, which needs a command guest with Asyncify: {ASYNCIFY_HINT}"
+            ));
+        }
 
         let mut linker: Linker<VmStoreData> = Linker::new(&engine);
         linker
@@ -69,21 +147,72 @@ impl DetEngine {
                 },
             )
             .map_err(|e| format!("link cov_hit: {e}"))?;
+        linker
+            .func_wrap("uatu", "call", uatu_call)
+            .map_err(|e| format!("link uatu.call: {e}"))?;
+        linker
+            .func_wrap("uatu", "read_response", uatu_read_response)
+            .map_err(|e| format!("link uatu.read_response: {e}"))?;
+        wasi::add_to_linker(&mut linker, &module)?;
+        linker
+            .define_unknown_imports_as_traps(&module)
+            .map_err(|e| format!("link unknown imports: {e}"))?;
 
         Ok(Self {
             engine,
             module,
             linker: Arc::new(linker),
+            abi,
+            asyncify,
             num_cov_sites: num_sites,
             cov_funcs: Arc::new(funcs),
         })
     }
+
+    pub fn abi(&self) -> GuestAbi {
+        self.abi
+    }
+}
+
+/// Where a command guest is in its one operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Phase {
+    /// No operation yet.
+    #[default]
+    Idle,
+    /// Started; `_start` runs at the next poll.
+    Started,
+    /// `uatu.call` began unwinding the guest's stack.
+    Unwinding,
+    /// Waiting for a response to `request`.
+    Suspended,
+    /// A response arrived; the next poll rewinds into `uatu.call`.
+    Delivered,
+    /// Rewinding the guest's stack back into `uatu.call`.
+    Rewinding,
+    /// `_start` returned or the guest called `proc_exit`.
+    Finished(i32),
+}
+
+/// Command ABI state, kept in the store so host functions can reach it.
+#[derive(Debug, Clone, Default)]
+struct CommandState {
+    phase: Phase,
+    request: Option<(u64, Vec<u8>)>,
+    response: Vec<u8>,
+    next_req_id: u64,
+    asyncify_data: u32,
 }
 
 /// Host state attached to one `wasmtime::Store`.
 pub struct VmStoreData {
     pub now_ms: f64,
     prev_loc: u32,
+    /// Asyncify replays guest code while it unwinds and rewinds; that code
+    /// didn't run in the guest's terms, so it records no coverage.
+    suppress_cov: bool,
+    pub(crate) wasi: WasiState,
+    cmd: CommandState,
     /// Edges hit since the last `drain_edges()` call.
     cov_bitmap: Vec<u8>,
     /// Indices of non-zero entries in `cov_bitmap` for O(touched) draining.
@@ -99,6 +228,9 @@ impl VmStoreData {
         Self {
             now_ms,
             prev_loc: 0,
+            suppress_cov: false,
+            wasi: WasiState::default(),
+            cmd: CommandState::default(),
             cov_bitmap: vec![0u8; COV_MAP_SIZE],
             touched_edges: Vec::new(),
             hit_sites: vec![false; num_sites as usize + 1],
@@ -108,6 +240,9 @@ impl VmStoreData {
 
     #[inline]
     fn record_site(&mut self, site_id: u32) {
+        if self.suppress_cov {
+            return;
+        }
         let s_idx = site_id as usize;
         if s_idx < self.hit_sites.len() && !self.hit_sites[s_idx] {
             self.hit_sites[s_idx] = true;
@@ -142,6 +277,76 @@ impl VmStoreData {
     }
 }
 
+fn guest_func<P, R>(
+    caller: &mut Caller<'_, VmStoreData>,
+    name: &str,
+) -> wasmtime::Result<TypedFunc<P, R>>
+where
+    P: wasmtime::WasmParams,
+    R: wasmtime::WasmResults,
+{
+    caller
+        .get_export(name)
+        .and_then(|e| e.into_func())
+        .ok_or_else(|| wasmtime::Error::msg(format!("guest has no `{name}` export")))?
+        .typed(&*caller)
+}
+
+/// `uatu.call(ptr, len) -> i32`: sends the request at `ptr..ptr+len` to the
+/// target and returns the response's length. The guest then copies the
+/// response out with `uatu.read_response`.
+///
+/// The first time through, it saves the request and starts an Asyncify
+/// unwind so `_start` returns to the host. When the response arrives, the
+/// host rewinds into this call, which then returns.
+fn uatu_call(mut caller: Caller<'_, VmStoreData>, ptr: i32, len: i32) -> wasmtime::Result<i32> {
+    if caller.data().cmd.phase == Phase::Rewinding {
+        guest_func::<(), ()>(&mut caller, "asyncify_stop_rewind")?.call(&mut caller, ())?;
+        let store = caller.data_mut();
+        store.cmd.phase = Phase::Started;
+        store.suppress_cov = false;
+        return Ok(store.cmd.response.len() as i32);
+    }
+    let mem = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| wasmtime::Error::msg("guest has no `memory` export"))?;
+    let start = ptr as u32 as usize;
+    let request = mem
+        .data(&caller)
+        .get(start..start + len as u32 as usize)
+        .ok_or_else(|| wasmtime::Error::msg(format!("uatu.call out of bounds: {ptr}+{len}")))?
+        .to_vec();
+    let data = caller.data().cmd.asyncify_data;
+    let header = [
+        (data + 8).to_le_bytes(),
+        (data + ASYNCIFY_STACK_BYTES).to_le_bytes(),
+    ]
+    .concat();
+    mem.write(&mut caller, data as usize, &header)?;
+    let store = caller.data_mut();
+    let id = store.cmd.next_req_id;
+    store.cmd.next_req_id += 1;
+    store.cmd.request = Some((id, request));
+    store.cmd.phase = Phase::Unwinding;
+    store.suppress_cov = true;
+    guest_func::<i32, ()>(&mut caller, "asyncify_start_unwind")?.call(&mut caller, data as i32)?;
+    Ok(0)
+}
+
+/// `uatu.read_response(dst)`: copies the last `uatu.call` response to `dst`.
+fn uatu_read_response(mut caller: Caller<'_, VmStoreData>, dst: i32) -> wasmtime::Result<()> {
+    let mem = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| wasmtime::Error::msg("guest has no `memory` export"))?;
+    let response = std::mem::take(&mut caller.data_mut().cmd.response);
+    mem.write(&mut caller, dst as u32 as usize, &response)
+        .map_err(|e| wasmtime::Error::msg(format!("uatu.read_response: {e}")))?;
+    caller.data_mut().cmd.response = response;
+    Ok(())
+}
+
 /// Serializable value of a mutable Wasm global.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlobalVal {
@@ -158,6 +363,8 @@ pub struct GuestSnapshot {
     pub globals: Vec<(String, GlobalVal)>,
     pub prev_loc: u32,
     pub fuel_used: u64,
+    wasi: WasiState,
+    cmd: CommandState,
 }
 
 /// Failure modes when executing a guest VM step.
@@ -176,17 +383,50 @@ impl std::fmt::Display for VmTrap {
     }
 }
 
+#[derive(Clone)]
+struct PollFuncs {
+    alloc: TypedFunc<u32, u32>,
+    dealloc: TypedFunc<(u32, u32), ()>,
+    start: TypedFunc<(u32, u32), ()>,
+    deliver: TypedFunc<(u32, u32), ()>,
+    poll: TypedFunc<(), u64>,
+}
+
+#[derive(Clone)]
+struct CommandFuncs {
+    start: TypedFunc<(), ()>,
+    /// `asyncify_start_rewind` and `asyncify_stop_unwind`, when the guest
+    /// was asyncified.
+    asyncify: Option<(TypedFunc<i32, ()>, TypedFunc<(), ()>)>,
+}
+
+#[derive(Clone)]
+enum Entry {
+    Poll(PollFuncs),
+    Command(CommandFuncs),
+}
+
 /// One isolated deterministic guest Wasm instance.
 pub struct GuestVm {
     store: Store<VmStoreData>,
     memory: Memory,
     mutable_globals: Vec<(String, Global)>,
-    fn_alloc: wasmtime::TypedFunc<u32, u32>,
-    fn_dealloc: wasmtime::TypedFunc<(u32, u32), ()>,
-    fn_start: wasmtime::TypedFunc<(u32, u32), ()>,
-    fn_deliver: wasmtime::TypedFunc<(u32, u32), ()>,
-    fn_poll: wasmtime::TypedFunc<(), u64>,
+    entry: Entry,
     pub fuel_used: u64,
+}
+
+fn typed<P, R>(
+    instance: &wasmtime::Instance,
+    store: &mut Store<VmStoreData>,
+    name: &str,
+) -> Result<TypedFunc<P, R>, String>
+where
+    P: wasmtime::WasmParams,
+    R: wasmtime::WasmResults,
+{
+    instance
+        .get_typed_func::<P, R>(store, name)
+        .map_err(|e| format!("{name}: {e}"))
 }
 
 impl GuestVm {
@@ -217,42 +457,50 @@ impl GuestVm {
             }
         }
 
-        let fn_alloc = instance
-            .get_typed_func::<u32, u32>(&mut store, "guest_alloc")
-            .map_err(|e| format!("guest_alloc: {e}"))?;
-        let fn_dealloc = instance
-            .get_typed_func::<(u32, u32), ()>(&mut store, "guest_dealloc")
-            .map_err(|e| format!("guest_dealloc: {e}"))?;
-        let fn_start = instance
-            .get_typed_func::<(u32, u32), ()>(&mut store, "guest_start")
-            .map_err(|e| format!("guest_start: {e}"))?;
-        let fn_deliver = instance
-            .get_typed_func::<(u32, u32), ()>(&mut store, "guest_deliver")
-            .map_err(|e| format!("guest_deliver: {e}"))?;
-        let fn_poll = instance
-            .get_typed_func::<(), u64>(&mut store, "guest_poll")
-            .map_err(|e| format!("guest_poll: {e}"))?;
+        let entry = match engine.abi {
+            GuestAbi::Poll => Entry::Poll(PollFuncs {
+                alloc: typed(&instance, &mut store, "guest_alloc")?,
+                dealloc: typed(&instance, &mut store, "guest_dealloc")?,
+                start: typed(&instance, &mut store, "guest_start")?,
+                deliver: typed(&instance, &mut store, "guest_deliver")?,
+                poll: typed(&instance, &mut store, "guest_poll")?,
+            }),
+            GuestAbi::Command => {
+                let asyncify = if engine.asyncify {
+                    let pages = memory
+                        .grow(&mut store, u64::from(ASYNCIFY_STACK_BYTES.div_ceil(65536)))
+                        .map_err(|e| format!("grow memory for the Asyncify stack: {e}"))?;
+                    store.data_mut().cmd.asyncify_data = (pages * 65536) as u32;
+                    Some((
+                        typed(&instance, &mut store, "asyncify_start_rewind")?,
+                        typed(&instance, &mut store, "asyncify_stop_unwind")?,
+                    ))
+                } else {
+                    None
+                };
+                Entry::Command(CommandFuncs {
+                    start: typed(&instance, &mut store, "_start")?,
+                    asyncify,
+                })
+            }
+        };
 
         Ok(Self {
             store,
             memory,
             mutable_globals,
-            fn_alloc,
-            fn_dealloc,
-            fn_start,
-            fn_deliver,
-            fn_poll,
+            entry,
             fuel_used: 0,
         })
     }
 
-    /// Capture an exact, pure-data snapshot of this guest VM.
     /// Reports whether this instance can run another operation after one
     /// completes, as a warm instance on a serverless platform does.
     pub fn reusable(&self) -> bool {
-        true
+        matches!(self.entry, Entry::Poll(_))
     }
 
+    /// Capture an exact, pure-data snapshot of this guest VM.
     pub fn snapshot(&mut self) -> GuestSnapshot {
         let memory = self.memory.data(&self.store).to_vec();
         let mut globals = Vec::with_capacity(self.mutable_globals.len());
@@ -266,11 +514,14 @@ impl GuestVm {
             };
             globals.push((name.clone(), val));
         }
+        let data = self.store.data();
         GuestSnapshot {
             memory,
             globals,
-            prev_loc: self.store.data().prev_loc,
+            prev_loc: data.prev_loc,
             fuel_used: self.fuel_used,
+            wasi: data.wasi.clone(),
+            cmd: data.cmd.clone(),
         }
     }
 
@@ -303,7 +554,10 @@ impl GuestVm {
                 .map_err(|e| format!("restore global {name}: {e}"))?;
         }
 
-        vm.store.data_mut().prev_loc = snap.prev_loc;
+        let data = vm.store.data_mut();
+        data.prev_loc = snap.prev_loc;
+        data.wasi = snap.wasi.clone();
+        data.cmd = snap.cmd.clone();
         vm.fuel_used = snap.fuel_used;
         Ok(vm)
     }
@@ -318,12 +572,9 @@ impl GuestVm {
         self.store.data_mut().drain_sites()
     }
 
-    fn write_guest_bytes(&mut self, bytes: &[u8]) -> Result<(u32, u32), VmTrap> {
+    fn write_guest_bytes(&mut self, f: &PollFuncs, bytes: &[u8]) -> Result<(u32, u32), VmTrap> {
         let len = bytes.len() as u32;
-        let ptr = self
-            .fn_alloc
-            .call(&mut self.store, len)
-            .map_err(classify_trap)?;
+        let ptr = f.alloc.call(&mut self.store, len).map_err(classify_trap)?;
         let mem = self.memory.data_mut(&mut self.store);
         let start = ptr as usize;
         mem.get_mut(start..start + bytes.len())
@@ -348,51 +599,169 @@ impl GuestVm {
         res
     }
 
-    /// Start a new opaque operation payload inside this guest VM.
+    /// Start a new opaque operation payload inside this guest VM. A command
+    /// guest gets the payload as stdin and runs at the next [`Self::poll`].
     pub fn start(&mut self, op_bytes: &[u8], now_ms: f64, fuel_budget: u64) -> Result<(), VmTrap> {
+        let f = match &self.entry {
+            Entry::Poll(f) => f.clone(),
+            Entry::Command(_) => {
+                let data = self.store.data_mut();
+                if data.cmd.phase != Phase::Idle {
+                    return Err(VmTrap::Trap(
+                        "a command guest runs one operation per instance".into(),
+                    ));
+                }
+                data.wasi.stdin = op_bytes.to_vec();
+                data.wasi.stdin_pos = 0;
+                data.cmd.phase = Phase::Started;
+                return Ok(());
+            }
+        };
         self.with_fuel(now_ms, fuel_budget, |vm| {
-            let (ptr, len) = vm.write_guest_bytes(op_bytes)?;
-            let r = vm
-                .fn_start
+            let (ptr, len) = vm.write_guest_bytes(&f, op_bytes)?;
+            let r = f
+                .start
                 .call(&mut vm.store, (ptr, len))
                 .map_err(classify_trap);
-            let _ = vm.fn_dealloc.call(&mut vm.store, (ptr, len));
+            let _ = f.dealloc.call(&mut vm.store, (ptr, len));
             r
         })
     }
 
     /// Deliver a [`RawDelivery`] to a suspended guest VM.
     pub fn deliver(&mut self, delivery: &RawDelivery, now_ms: f64) -> Result<(), VmTrap> {
+        let f = match &self.entry {
+            Entry::Poll(f) => f.clone(),
+            Entry::Command(_) => {
+                let cmd = &mut self.store.data_mut().cmd;
+                let expected = cmd.request.as_ref().map(|(id, _)| *id);
+                if cmd.phase != Phase::Suspended || expected != Some(delivery.req_id) {
+                    return Err(VmTrap::Trap(format!(
+                        "unexpected delivery for request {} (waiting on {expected:?})",
+                        delivery.req_id
+                    )));
+                }
+                cmd.request = None;
+                cmd.response = delivery.resp.clone();
+                cmd.phase = Phase::Delivered;
+                return Ok(());
+            }
+        };
         let encoded = serde_json::to_vec(delivery).expect("serialize RawDelivery");
         self.with_fuel(now_ms, DEFAULT_STEP_FUEL, |vm| {
-            let (ptr, len) = vm.write_guest_bytes(&encoded)?;
-            let r = vm
-                .fn_deliver
+            let (ptr, len) = vm.write_guest_bytes(&f, &encoded)?;
+            let r = f
+                .deliver
                 .call(&mut vm.store, (ptr, len))
                 .map_err(classify_trap);
-            let _ = vm.fn_dealloc.call(&mut vm.store, (ptr, len));
+            let _ = f.dealloc.call(&mut vm.store, (ptr, len));
             r
         })
     }
 
     /// Poll the guest VM once until it suspends on hostcalls or finishes.
     pub fn poll(&mut self, now_ms: f64, fuel_budget: u64) -> Result<RawPollOutcome, VmTrap> {
-        self.with_fuel(now_ms, fuel_budget, |vm| {
-            let packed = vm.fn_poll.call(&mut vm.store, ()).map_err(classify_trap)?;
-            let ptr = (packed >> 32) as u32;
-            let len = (packed & 0xffff_ffff) as u32;
-            let bytes = vm
-                .memory
-                .data(&vm.store)
-                .get(ptr as usize..ptr as usize + len as usize)
-                .ok_or_else(|| {
-                    VmTrap::Trap(format!("guest_poll returned out-of-bounds {ptr}+{len}"))
-                })?
-                .to_vec();
-            let _ = vm.fn_dealloc.call(&mut vm.store, (ptr, len));
-            serde_json::from_slice(&bytes)
-                .map_err(|e| VmTrap::Trap(format!("invalid RawPollOutcome json: {e}")))
+        self.with_fuel(now_ms, fuel_budget, |vm| match vm.entry.clone() {
+            Entry::Poll(f) => vm.poll_guest(&f),
+            Entry::Command(f) => vm.run_command(&f),
         })
+    }
+
+    fn poll_guest(&mut self, f: &PollFuncs) -> Result<RawPollOutcome, VmTrap> {
+        let packed = f.poll.call(&mut self.store, ()).map_err(classify_trap)?;
+        let ptr = (packed >> 32) as u32;
+        let len = (packed & 0xffff_ffff) as u32;
+        let bytes = self
+            .memory
+            .data(&self.store)
+            .get(ptr as usize..ptr as usize + len as usize)
+            .ok_or_else(|| VmTrap::Trap(format!("guest_poll returned out-of-bounds {ptr}+{len}")))?
+            .to_vec();
+        let _ = f.dealloc.call(&mut self.store, (ptr, len));
+        serde_json::from_slice(&bytes)
+            .map_err(|e| VmTrap::Trap(format!("invalid RawPollOutcome json: {e}")))
+    }
+
+    /// Runs a command guest until it calls `uatu.call` or finishes.
+    fn run_command(&mut self, f: &CommandFuncs) -> Result<RawPollOutcome, VmTrap> {
+        let phase = self.store.data().cmd.phase.clone();
+        match phase {
+            Phase::Started => {}
+            Phase::Delivered => {
+                let (start_rewind, _) = f.asyncify.as_ref().expect("a delivery implies Asyncify");
+                let data = self.store.data_mut();
+                data.cmd.phase = Phase::Rewinding;
+                data.suppress_cov = true;
+                let at = data.cmd.asyncify_data as i32;
+                start_rewind
+                    .call(&mut self.store, at)
+                    .map_err(classify_trap)?;
+            }
+            Phase::Suspended => {
+                let req = self.store.data().cmd.request.clone();
+                return Ok(RawPollOutcome::Pending(req.into_iter().collect()));
+            }
+            Phase::Finished(code) => return Ok(self.command_output(code)),
+            Phase::Idle | Phase::Unwinding | Phase::Rewinding => {
+                return Err(VmTrap::Trap(format!(
+                    "command guest polled while {phase:?}"
+                )));
+            }
+        }
+
+        let result = f.start.call(&mut self.store, ());
+        let data = self.store.data_mut();
+        data.suppress_cov = false;
+        let code = match result {
+            Ok(()) => match data.cmd.phase {
+                Phase::Unwinding => {
+                    let (_, stop_unwind) = f.asyncify.as_ref().expect("an unwind implies Asyncify");
+                    stop_unwind
+                        .call(&mut self.store, ())
+                        .map_err(classify_trap)?;
+                    let cmd = &mut self.store.data_mut().cmd;
+                    cmd.phase = Phase::Suspended;
+                    let req = cmd.request.clone();
+                    return Ok(RawPollOutcome::Pending(req.into_iter().collect()));
+                }
+                Phase::Rewinding => {
+                    return Err(VmTrap::Trap(
+                        "the guest returned while rewinding into uatu.call".into(),
+                    ));
+                }
+                _ => 0,
+            },
+            Err(e) => match e.downcast_ref::<ProcExit>() {
+                Some(ProcExit(code)) => *code,
+                None => return Err(self.with_stderr(classify_trap(e))),
+            },
+        };
+        self.store.data_mut().cmd.phase = Phase::Finished(code);
+        Ok(self.command_output(code))
+    }
+
+    fn command_output(&self, exit_code: i32) -> RawPollOutcome {
+        let wasi = &self.store.data().wasi;
+        let out = CommandOutput {
+            exit_code,
+            stdout: wasi.stdout.clone(),
+            stderr: wasi.stderr.clone(),
+        };
+        RawPollOutcome::Ready(serde_json::to_vec(&out).expect("serialize CommandOutput"))
+    }
+
+    /// Adds the end of the guest's stderr to a trap, where a panic message
+    /// usually is.
+    fn with_stderr(&self, trap: VmTrap) -> VmTrap {
+        let stderr = &self.store.data().wasi.stderr;
+        match trap {
+            VmTrap::Trap(msg) if !stderr.is_empty() => {
+                let tail = &stderr[stderr.len().saturating_sub(400)..];
+                let tail = String::from_utf8_lossy(tail);
+                VmTrap::Trap(format!("{msg}; stderr: {}", tail.trim_end()))
+            }
+            other => other,
+        }
     }
 }
 
@@ -402,5 +771,11 @@ fn classify_trap(err: wasmtime::Error) -> VmTrap {
             return VmTrap::OutOfFuel;
         }
     }
-    VmTrap::Trap(err.to_string())
+    let cause = err.root_cause().to_string();
+    let top = err.to_string();
+    if top == cause {
+        VmTrap::Trap(cause)
+    } else {
+        VmTrap::Trap(format!("{cause}; {top}"))
+    }
 }

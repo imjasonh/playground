@@ -29,7 +29,7 @@ use crate::abi::{RawDelivery, RawPollOutcome};
 use crate::choices::Choices;
 use crate::properties::PropertyLedger;
 use crate::target::{Envelope, OpCtx, Target, VmFaultConfig};
-use crate::vm::{DetEngine, GuestSnapshot, GuestVm, VmTrap, DEFAULT_STEP_FUEL};
+use crate::vm::{DetEngine, GuestAbi, GuestSnapshot, GuestVm, VmTrap, DEFAULT_STEP_FUEL};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -295,6 +295,11 @@ impl<T: Target> Universe<T> {
     ) -> Result<Self, String> {
         let mut instances = BTreeMap::new();
         if let Topology::Nodes { count } = sim.topology {
+            if engine.abi() == GuestAbi::Command {
+                return Err(
+                    "a command guest runs one operation per instance, so it can't be a node".into(),
+                );
+            }
             for id in 0..count as u64 {
                 instances.insert(
                     id,
