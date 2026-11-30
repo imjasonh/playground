@@ -188,15 +188,12 @@ cargo run --manifest-path uatu/Cargo.toml -- fuzz guest.wasm replay /tmp/uatu-db
 # Instrument a guest once, ahead of time.
 cargo run --manifest-path uatu/Cargo.toml -- instrument guest.wasm guest.inst.wasm
 
-# List the apps with a harness, in <app>/uatu/.
-cargo run --manifest-path uatu/Cargo.toml -- list
-
-# Explore, replay, shrink, and check a harness.
-cargo run --manifest-path uatu/Cargo.toml -- explore git-server --seed 1 --branches 60 --steps 150 --shrink
-cargo run --manifest-path uatu/Cargo.toml -- replay git-server /tmp/finding.json
-cargo run --manifest-path uatu/Cargo.toml -- shrink git-server /tmp/finding.json --out /tmp/small.json
-cargo run --manifest-path uatu/Cargo.toml -- check-determinism git-server --seed 42 --steps 150
-cargo run --manifest-path uatu/Cargo.toml -- test git-server
+# A harness is its own binary. Explore, replay, shrink, and check it.
+cargo run --release --manifest-path git-server/uatu/Cargo.toml -- explore --seed 1 --branches 60 --steps 150 --shrink
+cargo run --release --manifest-path git-server/uatu/Cargo.toml -- replay /tmp/finding.json
+cargo run --release --manifest-path git-server/uatu/Cargo.toml -- shrink /tmp/finding.json --out /tmp/small.json
+cargo run --release --manifest-path git-server/uatu/Cargo.toml -- check-determinism --seed 42 --steps 150
+cargo test --release --manifest-path git-server/uatu/Cargo.toml
 ```
 
 A harness builds its own guest by default. `--guest PATH`, or the

@@ -1,5 +1,4 @@
-//! Entry point for `rails-server`'s `uatu` harness (invoked directly or
-//! discovered automatically by the top-level `uatu` CLI).
+//! Entry point for `rails-server`'s `uatu` harness.
 
 use rails_server_uatu::services::FaultConfig;
 use rails_server_uatu::target::RailsServerTarget;
