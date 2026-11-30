@@ -3,11 +3,15 @@
 //! Starts from a root seed, snapshots universe states whenever new Wasm
 //! control-flow edges or `sometimes` assertions are reached, and forks child
 //! timelines from those snapshots to steer exploration into rare interleavings.
+//!
+//! Each branch ends with a quiet phase in which the simulator injects no
+//! faults, then drains until every `eventually` obligation resolves.
+//! Obligations still open when a branch ends count as inconclusive.
 
 use crate::properties::{PropertyLedger, Violation};
 use crate::rng::DetRng;
-use crate::sim::{ReplayRecipe, Universe, UniverseSnapshot};
-use crate::target::{Target, VmFaultConfig};
+use crate::sim::{ReplayRecipe, SimConfig, Universe, UniverseSnapshot};
+use crate::target::Target;
 use crate::vm::{DetEngine, COV_MAP_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -20,12 +24,16 @@ pub struct ExploreConfig {
     pub branches: usize,
     /// Scheduling ticks per branch.
     pub steps_per_branch: u64,
-    /// Max concurrent Wasm Worker VMs per universe.
-    pub max_workers: usize,
     /// Maximum number of snapshots kept in the corpus.
     pub max_corpus: usize,
-    /// Generic VM-level fault-injection probabilities.
-    pub vm_faults: VmFaultConfig,
+    /// Topology, faults, and scheduling for every universe.
+    pub sim: SimConfig,
+    /// Ticks at the end of each branch that run with faults off, before the
+    /// drain. 0 skips both phases, which leaves `eventually` properties
+    /// inconclusive.
+    pub quiet_ticks: u64,
+    /// The most ticks a drain may take beyond `steps_per_branch`.
+    pub max_drain_ticks: u64,
     /// Stop early as soon as a property violation is found.
     pub stop_on_first_violation: bool,
 }
@@ -36,9 +44,10 @@ impl Default for ExploreConfig {
             root_seed: 0x0a11_5c1e_0000_0001,
             branches: 24,
             steps_per_branch: 80,
-            max_workers: 3,
             max_corpus: 24,
-            vm_faults: VmFaultConfig::default(),
+            sim: SimConfig::default(),
+            quiet_ticks: 20,
+            max_drain_ticks: 5_000,
             stop_on_first_violation: false,
         }
     }
@@ -124,9 +133,8 @@ pub fn explore<T: Target>(
                 engine.clone(),
                 initial_target.clone(),
                 cfg.root_seed.wrapping_add(branch_idx as u64),
-                cfg.max_workers,
-                cfg.vm_faults.clone(),
-            )
+                cfg.sim.clone(),
+            )?
         } else {
             let chosen = pick_corpus_index(&corpus, &mut meta_rng);
             corpus[chosen].forks += 1;
@@ -137,7 +145,24 @@ pub fn explore<T: Target>(
         branches_run += 1;
         let mut branch_snap_cooldown: u64 = 0;
 
-        for _ in 0..cfg.steps_per_branch {
+        let steps = cfg.steps_per_branch;
+        let quiet_at = steps.saturating_sub(cfg.quiet_ticks);
+        for i in 0.. {
+            if cfg.quiet_ticks > 0 {
+                if i == quiet_at {
+                    universe.begin_quiet();
+                }
+                if i == steps {
+                    universe.begin_drain();
+                }
+            }
+            let drained = i >= steps
+                && (cfg.quiet_ticks == 0
+                    || universe.settled()
+                    || i - steps >= cfg.max_drain_ticks);
+            if drained {
+                break;
+            }
             let tick = universe.tick()?;
             total_steps += 1;
 
@@ -170,7 +195,7 @@ pub fn explore<T: Target>(
             }
 
             let novelty = new_edges + new_sometimes * 16;
-            if novelty > 0 && branch_snap_cooldown == 0 {
+            if novelty > 0 && branch_snap_cooldown == 0 && !universe.is_quiet() {
                 let snap = universe.snapshot();
                 snapshots_taken += 1;
                 insert_corpus(&mut corpus, snap, novelty, cfg.max_corpus.max(1));

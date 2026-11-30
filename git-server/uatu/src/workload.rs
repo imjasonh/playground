@@ -16,7 +16,7 @@ use git_server::pktline::{delim_pkt, flush_pkt, parse_all, text_pkt, Pkt};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::Write;
-use uatu::rng::DetRng;
+use uatu::choices::Choices;
 
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 pub const REPO_NAME: &str = "demo";
@@ -156,7 +156,7 @@ pub struct GitClientModel {
 
 impl GitClientModel {
     /// Generate the next deterministic [`GuestOp`] and its [`OpMeta`].
-    pub fn next_op(&mut self, rng: &mut DetRng, now_ms: i64) -> (GuestOp, OpMeta) {
+    pub fn next_op(&mut self, choices: &mut Choices, now_ms: i64) -> (GuestOp, OpMeta) {
         self.seq += 1;
         let seq = self.seq;
         let nonce = format!("n{seq:06}");
@@ -164,7 +164,7 @@ impl GitClientModel {
         // If no branches exist yet, always start with a push to main.
         if self.branches.is_empty() {
             return self.make_push(
-                rng,
+                choices,
                 "refs/heads/main",
                 now_ms,
                 &nonce,
@@ -187,15 +187,15 @@ impl GitClientModel {
         //  4% branch delete (including occasional main delete to test HEAD fallback)
         //  4% adversarial / malformed push (must be cleanly rejected!)
         //  4% HTTP / protocol error probes (404, 405, invalid repo, bad service, invalid filter)
-        let roll = rng.gen_range(100);
+        let roll = choices.gen_range(100);
         if roll < 30 {
-            let branch = BRANCHES[rng.gen_range(BRANCHES.len())];
-            let force_stale = rng.chance(15, 100);
-            let force_rewrite = rng.chance(15, 100);
-            let try_ofs = rng.chance(25, 100);
-            let try_thin = !try_ofs && rng.chance(40, 100);
+            let branch = BRANCHES[choices.gen_range(BRANCHES.len())];
+            let force_stale = choices.chance(15, 100);
+            let force_rewrite = choices.chance(15, 100);
+            let try_ofs = choices.chance(25, 100);
+            let try_thin = !try_ofs && choices.chance(40, 100);
             self.make_push(
-                rng,
+                choices,
                 branch,
                 now_ms,
                 &nonce,
@@ -205,11 +205,11 @@ impl GitClientModel {
                 try_ofs,
             )
         } else if roll < 38 {
-            self.make_multi_push(rng, now_ms, &nonce)
+            self.make_multi_push(choices, now_ms, &nonce)
         } else if roll < 42 {
-            self.make_tag_push(rng, now_ms, &nonce)
+            self.make_tag_push(choices, now_ms, &nonce)
         } else if roll < 56 {
-            let max_packs = 2 + rng.gen_range(3); // 2..=4
+            let max_packs = 2 + choices.gen_range(3); // 2..=4
             let op = GuestOp::Repack {
                 repo: REPO_NAME.to_string(),
                 nonce: nonce.clone(),
@@ -230,10 +230,10 @@ impl GitClientModel {
             (op, OpMeta::HttpRepack)
         } else if roll < 72 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
-            let branch = &keys[rng.gen_range(keys.len())];
+            let branch = &keys[choices.gen_range(keys.len())];
             let bm = &self.branches[branch];
             let want_oid = bm.tip_oid.clone();
-            let filter_spec: Option<&str> = match rng.gen_range(12) {
+            let filter_spec: Option<&str> = match choices.gen_range(12) {
                 0 => Some("blob:none"),
                 1 => Some("blob:limit=128"),
                 2 => Some("blob:limit=1k"),
@@ -242,8 +242,8 @@ impl GitClientModel {
                 _ => None,
             };
             let filtered = filter_spec.is_some();
-            let shallow = rng.chance(22, 100);
-            let have_oid = if rng.chance(35, 100) {
+            let shallow = choices.chance(22, 100);
+            let have_oid = if choices.chance(35, 100) {
                 bm.prev_oid.clone()
             } else {
                 None
@@ -253,7 +253,7 @@ impl GitClientModel {
             body.extend_from_slice(&text_pkt("command=fetch"));
             body.extend_from_slice(&text_pkt("agent=uatu/0.1"));
             body.extend_from_slice(delim_pkt());
-            if has_have && rng.chance(60, 100) {
+            if has_have && choices.chance(60, 100) {
                 body.extend_from_slice(&text_pkt("thin-pack"));
             }
             if let Some(spec) = filter_spec {
@@ -269,7 +269,7 @@ impl GitClientModel {
             body.extend_from_slice(&text_pkt("done"));
             body.extend_from_slice(flush_pkt());
 
-            let used_gzip = rng.chance(25, 100);
+            let used_gzip = choices.chance(25, 100);
             let mut headers = vec![
                 ("git-protocol".to_string(), "version=2".to_string()),
                 ("cf-ray".to_string(), format!("omni-{nonce}")),
@@ -299,7 +299,7 @@ impl GitClientModel {
                 },
             )
         } else if roll < 76 {
-            match rng.gen_range(3) {
+            match choices.gen_range(3) {
                 0 => {
                     let op = GuestOp::Http {
                         method: "GET".to_string(),
@@ -337,7 +337,7 @@ impl GitClientModel {
                     body.extend_from_slice(&text_pkt("peel"));
                     body.extend_from_slice(&text_pkt("symrefs"));
                     body.extend_from_slice(&text_pkt("unborn"));
-                    if rng.chance(40, 100) {
+                    if choices.chance(40, 100) {
                         body.extend_from_slice(&text_pkt("ref-prefix refs/"));
                     }
                     body.extend_from_slice(flush_pkt());
@@ -353,10 +353,10 @@ impl GitClientModel {
             }
         } else if roll < 88 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
-            let branch = keys[rng.gen_range(keys.len())].clone();
-            let short_ref = if !self.tags.is_empty() && rng.chance(20, 100) {
+            let branch = keys[choices.gen_range(keys.len())].clone();
+            let short_ref = if !self.tags.is_empty() && choices.chance(20, 100) {
                 let tag_keys: Vec<String> = self.tags.keys().cloned().collect();
-                let t = &tag_keys[rng.gen_range(tag_keys.len())];
+                let t = &tag_keys[choices.gen_range(tag_keys.len())];
                 t.strip_prefix("refs/tags/").unwrap_or(t).to_string()
             } else {
                 branch
@@ -368,9 +368,9 @@ impl GitClientModel {
             let path = if files.is_empty() {
                 FILES[0].to_string()
             } else {
-                files[rng.gen_range(files.len())].clone()
+                files[choices.gen_range(files.len())].clone()
             };
-            let api_roll = rng.gen_range(100);
+            let api_roll = choices.gen_range(100);
             if api_roll < 34 {
                 let op = GuestOp::Http {
                     method: "GET".to_string(),
@@ -402,8 +402,8 @@ impl GitClientModel {
                     },
                 )
             } else if api_roll < 82 {
-                let subdir = if rng.chance(50, 100) {
-                    Some(if rng.chance(50, 100) {
+                let subdir = if choices.chance(50, 100) {
+                    Some(if choices.chance(50, 100) {
                         "dir".to_string()
                     } else {
                         "docs".to_string()
@@ -450,7 +450,7 @@ impl GitClientModel {
             }
         } else if roll < 92 {
             let keys: Vec<String> = self.branches.keys().cloned().collect();
-            let branch = keys[rng.gen_range(keys.len())].clone();
+            let branch = keys[choices.gen_range(keys.len())].clone();
             let old_oid = self.branches[&branch].tip_oid.clone();
             let mut body = Vec::new();
             body.extend_from_slice(&text_pkt(&format!(
@@ -473,16 +473,16 @@ impl GitClientModel {
                 },
             )
         } else if roll < 96 {
-            self.make_bad_push(rng, &nonce)
+            self.make_bad_push(choices, &nonce)
         } else {
-            self.make_error_probe(rng, &nonce)
+            self.make_error_probe(choices, &nonce)
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn make_push(
         &mut self,
-        rng: &mut DetRng,
+        choices: &mut Choices,
         branch: &str,
         now_ms: i64,
         nonce: &str,
@@ -509,9 +509,9 @@ impl GitClientModel {
         let mut objects: Vec<(Oid, ObjType, Vec<u8>)> = Vec::new();
         let mut thin_deltas: Vec<(Oid, Vec<u8>)> = Vec::new();
 
-        let num_edits = 1 + rng.gen_range(2);
+        let num_edits = 1 + choices.gen_range(2);
         for _ in 0..num_edits {
-            let fname = FILES[rng.gen_range(FILES.len())].to_string();
+            let fname = FILES[choices.gen_range(FILES.len())].to_string();
             let line = format!("commit={} branch={} t={}\n", self.seq, branch, now_ms);
             let prev_opt = files.get(&fname).cloned();
             let content = match &prev_opt {
@@ -531,7 +531,7 @@ impl GitClientModel {
                         if content.starts_with(prev) && content.len() > prev.len() {
                             let delta = build_append_delta(prev.len(), &content[prev.len()..]);
                             thin_deltas.push((base_oid, delta));
-                        } else if rng.chance(25, 100) {
+                        } else if choices.chance(25, 100) {
                             // Valid Git thin pack: re-send existing blob as a copy REF_DELTA
                             // of its existing server-side copy (tests repack cycle handling!).
                             let delta = build_append_delta(prev.len(), &[]);
@@ -544,9 +544,9 @@ impl GitClientModel {
         }
 
         let mut deleted_file = false;
-        if files.len() >= 2 && rng.chance(22, 100) {
+        if files.len() >= 2 && choices.chance(22, 100) {
             let keys: Vec<String> = files.keys().cloned().collect();
-            let drop_path = &keys[rng.gen_range(keys.len())];
+            let drop_path = &keys[choices.gen_range(keys.len())];
             files.remove(drop_path);
             deleted_file = true;
         }
@@ -567,7 +567,7 @@ impl GitClientModel {
         for (name, content) in &files {
             let oid = hash_object(ObjType::Blob, content);
             if !thin_blob_oids.contains(&oid) {
-                if try_thin && self.known_objects.contains_key(&oid) && rng.chance(30, 100) {
+                if try_thin && self.known_objects.contains_key(&oid) && choices.chance(30, 100) {
                     let delta = build_append_delta(content.len(), &[]);
                     thin_deltas.push((oid, delta));
                     thin_blob_oids.insert(oid);
@@ -590,7 +590,7 @@ impl GitClientModel {
             commit.push_str(&format!("parent {p}\n"));
             // Occasionally create a 2-parent merge commit referencing another
             // existing branch's tip.
-            if rng.chance(15, 100) {
+            if choices.chance(15, 100) {
                 let other_tips: Vec<&String> = self
                     .branches
                     .iter()
@@ -598,7 +598,7 @@ impl GitClientModel {
                     .map(|(_, bm)| &bm.tip_oid)
                     .collect();
                 if !other_tips.is_empty() {
-                    let p2 = other_tips[rng.gen_range(other_tips.len())];
+                    let p2 = other_tips[choices.gen_range(other_tips.len())];
                     commit.push_str(&format!("parent {p2}\n"));
                 }
             }
@@ -651,7 +651,7 @@ impl GitClientModel {
         body.extend_from_slice(flush_pkt());
         body.extend_from_slice(&pack_bytes);
 
-        let used_gzip = rng.chance(25, 100);
+        let used_gzip = choices.chance(25, 100);
         let mut headers = vec![("cf-ray".to_string(), format!("omni-{nonce}"))];
         let body = if used_gzip {
             headers.push(("content-encoding".to_string(), "gzip".to_string()));
@@ -681,9 +681,14 @@ impl GitClientModel {
         (op, meta)
     }
 
-    fn make_multi_push(&mut self, rng: &mut DetRng, now_ms: i64, nonce: &str) -> (GuestOp, OpMeta) {
-        let i1 = rng.gen_range(BRANCHES.len());
-        let i2 = (i1 + 1 + rng.gen_range(BRANCHES.len() - 1)) % BRANCHES.len();
+    fn make_multi_push(
+        &mut self,
+        choices: &mut Choices,
+        now_ms: i64,
+        nonce: &str,
+    ) -> (GuestOp, OpMeta) {
+        let i1 = choices.gen_range(BRANCHES.len());
+        let i2 = (i1 + 1 + choices.gen_range(BRANCHES.len() - 1)) % BRANCHES.len();
         let targets = [BRANCHES[i1], BRANCHES[i2]];
 
         let mut all_objects: Vec<(Oid, ObjType, Vec<u8>)> = Vec::new();
@@ -696,7 +701,7 @@ impl GitClientModel {
                 Some(b) => (b.tip_oid.clone(), Some(b.tip_oid), b.files),
                 None => (ZERO_OID.to_string(), None, BTreeMap::new()),
             };
-            let fname = FILES[rng.gen_range(FILES.len())].to_string();
+            let fname = FILES[choices.gen_range(FILES.len())].to_string();
             let line = format!(
                 "multi={} idx={} branch={} t={}\n",
                 self.seq, idx, branch, now_ms
@@ -780,7 +785,7 @@ impl GitClientModel {
         (op, meta)
     }
 
-    fn make_bad_push(&mut self, rng: &mut DetRng, nonce: &str) -> (GuestOp, OpMeta) {
+    fn make_bad_push(&mut self, choices: &mut Choices, nonce: &str) -> (GuestOp, OpMeta) {
         let branch = "refs/heads/main";
         let old_oid = self
             .branches
@@ -788,7 +793,7 @@ impl GitClientModel {
             .map(|b| b.tip_oid.clone())
             .unwrap_or_else(|| ZERO_OID.to_string());
 
-        let kind_roll = rng.gen_range(7);
+        let kind_roll = choices.gen_range(7);
         let (kind, body) = match kind_roll {
             0 => {
                 // Truncated packfile: valid ref command + truncated pack bytes.
@@ -879,7 +884,7 @@ impl GitClientModel {
                 let (mut pack_bytes, _) = pw.finish();
                 let body_len = pack_bytes.len().saturating_sub(20);
                 if body_len > 12 {
-                    let pos = 12 + rng.gen_range(body_len - 12);
+                    let pos = 12 + choices.gen_range(body_len - 12);
                     pack_bytes[pos] ^= 0x5a;
                     let sum: [u8; 20] = Sha1::digest(&pack_bytes[..body_len]).into();
                     pack_bytes[body_len..].copy_from_slice(&sum);
@@ -988,11 +993,16 @@ impl GitClientModel {
         (op, OpMeta::BadPush { kind })
     }
 
-    fn make_tag_push(&mut self, rng: &mut DetRng, now_ms: i64, nonce: &str) -> (GuestOp, OpMeta) {
+    fn make_tag_push(
+        &mut self,
+        choices: &mut Choices,
+        now_ms: i64,
+        nonce: &str,
+    ) -> (GuestOp, OpMeta) {
         let keys: Vec<String> = self.branches.keys().cloned().collect();
-        let branch = &keys[rng.gen_range(keys.len())];
+        let branch = &keys[choices.gen_range(keys.len())];
         let target_oid = self.branches[branch].tip_oid.clone();
-        let tag_ref = TAGS[rng.gen_range(TAGS.len())].to_string();
+        let tag_ref = TAGS[choices.gen_range(TAGS.len())].to_string();
         let tag_name = tag_ref.strip_prefix("refs/tags/").unwrap_or(&tag_ref);
         let old_oid = self
             .tags
@@ -1039,8 +1049,8 @@ impl GitClientModel {
         (op, meta)
     }
 
-    fn make_error_probe(&mut self, rng: &mut DetRng, nonce: &str) -> (GuestOp, OpMeta) {
-        let (kind, method, path, headers, body) = match rng.gen_range(5) {
+    fn make_error_probe(&mut self, choices: &mut Choices, nonce: &str) -> (GuestOp, OpMeta) {
+        let (kind, method, path, headers, body) = match choices.gen_range(5) {
             0 => (
                 "not_found",
                 "GET",

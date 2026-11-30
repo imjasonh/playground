@@ -5,7 +5,7 @@
 //! and determinism checking are provided here.
 
 use crate::explorer::{explore, ExploreConfig};
-use crate::sim::{ReplayRecipe, Universe};
+use crate::sim::{ReplayRecipe, SimConfig, Topology, Universe};
 use crate::target::{Target, VmFaultConfig};
 use crate::vm::DetEngine;
 use std::env;
@@ -14,9 +14,9 @@ use std::process::ExitCode;
 fn print_usage(target_name: &str) {
     eprintln!(
         "Usage ({target_name} uatu harness):
-  explore [--seed N] [--branches N] [--steps N] [--workers N] [--no-faults] [--stop-first] [--save-recipe PATH] [--cov-report] [--cov-filter SUBSTR]
+  explore [--seed N] [--branches N] [--steps N] [--workers N | --nodes N] [--no-faults] [--quiet N] [--stop-first] [--save-recipe PATH] [--cov-report] [--cov-filter SUBSTR]
   replay <recipe.json>
-  check-determinism [--seed N] [--steps N]"
+  check-determinism [--seed N] [--steps N] [--nodes N]"
     );
 }
 
@@ -61,6 +61,8 @@ where
 {
     let mut cfg = ExploreConfig::default();
     let mut faults_enabled = true;
+    let mut workers: Option<usize> = None;
+    let mut nodes: Option<usize> = None;
     let mut save_recipe: Option<String> = None;
     let mut cov_report = false;
     let mut cov_filter: Option<String> = None;
@@ -91,14 +93,21 @@ where
             }
             "--workers" => {
                 i += 1;
-                cfg.max_workers = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cfg.max_workers);
+                workers = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--nodes" => {
+                i += 1;
+                nodes = args.get(i).and_then(|s| s.parse().ok());
             }
             "--no-faults" => {
-                cfg.vm_faults = VmFaultConfig::none();
                 faults_enabled = false;
+            }
+            "--quiet" => {
+                i += 1;
+                cfg.quiet_ticks = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(cfg.quiet_ticks);
             }
             "--stop-first" => {
                 cfg.stop_on_first_violation = true;
@@ -123,9 +132,22 @@ where
         i += 1;
     }
 
+    cfg.sim = match sim_config(workers, nodes, faults_enabled) {
+        Ok(sim) => sim,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+
     println!(
-        "uatu: exploring target={target_name} (seed={}, branches={}, steps/branch={}, workers={}, cov_sites={})",
-        cfg.root_seed, cfg.branches, cfg.steps_per_branch, cfg.max_workers, engine.num_cov_sites
+        "uatu: exploring target={target_name} (seed={}, branches={}, steps/branch={}, quiet={}, {}, cov_sites={})",
+        cfg.root_seed,
+        cfg.branches,
+        cfg.steps_per_branch,
+        cfg.quiet_ticks,
+        describe_topology(&cfg.sim.topology),
+        engine.num_cov_sites
     );
 
     let target = make_target(faults_enabled);
@@ -162,6 +184,21 @@ where
     for (name, hits) in &report.ledger.sometimes {
         let mark = if *hits > 0 { "HIT " } else { "MISS" };
         println!("  [{mark}] {name:<34} hits={hits}");
+    }
+
+    println!("\n=== EVENTUALLY Properties ===");
+    for (name, st) in &report.ledger.eventually {
+        let mark = if st.failed > 0 {
+            "FAIL"
+        } else if st.inconclusive > 0 {
+            "OPEN"
+        } else {
+            "PASS"
+        };
+        println!(
+            "  [{mark}] {name:<34} opened={:<6} discharged={:<6} failed={} inconclusive={}",
+            st.opened, st.discharged, st.failed, st.inconclusive
+        );
     }
 
     if cov_report {
@@ -223,7 +260,7 @@ where
             return ExitCode::FAILURE;
         }
     };
-    let faults_enabled = recipe.vm_faults != VmFaultConfig::none();
+    let faults_enabled = recipe.sim.faults != VmFaultConfig::none();
     match Universe::replay(engine.clone(), make_target(faults_enabled), &recipe) {
         Ok(u) => {
             println!("replayed {} steps: {}", u.step, u.state_fingerprint());
@@ -255,6 +292,7 @@ where
 {
     let mut seed: u64 = 12345;
     let mut steps: u64 = 120;
+    let mut nodes: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -266,33 +304,72 @@ where
                 i += 1;
                 steps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(steps);
             }
+            "--nodes" => {
+                i += 1;
+                nodes = args.get(i).and_then(|s| s.parse().ok());
+            }
             _ => {}
         }
         i += 1;
     }
 
-    let run = || {
-        let mut u = Universe::new(
-            engine.clone(),
-            make_target(true),
-            seed,
-            3,
-            VmFaultConfig::default(),
-        );
-        for _ in 0..steps {
-            u.tick().expect("tick");
+    let sim = match sim_config(None, nodes, true) {
+        Ok(sim) => sim,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
         }
-        (u.state_fingerprint(), u.trace)
+    };
+    let run = || -> Result<(String, Vec<String>), String> {
+        let mut u = Universe::new(engine.clone(), make_target(true), seed, sim.clone())?;
+        for _ in 0..steps {
+            u.tick()?;
+        }
+        Ok((u.state_fingerprint(), u.trace))
     };
 
-    let (fp1, t1) = run();
-    let (fp2, t2) = run();
+    let (r1, r2) = (run(), run());
+    let ((fp1, t1), (fp2, t2)) = match (r1, r2) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("simulation error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     if fp1 == fp2 && t1 == t2 {
         println!("DETERMINISM OK (seed={seed}, steps={steps}): {fp1}");
         ExitCode::SUCCESS
     } else {
         eprintln!("DETERMINISM FAILED!\nrun1: {fp1}\nrun2: {fp2}");
         ExitCode::FAILURE
+    }
+}
+
+fn sim_config(
+    workers: Option<usize>,
+    nodes: Option<usize>,
+    faults_enabled: bool,
+) -> Result<SimConfig, String> {
+    let sim = match (workers, nodes) {
+        (Some(_), Some(_)) => return Err("--workers and --nodes are exclusive".to_string()),
+        (_, Some(n)) => SimConfig::nodes(n),
+        (Some(w), None) => SimConfig::request_scoped(w),
+        (None, None) => SimConfig::default(),
+    };
+    Ok(if faults_enabled {
+        sim
+    } else {
+        sim.with_faults(VmFaultConfig::none())
+    })
+}
+
+fn describe_topology(t: &Topology) -> String {
+    match t {
+        Topology::RequestScoped {
+            max_concurrent,
+            warm_pool,
+        } => format!("workers={max_concurrent}, warm_pool={warm_pool}"),
+        Topology::Nodes { count } => format!("nodes={count}"),
     }
 }
 

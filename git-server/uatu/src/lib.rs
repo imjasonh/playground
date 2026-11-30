@@ -17,10 +17,9 @@ pub fn load_engine() -> Result<DetEngine, String> {
 #[cfg(test)]
 mod tests {
     use crate::load_engine;
-    use crate::target::GitServerTarget;
+    use crate::target::{GitServerTarget, PUSH_ACCEPTED_AFTER_QUIET};
     use uatu::explorer::{explore, ExploreConfig};
-    use uatu::sim::Universe;
-    use uatu::target::VmFaultConfig;
+    use uatu::sim::{SimConfig, Universe, OP_COMPLETES};
 
     #[test]
     fn deterministic_same_seed_produces_identical_trace_and_state() {
@@ -36,9 +35,9 @@ mod tests {
                 engine.clone(),
                 GitServerTarget::default(),
                 seed,
-                3,
-                VmFaultConfig::default(),
-            );
+                SimConfig::request_scoped(3),
+            )
+            .expect("universe");
             for _ in 0..80 {
                 u.tick().expect("tick");
             }
@@ -64,9 +63,9 @@ mod tests {
             engine.clone(),
             GitServerTarget::default(),
             42,
-            3,
-            VmFaultConfig::default(),
-        );
+            SimConfig::request_scoped(3),
+        )
+        .expect("universe");
         for _ in 0..35 {
             root.tick().expect("root tick");
         }
@@ -105,9 +104,10 @@ mod tests {
             root_seed: 7,
             branches: 10,
             steps_per_branch: 70,
-            max_workers: 3,
             max_corpus: 16,
-            vm_faults: VmFaultConfig::default(),
+            sim: SimConfig::request_scoped(3),
+            quiet_ticks: 15,
+            max_drain_ticks: 2_000,
             stop_on_first_violation: false,
         };
         let report = explore(&engine, &GitServerTarget::default(), &cfg).expect("explore");
@@ -130,6 +130,12 @@ mod tests {
                 > 0,
             "expected at least one mid-op worker crash"
         );
+        let pushes = &report.ledger.eventually[PUSH_ACCEPTED_AFTER_QUIET];
+        assert_eq!(pushes.opened, cfg.branches as u64);
+        assert_eq!(pushes.discharged, cfg.branches as u64);
+        let ops = &report.ledger.eventually[OP_COMPLETES];
+        assert!(ops.discharged > 0);
+        assert_eq!(ops.inconclusive, 0);
         assert!(
             report.findings.is_empty(),
             "expected zero invariant violations, got {:?}",

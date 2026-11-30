@@ -1,7 +1,6 @@
 //! Deterministic Wasm VM host built on `wasmtime`.
 //!
-//! Each simulated Cloudflare Worker request executes inside its own
-//! [`WorkerVm`] instance with:
+//! Each guest instance is a [`GuestVm`] with:
 //! - deterministic fuel metering (instruction counting + CPU-limit fault injection),
 //! - canonical NaN arithmetic,
 //! - virtual wall clock (`env::host_now_ms`),
@@ -11,9 +10,7 @@
 use crate::abi::{RawDelivery, RawPollOutcome};
 use crate::instrument::{instrument_wasm, FuncCovInfo, InstrumentedWasm};
 use std::sync::Arc;
-use wasmtime::{
-    Caller, Config, Engine, Global, Instance, Linker, Memory, Module, Store, Trap, Val,
-};
+use wasmtime::{Caller, Config, Engine, Global, Linker, Memory, Module, Store, Trap, Val};
 
 /// Size of the per-VM AFL-style edge-coverage bitmap (must be a power of 2).
 pub const COV_MAP_SIZE: usize = 1 << 14;
@@ -154,16 +151,16 @@ pub enum GlobalVal {
     F64(u64),
 }
 
-/// Pure-data snapshot of a single Worker VM's complete mutable state.
+/// Pure-data snapshot of a single guest VM's complete mutable state.
 #[derive(Debug, Clone)]
-pub struct WorkerSnapshot {
+pub struct GuestSnapshot {
     pub memory: Vec<u8>,
     pub globals: Vec<(String, GlobalVal)>,
     pub prev_loc: u32,
     pub fuel_used: u64,
 }
 
-/// Failure modes when executing a Worker VM step.
+/// Failure modes when executing a guest VM step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmTrap {
     OutOfFuel,
@@ -173,17 +170,15 @@ pub enum VmTrap {
 impl std::fmt::Display for VmTrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            VmTrap::OutOfFuel => write!(f, "worker out of fuel (CPU limit)"),
-            VmTrap::Trap(s) => write!(f, "worker trap: {s}"),
+            VmTrap::OutOfFuel => write!(f, "guest out of fuel (CPU limit)"),
+            VmTrap::Trap(s) => write!(f, "guest trap: {s}"),
         }
     }
 }
 
-/// One isolated deterministic Worker Wasm VM instance.
-pub struct WorkerVm {
+/// One isolated deterministic guest Wasm instance.
+pub struct GuestVm {
     store: Store<VmStoreData>,
-    #[allow(dead_code)]
-    instance: Instance,
     memory: Memory,
     mutable_globals: Vec<(String, Global)>,
     fn_alloc: wasmtime::TypedFunc<u32, u32>,
@@ -194,8 +189,8 @@ pub struct WorkerVm {
     pub fuel_used: u64,
 }
 
-impl WorkerVm {
-    /// Instantiate a fresh Worker VM.
+impl GuestVm {
+    /// Instantiate a fresh guest VM.
     pub fn new(engine: &DetEngine, now_ms: f64) -> Result<Self, String> {
         let mut store = Store::new(
             &engine.engine,
@@ -240,7 +235,6 @@ impl WorkerVm {
 
         Ok(Self {
             store,
-            instance,
             memory,
             mutable_globals,
             fn_alloc,
@@ -252,8 +246,14 @@ impl WorkerVm {
         })
     }
 
-    /// Capture an exact, pure-data snapshot of this Worker VM.
-    pub fn snapshot(&mut self) -> WorkerSnapshot {
+    /// Capture an exact, pure-data snapshot of this guest VM.
+    /// Reports whether this instance can run another operation after one
+    /// completes, as a warm instance on a serverless platform does.
+    pub fn reusable(&self) -> bool {
+        true
+    }
+
+    pub fn snapshot(&mut self) -> GuestSnapshot {
         let memory = self.memory.data(&self.store).to_vec();
         let mut globals = Vec::with_capacity(self.mutable_globals.len());
         for (name, g) in &self.mutable_globals {
@@ -266,7 +266,7 @@ impl WorkerVm {
             };
             globals.push((name.clone(), val));
         }
-        WorkerSnapshot {
+        GuestSnapshot {
             memory,
             globals,
             prev_loc: self.store.data().prev_loc,
@@ -274,8 +274,8 @@ impl WorkerVm {
         }
     }
 
-    /// Restore a Worker VM from a previously captured [`WorkerSnapshot`].
-    pub fn restore(engine: &DetEngine, snap: &WorkerSnapshot, now_ms: f64) -> Result<Self, String> {
+    /// Restore a guest VM from a previously captured [`GuestSnapshot`].
+    pub fn restore(engine: &DetEngine, snap: &GuestSnapshot, now_ms: f64) -> Result<Self, String> {
         let mut vm = Self::new(engine, now_ms)?;
 
         // Grow linear memory to match snapshot size.
@@ -326,8 +326,9 @@ impl WorkerVm {
             .map_err(classify_trap)?;
         let mem = self.memory.data_mut(&mut self.store);
         let start = ptr as usize;
-        let end = start + bytes.len();
-        mem[start..end].copy_from_slice(bytes);
+        mem.get_mut(start..start + bytes.len())
+            .ok_or_else(|| VmTrap::Trap(format!("guest_alloc returned out-of-bounds {ptr}")))?
+            .copy_from_slice(bytes);
         Ok((ptr, len))
     }
 
@@ -347,7 +348,7 @@ impl WorkerVm {
         res
     }
 
-    /// Start a new opaque operation payload inside this Worker VM.
+    /// Start a new opaque operation payload inside this guest VM.
     pub fn start(&mut self, op_bytes: &[u8], now_ms: f64, fuel_budget: u64) -> Result<(), VmTrap> {
         self.with_fuel(now_ms, fuel_budget, |vm| {
             let (ptr, len) = vm.write_guest_bytes(op_bytes)?;
@@ -360,7 +361,7 @@ impl WorkerVm {
         })
     }
 
-    /// Deliver a [`RawDelivery`] to a suspended Worker VM.
+    /// Deliver a [`RawDelivery`] to a suspended guest VM.
     pub fn deliver(&mut self, delivery: &RawDelivery, now_ms: f64) -> Result<(), VmTrap> {
         let encoded = serde_json::to_vec(delivery).expect("serialize RawDelivery");
         self.with_fuel(now_ms, DEFAULT_STEP_FUEL, |vm| {
@@ -374,16 +375,20 @@ impl WorkerVm {
         })
     }
 
-    /// Poll the Worker VM once until it suspends on hostcalls or finishes.
+    /// Poll the guest VM once until it suspends on hostcalls or finishes.
     pub fn poll(&mut self, now_ms: f64, fuel_budget: u64) -> Result<RawPollOutcome, VmTrap> {
         self.with_fuel(now_ms, fuel_budget, |vm| {
             let packed = vm.fn_poll.call(&mut vm.store, ()).map_err(classify_trap)?;
             let ptr = (packed >> 32) as u32;
             let len = (packed & 0xffff_ffff) as u32;
-            let bytes = {
-                let mem = vm.memory.data(&vm.store);
-                mem[ptr as usize..(ptr as usize + len as usize)].to_vec()
-            };
+            let bytes = vm
+                .memory
+                .data(&vm.store)
+                .get(ptr as usize..ptr as usize + len as usize)
+                .ok_or_else(|| {
+                    VmTrap::Trap(format!("guest_poll returned out-of-bounds {ptr}+{len}"))
+                })?
+                .to_vec();
             let _ = vm.fn_dealloc.call(&mut vm.store, (ptr, len));
             serde_json::from_slice(&bytes)
                 .map_err(|e| VmTrap::Trap(format!("invalid RawPollOutcome json: {e}")))
