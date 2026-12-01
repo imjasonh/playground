@@ -4,11 +4,13 @@
 //! Durable Objects, Git pack/push/fetch/repack workload generation, and
 //! Git/storage invariants—behind the generic [`crate::target::Target`] trait.
 
+use crate::oracle::{self, FetchOutcome, FetchRequest, Snapshot};
 use crate::protocol::{GuestResult, HostReq, HostResp};
 use crate::services::{FaultConfig, SimBackend};
 use crate::workload::{GitClientModel, OpMeta, PushStatus, REPO_NAME};
 use git_server::object::{parse_commit, parse_tree, ObjType, Oid};
 use git_server::odb::{index_key, pack_key, Odb};
+use git_server::refs::RepoState;
 use git_server::storage::{MemStore, Store};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -32,6 +34,10 @@ const PUSH_RECOVERY_MS: i64 = 2 * DEFAULT_OP_DEADLINE_MS;
 pub struct WorkerOpMeta {
     pub op: OpMeta,
     pub had_r2_transient: bool,
+    /// Some storage or state-backend call failed during the operation.
+    pub saw_backend_fault: bool,
+    /// The refs of each repository state the operation loaded, in order.
+    pub loaded: Vec<Snapshot>,
 }
 
 /// Pluggable [`Target`] implementation for testing `git-server` under
@@ -73,6 +79,8 @@ impl Target for GitServerTarget {
             WorkerOpMeta {
                 op: meta,
                 had_r2_transient: false,
+                saw_backend_fault: false,
+                loaded: Vec::new(),
             },
             label,
         )
@@ -141,10 +149,24 @@ impl Target for GitServerTarget {
             _ => {}
         }
 
-        if let HostResp::StorageErr(ref msg) = resp {
-            if msg.contains("10001") {
-                meta.had_r2_transient = true;
+        match (&req, &resp) {
+            (HostReq::DoLoad { .. }, HostResp::Json(json)) => {
+                if let Ok((state, _, _)) = serde_json::from_str::<(RepoState, u64, i64)>(json) {
+                    meta.loaded.push(Snapshot {
+                        head: state.head,
+                        refs: state.refs,
+                        empty: state.packs.is_empty(),
+                    });
+                }
             }
+            (_, HostResp::StorageErr(msg)) => {
+                meta.saw_backend_fault = true;
+                if msg.contains("10001") {
+                    meta.had_r2_transient = true;
+                }
+            }
+            (_, HostResp::StateBackendErr(_)) => meta.saw_backend_fault = true,
+            _ => {}
         }
 
         let trace_summary = format!("{req_tag} -> {}", host_resp_tag(&resp));
@@ -278,43 +300,48 @@ impl Target for GitServerTarget {
             (
                 OpMeta::Fetch {
                     want_oid,
-                    has_have,
-                    filtered,
+                    have_oid,
+                    filter_spec,
                     shallow,
                     used_gzip,
                 },
                 GuestResult::Http { status, body, .. },
             ) => {
                 if status == 200 {
-                    let pack_check = verify_fetch_pack(
-                        &body,
-                        want_oid,
-                        *has_have,
-                        *filtered,
-                        *shallow,
-                        &self.client,
-                    );
-                    let ok = pack_check.is_ok();
-                    ledger.always("fetch_200_valid_pack", ok, step, || {
+                    let req = FetchRequest {
+                        want: want_oid,
+                        have: have_oid.as_deref(),
+                        filter: *filter_spec,
+                        shallow: *shallow,
+                    };
+                    let check =
+                        oracle::check_fetch(&body, &req, meta.saw_backend_fault, &self.client);
+                    ledger.always("fetch_200_complete_pack", check.is_ok(), step, || {
                         format!(
-                            "HTTP 200 fetch for {want_oid} (have={has_have}, filtered={filtered}, shallow={shallow}) invalid pack: {}",
-                            pack_check.unwrap_err()
+                            "HTTP 200 fetch for {want_oid} (have={have_oid:?}, filter={filter_spec:?}, shallow={shallow}): {}",
+                            check.as_ref().err().map_or("", String::as_str)
                         )
                     });
-                    if ok {
-                        ledger.sometimes("fetch_succeeded", true);
-                        if *has_have {
-                            ledger.sometimes("fetch_incremental_have_succeeded", true);
+                    match check {
+                        Ok(FetchOutcome::Pack) => {
+                            ledger.sometimes("fetch_succeeded", true);
+                            if have_oid.is_some() {
+                                ledger.sometimes("fetch_incremental_have_succeeded", true);
+                            }
+                            if filter_spec.is_some() {
+                                ledger.sometimes("fetch_filtered_succeeded", true);
+                            }
+                            if *shallow {
+                                ledger.sometimes("fetch_shallow_succeeded", true);
+                            }
+                            if *used_gzip {
+                                ledger.sometimes("gzip_request_succeeded", true);
+                            }
                         }
-                        if *filtered {
-                            ledger.sometimes("fetch_filtered_succeeded", true);
+                        Ok(FetchOutcome::ErrorAfterFault) => {
+                            ledger.sometimes("fetch_error_band_after_fault", true);
                         }
-                        if *shallow {
-                            ledger.sometimes("fetch_shallow_succeeded", true);
-                        }
-                        if *used_gzip {
-                            ledger.sometimes("gzip_request_succeeded", true);
-                        }
+                        Err(_) => {}
                     }
                 }
                 format!(
@@ -349,65 +376,58 @@ impl Target for GitServerTarget {
                 format!("done ls-refs -> HTTP {status}")
             }
             (OpMeta::BlobRead { refname, path }, GuestResult::Http { status, body, .. }) => {
-                if status == 200 {
-                    let matches_known = self
-                        .client
-                        .commit_files
-                        .values()
-                        .any(|files| files.get(path).is_some_and(|b| b == &body));
-                    ledger.always("blob_read_matches_known_state", matches_known, step, || {
-                        format!(
-                            "GET blob {refname}/{path} returned unknown content ({} bytes): {:?}",
-                            body.len(),
-                            String::from_utf8_lossy(&body)
-                        )
-                    });
-                    if matches_known {
-                        ledger.sometimes("blob_read_succeeded", true);
-                    }
+                let r = oracle::resolve(&meta.loaded, refname, &self.client);
+                let check = oracle::check_blob(status, &body, path, &r, &self.client);
+                ledger.always("blob_read_matches_ref", check.is_ok(), step, || {
+                    format!(
+                        "GET blob {refname}/{path} -> HTTP {status}: {}",
+                        check.as_ref().unwrap_err()
+                    )
+                });
+                if status == 200 && check.is_ok() {
+                    ledger.sometimes("blob_read_succeeded", true);
                 }
                 format!("done blob({refname}/{path}) -> HTTP {status}")
             }
             (OpMeta::BlameRead { refname, path }, GuestResult::Http { status, body, .. }) => {
-                if status == 200 {
-                    let check = verify_blame_json(&body, path, &self.client);
-                    let ok = check.is_ok();
-                    ledger.always("blame_200_matches_oracle", ok, step, || {
-                        format!(
-                            "GET blame {refname}/{path} failed semantic check: {}",
-                            check.unwrap_err()
-                        )
-                    });
-                    if ok {
-                        ledger.sometimes("blame_read_succeeded", true);
-                    }
+                let r = oracle::resolve(&meta.loaded, refname, &self.client);
+                let check = oracle::check_blame(status, &body, path, &r, &self.client);
+                ledger.always("blame_matches_history", check.is_ok(), step, || {
+                    format!(
+                        "GET blame {refname}/{path} -> HTTP {status}: {}",
+                        check.as_ref().unwrap_err()
+                    )
+                });
+                if status == 200 && check.is_ok() {
+                    ledger.sometimes("blame_read_succeeded", true);
                 }
                 format!("done blame({refname}/{path}) -> HTTP {status}")
             }
             (OpMeta::TreeRead { refname, subdir }, GuestResult::Http { status, body, .. }) => {
-                if status == 200 {
-                    let valid = serde_json::from_slice::<serde_json::Value>(&body).is_ok();
-                    ledger.always("tree_200_valid_json", valid, step, || {
-                        format!("GET tree {refname} ({subdir:?}) returned invalid JSON")
-                    });
-                    if valid {
-                        ledger.sometimes("tree_read_succeeded", true);
-                        if subdir.is_some() {
-                            ledger.sometimes("tree_subdir_read_succeeded", true);
-                        }
+                let r = oracle::resolve(&meta.loaded, refname, &self.client);
+                let dir = subdir.as_deref().unwrap_or("");
+                let check = oracle::check_tree(status, &body, dir, &r, &self.client);
+                ledger.always("tree_matches_commit", check.is_ok(), step, || {
+                    format!(
+                        "GET tree {refname}/{dir} -> HTTP {status}: {}",
+                        check.as_ref().unwrap_err()
+                    )
+                });
+                if status == 200 && check.is_ok() {
+                    ledger.sometimes("tree_read_succeeded", true);
+                    if subdir.is_some() {
+                        ledger.sometimes("tree_subdir_read_succeeded", true);
                     }
                 }
-                format!("done tree({refname}/{subdir:?}) -> HTTP {status}")
+                format!("done tree({refname}/{dir}) -> HTTP {status}")
             }
             (OpMeta::RefsApi, GuestResult::Http { status, body, .. }) => {
-                if status == 200 {
-                    let valid = serde_json::from_slice::<serde_json::Value>(&body).is_ok();
-                    ledger.always("refs_api_200_valid_json", valid, step, || {
-                        "GET /api/refs returned invalid JSON".to_string()
-                    });
-                    if valid {
-                        ledger.sometimes("refs_api_succeeded", true);
-                    }
+                let check = oracle::check_refs(status, &body, &meta.loaded, &self.client);
+                ledger.always("refs_api_matches_state", check.is_ok(), step, || {
+                    format!("GET /api/refs: {}", check.as_ref().unwrap_err())
+                });
+                if status == 200 && check.is_ok() {
+                    ledger.sometimes("refs_api_succeeded", true);
                 }
                 format!("done refs-api -> HTTP {status}")
             }
@@ -485,7 +505,7 @@ impl Target for GitServerTarget {
 // Deep git-server storage, graph, pack, and blame invariants
 // ---------------------------------------------------------------------------
 
-fn block_on_ready<F: Future>(fut: F) -> F::Output {
+pub(crate) fn block_on_ready<F: Future>(fut: F) -> F::Output {
     fn clone(_: *const ()) -> RawWaker {
         RawWaker::new(std::ptr::null(), &VTABLE)
     }
@@ -773,132 +793,6 @@ fn verify_tree_recursive(
                         te.oid.to_hex()
                     ));
                 }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_fetch_pack(
-    body: &[u8],
-    want_oid: &str,
-    has_have: bool,
-    filtered: bool,
-    shallow: bool,
-    client: &GitClientModel,
-) -> Result<(), String> {
-    use git_server::object::hash_object;
-    use git_server::pack::index::{resolve_pack, NoExternalBases};
-    use git_server::pack::PackScanner;
-    use git_server::pktline::{parse_all, Pkt};
-
-    let pkts = parse_all(body).map_err(|e| format!("pkt-line parse error: {e:?}"))?;
-    let mut in_packfile = false;
-    let mut pack_bytes = Vec::new();
-    for pkt in pkts {
-        if let Pkt::Data(data) = pkt {
-            if !in_packfile {
-                if data == b"packfile\n" {
-                    in_packfile = true;
-                }
-            } else if let Some((&band, payload)) = data.split_first() {
-                if band == 1 {
-                    pack_bytes.extend_from_slice(payload);
-                } else if band == 3 {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    if !in_packfile || pack_bytes.is_empty() {
-        return Err(format!(
-            "missing packfile section (body_len={})",
-            body.len()
-        ));
-    }
-    let mut scanner = PackScanner::new();
-    scanner
-        .feed(&pack_bytes)
-        .map_err(|e| format!("PackScanner::feed error: {e}"))?;
-    let scanned = scanner
-        .finish()
-        .map_err(|e| format!("PackScanner::finish error: {e}"))?;
-
-    // For full (unfiltered, non-shallow, no-have) fetches, verify the returned
-    // pack is completely self-contained and includes the wanted commit + all
-    // of its blobs!
-    if !filtered && !shallow && !has_have {
-        let mem = MemStore::default();
-        let resolved = block_on_ready(resolve_pack(
-            &mem,
-            "fetch.pack",
-            &scanned,
-            &NoExternalBases,
-            Some(&pack_bytes),
-        ))
-        .map_err(|e| format!("full fetch pack failed to self-resolve: {e}"))?;
-
-        let present: BTreeSet<Oid> = resolved.iter().map(|r| r.oid).collect();
-        let want = Oid::from_hex(want_oid).ok_or("invalid want_oid")?;
-        if !present.contains(&want) {
-            return Err(format!(
-                "full fetch pack missing wanted commit {want_oid} (got {} objects)",
-                present.len()
-            ));
-        }
-        if let Some(files) = client.commit_files.get(want_oid) {
-            for (path, content) in files {
-                let blob_oid = hash_object(ObjType::Blob, content);
-                if !present.contains(&blob_oid) {
-                    return Err(format!(
-                        "full fetch pack for {want_oid} missing blob {} ({path})",
-                        blob_oid.to_hex()
-                    ));
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn verify_blame_json(body: &[u8], path: &str, client: &GitClientModel) -> Result<(), String> {
-    let val: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
-    let commit = val["commit"]
-        .as_str()
-        .ok_or("missing `commit` field in blame response")?;
-    let lines = val["lines"]
-        .as_array()
-        .ok_or("missing `lines` array in blame response")?;
-
-    for (idx, entry) in lines.iter().enumerate() {
-        let line_no = entry["line"]
-            .as_u64()
-            .ok_or("blame line missing numeric `line`")?;
-        if line_no as usize != idx + 1 {
-            return Err(format!(
-                "non-contiguous blame line number: expected {}, got {line_no}",
-                idx + 1
-            ));
-        }
-        let blamed_hex = entry["commit"]
-            .as_str()
-            .ok_or("blame line missing `commit`")?;
-        if Oid::from_hex(blamed_hex).is_none() {
-            return Err(format!("invalid blamed commit oid {blamed_hex}"));
-        }
-    }
-
-    if let Some(files) = client.commit_files.get(commit) {
-        if let Some(content) = files.get(path) {
-            let text = String::from_utf8_lossy(content);
-            let expected_lines = text.lines().count();
-            if lines.len() != expected_lines {
-                return Err(format!(
-                    "blame for {commit}/{path} returned {} lines, expected {expected_lines}",
-                    lines.len()
-                ));
             }
         }
     }

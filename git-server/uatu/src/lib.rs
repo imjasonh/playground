@@ -1,5 +1,6 @@
 //! `git-server` deterministic Wasm VM test harness powered by `uatu`.
 
+pub mod oracle;
 pub mod protocol;
 pub mod services;
 pub mod target;

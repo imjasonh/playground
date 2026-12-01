@@ -111,7 +111,7 @@ fn main() {
     let tree = |st: &RepoState, scope: FilelogScope| {
         let segs = block_on(load_filelog_scoped(&store, "r", st, &scope)).unwrap();
         let view = FileLogView::new(&segs);
-        assert!(view.latest_for_prefix(tree_prefix).is_some());
+        assert!(!view.commits_under(tree_prefix).is_empty());
     };
 
     println!("{:<44} {:>12} {:>12}", "query", "wall/query", "R2 classB");

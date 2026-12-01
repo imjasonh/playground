@@ -7,6 +7,7 @@
 mod common;
 
 use common::{deterministic_noise, git, git_try, write_file, TestServer};
+use git_server::storage::Store;
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -270,13 +271,91 @@ fn blame_multi_commit_history() {
     git(&src, &["add", "."]);
     git(&src, &["commit", "-q", "-m", "c3"]);
 
-    // Three separate pushes: exercises the file-log prev-pointer chain across
-    // segments.
+    // Three separate pushes: exercises the file-log chain across segments.
     git(&src, &["push", "-q", "origin", "HEAD~2:refs/heads/main"]);
     git(&src, &["push", "-q", "origin", "HEAD~1:refs/heads/main"]);
     git(&src, &["push", "-q", "origin", "main"]);
 
     assert_blame_matches(&server, &src, "poem.txt");
+}
+
+/// Blame and tree attribution follow the requested ref's history, even when
+/// another branch changed the same paths, to the same content, more recently
+/// in the file-log.
+#[test]
+fn reads_follow_the_ref_not_other_branches() {
+    let server = TestServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q", "-b", "main", "."]);
+    git(&src, &["remote", "add", "origin", &server.url("forked")]);
+    write_file(&src, "f.txt", "a\n");
+    write_file(&src, "dir/x.txt", "x\n");
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-q", "-m", "base"]);
+    git(&src, &["push", "-q", "origin", "main"]);
+
+    git(&src, &["checkout", "-q", "-b", "feature"]);
+    write_file(&src, "f.txt", "a\nb\n");
+    write_file(&src, "dir/x.txt", "x\ny\n");
+    git(&src, &["commit", "-q", "-am", "feature"]);
+    git(&src, &["push", "-q", "origin", "feature"]);
+
+    git(&src, &["checkout", "-q", "main"]);
+    write_file(&src, "f.txt", "a\nb\n");
+    git(&src, &["commit", "-q", "-am", "same content on main"]);
+    write_file(&src, "f.txt", "a\nb\nc\n");
+    git(&src, &["commit", "-q", "-am", "more on main"]);
+    git(&src, &["push", "-q", "origin", "main"]);
+
+    assert_blame_matches(&server, &src, "f.txt");
+
+    let last = |refname: &str, path: &str| {
+        let out = git(&src, &["log", "-1", "--format=%H", refname, "--", path]);
+        out.trim().to_string()
+    };
+    for refname in ["main", "feature"] {
+        let (status, body) = server.get(&format!("/api/forked/tree/{refname}"));
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let tree: Value = serde_json::from_slice(&body).unwrap();
+        for e in tree["entries"].as_array().unwrap() {
+            let name = e["name"].as_str().unwrap();
+            assert_eq!(
+                e["last_commit"].as_str().unwrap(),
+                last(refname, name),
+                "{refname}:{name}"
+            );
+        }
+    }
+}
+
+/// A ref whose commit can't be read is a server error, not a missing ref.
+#[test]
+fn unreadable_ref_is_500_not_404() {
+    let server = TestServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q", "-b", "main", "."]);
+    git(&src, &["remote", "add", "origin", &server.url("lost")]);
+    write_file(&src, "f.txt", "f\n");
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-q", "-m", "one"]);
+    git(&src, &["push", "-q", "origin", "main"]);
+
+    // Lose the pack but keep its index, so the commit is listed yet unreadable.
+    for key in server.store.keys() {
+        if key.ends_with(".pack") {
+            futures::executor::block_on(server.store.delete(&key)).unwrap();
+        }
+    }
+    for api in ["file/main/f.txt", "tree/main", "blame/main/f.txt"] {
+        let (status, body) = server.get(&format!("/api/lost/{api}"));
+        assert_eq!(status, 500, "{api}: {}", String::from_utf8_lossy(&body));
+    }
+    let (status, _) = server.get("/api/lost/tree/nope");
+    assert_eq!(status, 404);
 }
 
 /// Branches, deletes, and annotated tags.

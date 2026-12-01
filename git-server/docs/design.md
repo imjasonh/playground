@@ -213,8 +213,9 @@ versions = 200k records, 90 shards):
 
 In the whole-lifecycle benchmark (1000 commits × 10k files, post-repack),
 tree API latency went from ~90 ms to ~5 ms and blame from ~55 ms to ~10 ms.
-Read APIs build a one-pass `FileLogView` (newest record per path, ordered so
-directory-prefix queries are range scans) over whatever shards were loaded.
+Read APIs build a one-pass `FileLogView` (every record per path, newest
+first, ordered so directory-prefix queries are range scans) over whatever
+shards were loaded.
 A remaining planned addition is an in-isolate parsed-shard cache keyed by
 shard key (shards are immutable, so caching is trivially safe). The Worker
 already keeps an isolate-local byte cache of file-log objects (plain GSFL
@@ -227,24 +228,31 @@ map is written to `{repo}/filelog-tips`, so a new isolate reads that one
 object. A push that started from an older snapshot leaves a newer map in
 place.
 
-* **Directory listing with attribution**: newest record per path (or path
-  prefix, for subdirectories) across segments, newest segment first.
-* **Blame**: hop the chain to enumerate the file's versions newest→oldest
-  (stopping at the introducing `Add`), read only those blob versions, and
-  diff adjacent pairs (Myers, on line hashes, with an edit-distance cap):
-  lines matching the older version inherit attribution; the rest belong to
-  the newer commit. Cost ∝ the file's own change count — independent of repo
-  history. The integration tests verify blame output line-by-line against
-  `git blame`.
+Records are diffs against the first parent, so every path in a commit's
+tree has a record at that commit or at one of its first-parent ancestors,
+and that record holds the blob the commit has. Reads use that fact instead
+of the newest record in the repository, which can belong to another branch:
 
-**Documented approximation**: the chain follows the first-parent line as
-recorded at push time, so blame behaves like `git blame --first-parent` when
-concurrent branches touch the same path, and the prototype's "latest record
-for path" starting point is exact for tip commits (the UI case) but can pick
-the wrong side of unmerged concurrent branches. The fix (planned, not built):
-record per-branch chain heads in the state document, and start the chain from
-the pushed ref's own head. Renames are not followed (as with `git blame`
-without `-C`).
+* **Last change to a path**: among the path's records, the ones holding the
+  blob the commit has. When there is one, it is the answer. Otherwise, walk
+  first parents from the commit to the first one with a record for the path.
+* **Directory listing with attribution**: the last change for each file, and
+  for each subdirectory a first-parent walk to the first commit with a record
+  under its prefix.
+* **Blame**: from the last change at the requested commit, step to the last
+  change at that version's first parent, and so on, to enumerate the file's
+  versions newest→oldest (stopping at the introducing `Add`). Read only those
+  blob versions, and diff adjacent pairs (Myers, on line hashes, with an
+  edit-distance cap): lines matching the older version inherit attribution;
+  the rest belong to the newer commit. When each version's blob is unique
+  among the path's records, cost ∝ the file's own change count — independent
+  of repo history. The integration tests verify blame output line-by-line
+  against `git blame`.
+
+Blame behaves like `git blame --first-parent`: a line that a merge brought in
+belongs to the merge. Renames are not followed (as with `git blame` without
+`-C`). The push-time `prev_commit` and `prev_blob` fields predate this and
+reads no longer use them.
 
 ## Repacking (scheduled maintenance)
 
