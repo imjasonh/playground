@@ -20,7 +20,9 @@ And fortunately (for me; Antithesis probably doesn't care), because Cloudflare W
 
 ## Uatu, the Watcher
 
-Uatu uses [wasmtime](https://github.com/bytecodealliance/wasmtime) to run the Wasm server, with all sources of non-determinism stubbed out. Time is frozen until told otherwise. Random numbers aren't random at all. Network requests from the Git server only go to Cloudflare, and those are stubbed to exhibit bad behavior when asked. If it reached the actual internet, those responses could be stubbed out in a similar way.
+Uatu is a deterministic-state-testing VM harness, optimized for testing Wasm binaries. You can find it here: https://github.com/imjasonh/playground/tree/main/uatu
+
+Uatu uses [wasmtime](https://github.com/bytecodealliance/wasmtime) to run the Wasm server, with all sources of non-determinism stubbed out. Time is frozen until told otherwise. Random numbers aren't random at all. Network requests from the Git server only go to Cloudflare, and those are stubbed to exhibit bad behavior when asked. If it reached out to the actual internet, those responses could be stubbed out in a similar way.
 
 Every incoming request is recorded, as is every outgoing request, and every response or crash. Uatu sends a ton of different requests to the server, recording the state of the Wasm VM at each observation, and checks a set of described invariants, like, "no packfile can cause a 500 -- only clean rejections, or successful pushes", or "after a repack, no data is lost", or "packfile IDs are unique". As it runs and records and checks invariants, it also instruments the server to see if any new code paths were hit during each run, and if so, it records that too, and replays from there to see what else it can discover and stress-test. With the stubbed Cloudflare clients, it can inject failures to simulate R2 being unavailable or slow, or claiming to have accepted a write when it actually dropped it on the floor.
 
