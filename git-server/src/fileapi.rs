@@ -3,12 +3,12 @@
 //! `GET /api/<repo>/file/<refish>/<path>` — raw blob bytes.
 //! `GET /api/<repo>/tree/<refish>/<path>` — JSON listing with last-commit
 //! attribution per entry (the "files in a directory" blame view), served
-//! from the push-time file-log index — no history walk.
+//! from the push-time file-log index along the commit's first-parent line.
 
 use crate::object::{ObjType, Oid};
 use crate::odb::Odb;
 use crate::refs::RepoState;
-use crate::repo::{FileLogSegment, FileLogView};
+use crate::repo::{first_parent_hit, last_change, FileLogSegment, FileLogView};
 use serde::Serialize;
 
 /// Resolve a "refish" — a full hex oid, `HEAD`, a branch, or a tag — to a
@@ -97,7 +97,8 @@ pub struct TreeEntryInfo {
     /// Blob size (absent for trees).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// Last commit that touched this entry (from the file-log index).
+    /// Last first-parent ancestor that changed this entry (from the file-log
+    /// index).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,14 +129,19 @@ pub async fn list_tree(
             format!("{path}/{}", e.name)
         };
         let (kind, size, last) = if e.is_tree() {
-            (
-                "tree",
-                None,
-                view.latest_for_prefix(&format!("{full_path}/")),
-            )
+            // No record names a directory, so find the newest ancestor that
+            // changed anything under it.
+            let under = view.commits_under(&format!("{full_path}/"));
+            let hit = first_parent_hit(odb, commit, |c| under.contains_key(c)).await?;
+            let last = hit.and_then(|c| {
+                let c = c.to_hex();
+                under.get(c.as_str()).map(|&t| (c, t))
+            });
+            ("tree", None, last)
         } else {
             let size = odb.locate(e.oid).map(|(_, rec)| rec.size);
-            ("blob", size, view.latest_for_path(&full_path))
+            let last = last_change(odb, view.records(&full_path), commit, e.oid).await?;
+            ("blob", size, last.map(|r| (r.commit.clone(), r.time)))
         };
         out.push(TreeEntryInfo {
             name: e.name.clone(),
@@ -143,8 +149,8 @@ pub async fn list_tree(
             kind,
             oid: e.oid.to_hex(),
             size,
-            last_commit: last.map(|r| r.commit.clone()),
-            last_commit_time: last.map(|r| r.time),
+            last_commit_time: last.as_ref().map(|(_, t)| *t),
+            last_commit: last.map(|(c, _)| c),
         });
     }
     Ok(Some(out))

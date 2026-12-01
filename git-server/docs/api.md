@@ -118,8 +118,10 @@ Raw bytes of a blob at a ref/commit, as `application/octet-stream`.
 `404` if the path is absent or names a directory. `404` if the repo is empty.
 
 ### `GET /api/<repo>/tree/<refish>/<path>`
-Directory listing, with each entry attributed to the commit that last touched
-it (from the push-time file-log index — no history walk). `<path>` empty =
+Directory listing, with each entry attributed to the newest commit on the
+resolved commit's first-parent line that changed it, like
+`git log --first-parent -1 -- <entry>`. The push-time file-log index answers
+this; another branch's changes to the same path never count. `<path>` empty =
 root tree. `404` if the path isn't a directory.
 
 ```jsonc
@@ -133,7 +135,7 @@ root tree. `404` if the path isn't a directory.
       "kind": "blob",         // "blob" | "tree"
       "oid": "<oid>",
       "size": 2048,           // blobs only; omitted for trees
-      "last_commit": "<oid>", // commit that last touched this entry; omitted if unknown
+      "last_commit": "<oid>", // first-parent commit that last changed this entry; omitted if unknown
       "last_commit_time": 1700000000  // epoch seconds; omitted if unknown
     }
   ]
@@ -141,10 +143,10 @@ root tree. `404` if the path isn't a directory.
 ```
 
 ### `GET /api/<repo>/blame/<refish>/<path>`
-Per-line attribution for a file, powered by the push-time file-log chain
+Per-line attribution for a file, powered by the push-time file-log index
 (cost is proportional to the file's own change count, not repo history).
-Follows the first-parent line (like `git blame --first-parent`); no rename
-following. `404` if the path has no blame (never touched / not a file).
+Follows the resolved commit's first-parent line (like
+`git blame --first-parent`); no rename following. `404` if the path has no blame (never touched / not a file).
 
 ```jsonc
 {

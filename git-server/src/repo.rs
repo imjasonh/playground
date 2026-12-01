@@ -64,9 +64,9 @@ pub struct FileLogRecord {
     pub change: Change,
     /// Blob oid after the change (empty for deletes).
     pub blob: String,
-    /// The previous (commit, blob) that touched this path, forming a chain
-    /// the blame engine hops without walking history. Computed at push time
-    /// along the first-parent line.
+    /// The previous (commit, blob) that touched this path in the repository
+    /// when the push landed, possibly on another branch. Read APIs don't use
+    /// it: see [`last_change`].
     pub prev_commit: Option<String>,
     pub prev_blob: Option<String>,
 }
@@ -822,39 +822,87 @@ pub fn records_for_path<'a>(segments: &'a [FileLogSegment], path: &str) -> Vec<&
     out
 }
 
-/// A per-request lookup index over the file-log: newest record per path,
-/// built in one pass so N lookups cost N·log(paths) instead of N full scans.
+/// A per-request lookup index over the file-log, built in one pass so N
+/// lookups cost N·log(paths) instead of N full scans.
 pub struct FileLogView<'a> {
-    /// path → newest record. Ordered so prefix queries are range scans.
-    newest: BTreeMap<&'a str, &'a FileLogRecord>,
+    /// path → its records, newest first. Ordered so prefix queries are range
+    /// scans.
+    by_path: BTreeMap<&'a str, Vec<&'a FileLogRecord>>,
 }
 
 impl<'a> FileLogView<'a> {
     /// `segments` newest-first (as [`load_filelog`] returns them).
     pub fn new(segments: &'a [FileLogSegment]) -> Self {
-        let mut newest: BTreeMap<&str, &FileLogRecord> = BTreeMap::new();
-        // Oldest→newest so later (newer) records overwrite earlier ones.
-        for seg in segments.iter().rev() {
-            for r in &seg.records {
-                newest.insert(r.path.as_str(), r);
+        let mut by_path: BTreeMap<&str, Vec<&FileLogRecord>> = BTreeMap::new();
+        for seg in segments {
+            for r in seg.records.iter().rev() {
+                by_path.entry(r.path.as_str()).or_default().push(r);
             }
         }
-        FileLogView { newest }
+        FileLogView { by_path }
     }
 
-    /// The newest record that touched `path`.
-    pub fn latest_for_path(&self, path: &str) -> Option<&'a FileLogRecord> {
-        self.newest.get(path).copied()
+    /// Every record for `path`, on any branch, newest first.
+    pub fn records(&self, path: &str) -> &[&'a FileLogRecord] {
+        self.by_path.get(path).map_or(&[], Vec::as_slice)
     }
 
-    /// The newest record under `prefix` (for directory "last commit" views).
-    pub fn latest_for_prefix(&self, prefix: &str) -> Option<&'a FileLogRecord> {
-        self.newest
+    /// The commits with a record under `prefix`, with their commit times.
+    pub fn commits_under(&self, prefix: &str) -> HashMap<&'a str, i64> {
+        self.by_path
             .range(prefix..)
             .take_while(|(k, _)| k.starts_with(prefix))
-            .map(|(_, r)| *r)
-            .max_by_key(|r| r.time)
+            .flat_map(|(_, rs)| rs.iter().map(|r| (r.commit.as_str(), r.time)))
+            .collect()
     }
+}
+
+/// Most first-parent hops a read API walks before it gives up.
+const MAX_FIRST_PARENT_HOPS: usize = 4096;
+
+/// The newest first-parent ancestor of `from`, itself included, for which
+/// `hit` holds.
+pub async fn first_parent_hit(
+    odb: &Odb<'_>,
+    from: Oid,
+    hit: impl Fn(&str) -> bool,
+) -> Result<Option<Oid>, String> {
+    let mut cur = from;
+    for _ in 0..MAX_FIRST_PARENT_HOPS {
+        if hit(&cur.to_hex()) {
+            return Ok(Some(cur));
+        }
+        match odb.read_commit(cur).await?.parents.first() {
+            Some(&p) => cur = p,
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The record of the newest first-parent ancestor of `from`, itself
+/// included, that changed a path, given every record for the path and the
+/// blob `from` holds there.
+///
+/// That ancestor's record holds the same blob. When only one record does,
+/// it is the answer with no history walk; records on other branches can
+/// share the path but rarely the blob.
+pub async fn last_change<'a>(
+    odb: &Odb<'_>,
+    records: &[&'a FileLogRecord],
+    from: Oid,
+    blob: Oid,
+) -> Result<Option<&'a FileLogRecord>, String> {
+    let blob = blob.to_hex();
+    let mut same = records.iter().filter(|r| r.blob == blob);
+    if let (Some(r), None) = (same.next(), same.next()) {
+        return Ok(Some(r));
+    }
+    let hit = first_parent_hit(odb, from, |c| records.iter().any(|r| r.commit == c)).await?;
+    Ok(hit.and_then(|c| {
+        let c = c.to_hex();
+        records.iter().find(|r| r.commit == c).copied()
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,10 +1944,10 @@ mod tests {
             for p in 0..3_000u32 {
                 if p % 20 == 7 {
                     let path = format!("dir07/subdir/file{p:05}.txt");
-                    assert!(view.latest_for_path(&path).is_some(), "{path} visible");
+                    assert!(!view.records(&path).is_empty(), "{path} visible");
                 }
             }
-            assert!(view.latest_for_prefix("dir07/").is_some());
+            assert!(!view.commits_under("dir07/").is_empty());
 
             // Scoped load must return a strict subset of the whole log.
             clear_filelog_cache_for_test();

@@ -2,26 +2,27 @@
 //!
 //! The classic blame algorithm walks the whole commit graph diffing trees to
 //! find when a path changed — unaffordable in a Worker. Instead, every push
-//! records, per changed path, a link to the *previous* (commit, blob) that
-//! touched that path (see [`crate::repo::FileLogRecord`]). Blame then:
+//! records each path a commit changed against its first parent (see
+//! [`crate::repo::FileLogRecord`]). Blame then:
 //!
-//! 1. hops that chain to enumerate the file's versions, newest → oldest
-//!    (one small index lookup, zero history walking);
+//! 1. enumerates the file's versions, newest → oldest, along the commit's
+//!    first-parent line: each version's predecessor is the record holding
+//!    the blob the version's parent had ([`crate::repo::last_change`]);
 //! 2. reads only the blob versions of *this file* from the odb;
 //! 3. diffs each adjacent pair ([`crate::diff`]), attributing lines to the
 //!    version where they first appear.
 //!
-//! Cost is proportional to the file's own change count, not repo history.
-//!
-//! Known approximation (documented in docs/design.md): the chain follows the
-//! first-parent line as recorded at push time. Histories with concurrent
-//! branches touching the same path can attribute a line to the merge-side
-//! commit rather than the original author, like `git blame --first-parent`.
+//! When a blob is unique among the path's records, a hop costs one commit
+//! read and the path's trees, so cost follows the file's own change count.
+//! A blob that recurs costs a first-parent walk to the record. Like
+//! `git blame --first-parent`, a line that a merge brought in is attributed
+//! to the merge.
 
 use crate::diff::{match_lines, split_lines};
-use crate::object::{parse_commit, ObjType, Oid};
+use crate::fileapi::resolve_path;
+use crate::object::{is_tree_mode, ObjType, Oid};
 use crate::odb::Odb;
-use crate::repo::{Change, FileLogSegment};
+use crate::repo::{last_change, Change, FileLogSegment};
 use serde::Serialize;
 
 /// Attribution for one line of the blamed file.
@@ -53,61 +54,21 @@ pub async fn blame(
     path: &str,
 ) -> Result<Option<Vec<BlameLine>>, String> {
     // All of the path's records, newest first, collected in ONE pass over the
-    // segments (the chain is then resolved from a commit→record map instead
-    // of re-scanning per hop).
+    // segments.
     let path_records = crate::repo::records_for_path(segments, path);
     if path_records.is_empty() {
         return Ok(None);
     }
-    let by_commit: std::collections::HashMap<&str, &crate::repo::FileLogRecord> = path_records
-        .iter()
-        .map(|r| (r.commit.as_str(), *r))
-        .collect();
-
-    // Find the starting record along `at_commit`'s first-parent ancestry:
-    // exact hit if `at_commit` touched `path`, otherwise walk first parents
-    // until we hit the most recent ancestor that did. Falling back to
-    // `path_records[0]` would leak another branch's version of `path`.
-    let start = {
-        let mut found = None;
-        let mut cur = Some(at_commit);
-        let mut hops = 0usize;
-        while let Some(cid) = cur {
-            let hex = cid.to_hex();
-            if let Some(&rec) = by_commit.get(hex.as_str()) {
-                found = Some(rec);
-                break;
-            }
-            hops += 1;
-            if hops >= 4096 {
-                break;
-            }
-            let bytes = match odb.read_typed(cid, ObjType::Commit).await {
-                Ok(b) => b,
-                Err(_) => break,
-            };
-            let parsed = match parse_commit(&bytes) {
-                Ok(c) => c,
-                Err(_) => break,
-            };
-            cur = parsed.parents.first().copied();
-        }
-        match found {
-            Some(rec) => rec,
-            None => return Ok(None),
-        }
+    let blob = match resolve_path(odb, at_commit, path).await? {
+        Some((mode, blob)) if !is_tree_mode(&mode) => blob,
+        _ => return Ok(None),
     };
-    if start.change == Change::Delete {
-        return Ok(None);
-    }
 
     // Build the version chain, newest first, stopping at the introducing Add.
     let mut versions: Vec<Version> = Vec::new();
-    let mut cursor = Some(start);
+    let mut cursor = last_change(odb, &path_records, at_commit, blob).await?;
     while let Some(rec) = cursor {
         if rec.change == Change::Delete {
-            // A delete inside the chain: everything newer was a re-add;
-            // attribution stops at the re-add.
             break;
         }
         versions.push(Version {
@@ -118,9 +79,13 @@ pub async fn blame(
         if rec.change == Change::Add {
             break;
         }
-        cursor = match (&rec.prev_commit, &rec.prev_blob) {
-            (Some(pc), Some(_)) => by_commit.get(pc.as_str()).copied(),
-            _ => None,
+        let commit = Oid::from_hex(&rec.commit).ok_or("corrupt filelog commit oid")?;
+        let Some(parent) = odb.read_commit(commit).await?.parents.first().copied() else {
+            break;
+        };
+        cursor = match resolve_path(odb, parent, path).await? {
+            Some((_, prev)) => last_change(odb, &path_records, parent, prev).await?,
+            None => None,
         };
     }
     if versions.is_empty() {
