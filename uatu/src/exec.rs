@@ -1,14 +1,15 @@
-//! `uatu exec`: runs a WASI program, such as a Go test binary, many times
-//! in the simulator, and shrinks the first failing run.
+//! `uatu exec`: runs a WASI program, such as a Go or Rust test binary, many
+//! times in the simulator, and shrinks the first failing run.
 //!
 //! The program draws values with `uatu.draw` and reports properties with
-//! `uatu.assert`, usually through the Go SDK in `uatu/go`. Each run is one
-//! operation of a fresh universe with a new seed, so each run of the program
-//! sees different draws, a different `random_get` stream, and a different
-//! start time. A run fails when the program fails an `always` assertion,
-//! exits nonzero, or a Go test prints `--- FAIL`. uatu then shrinks the
-//! run's choices toward zero and prints the shrunk run's output, so the
-//! draws the program logged are the smaller ones.
+//! `uatu.assert`, usually through the Go SDK in `uatu/go` or the Rust SDK
+//! in `uatu/rust`. Each run is one operation of a fresh universe with a new
+//! seed, so each run of the program sees different draws, a different
+//! `random_get` stream, and a different start time. A run fails when the
+//! program fails an `always` assertion, exits nonzero, or a Go test prints
+//! `--- FAIL`. uatu then shrinks the run's choices toward zero and prints
+//! the shrunk run's output, so the draws the program logged are the
+//! smaller ones.
 //!
 //! `go test -exec 'uatu exec'` runs a test binary as
 //! `uatu exec pkg.test -test.paniconexit0 -test.timeout=10m0s ...` in the
@@ -18,6 +19,12 @@
 //! provide, and benchmarks, which can't time anything because the guest's
 //! clock stands still during a run. It stops searching a test once 90% of
 //! `-test.timeout` has passed.
+//!
+//! Cargo runs a `wasm32-wasip1` test binary as `uatu exec test.wasm
+//! [args...]` in the package's directory when `uatu exec` is the target's
+//! runner. For a binary built with libtest, uatu lists the tests that the
+//! arguments select and runs each one on its own with `--exact
+//! --nocapture`, keeping `--ignored` and `--include-ignored`.
 //!
 //! Environment variables:
 //!
@@ -37,7 +44,7 @@
 //!   uses the arguments the recipe saved.
 //!
 //! A relative path in `UATU_DB` or `UATU_REPLAY` is resolved from the
-//! package's directory, where `go test` runs the binary.
+//! package's directory, where `go test` and `cargo test` run the binary.
 
 use crate::command::{failure_detail, CommandTarget, Mode};
 use crate::db;
@@ -164,9 +171,40 @@ fn go_duration(s: &str) -> Option<Duration> {
     (total > 0.0).then(|| Duration::from_secs_f64(total))
 }
 
-fn is_go_test(args: &[String]) -> bool {
-    args.iter().any(|a| a.starts_with("-test."))
+/// The test framework that built a program, which decides how uatu lists
+/// and runs its tests.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Harness {
+    /// A Go test binary, run by `go test -exec`.
+    Go,
+    /// A Rust test binary built with libtest, run by Cargo's target runner.
+    Libtest,
+    /// Any other program, run as a whole.
+    Plain,
 }
+
+impl Harness {
+    fn detect(raw: &[u8], args: &[String]) -> Self {
+        if args.iter().any(|a| a.starts_with("-test.")) {
+            Harness::Go
+        } else if is_libtest(raw) {
+            Harness::Libtest
+        } else {
+            Harness::Plain
+        }
+    }
+}
+
+/// Reports whether a module holds libtest's usage text. Cargo runs a test
+/// binary with no arguments, so the module is the only sign of libtest.
+fn is_libtest(raw: &[u8]) -> bool {
+    const USAGE: &[u8] = b"Run ignored and not ignored tests";
+    raw.windows(USAGE.len()).any(|w| w == USAGE)
+}
+
+/// The libtest flags that pick which tests run, to pass on when running
+/// one test.
+const LIBTEST_RUN_FLAGS: [&str; 2] = ["--ignored", "--include-ignored"];
 
 /// The value of `-test.<name>` in `args`, in either `-x=v` or `-x v` form.
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -241,7 +279,11 @@ fn quote_meta(name: &str) -> String {
 
 struct Runner {
     compiled: DetEngine,
+    /// The program's file name, which is its `argv[0]`.
     program: String,
+    /// The program's absolute path.
+    wasm: PathBuf,
+    harness: Harness,
     settings: Settings,
     /// When to stop searching for failures, from `-test.timeout`.
     deadline: Option<Instant>,
@@ -291,29 +333,51 @@ impl Runner {
         Ok(Self::judge(u))
     }
 
-    /// Prints a run's output. For one test of several, drops the binary's
-    /// closing `PASS` or `FAIL` line, and drops the test's own `--- PASS`
-    /// line when uatu fails it.
-    fn print_output(out: Option<&CommandOutput>, test: Option<&str>, failed: bool) {
+    /// Prints a run's output. For one Go test of several, drops the
+    /// binary's closing `PASS` or `FAIL` line, and drops the test's own
+    /// `--- PASS` line when uatu fails it. For one libtest test, drops the
+    /// output of a passing test, as libtest's capture does, and libtest's
+    /// own lines around a failing one, since uatu prints its own.
+    fn print_output(&self, out: Option<&CommandOutput>, test: Option<&str>, failed: bool) {
         let Some(out) = out else { return };
         let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if let Some(t) = test {
-            if let Some(s) = stdout
-                .strip_suffix("PASS\n")
-                .or_else(|| stdout.strip_suffix("FAIL\n"))
-            {
-                stdout = s.to_string();
+        let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        match (self.harness, test) {
+            (Harness::Go, Some(t)) => {
+                if let Some(s) = stdout
+                    .strip_suffix("PASS\n")
+                    .or_else(|| stdout.strip_suffix("FAIL\n"))
+                {
+                    stdout = s.to_string();
+                }
+                if failed {
+                    let pass = format!("--- PASS: {t} ");
+                    stdout = stdout
+                        .split_inclusive('\n')
+                        .filter(|l| !l.starts_with(&pass))
+                        .collect();
+                }
             }
-            if failed {
-                let pass = format!("--- PASS: {t} ");
+            (Harness::Libtest, Some(_)) if !failed => {
+                stdout.clear();
+                stderr.clear();
+            }
+            (Harness::Libtest, Some(t)) => {
+                let name = format!("test {t} ... ");
                 stdout = stdout
                     .split_inclusive('\n')
-                    .filter(|l| !l.starts_with(&pass))
+                    .map(|l| l.strip_prefix(&name).unwrap_or(l))
+                    .filter(|l| {
+                        !l.trim().is_empty()
+                            && !l.starts_with("running 1 test")
+                            && !l.starts_with("test result: ")
+                    })
                     .collect();
             }
+            _ => {}
         }
         print!("{stdout}");
-        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        eprint!("{stderr}");
     }
 
     fn replay_hint(&self, test: Option<&str>, path: &Path) -> String {
@@ -323,24 +387,32 @@ impl Runner {
         let me = std::fs::canonicalize(&me)
             .map(|p| p.display().to_string())
             .unwrap_or(me);
-        let run = test
-            .map(|t| format!(" -run {}", sh_quote(&format!("^{}$", quote_meta(t)))))
-            .unwrap_or_default();
         let cwd = std::env::current_dir()
             .map(|d| format!("cd {} && ", sh_quote(&d.display().to_string())))
             .unwrap_or_default();
+        let replay = format!("UATU_REPLAY={}", sh_quote(&path.display().to_string()));
+        if self.harness != Harness::Go {
+            return format!(
+                "{cwd}{replay} {} exec {}",
+                sh_quote(&me),
+                sh_quote(&self.wasm.display().to_string())
+            );
+        }
+        let run = test
+            .map(|t| format!(" -run {}", sh_quote(&format!("^{}$", quote_meta(t)))))
+            .unwrap_or_default();
         format!(
-            "{cwd}UATU_REPLAY={} GOOS=wasip1 GOARCH=wasm go test -count=1 -exec {}{run} .",
-            sh_quote(&path.display().to_string()),
+            "{cwd}{replay} GOOS=wasip1 GOARCH=wasm go test -count=1 -exec {}{run} .",
             sh_quote(&format!("{me} exec")),
         )
     }
 
     /// Searches seeds for a failing run of the program with `args`, and
-    /// shrinks the first one it finds. Returns whether every run passed.
-    fn search(&self, test: Option<&str>, args: &[String]) -> Result<bool, String> {
+    /// shrinks the first one it finds. Returns the first run's output when
+    /// every run passed, and `None` when one failed.
+    fn search(&self, test: Option<&str>, args: &[String]) -> Result<Option<CommandOutput>, String> {
         if !self.replay_saved(test)? {
-            return Ok(false);
+            return Ok(None);
         }
         let engine = self.engine(args);
         let label = test.unwrap_or(&self.program);
@@ -355,7 +427,7 @@ impl Runner {
             if let Some(v) = failure {
                 return self
                     .report_failure(test, args, universe, v, seed, runs)
-                    .map(|()| false);
+                    .map(|()| None);
             }
             sometimes.merge_from(&universe.ledger);
             if first.is_none() {
@@ -375,7 +447,7 @@ impl Runner {
             .filter(|(_, &n)| n == 0)
             .map(|(name, _)| name)
             .collect();
-        Self::print_output(first.as_ref(), test, !never.is_empty());
+        self.print_output(first.as_ref(), test, !never.is_empty());
         if out_of_time {
             eprintln!("uatu: {label}: stopped after {runs} runs to leave time in -test.timeout");
         }
@@ -390,17 +462,17 @@ impl Runner {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            if test.is_some() {
+            if test.is_some() && self.harness == Harness::Go {
                 println!("--- FAIL: {label}");
             }
-            return Ok(false);
+            return Ok(None);
         }
         eprintln!(
             "uatu: {label}: {runs} runs passed (seeds {}..{})",
             self.settings.seed,
             self.settings.seed.wrapping_add(runs - 1)
         );
-        Ok(true)
+        Ok(first)
     }
 
     fn report_failure(
@@ -449,7 +521,7 @@ impl Runner {
         } else {
             recipe.choices = Some(universe.choices.record().to_vec());
         }
-        Self::print_output(output.as_ref(), test, true);
+        self.print_output(output.as_ref(), test, true);
         recipe.argv = Some(self.argv(args));
         recipe.test = test.map(str::to_string);
         let path = db::save(&self.settings.save_dir(), &violation.property, &recipe)?;
@@ -486,7 +558,7 @@ impl Runner {
                     test.unwrap_or(&self.program),
                     v.property
                 );
-                Self::print_output(result.universe.target.last.as_ref(), test, true);
+                self.print_output(result.universe.target.last.as_ref(), test, true);
                 self.print_violation(test, &v, &path);
                 return Ok(false);
             }
@@ -511,9 +583,10 @@ impl Runner {
             &recipe,
         )?);
         let out = result.universe.target.last.as_ref();
-        Self::print_output(out, None, false);
+        self.print_output(out, None, false);
         if out.is_some_and(|o| {
             String::from_utf8_lossy(&o.stderr).contains("testing: warning: no tests to run")
+                || String::from_utf8_lossy(&o.stdout).contains("\nrunning 0 tests\n")
         }) {
             return Err(format!(
                 "{} ran no tests; was {} renamed?",
@@ -561,7 +634,7 @@ impl Runner {
     /// Runs the program once and prints its output.
     fn run_once(&self, args: &[String]) -> Result<bool, String> {
         let result = self.run_seed(&self.engine(args), self.settings.seed)?;
-        Self::print_output(result.universe.target.last.as_ref(), None, false);
+        self.print_output(result.universe.target.last.as_ref(), None, false);
         if let Some(v) = &result.failure {
             eprintln!("uatu: {}: {}", v.property, v.detail);
         }
@@ -584,7 +657,7 @@ impl Runner {
         };
         let mut ok = true;
         if tests.is_empty() {
-            ok = self.search(None, &test_args)?;
+            ok = self.search(None, &test_args)?.is_some();
         } else {
             for t in &tests {
                 if t.starts_with("Example") {
@@ -592,7 +665,7 @@ impl Runner {
                     continue;
                 }
                 let run_args = with_flag(&test_args, "run", &format!("^{}$", quote_meta(t)));
-                ok &= self.search(Some(t), &run_args)?;
+                ok &= self.search(Some(t), &run_args)?.is_some();
                 if !ok && bool_flag(args, "failfast") {
                     break;
                 }
@@ -602,6 +675,77 @@ impl Runner {
             println!("{}", if ok { "PASS" } else { "FAIL" });
         }
         Ok(ok)
+    }
+
+    /// Lists the libtest tests that `args` selects. Benchmarks are left out.
+    fn list_libtest(&self, args: &[String]) -> Result<Vec<String>, String> {
+        let mut list_args = args.to_vec();
+        list_args.push("--list".to_string());
+        let out = self
+            .run_seed(&self.engine(&list_args), self.settings.seed)?
+            .universe
+            .target
+            .last
+            .ok_or("listing the tests did not finish; raise UATU_FUEL")?;
+        if out.exit_code != 0 {
+            return Err(format!(
+                "listing the tests failed: {}",
+                failure_detail(&out)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_suffix(": test"))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Runs each libtest test that `args` selects on its own, as `go_test`
+    /// does for Go, and prints libtest's summary lines.
+    fn libtest(&self, args: &[String]) -> Result<bool, String> {
+        if args.iter().any(|a| a == "--list") {
+            return self.run_once(args);
+        }
+        let tests = self.list_libtest(args)?;
+        println!(
+            "\nrunning {} test{}",
+            tests.len(),
+            if tests.len() == 1 { "" } else { "s" }
+        );
+        let mut failed = Vec::new();
+        let mut ignored = 0;
+        for t in &tests {
+            let mut run_args = vec![t.clone(), "--exact".to_string(), "--nocapture".to_string()];
+            run_args.extend(
+                args.iter()
+                    .filter(|a| LIBTEST_RUN_FLAGS.contains(&a.as_str()))
+                    .cloned(),
+            );
+            match self.search(Some(t), &run_args)? {
+                None => {
+                    println!("test {t} ... FAILED");
+                    failed.push(t);
+                }
+                Some(out) if String::from_utf8_lossy(&out.stdout).contains("; 1 ignored;") => {
+                    println!("test {t} ... ignored");
+                    ignored += 1;
+                }
+                Some(_) => println!("test {t} ... ok"),
+            }
+        }
+        if !failed.is_empty() {
+            println!("\nfailures:");
+            for t in &failed {
+                println!("    {t}");
+            }
+        }
+        println!(
+            "\ntest result: {}. {} passed; {} failed; {ignored} ignored\n",
+            if failed.is_empty() { "ok" } else { "FAILED" },
+            tests.len() - failed.len() - ignored,
+            failed.len(),
+        );
+        Ok(failed.is_empty())
     }
 }
 
@@ -618,15 +762,18 @@ pub fn run(wasm: &Path, args: Vec<String>) -> ExitCode {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "guest".to_string()),
+            wasm: absolute(wasm.to_path_buf()),
+            harness: Harness::detect(&raw, &args),
             settings,
             deadline,
         };
         if let Some(path) = &runner.settings.replay {
-            runner.replay(path, &args)
-        } else if is_go_test(&args) {
-            runner.go_test(&args)
-        } else {
-            runner.search(None, &args)
+            return runner.replay(path, &args);
+        }
+        match runner.harness {
+            Harness::Go => runner.go_test(&args),
+            Harness::Libtest => runner.libtest(&args),
+            Harness::Plain => runner.search(None, &args).map(|o| o.is_some()),
         }
     });
     match result {
@@ -660,7 +807,14 @@ mod tests {
             with_flag(&args, "run", "^TestB$"),
             vec!["-test.paniconexit0", "-test.v", "-test.run=^TestB$"]
         );
-        assert!(is_go_test(&args));
+        assert_eq!(Harness::detect(b"", &args), Harness::Go);
+    }
+
+    #[test]
+    fn detects_libtest() {
+        let raw = b"\0asm...Run ignored and not ignored tests...";
+        assert_eq!(Harness::detect(raw, &[]), Harness::Libtest);
+        assert_eq!(Harness::detect(b"\0asm", &[]), Harness::Plain);
     }
 
     #[test]
@@ -733,11 +887,35 @@ mod tests {
         )
     }
 
+    /// A program that holds libtest's usage text, lists one test named `t`
+    /// whatever its arguments, and asserts that a drawn `u64` is below
+    /// `limit` read as unsigned, so a limit of -1 almost never fails.
+    fn libtest_wat(limit: i64) -> String {
+        format!(
+            r#"(module
+  (import "uatu" "draw" (func $draw (param i64) (result i64)))
+  (import "uatu" "assert" (func $assert (param i32 i32 i32 i32 i32 i32)))
+  (import "{WASI}" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 400) "below_limit")
+  (data (i32.const 500) "Run ignored and not ignored tests")
+  (data (i32.const 600) "t: test\n")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 600))
+    (i32.store (i32.const 4) (i32.const 8))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $assert (i32.const 0) (i32.const 400) (i32.const 11)
+      (i64.lt_u (call $draw (i64.const 0)) (i64.const {limit})) (i32.const 0) (i32.const 0))))"#
+        )
+    }
+
     fn runner(wat_src: &str, db: PathBuf) -> Runner {
         let raw = wat::parse_str(wat_src).unwrap();
         Runner {
             compiled: DetEngine::without_coverage(&raw).unwrap(),
             program: "prog.wasm".to_string(),
+            wasm: PathBuf::from("/tmp/prog.wasm"),
+            harness: Harness::detect(&raw, &[]),
             settings: Settings {
                 runs: 50,
                 seed: 1,
@@ -758,9 +936,9 @@ mod tests {
     fn exec_passes_a_program_whose_assertions_hold() {
         let dir = std::env::temp_dir().join(format!("uatu-exec-pass-{}", std::process::id()));
         let r = runner(&draw_wat(1000, 1000), dir.clone());
-        assert!(r.search(None, &["-x".to_string()]).unwrap());
+        assert!(r.search(None, &["-x".to_string()]).unwrap().is_some());
         assert!(
-            !r.search(None, &[]).unwrap(),
+            r.search(None, &[]).unwrap().is_none(),
             "argc_is_2 fails without the argument"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -772,7 +950,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let r = runner(&draw_wat(0, 600), dir.clone());
         let args = ["-x".to_string()];
-        assert!(!r.search(None, &args).unwrap());
+        assert!(r.search(None, &args).unwrap().is_none());
 
         let entries: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
@@ -796,6 +974,32 @@ mod tests {
             "the saved recipe still fails"
         );
         assert!(r.replay_saved(Some("TestOther")).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exec_runs_each_libtest_test_on_its_own() {
+        let dir = std::env::temp_dir().join(format!("uatu-exec-libtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = runner(&libtest_wat(-1), dir.clone());
+        assert_eq!(r.harness, Harness::Libtest);
+        assert_eq!(r.list_libtest(&[]).unwrap(), vec!["t"]);
+        assert!(r.libtest(&["--ignored".to_string()]).unwrap());
+
+        let r = runner(&libtest_wat(600), dir.clone());
+        assert!(!r.libtest(&["--skip".to_string(), "u".to_string()]).unwrap());
+        let entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1, "one recipe: {entries:?}");
+        let recipe: ReplayRecipe =
+            serde_json::from_str(&std::fs::read_to_string(&entries[0]).unwrap()).unwrap();
+        assert_eq!(
+            recipe.argv.unwrap(),
+            ["prog.wasm", "t", "--exact", "--nocapture"]
+        );
+        assert_eq!(recipe.test.as_deref(), Some("t"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
