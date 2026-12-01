@@ -52,9 +52,9 @@ At the end of a few weeks of on-and-off Lean-proving, it was done: https://githu
 
 It depends on a few third-party crates like [`ed25519_dalek`](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/) and [`p256`](https://docs.rs/p256/latest/p256/), which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that `cargo build` produces, updating any dependency means we have to re-prove the whole thing, which takes a few hours.
 
-Because I don't care at all about performance, I'm sure this thing is going to be hella-slow and hella-battery-hungry anyway, and again, any updates to the code to fix that would require a multi-hour CI run, so don't hold your breath. I did actually see it boot and OTA-update a few times though, and that was enough for me.
+Because I don't care at all about performance, I'm sure this thing is going to be hella-slow and hella-battery-hungry, and again, any updates to the code to fix that would require a multi-hour CI run, so don't hold your breath. I did actually see it boot and OTA-update a few times though, and that was enough for me.
 
-Updating the trust policy to support other publishers is also technically feasible, but making that secure requires physically burning an [eFuse](https://en.wikipedia.org/wiki/EFuse) on the device that can't be undone, so I haven't bothered testing that. If Sigstore ever has to emergency-rotate their root of trust, maybe I'll give it a shot.
+Updating the trust policy to support other publishers is also technically feasible, but making that secure would require physically burning an [eFuse](https://en.wikipedia.org/wiki/EFuse) on the device, and that can't be undone, so I haven't bothered testing that. If Sigstore ever has to emergency-rotate their root of trust, maybe I'll give it a shot.
 
 ## Conclusion
 
