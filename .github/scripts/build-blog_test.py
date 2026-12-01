@@ -135,12 +135,19 @@ def test_markdown_github_alert_and_inline_code_heading() -> None:
     html = bb.markdown_to_html(
         "# `pasta`\n\n"
         "> [!IMPORTANT]\n"
-        "> Be careful with `cue`.\n"
+        "> Be careful with `cue`.\n\n"
+        "> [!WARNING]\n"
+        "> Second alert.\n\n"
+        "-----\n"
     )
     check("<h1><code>pasta</code></h1>" in html, "code in heading")
     check('class="alert alert-important"' in html, "alert class")
     check("Important" in html, "alert label")
     check("<code>cue</code>" in html, "code inside alert")
+    check('class="alert alert-warning"' in html, "second alert separated by blank line")
+    check("[!WARNING]" not in html, "second alert marker not leaked into first alert")
+    check("<hr>" in html, "5-dash horizontal rule renders as hr")
+    check("-----" not in html, "5-dash horizontal rule not left as text")
 
 
 def test_markdown_escapes_html() -> None:
