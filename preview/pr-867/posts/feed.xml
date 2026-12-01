@@ -5,7 +5,7 @@
     <link>https://imjasonh.github.io/playground/preview/pr-867/posts/</link>
     <description>Posts from Playground.</description>
     <atom:link href="https://imjasonh.github.io/playground/preview/pr-867/posts/feed.xml" rel="self" type="application/rss+xml"/>
-    <lastBuildDate>Mon, 30 Nov 2026 20:39:22 -0500</lastBuildDate>
+    <lastBuildDate>Tue, 01 Dec 2026 10:36:03 -0500</lastBuildDate>
     <item>
       <title>Uatu: Deterministic Simulation Testing for Wasm</title>
       <link>https://imjasonh.github.io/playground/preview/pr-867/posts/uatu/</link>
@@ -36,7 +36,7 @@
 <li>Some valid packfiles containing deltas pointing to objects later in the packfile would be wrongfully rejected</li>
 <li>Some ~abusively large packfiles could OOM the worker, instead of just being rejected</li>
 </ol>
-<p>I also ran some Uatu tests on a Cloudflare Workers backend for an online multiplayer version of the board game Empire Builder using WebSockets (also not the topic of this blog post), and that uncovered <em>fourteen</em> bugs. And for each of them it reported exactly the scenario that caused the error, which made fixing it, and verifying the fix, easy.</p>
+<p>I also ran some Uatu tests on a Cloudflare Workers backend for an online multiplayer version of the board game <a href="https://boardgamegeek.com/boardgame/168/empire-builder">Empire Builder</a> using WebSockets (also not the topic of this blog post), and that uncovered <em>fourteen</em> bugs. And for each of them it reported exactly the scenario that caused the error, which made fixing it, and verifying the fix, easy.</p>
 <h2>Uatu for Go</h2>
 <p>Out of curiosity I also explored making this functionality available to Go apps. However, since I didn't want to make Go apps write their Uatu tests in Rust, I opted to keep that testing purely inside the guest, and not the Rust/Wasm host, which makes the API sort of funky IMO.</p>
 <p>Uatu only provides a couple useful hooks to the Wasm guest:</p>
