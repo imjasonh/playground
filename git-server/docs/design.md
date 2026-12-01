@@ -134,6 +134,18 @@ client ──pack stream──▶ Worker ──┬─▶ R2 (one put up to 5 MiB
    report-status say `ok` — so every derived view is consistent the instant
    the client sees success.
 
+### Receive-pack advertisement cache
+
+A push's `info/refs?service=git-receive-pack` GET loads the repo's state from
+the Durable Object only to list its refs. The Worker caches that
+advertisement per repo for `ADVERT_TTL_MS` (250 ms) in the Cache API, so a
+push within the window skips one Durable Object request. The cache can be
+stale. A client that sends a command with an old value gets `ng … fetch
+first` from the per-ref CAS in step 6, and no ref moves. Upload-pack
+advertisements are not cached. See
+[`advert-cache.md`](advert-cache.md) for the cost model and the open
+questions.
+
 ## Fetch (upload-pack, protocol v2): copy, don't compress
 
 `ls-refs` is a state-document read. `fetch` does:
@@ -603,6 +615,7 @@ not yet folded into the totals.
 | Read snapshot isolation | state doc read once per request; all R2 objects it names are immutable |
 | Blame/file APIs consistent immediately after push | file-log segment referenced in the same DO transaction, before report-status |
 | Concurrent pushes | merged in the DO: disjoint refs all land; a same-ref race gets a per-ref `ng … fetch first` |
+| Stale push advertisement | a cached receive-pack advertisement is served for at most 250 ms; the per-ref CAS in the push's apply step rejects a stale old value, so it can cost a retry but never moves a ref |
 | Repack vs push race | none by construction: the repack swap replaces only the ids it consumed; push appends commute |
 | Repack vs repack race | the second swap finds a consumed id gone, fails, and discards its staged output |
 | Rejected push | the Worker deletes the pack, index, and file-log segment it staged; pack ids are unique per push, so no state names them |
