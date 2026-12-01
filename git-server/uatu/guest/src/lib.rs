@@ -14,6 +14,7 @@ mod protocol;
 use abi::{RawDelivery, RawPollOutcome};
 use async_trait::async_trait;
 use git_server::http::{GitHttp, Request};
+use git_server::inline::{InlineOverlay, InlinePolicy};
 use git_server::maintenance::{repack_with_budget, RepackBudget};
 use git_server::protocol::BufferedBody;
 use git_server::refs::{
@@ -386,6 +387,13 @@ impl StateStore for SimStateStore {
 // Operation dispatch
 // ---------------------------------------------------------------------------
 
+/// Small enough that the workload's pushes take every path: inline, too big
+/// for inline, and refused for lack of budget.
+const SIM_INLINE_POLICY: InlinePolicy = InlinePolicy {
+    push_max_bytes: 2 * 1024,
+    budget_bytes: 4 * 1024,
+};
+
 async fn run_op(op: GuestOp) -> GuestResult {
     match op {
         GuestOp::Http {
@@ -397,7 +405,7 @@ async fn run_op(op: GuestOp) -> GuestResult {
         } => {
             let store: Rc<dyn Store> = Rc::new(SimStore);
             let states: Rc<dyn StateStore> = Rc::new(SimStateStore);
-            let server = GitHttp::new(store, states);
+            let server = GitHttp::new(store, states).with_inline_policy(SIM_INLINE_POLICY);
 
             let (path_only, query) = match path.split_once('?') {
                 Some((p, q)) => (p, Some(q)),
@@ -438,11 +446,11 @@ async fn run_op(op: GuestOp) -> GuestResult {
             max_objects,
             grace_ms,
         } => {
-            let store = SimStore;
-            let states = SimStateStore;
+            let backend =
+                InlineOverlay::new(Rc::new(SimStore), Rc::new(SimStateStore), InlinePolicy::OFF);
             let r = Repo {
-                store: &store,
-                states: &states,
+                store: &backend,
+                states: &backend,
                 name: &repo,
             };
             let budget = RepackBudget {

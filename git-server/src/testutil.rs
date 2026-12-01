@@ -10,6 +10,7 @@
 //! header and the push limit).
 
 use crate::http::{Body, GitHttp, Request as GitRequest};
+use crate::inline::{InlineOverlay, InlinePolicy};
 use crate::protocol::BodyStream;
 use crate::refs::MemStateStore;
 use crate::storage::MemStore;
@@ -76,6 +77,17 @@ impl TestServer {
     /// Cloudflare's ~100 MB request-body cap; tests shrink it so the
     /// rejection path is exercised without moving 100 MB).
     pub fn start_with_push_limit(push_limit_bytes: u64) -> TestServer {
+        Self::start_with(push_limit_bytes, InlinePolicy::PRODUCTION)
+    }
+
+    /// Start a server that stores every push in R2, for tests about R2's
+    /// contents.
+    pub fn start_without_inline() -> TestServer {
+        Self::start_with(crate::http::DEFAULT_PUSH_LIMIT_BYTES, InlinePolicy::OFF)
+    }
+
+    /// Start with a custom per-push size limit and inline policy.
+    pub fn start_with(push_limit_bytes: u64, inline_policy: InlinePolicy) -> TestServer {
         let store = MemStore::new();
         let states = MemStateStore::new();
         let server = tiny_http::Server::http("127.0.0.1:0").expect("bind test server");
@@ -99,7 +111,7 @@ impl TestServer {
                 }
                 Err(_) => return,
             };
-            serve_one(&store2, &states2, push_limit_bytes, request);
+            serve_one(&store2, &states2, push_limit_bytes, inline_policy, request);
         });
 
         TestServer {
@@ -109,6 +121,16 @@ impl TestServer {
             shutdown,
             handle: Some(handle),
         }
+    }
+
+    /// The stores as one request sees them, inline packs included, for
+    /// building a [`crate::repo::Repo`] outside a request.
+    pub fn backend(&self) -> InlineOverlay<'static> {
+        InlineOverlay::new(
+            std::rc::Rc::new(self.store.clone()),
+            std::rc::Rc::new(self.states.clone()),
+            InlinePolicy::PRODUCTION,
+        )
     }
 
     pub fn url(&self, repo: &str) -> String {
@@ -195,6 +217,7 @@ fn serve_one(
     store: &MemStore,
     states: &MemStateStore,
     push_limit_bytes: u64,
+    inline_policy: InlinePolicy,
     mut request: tiny_http::Request,
 ) {
     let method = request.method().as_str().to_string();
@@ -216,7 +239,8 @@ fn serve_one(
         std::rc::Rc::new(store.clone()),
         std::rc::Rc::new(states.clone()),
     )
-    .with_push_limit(push_limit_bytes);
+    .with_push_limit(push_limit_bytes)
+    .with_inline_policy(inline_policy);
     let git_req = GitRequest {
         method: &method,
         path: &path,

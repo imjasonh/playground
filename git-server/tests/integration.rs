@@ -188,13 +188,18 @@ fn end_to_end() {
     assert_blame_matches(&server, &src, "src/lib.rs");
 
     // --- 6. Repack, then verify everything still works. ----------------------
-    let packs_before = server
+    let status: Value = serde_json::from_slice(&server.get("/api/test").1).unwrap();
+    assert!(
+        status["packs"].as_u64().unwrap() >= 2,
+        "expected multiple packs before repack"
+    );
+    assert!(status["inline_packs"].as_u64().unwrap() >= 1, "{status}");
+    let stored_before = server
         .store
         .keys()
         .iter()
         .filter(|k| k.ends_with(".pack"))
         .count();
-    assert!(packs_before >= 2, "expected multiple packs before repack");
 
     let (status, body) = server.post("/api/test/repack");
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -206,6 +211,7 @@ fn end_to_end() {
     // only after the grace period, so in-flight readers never lose data).
     let status_after: Value = serde_json::from_slice(&server.get("/api/test").1).unwrap();
     assert_eq!(status_after["packs"], 1, "one manifest pack after repack");
+    assert_eq!(status_after["inline_packs"], 0, "repack moved them to R2");
     let last_repack = status_after["last_repack"]
         .as_str()
         .expect("last_repack stamped after consolidation");
@@ -221,8 +227,8 @@ fn end_to_end() {
         .count();
     assert_eq!(
         stored_packs,
-        packs_before + 1,
-        "superseded packs retained for the grace period"
+        stored_before + 1,
+        "superseded R2 packs retained for the grace period"
     );
 
     // A fresh clone from the consolidated pack must still fsck cleanly.
@@ -333,7 +339,7 @@ fn reads_follow_the_ref_not_other_branches() {
 /// A ref whose commit can't be read is a server error, not a missing ref.
 #[test]
 fn unreadable_ref_is_500_not_404() {
-    let server = TestServer::start();
+    let server = TestServer::start_without_inline();
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir(&src).unwrap();
@@ -463,9 +469,10 @@ fn concurrent_disjoint_pushes_both_land() {
     git(&src, &["push", "-q", "origin", "main"]);
     let tip = Oid::from_hex(git(&src, &["rev-parse", "HEAD"]).trim()).unwrap();
 
+    let backend = server.backend();
     let repo = Repo {
-        store: &server.store,
-        states: &server.states,
+        store: &backend,
+        states: &backend,
         name: "conc",
     };
     // Both "pushes" load the same snapshot before either applies — the
@@ -530,9 +537,10 @@ fn incremental_repack_converges_within_budget() {
     let status: Value = serde_json::from_slice(&server.get("/api/inc").1).unwrap();
     assert_eq!(status["packs"], 7);
 
+    let backend = server.backend();
     let repo = Repo {
-        store: &server.store,
-        states: &server.states,
+        store: &backend,
+        states: &backend,
         name: "inc",
     };
     // grace_ms: 0 — no concurrent readers here, so sweep retired storage on
@@ -631,7 +639,7 @@ fn identical_empty_packs_survive_the_repack_sweep() {
     use git_server::odb::{index_key, pack_key};
     use git_server::repo::Repo;
 
-    let server = TestServer::start();
+    let server = TestServer::start_without_inline();
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir(&src).unwrap();
@@ -642,9 +650,10 @@ fn identical_empty_packs_survive_the_repack_sweep() {
     git(&src, &["commit", "-q", "-m", "one"]);
     git(&src, &["push", "-q", "origin", "main"]);
 
+    let backend = server.backend();
     let repo = Repo {
-        store: &server.store,
-        states: &server.states,
+        store: &backend,
+        states: &backend,
         name: "empty",
     };
     let budget = RepackBudget {

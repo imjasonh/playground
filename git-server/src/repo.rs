@@ -22,17 +22,19 @@
 //! streams the pack in bounded chunks ([`PackEmitter`]).
 
 use crate::filter::ObjectFilter;
+use crate::inline::ObjectOverlay;
 use crate::object::{ObjType, Oid, TreeEntry};
 use crate::odb::{index_key, pack_key, Odb};
 use crate::pack::index::{resolve_pack, ExternalBases, PackIndex};
 use crate::pack::scan::ScannedPack;
 use crate::pack::{EntryRecord, PackScanner};
-use crate::refs::{PackMeta, PushDelta, RefDelta, RepoState, StateStore};
+use crate::refs::{Blob, InlinePack, PackMeta, PushDelta, RefDelta, RepoState, StateStore};
 use crate::storage::{Store, Uploader};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Handle for one repository: byte store + state store + name.
 pub struct Repo<'a> {
@@ -723,7 +725,9 @@ async fn tips_for_state(
             tips: tips.clone(),
         };
         cache_tips(repo, saved.clone());
-        store_tip_snapshot(store, repo, &saved).await;
+        if !state.filelog.is_empty() {
+            store_tip_snapshot(store, repo, &saved).await;
+        }
     }
     Ok(tips)
 }
@@ -768,12 +772,16 @@ async fn extend_cached_tips(
 /// next push on this isolate pays zero Class B for prev-pointers when the
 /// DO state matches `prior_filelog + [new_id]`. A racing push that started
 /// from an older snapshot leaves the cache in place.
+///
+/// `persist` also writes the R2 snapshot. Inline pushes skip it: a cold
+/// isolate extends the older snapshot by the inline suffix instead.
 async fn remember_tips_after_push(
     store: &dyn Store,
     repo: &str,
     prior_filelog: &[String],
     new_id: &str,
     segment: &FileLogSegment,
+    persist: bool,
 ) {
     let updated = TIP_CACHE.with(|c| {
         let mut map = c.borrow_mut();
@@ -794,7 +802,7 @@ async fn remember_tips_after_push(
         map.insert(repo.to_string(), saved.clone());
         Some(saved)
     });
-    if let Some(saved) = updated {
+    if let (Some(saved), true) = (updated, persist) {
         store_tip_snapshot(store, repo, &saved).await;
     }
 }
@@ -914,8 +922,18 @@ pub async fn last_change<'a>(
 /// is also the first full part.
 const SINGLE_PUT_MAX: usize = 5 * 1024 * 1024;
 
-/// Streaming pack ingest: scans raw pack bytes as they arrive and writes
-/// them to R2.
+/// A scanned push pack.
+pub struct IngestedPack {
+    pub id: String,
+    pub scanned: ScannedPack,
+    /// The whole pack when it stayed under [`SINGLE_PUT_MAX`]. It is not
+    /// stored yet: [`Repo::apply_push`] decides between R2 and the state
+    /// document. `None` means a multipart upload already published it.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Streaming pack ingest: scans raw pack bytes as they arrive and streams
+/// large packs to R2.
 pub struct PackIngest<'a> {
     store: &'a dyn Store,
     key: String,
@@ -965,11 +983,9 @@ impl<'a> PackIngest<'a> {
         Ok(())
     }
 
-    /// Finish the scan and publish the pack. Returns the pack id, the scan,
-    /// and the raw bytes when this was a single put. Delta resolution reads
-    /// those bytes instead of fetching the pack back. A pack that fails the
+    /// Finish the scan. A spilled pack is published; a pack that fails the
     /// scan is never published, and its multipart upload is aborted.
-    pub async fn finish(mut self) -> Result<(String, ScannedPack, Option<Vec<u8>>), String> {
+    pub async fn finish(mut self) -> Result<IngestedPack, String> {
         let scanned = match self.scanner.finish() {
             Ok(scanned) => scanned,
             Err(e) => {
@@ -979,17 +995,18 @@ impl<'a> PackIngest<'a> {
                 return Err(e);
             }
         };
-        if let Some(uploader) = self.uploader.take() {
-            uploader.complete().await.map_err(|e| e.to_string())?;
-            Ok((self.pack_id, scanned, None))
-        } else {
-            let bytes = std::mem::take(&mut self.pending);
-            self.store
-                .put(&self.key, bytes.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((self.pack_id, scanned, Some(bytes)))
-        }
+        let bytes = match self.uploader.take() {
+            Some(uploader) => {
+                uploader.complete().await.map_err(|e| e.to_string())?;
+                None
+            }
+            None => Some(std::mem::take(&mut self.pending)),
+        };
+        Ok(IngestedPack {
+            id: self.pack_id,
+            scanned,
+            bytes,
+        })
     }
 
     /// Drop a rejected push. A pack that never spilled has nothing in R2.
@@ -1082,15 +1099,19 @@ impl<'a> Repo<'a> {
     /// segment it staged. Pack ids are unique per push, so no state can
     /// reference them. When the state store call itself fails, the push may
     /// have landed with its response lost, so the staged objects stay.
+    ///
+    /// A small push may carry its objects inline in the delta (see
+    /// [`crate::inline`]). If the state store refuses them for lack of
+    /// budget, they go to R2 and the delta is applied again without them.
     pub async fn apply_push(
         &self,
         commands: Vec<RefUpdate>,
-        ingested: Option<(String, ScannedPack, Option<Vec<u8>>)>,
+        ingested: Option<IngestedPack>,
         state: RepoState,
         now_ms: i64,
     ) -> Result<PushOutcome, String> {
-        let pack_id = ingested.as_ref().map(|(id, _, _)| id.clone());
-        let (delta, updates, mut errors) =
+        let pack_id = ingested.as_ref().map(|p| p.id.clone());
+        let (mut delta, updates, mut errors) =
             match self.stage_push(&commands, ingested, &state, now_ms).await {
                 Ok(StagedPush::Ready {
                     delta,
@@ -1112,12 +1133,25 @@ impl<'a> Repo<'a> {
 
         // Merge-apply against the current state: per-ref CAS decides
         // freshness; the pack/filelog appends commute with racing pushes.
-        let applied = self
+        let mut applied = self
             .states
             .apply_push(self.name, &delta)
             .await
             .map_err(|e| e.to_string())?;
-        if !applied.applied {
+        if applied.inline_refused {
+            if let (Some(inline), Some(id)) = (delta.inline.take(), pack_id.as_deref()) {
+                if let Err(e) = self.put_inline(id, &inline).await {
+                    self.discard_staged(Some(id), true).await;
+                    return Err(e);
+                }
+            }
+            applied = self
+                .states
+                .apply_push(self.name, &delta)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if !applied.applied && delta.inline.is_none() {
             self.discard_staged(pack_id.as_deref(), delta.filelog.is_some())
                 .await;
         }
@@ -1128,6 +1162,24 @@ impl<'a> Repo<'a> {
             results: to_results(&commands, errors),
             applied: applied.applied,
         })
+    }
+
+    /// Write a push's objects to R2, pack first.
+    async fn put_inline(&self, id: &str, inline: &InlinePack) -> Result<(), String> {
+        let mut objects = vec![
+            (pack_key(self.name, id), &inline.pack),
+            (index_key(self.name, id), &inline.index),
+        ];
+        if let Some(filelog) = &inline.filelog {
+            objects.push((filelog_key(self.name, id), filelog));
+        }
+        for (key, blob) in objects {
+            self.store
+                .put(&key, blob.0.to_vec())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Delete what a push staged under `pack_id`. Best effort: a failed
@@ -1144,38 +1196,45 @@ impl<'a> Repo<'a> {
         }
     }
 
-    /// Resolve, index, and validate a push, and write its file-log segment.
-    /// Returns the delta to send to the state store, or the per-command
-    /// errors when no command is valid.
+    /// Resolve, index, and validate a push, then store its pack, index, and
+    /// file-log segment, in R2 or inline in the returned delta. Returns the
+    /// per-command errors instead when no command is valid; nothing is
+    /// stored then, except a pack that already spilled to R2.
     async fn stage_push(
         &self,
         commands: &[RefUpdate],
-        ingested: Option<(String, ScannedPack, Option<Vec<u8>>)>,
+        ingested: Option<IngestedPack>,
         state: &RepoState,
         now_ms: i64,
     ) -> Result<StagedPush, String> {
         // Resolve + index the new pack (if the push carried one). Append the
         // in-memory index onto `odb` — do not reopen every prior pack index
-        // from R2 (that was ~P Class B reads for no new information).
-        let mut odb = self.odb(state).await?;
+        // from R2 (that was ~P Class B reads for no new information). The
+        // odb reads an unstored pack from `staging`.
+        let staging = ObjectOverlay::new(self.store);
+        let mut odb = Odb::open(&staging, self.name, &state.pack_ids()).await?;
+        let mut pack_bytes: Option<Arc<[u8]>> = None;
+        let mut index_bytes: Option<Vec<u8>> = None;
         let new_pack: Option<PackMeta> = match &ingested {
-            Some((pack_id, scanned, bytes)) => {
+            Some(IngestedPack { id, scanned, bytes }) => {
                 let _t = crate::timing::Phase::start("push: resolve+index");
-                let key = pack_key(self.name, pack_id);
+                let key = pack_key(self.name, id);
                 let records =
                     resolve_pack(self.store, &key, scanned, &OdbBases(&odb), bytes.as_deref())
                         .await?;
                 let index = PackIndex::new(records);
-                self.store
-                    .put(&index_key(self.name, pack_id), index.to_bytes())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                index_bytes = Some(index.to_bytes());
+                if let Some(bytes) = bytes {
+                    let bytes: Arc<[u8]> = bytes.as_slice().into();
+                    staging.insert(key, bytes.clone());
+                    pack_bytes = Some(bytes);
+                }
                 let meta = PackMeta {
-                    id: pack_id.clone(),
+                    id: id.clone(),
                     bytes: scanned.total_len,
                     objects: scanned.entries.len() as u64,
                 };
-                odb.push_pack(self.name, pack_id.clone(), index);
+                odb.push_pack(self.name, id.clone(), index);
                 Some(meta)
             }
             None => None,
@@ -1225,25 +1284,73 @@ impl<'a> Repo<'a> {
         // import) is sharded immediately so the read APIs are fast right
         // away rather than only after the next maintenance merge.
         let mut filelog_id = None;
+        let mut inline = None;
+        let mut inline_budget = 0;
         if let Some(meta) = &new_pack {
-            let _t = crate::timing::Phase::start("push: filelog build");
-            let segment = self.build_filelog_segment(&odb, &meta.id, state).await?;
+            let segment = {
+                let _t = crate::timing::Phase::start("push: filelog build");
+                self.build_filelog_segment(&odb, &meta.id, state).await?
+            };
+            let mut filelog_bytes = None;
+            let mut sharded = false;
             if !segment.records.is_empty() {
                 let bytes = segment.to_bytes();
                 if bytes.len() > 2 * FILELOG_SHARD_TARGET_BYTES {
                     write_sharded_filelog(self.store, self.name, &meta.id, segment.records.clone())
                         .await?;
+                    sharded = true;
                 } else {
-                    let key = filelog_key(self.name, &meta.id);
-                    remember_filelog_bytes(key.clone(), &bytes);
-                    self.store
-                        .put(&key, bytes)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    remember_filelog_bytes(filelog_key(self.name, &meta.id), &bytes);
+                    filelog_bytes = Some(bytes);
                 }
-                remember_tips_after_push(self.store, self.name, &state.filelog, &meta.id, &segment)
-                    .await;
                 filelog_id = Some(meta.id.clone());
+            }
+
+            let index = index_bytes.take().unwrap_or_default();
+            let total = pack_bytes.as_ref().map_or(0, |p| p.len())
+                + index.len()
+                + filelog_bytes.as_ref().map_or(0, Vec::len);
+            let policy = self
+                .store
+                .inline_policy()
+                .filter(|p| pack_bytes.is_some() && !sharded && p.admits(state, total as u64));
+            match (policy, pack_bytes) {
+                (Some(policy), Some(pack)) => {
+                    inline = Some(InlinePack {
+                        pack: Blob(pack),
+                        index: Blob::new(index),
+                        filelog: filelog_bytes.map(Blob::new),
+                    });
+                    inline_budget = policy.budget_bytes;
+                }
+                (_, pack) => {
+                    let _t = crate::timing::Phase::start("push: store objects");
+                    let mut objects = Vec::with_capacity(3);
+                    if let Some(pack) = pack {
+                        objects.push((pack_key(self.name, &meta.id), pack.to_vec()));
+                    }
+                    objects.push((index_key(self.name, &meta.id), index));
+                    if let Some(bytes) = filelog_bytes {
+                        objects.push((filelog_key(self.name, &meta.id), bytes));
+                    }
+                    for (key, bytes) in objects {
+                        self.store
+                            .put(&key, bytes)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            if filelog_id.is_some() {
+                remember_tips_after_push(
+                    self.store,
+                    self.name,
+                    &state.filelog,
+                    &meta.id,
+                    &segment,
+                    inline.is_none(),
+                )
+                .await;
             }
         }
 
@@ -1252,6 +1359,8 @@ impl<'a> Repo<'a> {
             new_pack,
             filelog: filelog_id,
             last_push_ms: now_ms,
+            inline,
+            inline_budget,
         };
         Ok(StagedPush::Ready {
             delta,
@@ -2123,7 +2232,7 @@ mod tests {
             let new = FileLogSegment {
                 records: vec![record("tracked.txt", 8)],
             };
-            remember_tips_after_push(&store, "tip-repo", &ids, "seg8", &new).await;
+            remember_tips_after_push(&store, "tip-repo", &ids, "seg8", &new, true).await;
             let mut ids2 = ids.clone();
             ids2.push("seg8".into());
             let key = filelog_key("tip-repo", "seg8");
@@ -2244,9 +2353,9 @@ mod tests {
             let second = FileLogSegment {
                 records: vec![record("b.txt", 2)],
             };
-            remember_tips_after_push(&store, "race", &ids, "segA", &first).await;
+            remember_tips_after_push(&store, "race", &ids, "segA", &first, true).await;
             // segB started from the same empty snapshot and finishes second.
-            remember_tips_after_push(&store, "race", &ids, "segB", &second).await;
+            remember_tips_after_push(&store, "race", &ids, "segB", &second, true).await;
             store
                 .put(&filelog_key("race", "segA"), first.to_bytes())
                 .await
@@ -2385,7 +2494,7 @@ mod tests {
     }
 
     #[test]
-    fn small_pack_is_one_put() {
+    fn small_pack_waits_for_the_push_to_store_it() {
         block_on(async {
             let store = MemStore::new();
             let states = crate::refs::MemStateStore::new();
@@ -2400,11 +2509,11 @@ mod tests {
                 ingest.feed(chunk).await.unwrap();
             }
             assert_eq!(store.op_counts().class_a, 0, "no upload before finish");
-            let (id, scanned, bytes) = ingest.finish().await.unwrap();
+            let IngestedPack { id, scanned, bytes } = ingest.finish().await.unwrap();
             assert_eq!(scanned.entries.len(), 1);
             assert_eq!(bytes.as_deref(), Some(pack.as_slice()));
-            assert_eq!(store.op_counts().class_a, 1, "one PutObject");
-            assert_eq!(store.get(&pack_key("r", &id)).await.unwrap().unwrap(), pack);
+            assert_eq!(store.op_counts().class_a, 0, "apply_push stores it");
+            assert!(store.get(&pack_key("r", &id)).await.unwrap().is_none());
         });
     }
 
@@ -2452,7 +2561,7 @@ mod tests {
                 "create plus at least one part, got {}",
                 store.op_counts().class_a
             );
-            let (id, scanned, bytes) = ingest.finish().await.unwrap();
+            let IngestedPack { id, scanned, bytes } = ingest.finish().await.unwrap();
             assert!(bytes.is_none(), "a spilled pack is not kept in memory");
             assert_eq!(scanned.entries.len(), 1);
             assert!(store.op_counts().class_a >= 3, "complete is a third write");
@@ -2513,7 +2622,7 @@ mod tests {
         let mut ingest = PackIngest::start(repo, nonce).unwrap();
         ingest.feed(pack).await.unwrap();
         let ingested = ingest.finish().await.unwrap();
-        let id = ingested.0.clone();
+        let id = ingested.id.clone();
         let state = repo.load_state().await.unwrap().state;
         let outcome = repo
             .apply_push(commands, Some(ingested), state, 0)
@@ -2581,6 +2690,185 @@ mod tests {
             assert_eq!(keys_naming(&store, &landed), kept);
             let state = repo.load_state().await.unwrap().state;
             assert_eq!(state.packs.len(), 1);
+        });
+    }
+
+    fn overlay(
+        store: &MemStore,
+        states: &crate::refs::MemStateStore,
+        policy: crate::inline::InlinePolicy,
+    ) -> crate::inline::InlineOverlay<'static> {
+        crate::inline::InlineOverlay::new(Rc::new(store.clone()), Rc::new(states.clone()), policy)
+    }
+
+    fn inline_repo<'a>(backend: &'a crate::inline::InlineOverlay<'static>) -> Repo<'a> {
+        Repo {
+            store: backend,
+            states: backend,
+            name: "r",
+        }
+    }
+
+    /// True when a fresh request can read `oid`.
+    async fn readable(store: &MemStore, states: &crate::refs::MemStateStore, oid: Oid) -> bool {
+        let backend = overlay(store, states, crate::inline::InlinePolicy::OFF);
+        let repo = inline_repo(&backend);
+        let state = repo.load_state().await.unwrap().state;
+        let odb = repo.odb(&state).await.unwrap();
+        odb.read(oid).await.unwrap().is_some()
+    }
+
+    #[test]
+    fn small_push_lands_inline_without_r2_writes() {
+        block_on(async {
+            let store = MemStore::new();
+            let states = crate::refs::MemStateStore::new();
+            let backend = overlay(&store, &states, crate::inline::InlinePolicy::PRODUCTION);
+            let repo = inline_repo(&backend);
+
+            store.reset_op_counts();
+            let (pack, first) = commit_pack("one");
+            let (id, out) = push(&repo, "one", &pack, create_main(first)).await;
+            assert!(out.applied);
+            assert_eq!(store.op_counts().class_a, 0, "no pack, index, or tips put");
+            assert_eq!(keys_naming(&store, &id), Vec::<String>::new());
+            let state = repo.load_state().await.unwrap().state;
+            let inline = &state.inline[&id];
+            assert!(inline.filelog.is_some());
+            assert!(readable(&store, &states, first).await);
+        });
+    }
+
+    #[test]
+    fn push_over_the_inline_limit_goes_to_r2() {
+        block_on(async {
+            let store = MemStore::new();
+            let states = crate::refs::MemStateStore::new();
+            let policy = crate::inline::InlinePolicy {
+                push_max_bytes: 16,
+                budget_bytes: 1024 * 1024,
+            };
+            let backend = overlay(&store, &states, policy);
+            let repo = inline_repo(&backend);
+            let (pack, first) = commit_pack("one");
+            let (id, out) = push(&repo, "one", &pack, create_main(first)).await;
+            assert!(out.applied);
+            assert_eq!(keys_naming(&store, &id).len(), 3, "pack, index, filelog");
+            assert!(repo.load_state().await.unwrap().state.inline.is_empty());
+        });
+    }
+
+    #[test]
+    fn inline_push_refused_for_budget_falls_back_to_r2() {
+        block_on(async {
+            let store = MemStore::new();
+            let states = crate::refs::MemStateStore::new();
+            let policy = crate::inline::InlinePolicy {
+                push_max_bytes: crate::inline::INLINE_PUSH_MAX_BYTES,
+                budget_bytes: 600,
+            };
+            let backend = overlay(&store, &states, policy);
+            let repo = inline_repo(&backend);
+            // Both pushes stage against the empty snapshot, so each fits
+            // the budget alone; the state store sees they don't together.
+            let snapshot = repo.load_state().await.unwrap().state;
+            let mut ids = Vec::new();
+            for (nonce, branch) in [("a", "refs/heads/a"), ("b", "refs/heads/b")] {
+                let (pack, oid) = commit_pack(nonce);
+                let mut ingest = PackIngest::start(&repo, nonce).unwrap();
+                ingest.feed(&pack).await.unwrap();
+                let ingested = ingest.finish().await.unwrap();
+                ids.push((ingested.id.clone(), oid));
+                let commands = vec![RefUpdate {
+                    name: branch.to_string(),
+                    old: Oid::ZERO,
+                    new: oid,
+                }];
+                let out = repo
+                    .apply_push(commands, Some(ingested), snapshot.clone(), 0)
+                    .await
+                    .unwrap();
+                assert!(out.applied);
+            }
+            let state = repo.load_state().await.unwrap().state;
+            assert!(state.inline.contains_key(&ids[0].0));
+            assert!(!state.inline.contains_key(&ids[1].0), "over budget");
+            assert_eq!(keys_naming(&store, &ids[1].0).len(), 3);
+            assert!(state.inline_bytes() <= 600);
+            for (_, oid) in &ids {
+                assert!(readable(&store, &states, *oid).await);
+            }
+        });
+    }
+
+    #[test]
+    fn stale_inline_push_stores_nothing() {
+        block_on(async {
+            let store = MemStore::new();
+            let states = crate::refs::MemStateStore::new();
+            let backend = overlay(&store, &states, crate::inline::InlinePolicy::PRODUCTION);
+            let repo = inline_repo(&backend);
+            let (pack, first) = commit_pack("one");
+            push(&repo, "one", &pack, create_main(first)).await;
+            let (pack, second) = commit_pack("two");
+            let (stale, out) = push(&repo, "two", &pack, create_main(second)).await;
+            assert!(!out.applied);
+            assert!(store.keys().is_empty(), "both pushes stayed out of R2");
+            let state = repo.load_state().await.unwrap().state;
+            assert!(!state.inline.contains_key(&stale));
+        });
+    }
+
+    #[test]
+    fn repack_moves_inline_packs_to_r2() {
+        block_on(async {
+            let store = MemStore::new();
+            let states = crate::refs::MemStateStore::new();
+            let backend = overlay(&store, &states, crate::inline::InlinePolicy::PRODUCTION);
+            let repo = inline_repo(&backend);
+            let mut oids = Vec::new();
+            let mut old = Oid::ZERO;
+            for i in 0..3 {
+                let (pack, oid) = commit_pack(&format!("c{i}"));
+                let update = vec![RefUpdate {
+                    name: "refs/heads/main".to_string(),
+                    old,
+                    new: oid,
+                }];
+                assert!(push(&repo, &format!("n{i}"), &pack, update).await.1.applied);
+                oids.push(oid);
+                old = oid;
+            }
+            assert_eq!(repo.load_state().await.unwrap().state.inline.len(), 3);
+
+            let budget = crate::maintenance::RepackBudget {
+                grace_ms: 0,
+                ..Default::default()
+            };
+            crate::maintenance::repack_with_budget(&repo, "m", &budget)
+                .await
+                .unwrap();
+            let state = repo.load_state().await.unwrap().state;
+            assert!(state.inline.is_empty());
+            assert!(
+                state.retired.is_empty(),
+                "inline ids leave nothing to sweep"
+            );
+            assert_eq!(state.packs.len(), 1);
+            assert!(store
+                .get(&pack_key("r", &state.packs[0].id))
+                .await
+                .unwrap()
+                .is_some());
+            let bare = Repo {
+                store: &store,
+                states: &states,
+                name: "r",
+            };
+            let odb = bare.odb(&state).await.unwrap();
+            for oid in oids {
+                assert!(odb.read(oid).await.unwrap().is_some(), "R2 alone serves it");
+            }
         });
     }
 }

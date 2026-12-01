@@ -15,11 +15,13 @@
 //! | `GET /api/<repo>/blame/<refish>/<path>` | JSON line-level blame |
 //! | `POST /api/<repo>/repack` | run pack consolidation now |
 
+use crate::inline::{InlineOverlay, InlinePolicy};
 use crate::protocol::{self, BodyStream, BufferedBody};
 use crate::refs::StateStore;
 use crate::repo::Repo;
 use crate::storage::Store;
 use serde_json::json;
+use std::rc::Rc;
 
 /// A parsed inbound request.
 pub struct Request<'a> {
@@ -152,6 +154,8 @@ pub struct GitHttp {
     /// Per-push body limit ([`DEFAULT_PUSH_LIMIT_BYTES`] unless overridden —
     /// e.g. raised on Business/Enterprise zones, lowered in tests).
     pub push_limit_bytes: u64,
+    /// Which pushes keep their objects in the state document.
+    pub inline_policy: InlinePolicy,
 }
 
 impl GitHttp {
@@ -160,12 +164,29 @@ impl GitHttp {
             store,
             states,
             push_limit_bytes: DEFAULT_PUSH_LIMIT_BYTES,
+            inline_policy: InlinePolicy::PRODUCTION,
         }
     }
 
     pub fn with_push_limit(mut self, bytes: u64) -> GitHttp {
         self.push_limit_bytes = bytes;
         self
+    }
+
+    pub fn with_inline_policy(mut self, policy: InlinePolicy) -> GitHttp {
+        self.inline_policy = policy;
+        self
+    }
+}
+
+/// One request's view of the stores. See [`crate::inline`].
+type Backend = Rc<InlineOverlay<'static>>;
+
+fn repo<'r>(backend: &'r Backend, name: &'r str) -> Repo<'r> {
+    Repo {
+        store: backend.as_ref(),
+        states: backend.as_ref(),
+        name,
     }
 }
 
@@ -190,14 +211,6 @@ fn valid_repo_name(name: &str) -> bool {
 }
 
 impl GitHttp {
-    fn repo<'r>(&'r self, name: &'r str) -> Repo<'r> {
-        Repo {
-            store: self.store.as_ref(),
-            states: self.states.as_ref(),
-            name,
-        }
-    }
-
     /// Handle one request. `nonce` must be unique per request (used to name
     /// staged pack uploads); the caller supplies randomness because this
     /// crate is runtime-agnostic.
@@ -240,14 +253,19 @@ impl GitHttp {
     }
 
     async fn route(&self, req: &Request<'_>, body: &mut dyn BodyStream, nonce: &str) -> Response {
+        let backend: Backend = Rc::new(InlineOverlay::new(
+            self.store.clone(),
+            self.states.clone(),
+            self.inline_policy,
+        ));
         let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
         match segments.as_slice() {
-            ["api", rest @ ..] => self.handle_api(req, rest, nonce).await,
+            ["api", rest @ ..] => self.handle_api(&backend, req, rest, nonce).await,
             [repo, "info", "refs"] if req.method == "GET" => {
-                self.info_refs(req, strip_git(repo)).await
+                self.info_refs(&backend, req, strip_git(repo)).await
             }
             [repo, "git-upload-pack"] if req.method == "POST" => {
-                self.upload_pack(strip_git(repo), body, req.content_encoding)
+                self.upload_pack(&backend, strip_git(repo), body, req.content_encoding)
                     .await
             }
             [repo, "git-receive-pack"] if req.method == "POST" => {
@@ -257,7 +275,8 @@ impl GitHttp {
                     // them chunked), so just reject.
                     return Response::error(415, "compressed push bodies are not supported");
                 }
-                self.receive_pack(strip_git(repo), body, nonce).await
+                self.receive_pack(&backend, strip_git(repo), body, nonce)
+                    .await
             }
             [] => Response::ok(
                 "text/plain",
@@ -267,11 +286,11 @@ impl GitHttp {
         }
     }
 
-    async fn info_refs(&self, req: &Request<'_>, repo_name: &str) -> Response {
+    async fn info_refs(&self, backend: &Backend, req: &Request<'_>, repo_name: &str) -> Response {
         if !valid_repo_name(repo_name) {
             return Response::error(400, "invalid repo name");
         }
-        let repo = self.repo(repo_name);
+        let repo = repo(backend, repo_name);
         match query_param(req.query, "service") {
             Some("git-upload-pack") => {
                 // Fetch requires protocol v2 (git ≥ 2.26's default).
@@ -303,6 +322,7 @@ impl GitHttp {
 
     async fn upload_pack(
         &self,
+        backend: &Backend,
         repo_name: &str,
         body: &mut dyn BodyStream,
         content_encoding: Option<&str>,
@@ -325,8 +345,7 @@ impl GitHttp {
                 Err(e) => return Response::error(400, &e),
             };
         }
-        match protocol::upload_pack(self.store.clone(), self.states.clone(), repo_name, &buf).await
-        {
+        match protocol::upload_pack(backend.clone(), backend.clone(), repo_name, &buf).await {
             Ok(body) => Response {
                 status: 200,
                 content_type: "application/x-git-upload-pack-result".to_string(),
@@ -339,6 +358,7 @@ impl GitHttp {
 
     async fn receive_pack(
         &self,
+        backend: &Backend,
         repo_name: &str,
         body: &mut dyn BodyStream,
         nonce: &str,
@@ -346,7 +366,7 @@ impl GitHttp {
         if !valid_repo_name(repo_name) {
             return Response::error(400, "invalid repo name");
         }
-        let repo = self.repo(repo_name);
+        let repo = repo(backend, repo_name);
         let now_ms = crate::metrics::now_ms() as i64;
         match protocol::receive_pack(&repo, body, nonce, self.push_limit_bytes, now_ms).await {
             Ok(out) => Response::ok("application/x-git-receive-pack-result", out),
@@ -354,12 +374,18 @@ impl GitHttp {
         }
     }
 
-    async fn handle_api(&self, req: &Request<'_>, rest: &[&str], nonce: &str) -> Response {
+    async fn handle_api(
+        &self,
+        backend: &Backend,
+        req: &Request<'_>,
+        rest: &[&str],
+        nonce: &str,
+    ) -> Response {
         let (repo_name, rest) = match rest {
             [repo, rest @ ..] if valid_repo_name(repo) => (*repo, rest),
             _ => return Response::error(400, "invalid repo name"),
         };
-        let repo = self.repo(repo_name);
+        let repo = repo(backend, repo_name);
         match (req.method, rest) {
             ("GET", ["refs"]) => match repo.load_state().await {
                 Ok(loaded) => Response::json(
@@ -427,6 +453,8 @@ impl GitHttp {
                 "refs": state.refs.len(),
                 "packs": state.packs.len(),
                 "retired": state.retired.len(),
+                "inline_packs": state.inline.len(),
+                "inline_bytes": state.inline_bytes(),
                 "objects": objects,
                 "bytes": bytes,
                 "version": loaded.version,

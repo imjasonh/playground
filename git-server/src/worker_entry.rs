@@ -360,10 +360,14 @@ impl RepoStateDo {
         // next alarm after that borrow ends. Storage and the repack cannot
         // both hold `self`.
         let step = {
-            let states = DirectState { owner: self };
+            let backend = crate::inline::InlineOverlay::new(
+                std::rc::Rc::new(store),
+                std::rc::Rc::new(DirectState { owner: self }),
+                crate::inline::InlinePolicy::OFF,
+            );
             let repo = crate::repo::Repo {
-                store: &store,
-                states: &states,
+                store: &backend,
+                states: &backend,
                 name: &repo_name,
             };
             match repo.load_state().await {
@@ -931,7 +935,9 @@ async fn scheduled(_event: worker::ScheduledEvent, env: Env, _ctx: worker::Sched
                 return;
             }
         };
-        let states = DoStateStore { env: env.clone() };
+        let store: std::rc::Rc<dyn Store> = std::rc::Rc::new(store);
+        let states: std::rc::Rc<dyn StateStore> =
+            std::rc::Rc::new(DoStateStore { env: env.clone() });
         let kv = match env.kv(REPOS_KV_BINDING) {
             Ok(kv) => kv,
             Err(e) => {
@@ -956,9 +962,14 @@ async fn scheduled(_event: worker::ScheduledEvent, env: Env, _ctx: worker::Sched
                     span.set_attribute("git.repo", &name);
                 }
             });
+            let backend = crate::inline::InlineOverlay::new(
+                store.clone(),
+                states.clone(),
+                crate::inline::InlinePolicy::OFF,
+            );
             let repo = crate::repo::Repo {
-                store: &store,
-                states: &states,
+                store: &backend,
+                states: &backend,
                 name: &name,
             };
             crate::metrics::begin();

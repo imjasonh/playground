@@ -73,6 +73,13 @@ pub trait Store {
 
     /// Begin a streaming upload to `key`.
     async fn start_upload(&self, key: &str) -> Result<Box<dyn Uploader>>;
+
+    /// How a push may keep its objects in the state document. Only a store
+    /// that serves those objects back to readers returns a policy; see
+    /// [`crate::inline::InlineOverlay`].
+    fn inline_policy(&self) -> Option<crate::inline::InlinePolicy> {
+        None
+    }
 }
 
 /// How many times to attempt an R2 call that fails with a transient internal
