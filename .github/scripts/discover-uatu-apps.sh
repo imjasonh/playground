@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Discover top-level apps that uatu tests and emit a JSON array. An app is
-# uatu-enabled when it has a Rust harness (<app>/uatu/Cargo.toml) or is a Go
-# module that requires the uatu Go SDK (github.com/imjasonh/playground/uatu/go).
+# uatu-enabled when it has a Rust harness (<app>/uatu/Cargo.toml), is a Go
+# module that requires the uatu Go SDK (github.com/imjasonh/playground/uatu/go),
+# or is a Rust app that depends on the uatu Rust SDK (path = "../uatu/rust").
 #
 # Usage:
 #   discover-uatu-apps.sh --all
@@ -11,7 +12,8 @@
 #     List uatu-enabled codebases touched by the given paths (or stdin when no
 #     args). A change under uatu/, or to the uatu CI scripts, selects every
 #     uatu-enabled codebase, except that a change under uatu/go/ selects only
-#     the Go apps and a change under uatu-cf/ only the Rust harnesses.
+#     the Go apps, a change under uatu/rust/ only the Rust SDK apps, and a
+#     change under uatu-cf/ only the Rust harnesses.
 #
 # Paths are relative to the working directory, the repository root in CI.
 set -euo pipefail
@@ -27,14 +29,21 @@ requires_go_sdk() {
     grep -qv '// indirect'
 }
 
+# uses_rust_sdk reports whether Cargo.toml has a path dependency on the Rust
+# SDK.
+uses_rust_sdk() {
+  [[ -f "$1/Cargo.toml" ]] &&
+    grep -Eq 'path[[:space:]]*=[[:space:]]*"\.\./uatu/rust/?"' "$1/Cargo.toml"
+}
+
 is_uatu_app() {
   local name="$1"
   [[ "$name" != .* && "$name" != */* ]] || return 1
-  has_rust_harness "$name" || requires_go_sdk "$name"
+  has_rust_harness "$name" || requires_go_sdk "$name" || uses_rust_sdk "$name"
 }
 
 # every_uatu_app lists the uatu-enabled apps that pass the check named by $1
-# (is_uatu_app, has_rust_harness, or requires_go_sdk).
+# (is_uatu_app, has_rust_harness, requires_go_sdk, or uses_rust_sdk).
 every_uatu_app() {
   local check="${1:-is_uatu_app}" dir name
   for dir in */; do
@@ -55,6 +64,10 @@ from_changes() {
     case "$path" in
       uatu/go/*)
         every_uatu_app requires_go_sdk
+        continue
+        ;;
+      uatu/rust/*)
+        every_uatu_app uses_rust_sdk
         continue
         ;;
       uatu-cf/*)
