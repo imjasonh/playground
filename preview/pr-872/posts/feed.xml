@@ -263,7 +263,10 @@
       <content:encoded><![CDATA[<aside class="alert alert-note" role="note">
 <p class="alert-label">Note</p>
 <p>This article describes heavy use of LLMs, but the article itself was written completely by me, a human, without LLM augmentation.</p>
-<p>[!WARNING] I'm not a programming language expert by any stretch of the imagination, and you don't have to be either.</p>
+</aside>
+<aside class="alert alert-warning" role="note">
+<p class="alert-label">Warning</p>
+<p>I'm not a programming language expert by any stretch of the imagination, and you don't have to be either.</p>
 </aside>
 <p>On the <a href="https://oxide-and-friends.transistor.fm/episodes/predictions-2026">most recent episode of Oxide and Friends, about predictions for 2026</a>, I was inspired by one prediction in particular.</p>
 <p>You can listen to it yourself, starting at around 35 minutes in. The <a href="https://oxide-and-friends.transistor.fm/episodes/predictions-2026/transcript">transcript</a> says:</p>
@@ -401,7 +404,7 @@ $tax_calc:
 <p>I think it's very interesting to realize that "LLM-optimized" doesn't have to mean "unintelligble". And the things that the things that make an LLM-optimized language useful -- fast, clear error messages, unambiguous scope, forgiving syntax -- also happen to make them easier for humans!</p>
 <p>I'm optimistic that Loom may have some good ideas in it, and I'm excited to learn more. And to be clear, they aren't <em>my</em> ideas.</p>
 <p>For now, it's getting late, I'm going to have Claude hack on the bootstrap compiler and write more when that's done.</p>
-<p>-----</p>
+<hr>
 <p>If any of these topics are interesting to you too, I <em>strongly</em> suggest chatting with your favorite LLM about it. It's been very enlightening thinking about what programming languages are <em>"for"</em>, and what one might look like in a post-LLM future.</p>
 <p>It's never been easier or faster to take an idle idea and take it to a full-blown running program. And with any luck, we'll have a programming language made for LLMs, that makes it even faster. 😄</p>]]></content:encoded>
     </item>
@@ -671,7 +674,7 @@ fn value_in_cents(coin: Coin) -&gt; u8 {
 <p>If we ever define a new planet, that <code>switch</code> statement would not compile until we add a <code>case</code> for it, or a <code>default</code> case. That's it, that's all I want.</p>
 <p>Like I said, this is just a very quick sketch! How would this work with embedding, interfaces, type constraits, and so on? I don't know. But I think there's value enough in having a real answer for <code>enum</code>s in the Go language to be worth exploring it. And I believe the Go team has the chops to make it not only good, but <em>great</em>, in their typical fashion.</p>
 <p>What do you think?</p>
-<p>-----</p>
+<hr>
 <p><strong>edit (Aug 12)</strong>: <a href="https://github.com/luhring"><strong>@luhring</strong></a> pointed to <a href="https://github.com/golang/go/issues/28987">https://github.com/golang/go/issues/28987</a> which seems <em>way more thoroughly considered</em> than my basic proposal, and it seems to have some real momentum behind it! I've subscribed and I'm hopeful it'll come to pass! 🤞</p>]]></content:encoded>
     </item>
     <item>
