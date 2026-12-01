@@ -40,9 +40,11 @@ After the AlphaProof paper I put an agent on the task of building a new OTA upda
 
 In accordance with the Old Laws, you can't start a project like this without buying a new microcontroller, and I settled on [this lil cutie, the ESP32-C3](https://www.seeedstudio.com/Seeed-XIAO-ESP32C3-p-5431.html), which is smaller than a postage stamp and has WiFi, [BLE](https://en.wikipedia.org/wiki/Bluetooth_Low_Energy), and even the tiniest lil buttons on it. It's $5, you should just get one. Tell them I sent you.
 
-This chip uses [RISC-V](https://en.wikipedia.org/wiki/RISC-V) instead of the previous microcontroller's Xtensa 32-bit architecture, which is nice, since there's an existing model of the RISC-V architecture in Lean. It was a sign.
+<p align="center"><img src="./esp32c3.png" alt="Seeed Studio XIAO ESP32-C3, enlarged to show texture" width="10%"></img></p>
 
-So the agent got to work and chugged out _an ungodly amount of Lean_ -- 870k lines of it! -- to be able to prove everything from the ground up, including CRC32, ECDSA, Ed25519, SHA-256, Base64*, JSON parsing, TUF policies, CA certificate parsing, the works.
+This chip uses [RISC-V](https://en.wikipedia.org/wiki/RISC-V) instead of the previous microcontroller's Xtensa 32-bit architecture. There's an existing model of the RISC-V architecture in Lean, but it turns out RISC-V is simple enough that the agent just wrote its own and verified it against QEMU for all ~470M instructions the bootloader runs at startup.
+
+So the agent got to work and chugged out _an ungodly amount of Lean_ -- >870k lines of it in total! -- to be able to prove everything from the ground up, including CRC32, ECDSA, Ed25519, SHA-256, Base64*, JSON parsing, TUF policies, CA certificate parsing, the works.
 
 > *I didn't know at the time that base64 could even be that spicy, [...and yet](https://calif.io/java4shell)!
 
