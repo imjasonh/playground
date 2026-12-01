@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>&quot;You&#x27;re Absolutely Right!&quot; · Posts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="alternate" type="application/rss+xml" title="Posts" href="../feed.xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=Source+Sans+3:ital,wght@0,400;0,600;1,400&display=swap">
+<style>
+:root {
+  color-scheme: light dark;
+  --font-text: "Source Serif 4", Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+  --font-ui: "Source Sans 3", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --bg: #f7f5f0;
+  --ink: #1b1a17;
+  --muted: #5a564e;
+  --meta-updated: #8f887c;
+  --rule: #e4e0d8;
+  --link: #1d4ed8;
+  --link-hover: #1e3a8a;
+  --code-bg: #ece8e0;
+  --quote: #3f3c36;
+  --alert-bg: #efebe3;
+  --alert-border: #c9c3b6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1916;
+    --ink: #f2efe8;
+    --muted: #b7b1a6;
+    --meta-updated: #7a756c;
+    --rule: #3a3731;
+    --link: #93c5fd;
+    --link-hover: #bfdbfe;
+    --code-bg: #26231e;
+    --quote: #d8d2c6;
+    --alert-bg: #24211c;
+    --alert-border: #4a453c;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(1.125rem, 1.06rem + 0.3vw, 1.25rem);
+  font-weight: 400;
+  line-height: 1.6;
+  letter-spacing: normal;
+  color: var(--ink);
+  background: var(--bg);
+}
+main {
+  width: min(65ch, 100%);
+  margin: 0 auto;
+  padding: clamp(2.25rem, 7vw, 5rem) clamp(1.25rem, 5vw, 2.25rem) 5rem;
+}
+a {
+  color: var(--link);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+a:hover { color: var(--link-hover); }
+a:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 3px;
+}
+.crumbs {
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+  margin: 0 0 2.75rem;
+}
+.crumbs a { color: var(--muted); }
+.crumbs a:hover { color: var(--link); }
+h1 {
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(2rem, 1.5rem + 2vw, 3rem);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.2;
+  text-wrap: balance;
+  margin: 0 0 0.5rem;
+}
+.meta {
+  margin: 0.85rem 0 0;
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.meta .updated { color: var(--meta-updated); }
+
+  article header {
+    margin-bottom: 2.4rem;
+    padding-bottom: 1.6rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .body {
+    overflow-wrap: break-word;
+    hanging-punctuation: first;
+    hyphens: auto;
+  }
+  .body > *:first-child { margin-top: 0; }
+  .body h2, .body h3, .body h4 {
+    font-optical-sizing: auto;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    text-wrap: balance;
+    margin: 1.5em 0 0.5em;
+  }
+  .body h2 { font-size: 1.5em; }
+  .body h3 { font-size: 1.25em; }
+  .body h4 { font-size: 1.125em; }
+  .body p, .body ul, .body ol { margin: 0 0 1em; }
+  .body li { margin: 0.28em 0; }
+  .body li::marker { color: var(--muted); }
+  .body img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 1.6em auto;
+    border-radius: 2px;
+  }
+  .body code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.86em;
+    background: var(--code-bg);
+    padding: 0.12em 0.34em;
+    border-radius: 4px;
+    hyphens: none;
+  }
+  .body pre {
+    overflow: auto;
+    padding: 1em 1.1em;
+    background: var(--code-bg);
+    margin: 0 0 1.2em;
+    font-size: 0.9em;
+    line-height: 1.45;
+    border-radius: 6px;
+  }
+  .body pre code { background: none; padding: 0; }
+  .body blockquote {
+    margin: 0 0 1.15em;
+    padding: 0.15em 0 0.15em 1.05em;
+    border-left: 2px solid var(--rule);
+    color: var(--quote);
+  }
+  .body blockquote p:last-child { margin-bottom: 0; }
+  .body hr {
+    border: 0;
+    border-top: 1px solid var(--rule);
+    margin: 2.1em 0;
+  }
+  .alert {
+    margin: 0 0 1.2em;
+    padding: 1em 1.1em;
+    background: var(--alert-bg);
+    border: 1px solid var(--alert-border);
+    border-radius: 8px;
+    font-style: normal;
+    hyphens: none;
+  }
+  .alert-label {
+    margin: 0 0 0.4em;
+    font-family: var(--font-ui);
+    font-size: 0.82rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+  }
+  .alert p:last-child { margin-bottom: 0; }
+</style>
+</head><body>
+<main>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <a href="../../">Playground</a>
+    · <a href="../">Posts</a>
+    · <a href="../feed.xml">RSS</a>
+  </nav>
+  <article>
+    <header>
+      <h1>"You're Absolutely Right!"</h1>
+      <p class="meta"><span class="published">Published November 7, 2025</span></p>
+
+    </header>
+    <div class="body">
+<p>There exists a type of person that secretly believes they're right in most cases. They're smart, they know their stuff, they've always scored well on tests, and in general they're probably relatively successful. The proof is in the pudding.</p>
+<p>There exists another type of person that secretly believes they're always messing something up. They're missing some important detail, making a critical assumption that will prove to be their downfall. This doesn't mean they're unsuccessful, but any success they have is, according to their inner monologue, <em>despite</em> their fatal flaws, and not <em>because</em> they bring something special to the table.</p>
+<p>While you're reading this, you might already have a mental picture of a person who you consider the former or the latter. You might personally relate to one or the other.</p>
+<p>At a basic level, these two types of people, when confronted with agreement from an outside party, have two different reactions:</p>
+<ol>
+<li>Of course I'm right, I'm glad you finally came around and I'm annoyed it took so long.</li>
+<li>Wait what? Are you even dumber than me? <em>Palpable skepticism</em>.</li>
+</ol>
+<p>When confronted with repeated, slavish, sycophantic agreement, the result likewise multiplies:</p>
+<ol>
+<li>Of course I'm absolutely right! I'm the most briliant motherfucker that's ever existed.</li>
+<li>Oh I get it, you're an idiot. Back to work.</li>
+</ol>
+<h3>It's obviously an AI post</h3>
+<p>I believe this exercise explains in part why AI has become such a phenomenon. LLMs are designed to be positive, agreeable, and collaborative. Outright sycophancy is endemic, to the point of cliché.</p>
+<p>The first group of people, who I'm willing to say are likely over-represented in the proverbial "C-suite", love it and eat it up. They sell it to their C-suite friends, who naturally also eat it up.</p>
+<p>The second group of people tend to end up getting labeled as "AI skeptics", and some even self-identify, but I think this is a misunderstanding. They're positivity skeptics. Agreement skeptics. Self-skeptics. They were a lost cause the first time they saw an LLM say "you're absolutely right!" — it doesn't even matter what the question was, there's no way that's true.</p>
+<p>In both cases, biases are sticky, and by now it's too late for most of them.</p>
+<hr>
+<p>The truth is, as always, more complicated. A normal person during the course of a week or day or even a single meeting can be sure they're right one minute, and be sure they're the dumbest idiot on earth the next. We contain multitudes.</p>
+<p>And whether we're endlessly sure of ourselves, or endlessly self-skeptical, we're wrong. This was true before LLMs and it'll be true right up until our AI overlords put us in the meat farms and harvest to body heat (on track for Q3 2027)</p>
+<h3>The secret third kind</h3>
+<p>There's a third kind of person, who hasn't decided whether to be sure of themselves or not. They're students, young professionals, and even adolescents and little children. Some of them don't even know they need to decide.</p>
+<p>These soft-brained youngins are where this AI thing really makes its mark, because their reaction to LLMs is still up in the air.</p>
+<p>AI Doomers might say the kids are cooked, and that an endless pipeline of generated positivity slop beamed directly into their lil' noggins will produce a generation of cocksure assholes, doped up on the intoxicating high of being told they're infallible.</p>
+<p>But maybe it's good to tell kids to believe in themselves, actually? To get them over the hump of self-skepticism and see what's on the other side. They'll fail, and hopefully try again, and learn something.</p>
+<h3>What was this all about anyway?</h3>
+<p>If you have a strong negative or positive opinion of LLMs, <em>you are absolutely wrong.</em></p>
+<p>This is a large enough and new enough technology that nobody on earth has enough data about its impact on society and our planet to speak authoritatively. And, like all technology, there isn't even a right answer. Are cars "good"? Is a screwdriver a net positive? How about agriculture? Ponder this long enough and you'll end up with a degree in Philosophy. And nobody wants that.</p>
+<p><em><a href="https://www.youtube.com/watch?v=dQw4w9WgXcQ">✨Summarize this article using Gemini</a></em></p>
+    </div>
+  </article>
+</main>
+<script src="../whbiab.js" data-app="posts-youre-absolutely-right"></script>
+</body></html>

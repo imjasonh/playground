@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Things I Like: envconfig · Posts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="alternate" type="application/rss+xml" title="Posts" href="../feed.xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=Source+Sans+3:ital,wght@0,400;0,600;1,400&display=swap">
+<style>
+:root {
+  color-scheme: light dark;
+  --font-text: "Source Serif 4", Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+  --font-ui: "Source Sans 3", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --bg: #f7f5f0;
+  --ink: #1b1a17;
+  --muted: #5a564e;
+  --meta-updated: #8f887c;
+  --rule: #e4e0d8;
+  --link: #1d4ed8;
+  --link-hover: #1e3a8a;
+  --code-bg: #ece8e0;
+  --quote: #3f3c36;
+  --alert-bg: #efebe3;
+  --alert-border: #c9c3b6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1916;
+    --ink: #f2efe8;
+    --muted: #b7b1a6;
+    --meta-updated: #7a756c;
+    --rule: #3a3731;
+    --link: #93c5fd;
+    --link-hover: #bfdbfe;
+    --code-bg: #26231e;
+    --quote: #d8d2c6;
+    --alert-bg: #24211c;
+    --alert-border: #4a453c;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(1.125rem, 1.06rem + 0.3vw, 1.25rem);
+  font-weight: 400;
+  line-height: 1.6;
+  letter-spacing: normal;
+  color: var(--ink);
+  background: var(--bg);
+}
+main {
+  width: min(65ch, 100%);
+  margin: 0 auto;
+  padding: clamp(2.25rem, 7vw, 5rem) clamp(1.25rem, 5vw, 2.25rem) 5rem;
+}
+a {
+  color: var(--link);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+a:hover { color: var(--link-hover); }
+a:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 3px;
+}
+.crumbs {
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+  margin: 0 0 2.75rem;
+}
+.crumbs a { color: var(--muted); }
+.crumbs a:hover { color: var(--link); }
+h1 {
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(2rem, 1.5rem + 2vw, 3rem);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.2;
+  text-wrap: balance;
+  margin: 0 0 0.5rem;
+}
+.meta {
+  margin: 0.85rem 0 0;
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.meta .updated { color: var(--meta-updated); }
+
+  article header {
+    margin-bottom: 2.4rem;
+    padding-bottom: 1.6rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .body {
+    overflow-wrap: break-word;
+    hanging-punctuation: first;
+    hyphens: auto;
+  }
+  .body > *:first-child { margin-top: 0; }
+  .body h2, .body h3, .body h4 {
+    font-optical-sizing: auto;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    text-wrap: balance;
+    margin: 1.5em 0 0.5em;
+  }
+  .body h2 { font-size: 1.5em; }
+  .body h3 { font-size: 1.25em; }
+  .body h4 { font-size: 1.125em; }
+  .body p, .body ul, .body ol { margin: 0 0 1em; }
+  .body li { margin: 0.28em 0; }
+  .body li::marker { color: var(--muted); }
+  .body img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 1.6em auto;
+    border-radius: 2px;
+  }
+  .body code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.86em;
+    background: var(--code-bg);
+    padding: 0.12em 0.34em;
+    border-radius: 4px;
+    hyphens: none;
+  }
+  .body pre {
+    overflow: auto;
+    padding: 1em 1.1em;
+    background: var(--code-bg);
+    margin: 0 0 1.2em;
+    font-size: 0.9em;
+    line-height: 1.45;
+    border-radius: 6px;
+  }
+  .body pre code { background: none; padding: 0; }
+  .body blockquote {
+    margin: 0 0 1.15em;
+    padding: 0.15em 0 0.15em 1.05em;
+    border-left: 2px solid var(--rule);
+    color: var(--quote);
+  }
+  .body blockquote p:last-child { margin-bottom: 0; }
+  .body hr {
+    border: 0;
+    border-top: 1px solid var(--rule);
+    margin: 2.1em 0;
+  }
+  .alert {
+    margin: 0 0 1.2em;
+    padding: 1em 1.1em;
+    background: var(--alert-bg);
+    border: 1px solid var(--alert-border);
+    border-radius: 8px;
+    font-style: normal;
+    hyphens: none;
+  }
+  .alert-label {
+    margin: 0 0 0.4em;
+    font-family: var(--font-ui);
+    font-size: 0.82rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+  }
+  .alert p:last-child { margin-bottom: 0; }
+</style>
+</head><body>
+<main>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <a href="../../">Playground</a>
+    · <a href="../">Posts</a>
+    · <a href="../feed.xml">RSS</a>
+  </nav>
+  <article>
+    <header>
+      <h1>Go Things I Like: <code>envconfig</code></h1>
+      <p class="meta"><span class="published">Published August 9, 2024</span></p>
+
+    </header>
+    <div class="body">
+<p>When I write a thing, it's usually either configured with a command-line flag (if it's a CLI), or environment variables. For CLIs, I always use <a href="https://github.com/spf13/cobra"><code>cobra</code></a>, and it almost never lets me down. For long-running services, I tend to use env vars, and for the longest time I didn't have a good clean way I liked to use those, like I did with <code>cobra</code>.</p>
+<p>Until <code>envconfig</code>. </p>
+<p>My first <code>envconfig</code> was <a href="https://github.com/kelseyhightower/envconfig">Kelsey Hightower's</a>, but it seems to be "lightly maintained" now, and all the new development seems to be happening in <a href="https://github.com/sethvargo/go-envconfig">Seth Vargo's</a>, which I recommend.</p>
+<p>The benefit of <code>envconfig</code> is that env vars are originally expressed as dumb strings, but generally you want to consume them in some other, better, more typed way. Like Go has <code>flag</code> to parse command-line flags (which are just strings), you want the same thing for env vars.</p>
+<p>The basic usage of <code>envconfig</code> is this:</p>
+<pre><code>type envConfig struct {
+  Port int `env:"PORT" required:"true" default:"8080"`
+}
+func main() {
+  ctx := context.Background()
+  var env envConfig
+  if err := envconfig.Process(ctx, &amp;env); err != nil {
+    log.Fatalf("parsing env: %v", err)
+  }
+  // run stuff on env.Port...
+}
+</code></pre>
+<p>That's a heck of a lot simpler than <code>os.Getenv("PORT")</code>, <code>strconv.Atoi</code>, validating, defaulting, and all that mumbo jumbo. Even with just one env var to care about, it's worth it. It's definitely worth it if you have more than 5. Some places, there are like 20+.</p>
+<p>So first of all, 👏 to <code>envconfig</code>. It's a powerful, simple little Go package, and I use it basically everywhere.</p>
+<p>But, there's an even simpler form of using <code>envconfig</code> that I've started gravitating toward, to minimize the boilerplate:</p>
+<pre><code>var env = envconfig.MustProcess(context.Background(), &amp;struct{
+  Port int `env:"PORT" required:"true" default:"8080"`
+}{})
+
+func main() {
+  // run stuff on env.Port...
+}
+</code></pre>
+<p>This isn't just fewer lines, it's a lot less boilerplate at the top of <code>func main</code>, for the same end result.</p>
+<p><code>MustProcess</code> processes the env at startup and populates the global variable <code>env</code>, and panics if processing the env fails. As soon as <code>func main</code> is called, it's already got all it needs to start doing stuff with env values. It's pretty swell.</p>
+<p>If I need to pass parts of the env down to methods in the program, I can. I don't tend to need to pass the whole <code>env</code> down, so using the anonymous struct isn't too much of a barrier. If I do need to pass multiple parts of the <code>env</code> down, I can populate another struct with the values I need.</p>
+<p>In extreme cases, I can also do this <code>var env = envconfig.MustProcess</code> in sub-packages, but that can anger the DI gods, so be careful.</p>
+    </div>
+  </article>
+</main>
+<script src="../whbiab.js" data-app="posts-go-things-envconfig"></script>
+</body></html>
