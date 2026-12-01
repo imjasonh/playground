@@ -20,7 +20,7 @@ This neatly resolves the fundamental issue, since both copies have a shared copy
 
 I had to try it out.
 
-### Intro to Microcontrollers and Embedded Firmware
+## Intro to Microcontrollers and Embedded Firmware
 
 About 8 months ago, during my inter-work period, I got a simple ESP32 microcontroller board from Micro Center. [This one](https://www.microcenter.com/product/613822/inland-esp32-wroom-32d-module), if you're curious. I tinkered with it, sent it some code to blink a light, got it connected to my home WiFi to send data to the cloud, stuff like that.
 
@@ -29,3 +29,33 @@ At some point I got curious about how [IoT](https://en.wikipedia.org/wiki/Intern
 From my experience with [Sigstore](https://www.sigstore.dev/) I knew there was a better way. Instead of baking a public key into the device, you could bake in a trust policy, and sign the blob using a short-lived certificate based on a short-lived OIDC token minted from [your CI environment of choice](https://docs.sigstore.dev/quickstart/quickstart-ci/#using-cosign-within-your-ci-system). Sure, there's the problem of updating the trust policy, but that's ~[basically solved](https://theupdateframework.io/)~ another topic for another blog post.
 
 So back in May I put all that together and wrote a [Rust firmware that supports Sigstore-signed OTA updates](https://github.com/imjasonh/esp32). If you tell it to update an image that my CI workflow didn't sign, it will refuse and keep on chugging. If your update is signed correctly, it downloads the new firmware, puts it into its inactive slot, points the bootloader at that slot, and reboots itself.
+
+At the time, I thought to myself, _gosh this is probably the most secure IoT device on my network lol!_, and promptly abandoned the project.
+
+Then I saw this AlphaProof Code paper and I knew I had to up my game. This laughably secure little dingus can be _way more laughably secure!_
+
+## What the title of the blog post is referring to
+
+After the AlphaProof paper I put an agent on the task of building a new OTA update Sigstore-verifying bootloader, which we would verify with Lean, using something like AlphaProof's process.
+
+In accordance with the Old Laws, you can't start a project like this without buying a new microcontroller, and I settled on [this lil cutie, the ESP32-C3](https://www.seeedstudio.com/Seeed-XIAO-ESP32C3-p-5431.html), which is smaller than a postage stamp and has WiFi, [BLE](https://en.wikipedia.org/wiki/Bluetooth_Low_Energy), and even the tiniest lil buttons on it. It's $5, you should just get one. Tell them I sent you.
+
+This chip uses [RISC-V](https://en.wikipedia.org/wiki/RISC-V) instead of the previous microcontroller's Xtensa 32-bit architecture, which is nice, since there's an existing model of the RISC-V architecture in Lean. It was a sign.
+
+So the agent got to work and chugged out _an ungodly amount of Lean_ -- 870k lines of it! -- to be able to prove everything from the ground up, include CRC32, ECDSA, Ed25519, SHA-256, Base64*, JSON parsing, TUF policies, CA certitificate parsing, the works.
+
+> *I didn't know at the time that base64 could even be that spicy, [...and yet](https://calif.io/java4shell)!
+
+At the end of a few weeks of on-and-off Lean-proving, it was done: https://github.com/imjasonh/playground/pull/710 -- Behold! A fully Lean-proved bootloader with OTA update verification using Sigstore. Every CPU instruction accounted for in the proof.
+
+It depends on a few third-party crates like [`ed25519_dalek`](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/) and [`p256`](https://docs.rs/p256/latest/p256/) and [`base64`](https://docs.rs/base64/latest/base64/), which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that `cargo build` produces, updating any dependency means we have to re-prove the whole thing, which takes a few hours.
+
+Because I don't care at all about performance, I'm sure this thing is going to be hella-slow and hella-battery-hungry anyway, and again, any updates to the code to fix that would require a multi-hour CI run, so don't hold your breath. I did actually see it boot and OTA-update a few times though, and that was enough for me.
+
+Updating the trust policy to support other publishers is also technically feasible, but making that secure requires physically burning an [eFuse](https://en.wikipedia.org/wiki/EFuse) on the device that can't be undone, so I haven't bothered tested that. If Sigstore ever has to emergency-rotate their root of trust maybe I'll give it a shot.
+
+## Conclusion
+
+I'm not going to be shipping my ultra-secure IoT device that does nothing practical to a store near you any time soon. But, it was definitely fun to play with and learn from. I hope you feel the same.
+
+I've been enjoying playing with physical devices, and some of them even do things beyond blink lights and log serial output. Stay tuned to hear more about those.
