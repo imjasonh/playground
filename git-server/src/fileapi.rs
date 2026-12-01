@@ -12,27 +12,39 @@ use crate::repo::{FileLogSegment, FileLogView};
 use serde::Serialize;
 
 /// Resolve a "refish" — a full hex oid, `HEAD`, a branch, or a tag — to a
-/// commit oid.
+/// commit oid. `Ok(None)` means it names no commit; `Err` means reading an
+/// object failed, which a caller must not report as a missing ref.
 pub(crate) async fn resolve_refish(
     state: &RepoState,
     odb: &Odb<'_>,
     refish: &str,
-) -> Result<Oid, String> {
-    if let Some(oid) = Oid::from_hex(refish) {
-        return odb.peel_to_commit(oid).await;
-    }
-    let target = if refish == "HEAD" {
-        state.head_oid()
-    } else {
-        state
-            .refs
-            .get(&format!("refs/heads/{refish}"))
-            .or_else(|| state.refs.get(&format!("refs/tags/{refish}")))
-            .or_else(|| state.refs.get(refish))
+) -> Result<Option<Oid>, String> {
+    let oid = match Oid::from_hex(refish) {
+        Some(oid) => oid,
+        None => {
+            let target = if refish == "HEAD" {
+                state.head_oid()
+            } else {
+                state
+                    .refs
+                    .get(&format!("refs/heads/{refish}"))
+                    .or_else(|| state.refs.get(&format!("refs/tags/{refish}")))
+                    .or_else(|| state.refs.get(refish))
+            };
+            let Some(hex) = target else {
+                return Ok(None);
+            };
+            Oid::from_hex(hex).ok_or("corrupt ref")?
+        }
     };
-    let hex = target.ok_or_else(|| format!("unknown ref {refish}"))?;
-    let oid = Oid::from_hex(hex).ok_or("corrupt ref")?;
-    odb.peel_to_commit(oid).await
+    if !odb.contains(oid) {
+        return Ok(None);
+    }
+    match odb.read(oid).await? {
+        Some((ObjType::Commit, _)) => Ok(Some(oid)),
+        Some((ObjType::Tag, _)) => odb.peel_to_commit(oid).await.map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// Walk `path` from a commit's root tree. Returns `(mode, oid)` of the entry,

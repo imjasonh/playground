@@ -7,6 +7,7 @@
 mod common;
 
 use common::{deterministic_noise, git, git_try, write_file, TestServer};
+use git_server::storage::Store;
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -277,6 +278,34 @@ fn blame_multi_commit_history() {
     git(&src, &["push", "-q", "origin", "main"]);
 
     assert_blame_matches(&server, &src, "poem.txt");
+}
+
+/// A ref whose commit can't be read is a server error, not a missing ref.
+#[test]
+fn unreadable_ref_is_500_not_404() {
+    let server = TestServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q", "-b", "main", "."]);
+    git(&src, &["remote", "add", "origin", &server.url("lost")]);
+    write_file(&src, "f.txt", "f\n");
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-q", "-m", "one"]);
+    git(&src, &["push", "-q", "origin", "main"]);
+
+    // Lose the pack but keep its index, so the commit is listed yet unreadable.
+    for key in server.store.keys() {
+        if key.ends_with(".pack") {
+            futures::executor::block_on(server.store.delete(&key)).unwrap();
+        }
+    }
+    for api in ["file/main/f.txt", "tree/main", "blame/main/f.txt"] {
+        let (status, body) = server.get(&format!("/api/lost/{api}"));
+        assert_eq!(status, 500, "{api}: {}", String::from_utf8_lossy(&body));
+    }
+    let (status, _) = server.get("/api/lost/tree/nope");
+    assert_eq!(status, 404);
 }
 
 /// Branches, deletes, and annotated tags.

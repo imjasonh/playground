@@ -109,6 +109,10 @@ Never returns `404` for a valid repo name: an unknown repo reports
 `"status": "EMPTY"`. (A future `"MIGRATING"` state with import progress is
 specified in [`large-repo-migration.md`](large-repo-migration.md).)
 
+The `<refish>` endpoints below resolve a branch, tag, full ref name, `HEAD`,
+or commit oid. An unknown ref is `404`. A storage failure while resolving it
+is `500`, never `404`.
+
 ### `GET /api/<repo>/file/<refish>/<path>`
 Raw bytes of a blob at a ref/commit, as `application/octet-stream`.
 `404` if the path is absent or names a directory. `404` if the repo is empty.

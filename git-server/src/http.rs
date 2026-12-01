@@ -527,10 +527,11 @@ impl GitHttp {
             .odb(&state)
             .await
             .map_err(|e| Response::error(500, &e))?;
-        let commit = crate::fileapi::resolve_refish(&state, &odb, refish)
-            .await
-            .map_err(|e| Response::error(404, &e))?;
-        Ok((state, odb, commit))
+        match crate::fileapi::resolve_refish(&state, &odb, refish).await {
+            Ok(Some(commit)) => Ok((state, odb, commit)),
+            Ok(None) => Err(Response::error(404, &format!("unknown ref {refish}"))),
+            Err(e) => Err(Response::error(500, &e)),
+        }
     }
 }
 
