@@ -1,4 +1,4 @@
-# Lean-verifying ESP32-C3 Rust bootloader for Sigstore-verified OTA updates
+# Lean-verifying ESP32-C3 RISC-V Rust bootloader for Sigstore-verified OTA updates
 
 A few weeks ago, DeepMind published [AlphaProof Code: Verifying Signal’s Security at the Machine-Code Level](https://google-deepmind.github.io/code-verification/), which describes a method for taking some security-sensitive code -- in this case, Signal's reference implementation -- and verifying that its security properties are sound.
 
@@ -16,7 +16,7 @@ I've seen a few half-hearted attempts to solve (1), by for example having an age
 
 This was why I was intrigued to hear about [AlphaProof Code](https://google-deepmind.github.io/code-verification/), which handles things another way. Instead of having two different copies, it compiles the real-code version to [machine code](https://en.wikipedia.org/wiki/Machine_code) in an [ELF file](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format), then formally verifies that the machine code is sound.
 
-This neatly resolves the fundamental issue, since both sides agree on the same artifact -- and it's the one that actually gets run. Some code, say in Rust, produces a binary, and Lean verifies that binary's instructions does not violate any logical conditions. The only thing to keep in sync is that the Rust code compiles to the same machine code (compilers can be convinced to produce reproducible outputs), and that Lean is verifying that same binary code.
+This neatly resolves the fundamental issue, since both sides agree on the same artifact -- and it's the one that actually gets run. Some code, say in Rust, produces a binary, and Lean verifies that binary's instructions to prove mathematically that for all possible inputs, those exact machine code bytes satisfy a formal specification. The only thing to keep in sync is that the Rust code compiles to the same machine code (compilers can be convinced to produce reproducible outputs), and that Lean is verifying that same binary code.
 
 I _had_ to try it out.
 
@@ -42,7 +42,7 @@ In accordance with the Old Laws, you can't start a project like this without buy
 
 <p align="center"><img src="./esp32c3.png" title="Seeed Studio XIAO ESP32-C3, enlarged to show texture" width="20%"></img></p>
 
-This chip uses [RISC-V](https://en.wikipedia.org/wiki/RISC-V) instead of the previous microcontroller's Xtensa 32-bit architecture. There's an existing model of the RISC-V architecture in Lean, but it turns out RISC-V is simple enough that the agent just wrote its own and verified it against QEMU for all ~470M instructions the bootloader runs at startup.
+This chip uses [RISC-V](https://en.wikipedia.org/wiki/RISC-V) instead of the previous microcontroller's Xtensa 32-bit architecture. There's an [existing model of the RISC-V architecture in Lean](https://github.com/opencompl/sail-riscv-lean), but it turns out RISC-V is simple enough that the agent just wrote its own and test it against QEMU for all ~470M instructions the bootloader runs at startup.
 
 So the agent got to work and chugged out _an ungodly amount of Lean_ -- >870k lines of it in total! -- to be able to prove everything from the ground up, including CRC32, ECDSA, Ed25519, SHA-256, Base64*, JSON parsing, TUF policies, CA certificate parsing, the works.
 
@@ -50,7 +50,7 @@ So the agent got to work and chugged out _an ungodly amount of Lean_ -- >870k li
 
 At the end of a few weeks of on-and-off Lean-proving, it was done: https://github.com/imjasonh/playground/pull/710 -- Behold! A fully Lean-proved bootloader with OTA update verification using Sigstore. Every CPU instruction accounted for in the proof (that it can).
 
-It depends on a few third-party crates like [`ed25519_dalek`](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/) and [`p256`](https://docs.rs/p256/latest/p256/), which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that `cargo build` produces, updating any dependency means we have to re-prove the whole thing, which takes a few hours.
+It depends on a few third-party crates like [`ed25519_dalek`](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/) and [`p256`](https://docs.rs/p256/latest/p256/), which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that `cargo build` produces, updating any dependency means we have to regenerate the proof and re-prove it all, which takes a few hours.
 
 Because I don't care at all about performance, I'm sure this thing is going to be hella-slow and hella-battery-hungry, and again, any updates to the code to fix that would require a multi-hour CI run, so don't hold your breath. I did actually see it boot and OTA-update a few times though, and that was enough for me.
 
