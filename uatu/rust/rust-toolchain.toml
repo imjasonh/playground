@@ -1,0 +1,6 @@
+# Toolchain pin (repo convention: every Rust app pins its toolchain so local
+# builds and CI agree). Tests run under uatu build for wasm32-wasip1.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-wasip1"]

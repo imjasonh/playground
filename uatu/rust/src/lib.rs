@@ -1,0 +1,255 @@
+//! Draws values that the [uatu](https://github.com/imjasonh/playground/tree/main/uatu)
+//! simulator chooses, and reports properties to it, from Rust tests.
+//!
+//! Under uatu (`cargo test --target wasm32-wasip1` with `uatu exec` as the
+//! target's runner), every draw is a choice that uatu records. uatu runs
+//! each test many times with different choices, and when a run fails, it
+//! shrinks the choices toward zero and replays the smallest failing run.
+//! Draws shrink toward their smallest value: [`range`] toward its low end,
+//! [`bool`] and [`chance`] toward `false`, and [`pick`] toward the first
+//! item.
+//!
+//! Elsewhere, draws come from a pseudo-random generator seeded from the
+//! `UATU_SEED` environment variable, or from a random seed that the crate
+//! prints, so plain `cargo test` runs each test once with random values.
+
+use std::ops::{Bound, RangeBounds};
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[path = "host_wasi.rs"]
+mod host;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+#[path = "host_native.rs"]
+mod host;
+
+const KIND_ALWAYS: u32 = 0;
+const KIND_SOMETIMES: u32 = 1;
+
+/// An integer type that [`range`] can draw.
+pub trait Int: Copy + private::Sealed {
+    #[doc(hidden)]
+    const MIN: i128;
+    #[doc(hidden)]
+    const MAX: i128;
+    #[doc(hidden)]
+    fn to_i128(self) -> i128;
+    #[doc(hidden)]
+    fn from_i128(v: i128) -> Self;
+}
+
+mod private {
+    pub trait Sealed {}
+}
+
+macro_rules! impl_int {
+    ($($t:ty),*) => {$(
+        impl private::Sealed for $t {}
+        impl Int for $t {
+            const MIN: i128 = <$t>::MIN as i128;
+            const MAX: i128 = <$t>::MAX as i128;
+            fn to_i128(self) -> i128 {
+                self as i128
+            }
+            fn from_i128(v: i128) -> Self {
+                v as $t
+            }
+        }
+    )*};
+}
+
+impl_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+/// Draws any `u64`.
+pub fn u64() -> u64 {
+    host::draw(0)
+}
+
+/// Draws an integer in `range`, such as `0..n` or `1..=6`.
+///
+/// # Panics
+///
+/// Panics if `range` is empty.
+pub fn range<T: Int>(range: impl RangeBounds<T>) -> T {
+    let lo = match range.start_bound() {
+        Bound::Included(&v) => v.to_i128(),
+        Bound::Excluded(&v) => v.to_i128() + 1,
+        Bound::Unbounded => T::MIN,
+    };
+    let hi = match range.end_bound() {
+        Bound::Included(&v) => v.to_i128(),
+        Bound::Excluded(&v) => v.to_i128() - 1,
+        Bound::Unbounded => T::MAX,
+    };
+    assert!(lo <= hi, "uatu::range: empty range {lo}..={hi}");
+    // A span of 2^64 wraps to 0, which draws any u64.
+    let span = (hi - lo + 1) as u64;
+    T::from_i128(lo + i128::from(host::draw(span)))
+}
+
+/// Draws a bool.
+pub fn bool() -> bool {
+    host::draw(2) == 1
+}
+
+/// Draws `true` with probability `num / den`. Draws nothing when the answer
+/// is certain.
+///
+/// # Panics
+///
+/// Panics if `den` is 0.
+pub fn chance(num: u32, den: u32) -> bool {
+    assert!(den > 0, "uatu::chance: den = 0");
+    if num == 0 {
+        return false;
+    }
+    if num >= den {
+        return true;
+    }
+    host::draw(u64::from(den)) >= u64::from(den - num)
+}
+
+/// Draws an `f64` in `[0, 1)`.
+pub fn f64() -> f64 {
+    host::draw(1 << 53) as f64 / (1u64 << 53) as f64
+}
+
+/// Draws one of `items`.
+///
+/// # Panics
+///
+/// Panics if `items` is empty.
+pub fn pick<T>(items: &[T]) -> &T {
+    assert!(!items.is_empty(), "uatu::pick: no items");
+    &items[range(0..items.len())]
+}
+
+/// Draws `n` bytes, one choice each.
+pub fn bytes(n: usize) -> Vec<u8> {
+    (0..n).map(|_| host::draw(256) as u8).collect()
+}
+
+/// Reports a property that must hold every time it is checked. When `ok`
+/// is false, it reports the failure to uatu and panics with the name and
+/// the formatted message, as [`assert!`] does.
+///
+/// ```
+/// let (got, want) = (3, 3);
+/// uatu_sdk::always!("sum_matches", got == want, "got {got}, want {want}");
+/// ```
+#[macro_export]
+macro_rules! always {
+    ($name:expr, $ok:expr $(,)?) => {
+        $crate::__always($name, $ok, ::std::string::String::new)
+    };
+    ($name:expr, $ok:expr, $($arg:tt)+) => {
+        $crate::__always($name, $ok, || ::std::format!($($arg)+))
+    };
+}
+
+#[doc(hidden)]
+#[track_caller]
+pub fn __always(name: &str, ok: bool, detail: impl FnOnce() -> String) {
+    if ok {
+        host::assert(KIND_ALWAYS, name, true, "");
+        return;
+    }
+    let detail = detail();
+    host::assert(KIND_ALWAYS, name, false, &detail);
+    if detail.is_empty() {
+        panic!("{name}");
+    }
+    panic!("{name}: {detail}");
+}
+
+/// Reports a property that must hold at least once across all of a test's
+/// runs. uatu fails the test when it never holds; elsewhere, `sometimes`
+/// does nothing.
+pub fn sometimes(name: &str, ok: bool) {
+    host::assert(KIND_SOMETIMES, name, ok, "");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_stay_in_range() {
+        for _ in 0..1000 {
+            let n = range(0..7usize);
+            assert!(n < 7, "range(0..7) = {n}");
+            let n = range(-3..=3i64);
+            assert!((-3..=3).contains(&n), "range(-3..=3) = {n}");
+            let n: u8 = range(250..);
+            assert!(n >= 250, "range(250..) = {n}");
+            let f = f64();
+            assert!((0.0..1.0).contains(&f), "f64() = {f}");
+            let s = *pick(&["a", "b"]);
+            assert!(s == "a" || s == "b", "pick = {s}");
+        }
+        assert_eq!(bytes(5).len(), 5);
+    }
+
+    #[test]
+    fn full_width_ranges_draw_any_value() {
+        let _: i64 = range(..);
+        let _: u64 = range(..);
+        let _: u64 = range(0..=u64::MAX);
+    }
+
+    #[test]
+    fn certain_chances() {
+        for _ in 0..100 {
+            assert!(!chance(0, 10));
+            assert!(chance(10, 10));
+            assert!(chance(11, 10));
+        }
+    }
+
+    #[test]
+    fn chance_rate() {
+        let n = (0..10000).filter(|_| chance(1, 4)).count();
+        assert!(
+            (2000..=3000).contains(&n),
+            "chance(1, 4) was true {n} times in 10000"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "empty range")]
+    fn empty_range_panics() {
+        let _ = range(3..3);
+    }
+
+    #[test]
+    #[should_panic(expected = "den = 0")]
+    fn zero_den_panics() {
+        chance(1, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "no items")]
+    fn pick_from_nothing_panics() {
+        let empty: [u8; 0] = [];
+        pick(&empty);
+    }
+
+    #[test]
+    fn always_passes_when_ok() {
+        always!("holds", true, "unused {}", 1);
+        always!("holds_bare", true);
+        sometimes("anything", false);
+    }
+
+    #[test]
+    #[should_panic(expected = "breaks: x = 3")]
+    fn always_panics_with_the_message() {
+        always!("breaks", false, "x = {}", 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "bare")]
+    fn always_panics_without_a_message() {
+        always!("bare", false);
+    }
+}
