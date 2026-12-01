@@ -32,7 +32,7 @@ The excellent thing about Uatu, compared to regular end-to-end tests, is that it
 
 You do have to be smart enough to think up the invariants that must hold, but luckily those are also pretty straightforward for agents to think up.
 
-The first full run of Uatu on the Git server found five truly gnarly bugs (or, as they're called these days, "vulnerabilities"):
+The first batch of Uatu runs on the Git server found five truly gnarly bugs (or, as they're called these days, "vulnerabilities"):
 
 1. Periodic repacks could clobber packs being uploaded
 2. Multi-branch `blame` requests leaked file contents from another branch
