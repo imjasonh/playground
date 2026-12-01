@@ -5,7 +5,7 @@
     <link>https://imjasonh.github.io/playground/preview/pr-871/posts/</link>
     <description>Posts from Playground.</description>
     <atom:link href="https://imjasonh.github.io/playground/preview/pr-871/posts/feed.xml" rel="self" type="application/rss+xml"/>
-    <lastBuildDate>Tue, 01 Dec 2026 14:24:57 -0500</lastBuildDate>
+    <lastBuildDate>Tue, 01 Dec 2026 14:26:50 -0500</lastBuildDate>
     <item>
       <title>Lean-verifying ESP32-C3 Rust bootloader for Sigstore-verified OTA updates</title>
       <link>https://imjasonh.github.io/playground/preview/pr-871/posts/esp32c3-sigstore-lean/</link>
@@ -45,8 +45,8 @@
 </blockquote>
 <p>At the end of a few weeks of on-and-off Lean-proving, it was done: <a href="https://github.com/imjasonh/playground/pull/710">https://github.com/imjasonh/playground/pull/710</a> -- Behold! A fully Lean-proved bootloader with OTA update verification using Sigstore. Every CPU instruction accounted for in the proof (that it can).</p>
 <p>It depends on a few third-party crates like <a href="https://docs.rs/ed25519-dalek/latest/ed25519_dalek/"><code>ed25519_dalek</code></a> and <a href="https://docs.rs/p256/latest/p256/"><code>p256</code></a>, which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that <code>cargo build</code> produces, updating any dependency means we have to re-prove the whole thing, which takes a few hours.</p>
-<p>Because I don't care at all about performance, I'm sure this thing is going to be hella-slow and hella-battery-hungry anyway, and again, any updates to the code to fix that would require a multi-hour CI run, so don't hold your breath. I did actually see it boot and OTA-update a few times though, and that was enough for me.</p>
-<p>Updating the trust policy to support other publishers is also technically feasible, but making that secure requires physically burning an <a href="https://en.wikipedia.org/wiki/EFuse">eFuse</a> on the device that can't be undone, so I haven't bothered testing that. If Sigstore ever has to emergency-rotate their root of trust, maybe I'll give it a shot.</p>
+<p>Because I don't care at all about performance, I'm sure this thing is going to be hella-slow and hella-battery-hungry, and again, any updates to the code to fix that would require a multi-hour CI run, so don't hold your breath. I did actually see it boot and OTA-update a few times though, and that was enough for me.</p>
+<p>Updating the trust policy to support other publishers is also technically feasible, but making that secure would require physically burning an <a href="https://en.wikipedia.org/wiki/EFuse">eFuse</a> on the device, and that can't be undone, so I haven't bothered testing that. If Sigstore ever has to emergency-rotate their root of trust, maybe I'll give it a shot.</p>
 <h2>Conclusion</h2>
 <p>I'm not going to be shipping my ultra-secure IoT device that does nothing practical to a store near you any time soon. But, it was definitely fun to play with and learn from. I hope you feel the same.</p>
 <p>I've been enjoying playing with physical devices, and some of them even do things beyond blink lights and log serial output. Stay tuned to hear more about those.</p>]]></content:encoded>
