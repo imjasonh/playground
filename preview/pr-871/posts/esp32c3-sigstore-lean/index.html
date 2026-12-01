@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lean-verifying ESP32-C3 Rust bootloader for Sigstore-verified OTA updates · Posts</title>
+<title>Lean-verifying ESP32-C3 RISC-V Rust bootloader for Sigstore-verified OTA updates · Posts</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="alternate" type="application/rss+xml" title="Posts" href="../feed.xml">
@@ -189,7 +189,7 @@ h1 {
   </nav>
   <article>
     <header>
-      <h1>Lean-verifying ESP32-C3 Rust bootloader for Sigstore-verified OTA updates</h1>
+      <h1>Lean-verifying ESP32-C3 RISC-V Rust bootloader for Sigstore-verified OTA updates</h1>
       <p class="meta"><span class="published">Published December 1, 2026</span></p>
 
     </header>
@@ -207,7 +207,7 @@ h1 {
 </ol>
 <p>I've seen a few half-hearted attempts to solve (1), by for example having an agent keep the real-code version and the formally verified version in sync using prompts and its judgment. This seems, to me, misguided. If you don't trust an agent to write the code correctly in the first place, so much that you make it write and formally verify a shadow copy of it, why do you trust its judgment in keeping the two copies in sync? Make it make sense.</p>
 <p>This was why I was intrigued to hear about <a href="https://google-deepmind.github.io/code-verification/">AlphaProof Code</a>, which handles things another way. Instead of having two different copies, it compiles the real-code version to <a href="https://en.wikipedia.org/wiki/Machine_code">machine code</a> in an <a href="https://en.wikipedia.org/wiki/Executable_and_Linkable_Format">ELF file</a>, then formally verifies that the machine code is sound.</p>
-<p>This neatly resolves the fundamental issue, since both sides agree on the same artifact -- and it's the one that actually gets run. Some code, say in Rust, produces a binary, and Lean verifies that binary's instructions does not violate any logical conditions. The only thing to keep in sync is that the Rust code compiles to the same machine code (compilers can be convinced to produce reproducible outputs), and that Lean is verifying that same binary code.</p>
+<p>This neatly resolves the fundamental issue, since both sides agree on the same artifact -- and it's the one that actually gets run. Some code, say in Rust, produces a binary, and Lean verifies that binary's instructions to prove mathematically that for all possible inputs, those exact machine code bytes satisfy a formal specification. The only thing to keep in sync is that the Rust code compiles to the same machine code (compilers can be convinced to produce reproducible outputs), and that Lean is verifying that same binary code.</p>
 <p>I <em>had</em> to try it out.</p>
 <h2>Intro to Microcontrollers and Embedded Firmware</h2>
 <p>About 8 months ago, during my inter-work period, I got a simple ESP32 microcontroller board from Micro Center. <a href="https://www.microcenter.com/product/613822/inland-esp32-wroom-32d-module">This one</a>, if you're curious. I tinkered with it, sent it some code to blink a light, got it connected to my home WiFi to send data to the cloud, stuff like that.</p>
@@ -220,13 +220,13 @@ h1 {
 <p>After the AlphaProof paper I put an agent on the task of building a new OTA update Sigstore-verifying bootloader, which we would verify with Lean, using something like AlphaProof's process.</p>
 <p>In accordance with the Old Laws, you can't start a project like this without buying a new microcontroller, and I settled on <a href="https://www.seeedstudio.com/Seeed-XIAO-ESP32C3-p-5431.html">this lil cutie, the ESP32-C3</a>, which is smaller than a postage stamp and has WiFi, <a href="https://en.wikipedia.org/wiki/Bluetooth_Low_Energy">BLE</a>, and even the tiniest lil buttons on it. It's $5, you should just get one. Tell them I sent you.</p>
 <p align="center"><img src="./esp32c3.png" title="Seeed Studio XIAO ESP32-C3, enlarged to show texture" width="20%"></p>
-<p>This chip uses <a href="https://en.wikipedia.org/wiki/RISC-V">RISC-V</a> instead of the previous microcontroller's Xtensa 32-bit architecture. There's an existing model of the RISC-V architecture in Lean, but it turns out RISC-V is simple enough that the agent just wrote its own and verified it against QEMU for all ~470M instructions the bootloader runs at startup.</p>
+<p>This chip uses <a href="https://en.wikipedia.org/wiki/RISC-V">RISC-V</a> instead of the previous microcontroller's Xtensa 32-bit architecture. There's an <a href="https://github.com/opencompl/sail-riscv-lean">existing model of the RISC-V architecture in Lean</a>, but it turns out RISC-V is simple enough that the agent just wrote its own and test it against QEMU for all ~470M instructions the bootloader runs at startup.</p>
 <p>So the agent got to work and chugged out <em>an ungodly amount of Lean</em> -- &gt;870k lines of it in total! -- to be able to prove everything from the ground up, including CRC32, ECDSA, Ed25519, SHA-256, Base64*, JSON parsing, TUF policies, CA certificate parsing, the works.</p>
 <blockquote>
 <p>*I didn't know at the time that base64 could even be that spicy, <a href="https://calif.io/java4shell">...and yet</a>!</p>
 </blockquote>
 <p>At the end of a few weeks of on-and-off Lean-proving, it was done: <a href="https://github.com/imjasonh/playground/pull/710">https://github.com/imjasonh/playground/pull/710</a> -- Behold! A fully Lean-proved bootloader with OTA update verification using Sigstore. Every CPU instruction accounted for in the proof (that it can).</p>
-<p>It depends on a few third-party crates like <a href="https://docs.rs/ed25519-dalek/latest/ed25519_dalek/"><code>ed25519_dalek</code></a> and <a href="https://docs.rs/p256/latest/p256/"><code>p256</code></a>, which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that <code>cargo build</code> produces, updating any dependency means we have to re-prove the whole thing, which takes a few hours.</p>
+<p>It depends on a few third-party crates like <a href="https://docs.rs/ed25519-dalek/latest/ed25519_dalek/"><code>ed25519_dalek</code></a> and <a href="https://docs.rs/p256/latest/p256/"><code>p256</code></a>, which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that <code>cargo build</code> produces, updating any dependency means we have to regenerate the proof and re-prove it all, which takes a few hours.</p>
 <p>Because I don't care at all about performance, I'm sure this thing is going to be hella-slow and hella-battery-hungry, and again, any updates to the code to fix that would require a multi-hour CI run, so don't hold your breath. I did actually see it boot and OTA-update a few times though, and that was enough for me.</p>
 <p>Updating the trust policy to support other publishers is also technically feasible, but making that secure would require physically burning an <a href="https://en.wikipedia.org/wiki/EFuse">eFuse</a> on the device, and that can't be undone, so I haven't bothered testing that. If Sigstore ever has to emergency-rotate their root of trust, maybe I'll give it a shot.</p>
 <h2>Conclusion</h2>
