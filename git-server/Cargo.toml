@@ -90,6 +90,12 @@ harness = false
 name = "filelog"
 harness = false
 
+# Small-push load model: measured op counts, R2-only against inline, fed
+# into a calibrated queueing simulation. `cargo bench --bench push_sim`.
+[[bench]]
+name = "push_sim"
+harness = false
+
 [profile.release]
 opt-level = "s"
 lto = true
