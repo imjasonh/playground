@@ -1,4 +1,6 @@
-# Uatu: Deterministic Simulation Testing using Wasm
+# Uatu: Deterministic Simulation Testing for Wasm
+
+![Uatu, the Watcher, from Marvel's What If?](./uatu.png)
 
 The best thing about coding agents is you can ask them to do totally unreasonable things, and they'll just get to work. This is also the worst thing about them, but maybe we'll talk about that later.
 
