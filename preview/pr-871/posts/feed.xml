@@ -5,7 +5,7 @@
     <link>https://imjasonh.github.io/playground/preview/pr-871/posts/</link>
     <description>Posts from Playground.</description>
     <atom:link href="https://imjasonh.github.io/playground/preview/pr-871/posts/feed.xml" rel="self" type="application/rss+xml"/>
-    <lastBuildDate>Tue, 01 Dec 2026 13:20:49 -0500</lastBuildDate>
+    <lastBuildDate>Tue, 01 Dec 2026 13:29:24 -0500</lastBuildDate>
     <item>
       <title>Lean-verifying ESP32-C3 Rust firmware for Sigstore-verified OTA updates</title>
       <link>https://imjasonh.github.io/playground/preview/pr-871/posts/esp32c3-sigstore-lean/</link>
@@ -28,7 +28,10 @@
 <p>This neatly resolves the fundamental issue, since both copies have a shared copy to agree on. Some code, say in Rust, produces assembly, and Lean verifies that assembly does not violate any logical conditions. The only thing to keep in sync is that the Rust code compiles to the same assembly (compilers can be convinced to produce reproducible outputs), and that Lean is verifying that same assembly.</p>
 <p>I had to try it out.</p>
 <h3>Intro to Microcontrollers and Embedded Firmware</h3>
-<p>About 8 months ago, during my inter-work period, I got a simple ESP32 microcontroller board from Micro Center. <a href="https://www.microcenter.com/product/613822/inland-esp32-wroom-32d-module">This one</a>, if you're curious. I tinkered with it, sent it some code to blink a light, got it connected to my home WiFi to send data to the cloud, stuff like that. At some point I got curious about how <a href="https://en.wikipedia.org/wiki/Internet_of_things">IoT</a> devices do <a href="https://en.wikipedia.org/wiki/Over-the-air_update">OTA updates</a>, and discovered it was actually pretty simple, if you trusted a server to serve you blobs that you blindly downloaded and ran.</p>]]></content:encoded>
+<p>About 8 months ago, during my inter-work period, I got a simple ESP32 microcontroller board from Micro Center. <a href="https://www.microcenter.com/product/613822/inland-esp32-wroom-32d-module">This one</a>, if you're curious. I tinkered with it, sent it some code to blink a light, got it connected to my home WiFi to send data to the cloud, stuff like that.</p>
+<p>At some point I got curious about how <a href="https://en.wikipedia.org/wiki/Internet_of_things">IoT</a> devices do <a href="https://en.wikipedia.org/wiki/Over-the-air_update">OTA updates</a>, and discovered it was actually pretty simple, if you trusted a server to serve you blobs that you blindly downloaded and ran. Maybe you give the device a public key to trust, and the server signs the new blob with its private key. This works great, and <a href="https://en.wikipedia.org/wiki/Public_key_infrastructure">PKI</a> is notoriously ~simple and enjoyable~ a nightmarish circus of flaming chainsaws you must juggle naked.</p>
+<p>From my experience with <a href="https://www.sigstore.dev/">Sigstore</a> I knew there was a better way. Instead of baking a public key into the device, you could bake in a trust policy, and sign the blob using a short-lived certificate based on a short-lived OIDC token minted from <a href="https://docs.sigstore.dev/quickstart/quickstart-ci/#using-cosign-within-your-ci-system">your CI environment of choice</a>. Sure, there's the problem of updating the trust policy, but that's ~<a href="https://theupdateframework.io/">basically solved</a>~ another topic for another blog post.</p>
+<p>So back in May I put all that together and wrote a <a href="https://github.com/imjasonh/esp32">Rust firmware that supports Sigstore-signed OTA updates</a>. If you tell it to update an image that my CI workflow didn't sign, it will refuse and keep on chugging. If your update is signed correctly, it downloads the new firmware, puts it into its inactive slot, points the bootloader at that slot, and reboots itself.</p>]]></content:encoded>
     </item>
     <item>
       <title>Uatu: Deterministic Simulation Testing for Wasm</title>
