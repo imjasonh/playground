@@ -82,8 +82,8 @@ pub enum OpMeta {
     },
     Fetch {
         want_oid: String,
-        has_have: bool,
-        filtered: bool,
+        have_oid: Option<String>,
+        filter_spec: Option<&'static str>,
         shallow: bool,
         used_gzip: bool,
     },
@@ -157,6 +157,10 @@ pub struct GitClientModel {
     pub seq: u64,
     /// Every commit this client sent in a push, acknowledged or not, by OID.
     pub sent_commits: BTreeMap<String, SentCommit>,
+    /// Every object this client sent in a push, acknowledged or not. A push
+    /// whose reply was lost may still have landed, so the server can hold
+    /// any of these.
+    pub sent_objects: BTreeMap<Oid, (ObjType, Vec<u8>)>,
     /// Set when a push came back "fetch first". The next operation is an
     /// ls-refs, the fetch `git push` asks for before a retry.
     pub needs_fetch: bool,
@@ -260,7 +264,7 @@ impl GitClientModel {
             let branch = &keys[choices.gen_range(keys.len())];
             let bm = &self.branches[branch];
             let want_oid = bm.tip_oid.clone();
-            let filter_spec: Option<&str> = match choices.gen_range(12) {
+            let filter_spec: Option<&'static str> = match choices.gen_range(12) {
                 0 => Some("blob:none"),
                 1 => Some("blob:limit=128"),
                 2 => Some("blob:limit=1k"),
@@ -268,19 +272,17 @@ impl GitClientModel {
                 4 => Some("tree:1"),
                 _ => None,
             };
-            let filtered = filter_spec.is_some();
             let shallow = choices.chance(22, 100);
             let have_oid = if choices.chance(35, 100) {
                 bm.prev_oid.clone()
             } else {
                 None
             };
-            let has_have = have_oid.is_some();
             let mut body = Vec::new();
             body.extend_from_slice(&text_pkt("command=fetch"));
             body.extend_from_slice(&text_pkt("agent=uatu/0.1"));
             body.extend_from_slice(delim_pkt());
-            if has_have && choices.chance(60, 100) {
+            if have_oid.is_some() && choices.chance(60, 100) {
                 body.extend_from_slice(&text_pkt("thin-pack"));
             }
             if let Some(spec) = filter_spec {
@@ -290,7 +292,7 @@ impl GitClientModel {
                 body.extend_from_slice(&text_pkt("deepen 1"));
             }
             body.extend_from_slice(&text_pkt(&format!("want {want_oid}")));
-            if let Some(h) = have_oid {
+            if let Some(h) = &have_oid {
                 body.extend_from_slice(&text_pkt(&format!("have {h}")));
             }
             body.extend_from_slice(&text_pkt("done"));
@@ -319,8 +321,8 @@ impl GitClientModel {
                 op,
                 OpMeta::Fetch {
                     want_oid,
-                    has_have,
-                    filtered,
+                    have_oid,
+                    filter_spec,
                     shallow,
                     used_gzip,
                 },
@@ -699,6 +701,7 @@ impl GitClientModel {
             body,
             nonce: nonce.to_string(),
         };
+        self.record_sent(&objects);
         self.sent_commits.insert(
             new_oid.clone(),
             SentCommit {
@@ -817,6 +820,7 @@ impl GitClientModel {
             body,
             nonce: nonce.to_string(),
         };
+        self.record_sent(&all_objects);
         for u in &updates {
             self.sent_commits.insert(
                 u.new_oid.clone(),
@@ -1089,12 +1093,61 @@ impl GitClientModel {
             body,
             nonce: nonce.to_string(),
         };
+        let objects = vec![(tag_oid, ObjType::Tag, tag_bytes)];
+        self.record_sent(&objects);
         let meta = OpMeta::TagPush {
             refname: tag_ref,
             tag_oid: tag_hex,
-            objects: vec![(tag_oid, ObjType::Tag, tag_bytes)],
+            objects,
         };
         (op, meta)
+    }
+
+    fn record_sent(&mut self, objects: &[(Oid, ObjType, Vec<u8>)]) {
+        for (oid, ty, data) in objects {
+            self.sent_objects.insert(*oid, (*ty, data.clone()));
+        }
+    }
+
+    /// The parents of a commit this client sent, first parent first.
+    pub fn parents(&self, commit: &str) -> Option<Vec<String>> {
+        let text = self.sent_text(commit, ObjType::Commit)?;
+        Some(
+            text.lines()
+                .take_while(|l| !l.is_empty())
+                .filter_map(|l| l.strip_prefix("parent "))
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    /// The committer time, in seconds, of a commit this client sent.
+    pub fn commit_time(&self, commit: &str) -> Option<i64> {
+        let text = self.sent_text(commit, ObjType::Commit)?;
+        let line = text.lines().find(|l| l.starts_with("committer "))?;
+        line.rsplit(' ').nth(1)?.parse().ok()
+    }
+
+    /// Peels an oid this client sent to a commit: a tag becomes the commit
+    /// it names.
+    pub fn peel(&self, oid: &str) -> Option<String> {
+        let (ty, _) = self.sent_objects.get(&Oid::from_hex(oid)?)?;
+        match ty {
+            ObjType::Commit => Some(oid.to_string()),
+            ObjType::Tag => {
+                let text = self.sent_text(oid, ObjType::Tag)?;
+                let target = text.lines().next()?.strip_prefix("object ")?;
+                self.peel(target)
+            }
+            _ => None,
+        }
+    }
+
+    fn sent_text(&self, oid: &str, want: ObjType) -> Option<String> {
+        match self.sent_objects.get(&Oid::from_hex(oid)?)? {
+            (ty, data) if *ty == want => Some(String::from_utf8_lossy(data).into_owned()),
+            _ => None,
+        }
     }
 
     fn make_error_probe(&mut self, choices: &mut Choices, nonce: &str) -> (GuestOp, OpMeta) {
