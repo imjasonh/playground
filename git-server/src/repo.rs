@@ -967,9 +967,18 @@ impl<'a> PackIngest<'a> {
 
     /// Finish the scan and publish the pack. Returns the pack id, the scan,
     /// and the raw bytes when this was a single put. Delta resolution reads
-    /// those bytes instead of fetching the pack back.
+    /// those bytes instead of fetching the pack back. A pack that fails the
+    /// scan is never published, and its multipart upload is aborted.
     pub async fn finish(mut self) -> Result<(String, ScannedPack, Option<Vec<u8>>), String> {
-        let scanned = self.scanner.finish()?;
+        let scanned = match self.scanner.finish() {
+            Ok(scanned) => scanned,
+            Err(e) => {
+                if let Some(uploader) = self.uploader.take() {
+                    let _ = uploader.abort().await;
+                }
+                return Err(e);
+            }
+        };
         if let Some(uploader) = self.uploader.take() {
             uploader.complete().await.map_err(|e| e.to_string())?;
             Ok((self.pack_id, scanned, None))
@@ -2345,23 +2354,24 @@ mod tests {
         });
     }
 
+    /// A one-blob pack larger than the single-put cap.
+    fn big_pack() -> Vec<u8> {
+        // Incompressible, so the pack itself crosses the 5 MiB put cap.
+        let content = crate::testutil::deterministic_noise(6 * 1024 * 1024, 0x1234_5678);
+        let mut writer = crate::pack::write::PackWriter::new(1);
+        writer.add_full(ObjType::Blob, &content);
+        let (pack, _) = writer.finish();
+        assert!(pack.len() > SINGLE_PUT_MAX);
+        pack
+    }
+
     #[test]
     fn pack_over_the_put_cap_spills_to_multipart() {
         block_on(async {
             let store = MemStore::new();
             let states = crate::refs::MemStateStore::new();
             let repo = ingest_repo(&store, &states);
-            // Incompressible, so the pack itself crosses the 5 MiB put cap.
-            let mut content = vec![0u8; 6 * 1024 * 1024];
-            let mut state = 0x1234_5678u32;
-            for byte in &mut content {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                *byte = (state >> 24) as u8;
-            }
-            let mut writer = crate::pack::write::PackWriter::new(1);
-            writer.add_full(ObjType::Blob, &content);
-            let (pack, _) = writer.finish();
-            assert!(pack.len() > SINGLE_PUT_MAX);
+            let pack = big_pack();
 
             store.reset_op_counts();
             let mut ingest = PackIngest::start(&repo, "big").unwrap();
@@ -2378,6 +2388,29 @@ mod tests {
             assert_eq!(scanned.entries.len(), 1);
             assert!(store.op_counts().class_a >= 3, "complete is a third write");
             assert_eq!(store.get(&pack_key("r", &id)).await.unwrap().unwrap(), pack);
+            assert_eq!(store.open_uploads(), 0);
+        });
+    }
+
+    #[test]
+    fn corrupt_spilled_pack_aborts_its_upload() {
+        block_on(async {
+            let store = MemStore::new();
+            let states = crate::refs::MemStateStore::new();
+            let repo = ingest_repo(&store, &states);
+            // Truncated: every chunk scans, and only `finish` sees the
+            // missing trailer.
+            let mut pack = big_pack();
+            pack.truncate(pack.len() - 10);
+
+            let mut ingest = PackIngest::start(&repo, "bad").unwrap();
+            for chunk in pack.chunks(64 * 1024) {
+                ingest.feed(chunk).await.unwrap();
+            }
+            assert_eq!(store.open_uploads(), 1, "the pack spilled to multipart");
+            assert!(ingest.finish().await.is_err());
+            assert_eq!(store.open_uploads(), 0, "the upload was aborted");
+            assert!(store.get(&pack_key("r", "p-bad")).await.unwrap().is_none());
         });
     }
 }

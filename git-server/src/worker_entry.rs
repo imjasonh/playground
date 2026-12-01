@@ -204,10 +204,13 @@ impl Uploader for R2Uploader {
     }
 
     async fn complete(mut self: Box<Self>) -> StorageResult<u64> {
-        self.flush_part().await?;
+        if let Err(e) = self.flush_part().await {
+            let _ = self.upload.abort().await;
+            return Err(e);
+        }
         let parts = std::mem::take(&mut self.parts);
-        // `complete` takes the upload by value, so a failed attempt cannot
-        // be repeated.
+        // `complete` takes the upload by value, so a failed attempt can be
+        // neither repeated nor aborted. R2's lifecycle rule expires it.
         let _t = BackendTimer::start(Op::R2ClassA);
         self.upload.complete(parts).await.map_err(s_err)?;
         Ok(self.total)
