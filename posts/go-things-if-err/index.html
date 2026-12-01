@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Things I like: if err := · Posts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="alternate" type="application/rss+xml" title="Posts" href="../feed.xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=Source+Sans+3:ital,wght@0,400;0,600;1,400&display=swap">
+<style>
+:root {
+  color-scheme: light dark;
+  --font-text: "Source Serif 4", Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+  --font-ui: "Source Sans 3", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --bg: #f7f5f0;
+  --ink: #1b1a17;
+  --muted: #5a564e;
+  --meta-updated: #8f887c;
+  --rule: #e4e0d8;
+  --link: #1d4ed8;
+  --link-hover: #1e3a8a;
+  --code-bg: #ece8e0;
+  --quote: #3f3c36;
+  --alert-bg: #efebe3;
+  --alert-border: #c9c3b6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1916;
+    --ink: #f2efe8;
+    --muted: #b7b1a6;
+    --meta-updated: #7a756c;
+    --rule: #3a3731;
+    --link: #93c5fd;
+    --link-hover: #bfdbfe;
+    --code-bg: #26231e;
+    --quote: #d8d2c6;
+    --alert-bg: #24211c;
+    --alert-border: #4a453c;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(1.125rem, 1.06rem + 0.3vw, 1.25rem);
+  font-weight: 400;
+  line-height: 1.6;
+  letter-spacing: normal;
+  color: var(--ink);
+  background: var(--bg);
+}
+main {
+  width: min(65ch, 100%);
+  margin: 0 auto;
+  padding: clamp(2.25rem, 7vw, 5rem) clamp(1.25rem, 5vw, 2.25rem) 5rem;
+}
+a {
+  color: var(--link);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+a:hover { color: var(--link-hover); }
+a:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 3px;
+}
+.crumbs {
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+  margin: 0 0 2.75rem;
+}
+.crumbs a { color: var(--muted); }
+.crumbs a:hover { color: var(--link); }
+h1 {
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(2rem, 1.5rem + 2vw, 3rem);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.2;
+  text-wrap: balance;
+  margin: 0 0 0.5rem;
+}
+.meta {
+  margin: 0.85rem 0 0;
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.meta .updated { color: var(--meta-updated); }
+
+  article header {
+    margin-bottom: 2.4rem;
+    padding-bottom: 1.6rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .body {
+    overflow-wrap: break-word;
+    hanging-punctuation: first;
+    hyphens: auto;
+  }
+  .body > *:first-child { margin-top: 0; }
+  .body h2, .body h3, .body h4 {
+    font-optical-sizing: auto;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    text-wrap: balance;
+    margin: 1.5em 0 0.5em;
+  }
+  .body h2 { font-size: 1.5em; }
+  .body h3 { font-size: 1.25em; }
+  .body h4 { font-size: 1.125em; }
+  .body p, .body ul, .body ol { margin: 0 0 1em; }
+  .body li { margin: 0.28em 0; }
+  .body li::marker { color: var(--muted); }
+  .body img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 1.6em auto;
+    border-radius: 2px;
+  }
+  .body code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.86em;
+    background: var(--code-bg);
+    padding: 0.12em 0.34em;
+    border-radius: 4px;
+    hyphens: none;
+  }
+  .body pre {
+    overflow: auto;
+    padding: 1em 1.1em;
+    background: var(--code-bg);
+    margin: 0 0 1.2em;
+    font-size: 0.9em;
+    line-height: 1.45;
+    border-radius: 6px;
+  }
+  .body pre code { background: none; padding: 0; }
+  .body blockquote {
+    margin: 0 0 1.15em;
+    padding: 0.15em 0 0.15em 1.05em;
+    border-left: 2px solid var(--rule);
+    color: var(--quote);
+  }
+  .body blockquote p:last-child { margin-bottom: 0; }
+  .body hr {
+    border: 0;
+    border-top: 1px solid var(--rule);
+    margin: 2.1em 0;
+  }
+  .alert {
+    margin: 0 0 1.2em;
+    padding: 1em 1.1em;
+    background: var(--alert-bg);
+    border: 1px solid var(--alert-border);
+    border-radius: 8px;
+    font-style: normal;
+    hyphens: none;
+  }
+  .alert-label {
+    margin: 0 0 0.4em;
+    font-family: var(--font-ui);
+    font-size: 0.82rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+  }
+  .alert p:last-child { margin-bottom: 0; }
+</style>
+</head><body>
+<main>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <a href="../../">Playground</a>
+    · <a href="../">Posts</a>
+    · <a href="../feed.xml">RSS</a>
+  </nav>
+  <article>
+    <header>
+      <h1>Go Things I like: <code>if err :=</code></h1>
+      <p class="meta"><span class="published">Published August 9, 2024</span></p>
+
+    </header>
+    <div class="body">
+<p>Let's say there's a method you want to call, and it might fail. One standard way to do this is:</p>
+<pre><code class="language-go">err := MightFail()
+if err != nil {
+  log.Fatal("it did fail: %v", err)
+}
+</code></pre>
+<p>...and that's fine. It's correct, it's succinct (enough), and it gets the job done.</p>
+<p>If I see this in a code review I won't ask you to change it (anymore).</p>
+<p>But when I <em>write</em> Go, I prefer this form:</p>
+<pre><code class="language-go">if err := MightFail(); err != nil {
+  log.Fatal("it did fail: %v", err)
+}
+</code></pre>
+<p>...and this is about why I prefer that.</p>
+<p>First, it's one line shorter. This isn't about code golf and being able to save precious keystrokes. If I only cared about that I'd disable <code>gofmt</code> and rewrite it as <code>if e := f(); e != nil { panic(e) }</code> or something idiotic.</p>
+<p>The reason I care about this being shorter is because it's <em>vertically</em> shorter, without losing any relevant information, or violating common Go idioms, like naming it <code>err</code>.</p>
+<p>Requiring fewer lines of code means I can fit one more line of "real" code on every screen. The screen scroll window is literally a memory buffer -- if I can glance up three lines and see some useful context, that's helpful. Having to scroll or search for that context wastes time, breaks the flow, and loses context.</p>
+<p>The other reason I like this is because I can tell at a glance that that <code>err</code> is only handled <em>right there</em>. I can correctly know that error isn't part of some larger thing, and I can ignore it once I'm on to scanning the next line. This frees up more of my mental context window for other important things.</p>
+<p>This might seem like a meaningless hyperoptimization -- and you might be right! -- but when you're writing a bunch of code and trying to keep a few dozen things in your head, every little bit helps.</p>
+<h3>It doesn't always work :-/</h3>
+<p>Unfortunately, this falls apart when the method returns another value, which you need to care about later.</p>
+<pre><code class="language-go">foo, err := FindFoo()
+if err != nil {
+  log.Fatal("no foos for you: %v", err)
+}
+// use the `foo` here
+</code></pre>
+<p>And now that <code>err</code> escapes into the surrounding scope, where it <em>might</em> get used later. </p>
+<p>That's fine. You can't win 'em all.</p>
+<p>Sometimes if you know you only need that <code>foo</code> for a brief moment you can do something like:</p>
+<pre><code class="language-go">if foo, err := FindFoo(); err != nil {
+  log.Fatal("no foos for you: %v", err)
+} else {
+  UseFoo(foo)
+}
+</code></pre>
+<p>...but trying to do that at all costs can make the code harder to read, and isn't generally worth it.</p>
+<p>As a more extreme example (one I <em>don't</em> recommend except in very specific cases!):</p>
+<pre><code class="language-go">{
+  foo, err := FindFoo()
+  if err != nil {
+    log.Fatalf("no foos for you: %v", err)
+  }
+  UseFoo(foo)
+}
+</code></pre>
+<p>This keeps <code>foo</code> and <code>err</code> in that little mini-scope, at the cost of some vertical space. But, at that point, this is a weird enough constrcut to really deserve a comment, and at that point, you might as well make it a function with a name like <code>func findAndUseFoo() error</code>. Don't get to clever.</p>
+    </div>
+  </article>
+</main>
+<script src="../whbiab.js" data-app="posts-go-things-if-err"></script>
+</body></html>

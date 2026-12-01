@@ -254,5 +254,984 @@
 <p>If you're reading this and want to try it out, feel free to give it a shot and file bugs or issues as you find them. If you want to point an agent at addressing any of the future work, that's fine too -- the bar for acceptance will be tests, runnable examples, and screenshots or recordings that show things working like you expect.</p>
 <p>I probably won't continue developing NEScript except when the itch strikes, so if you want to take it in a new direction feel free to fork it.</p>]]></content:encoded>
     </item>
+    <item>
+      <title>An LLM-optimized Programming Language</title>
+      <link>https://imjasonh.github.io/playground/posts/llm-programming-language/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/llm-programming-language/</guid>
+      <description>An LLM-optimized Programming Language</description>
+      <pubDate>Sun, 11 Jan 2026 22:10:53 -0500</pubDate>
+      <content:encoded><![CDATA[<aside class="alert alert-note" role="note">
+<p class="alert-label">Note</p>
+<p>This article describes heavy use of LLMs, but the article itself was written completely by me, a human, without LLM augmentation.</p>
+</aside>
+<aside class="alert alert-warning" role="note">
+<p class="alert-label">Warning</p>
+<p>I'm not a programming language expert by any stretch of the imagination, and you don't have to be either.</p>
+</aside>
+<p>On the <a href="https://oxide-and-friends.transistor.fm/episodes/predictions-2026">most recent episode of Oxide and Friends, about predictions for 2026</a>, I was inspired by one prediction in particular.</p>
+<p>You can listen to it yourself, starting at around 35 minutes in. The <a href="https://oxide-and-friends.transistor.fm/episodes/predictions-2026/transcript">transcript</a> says:</p>
+<blockquote>
+<p>I have one more [...] but I feel like it might be a too ambitious.</p>
+<p>I think this is the year we see LLMs have a programming language, which is not human intelligible.</p>
+<p>That there is a programming language by and for LLMs.</p>
+</blockquote>
+<p>I don't know about you, but that sounded like a challenge to me!</p>
+<p>This isn't the first time I've encountered this idea, for what it's worth, but it was the first time I encountered it bored at home on a Sunday with my laptop calling to me.</p>
+<p>But first...</p>
+<h2>Background</h2>
+<p>The idea is, basically, that LLMs consume and produce <strong><code>tokens</code></strong>, and that these are a precious resource. When reading source code or prompts or anything, they first chunk up the input into <code>tokens</code>, then use those as coordinates to traverse a gigantic multi-dimensional semantic space to figure out what you meant, and what they want to do.</p>
+<p>Traditional "human-optimized" programming languages like Python, JavaScript, Go, Rust, etc., were designed before the concept of <code>tokens</code>, and were designed to give squishy humans words they could understand to express concepts to computers.</p>
+<p>Compilers or interpreters take those words, and translate them as closely as possible to the original human intent, to <a href="https://en.wikipedia.org/wiki/Assembly_language">assembly code</a>, which gets processed by an assembler into machine code, which processors in computers execute.</p>
+<p>As an example, some C code like this...</p>
+<pre><code class="language-c">int square(int num) {
+    return num * num;
+}
+</code></pre>
+<p>...gets translated by the compiler into assembly code that looks like...</p>
+<pre><code>square:
+        push    rbp
+        mov     rbp, rsp
+        mov     DWORD PTR [rbp-4], edi
+        mov     eax, DWORD PTR [rbp-4]
+        imul    eax, eax
+        pop     rbp
+        ret
+</code></pre>
+<p><em>This example is taken directly from the excellent <a href="https://godbolt.org/">Compiler Explorer</a> -- if this topic is interesting to you, stop reading this and start playing over there.</em></p>
+<p>This lower-level representation is generally not intended to be written or read directly by humans -- that's what we have compilers for -- but in some situations it's necessary for a human to interact with it. It's not very ergonomic, sort of by design. This is the middle-ground between what a human should be able to understand, and what a computer's processor needs to execute instructions.</p>
+<h2>B-IR: my first LLM-optimized programming language</h2>
+<p>With that background out of the way, let's get back to the prediction: that there will be a programming language designed from the start to be optimized for LLM usage. Humans don't have to read or write or undestand it. The goal is to let an LLM express its intent as token-efficiently as possible.</p>
+<p>So naturally, I asked Gemini to design a programming language for itself to use, optimized for token efficiency!</p>
+<p>It created <strong><code>[B-IR]</code></strong>, short for "Byte-encoded Intent Representation". I pronounce it like "beer" in my head, but I don't know whether that was the intent and I never asked.</p>
+<p>It also always stylized the language's name as <code>[B-IR]</code>, with the brackets. Okay LLM, whatever you say.</p>
+<p>It decided to optimize its language heavily for token usage, and to really take advantage of not needing to be readable. It wrote a <a href="https://github.com/imjasonh/b-ir/blob/17a87cae87e8f17e071379f393c96c2266ad78f9/manual.md"><code>manual.md</code></a>, including this example:</p>
+<blockquote>
+<p>Input: "Extract 50 bytes from the 'Logs' file and send to the 'Analysis' module only if the file is not empty." Resulting [B-IR] Code:  ⌬[LOGS]ᚖ⫺{0}ᚕ{50}✂⫸⌬[ANALYSIS]⏀</p>
+</blockquote>
+<p>Wow. Uhhhh, yeah. Mission accomplished I guess, that sure is unreadable!</p>
+<h2>Bootstrapping a B-IR Compiler</h2>
+<p>This example is just an example though. There's no way to translate that mess of unicode characters into an actual runnable set of computer instructions.</p>
+<p>So next we* got to work writing a compiler. I asked it how it would like to do that, and it chose Python, and got to work.</p>
+<blockquote>
+<p>\* when I say "we" I think you know I didn't have a lot of direct involvement.</p>
+</blockquote>
+<p>The only goal of this Python compiler was to be able to translate a minimal subset of [B-IR] code into assembly. Once the Python version of this was implemented, we would be able to write a [B-IR] compiler <em>in [B-IR] itself</em>, and then we would be off to the races.</p>
+<p>This exercise hit a wall pretty quickly though, because, surprisingly, the language in question was too cumbersome to express in Python!</p>
+<p>The mapping of B-IR operations to their associated assembly was confusing Gemini pretty badly, and it had a lot of difficulty producing a valid Mach-O binary from its Python code.</p>
+<p>At this point I switched to Claude Opus, and asked it what it would do differently.</p>
+<h2>TBIR: my <em>second</em> LLM-optimized programming language.</h2>
+<p>Claude Opus threw <code>[B-IR]</code> straight out the window, and replaced its multi-byte unicode opcodes with single-byte opcodes.</p>
+<p>It kept the theme of unreadability alive though, and chose characters in the range <code>0x80-0x8B</code>. Real classics like <a href="https://www.compart.com/en/unicode/U+0080"><code>padding character</code></a>, <a href="https://www.compart.com/en/unicode/U+0085"><code>next line</code></a> and <a href="https://www.compart.com/en/unicode/U+008b"><code>partial line down</code></a>. It also dubbed its take on the language TBIR, short for "text-based B-IR" -- it didn't seem to care what [B-IR] meant. I can relate.</p>
+<p>When we got to work on the Python bootstrap compiler, and chugged away for a bit.</p>
+<p>Surprisingly, on its own, it decided that maintaining the unreadable character opcodes was tripping it up too, and switched to short English words to express its operations. From its README:</p>
+<blockquote>
+<pre><code>init                    # Open argv[1] for reading
+fetch                   # Read one byte (x21=count, w23=byte)
+emit                    # Write byte from stack to stdout
+print "text"            # Write literal string to stdout
+</code></pre>
+</blockquote>
+<p>With this optimization it was able to write a Python script to compile TBIR into Arm64 assembly in a <a href="https://en.wikipedia.org/wiki/Mach-O">Mach-O file</a>, and run it!</p>
+<pre><code>python3 birc.py source.tbir &gt; output.s
+clang -arch arm64 output.s -o program
+</code></pre>
+<p>With that bootstrap compiler in place, Claude could write simple programs like <code>cat.tbir</code>:</p>
+<pre><code># cat.tbir - Copy input to output
+# The simplest useful B-IR program
+
+init            # open input file
+:loop
+  fetch         # read one byte
+  emit          # write it
+  loop loop     # repeat until EOF
+exit
+</code></pre>
+<p>It even wrote <a href="https://github.com/imjasonh/b-ir/blob/f73a412b2c8ef960fe9b3ea284425cb862449898/l1-compiler.tbir">its own compiler in TBIR</a>, clocking in at just under 700 lines of code.</p>
+<p>With this bootstrapped compiler, we were off to the races.</p>
+<h2>...except...</h2>
+<p>I don't know about you, but I don't find TBIR to be that <em>...impressive?</em> When I heard the prediction, I assumed the LLM-optimized language would be more ...exotic? Less comprehensible to mere mortals?</p>
+<p>This sort of just looks like assembly code, with some sugar. I'm pretty sure a human could read and write TBIR, if they had to.</p>
+<p>I wanted <em>more.</em></p>
+<h2>What does "LLM-optimized" even <em>mean?</em></h2>
+<p>Sure, being able to express a concept in as few tokens as possible is <em>important</em>, but is that it? It seemed like hyper-optimizing that actually led to worse outcomes, and maybe something more like assembly code is the optimal language for token usage. Maybe assembly code is <em>actually</em> the best language for that -- the whole process demonstrated that Gemini and Claude are both perfectly capable of reading, writing, understanding and debugging assembly issues. Remarkably good even. There must have been lots of assembly in its training data.</p>
+<p>Maybe they even got to spend an afternoon playing around with Compiler Explorer.</p>
+<p>That made me think that maybe an existing language is actually already LLM-optimized in some way, because for popular languages like Python and JavaScript there's <em>tons</em> of training data out there. And not just huge code dumps, but the human language around that code -- design docs, readmes, code reviews, bug reports, release notes, tutorials, everything. Maybe the most LLM-optimized language had been ✨inside us the whole time✨.</p>
+<p>Nah, screw that, we're giving it another shot.</p>
+<p>I'd gotten too focused on LLM token optimization specifically, and neglected to think about what else might make an LLM-optimized language <em>experience</em> better. Aside from token optimization, there are other things that trip up LLMs.</p>
+<p><strong>Ambiguity</strong> is a huge problem for LLMs. For example, when they process some variable <code>foo</code>, they need to be able to understand whether that's a local or global variable. If it's present in both scopes, it has to figure out which <code>foo</code> it's talking about.</p>
+<p>Loose typing is similar: if <code>foo</code> can be an integer at one point and later a string, the LLM has to spend some of its precious tokens and weights keeping that straight. </p>
+<p>When an LLM inevitably gets confused by that ambiguity, the compiler or interpreter will tell it what's wrong, and the LLM can fix it, but that loop wastes <em>many</em> more tokens than would have been optimized by a slimmer syntax.</p>
+<p><strong>Indentation</strong> also trips up LLMs, even though they've seen plenty of Python to know better. Having whitespace be syntactically meaningful means that it's very important for a specific number of tokens to be emitted, and LLMs are not very good at counting.</p>
+<p><strong>Remembering Intent</strong> is another killer. When a user prompts the LLM to add some behavior to the program, the LLM needs to remember that intent, for as long as that behavior should live. LLMs are generally pretty good at handling this in human-optimized languages, by adding comments -- sometimes <em>excessive</em> comments -- saying what it's doing, so it can remember later.</p>
+<p>These comments aren't even necessarily so a human knows what's going on, these can really just be useful for the LLM to remember things related to the surrounding code. An LLM-optimized programming language would still have comments!</p>
+<p>I also made up a term, <strong>Validation Locality</strong>. While an LLM is writing code, it should also be writing tests that validate that code. In languages like Go or Python, that tends to mean writing <code>foo.go</code> and <code>foo_test.go</code> as separate files. This means that those two contexts are relatively far apart in the LLM's context window. Rust lets you write tests directly alongside the code being tested, which is an improvement, but those test methods are still outside the function under test. This separation is for the benefit of the human user, to disambiguate the code that runs in the program from the code that tests the code.</p>
+<p>An LLM-optimized programming language could have test code intermixed with the program code, and could better understand they're doing different things.</p>
+<p>There's honestly a lot to think about when you step back and consider why our programming languages are the way they are.</p>
+<p>With these insights in mind, I started a new conversation with Gemini, and it clued me in to even more.</p>
+<h2>Loom - my third LLM-optimized programming language</h2>
+<p>Gemini came up with <strong>Loom</strong>, ("Language for Object-Oriented Models"), which is not only token-dense, but also has tight unambiguous scoping, and whose functions must express their inputs and outputs, including preconditions and post-conditions (e.g., "returns a number less than 100", or "takes a string matching this regex").</p>
+<p>In Loom, stack traces are augmented with unique error codes that map to specific prompts to fix those errors. In Rust, you might see an error message like</p>
+<pre><code>5 |     let scores = inputs().iter().map(|(a, b)| {
+  |                  ^^^^^^^^ creates a temporary which is freed while still in use
+6 |         a + b
+7 |     });
+  |       - temporary value is freed at the end of this statement
+8 |     println!("{}", scores.sum::&lt;i32&gt;());
+  |                    ------ borrow later used here
+  help: consider using a `let` binding to create a longer lived value
+  |
+5 ~     let binding = inputs();
+6 ~     let scores = binding.iter().map(|(a, b)| {
+  |
+
+For more information about this error, try `rustc --explain E0716`.
+</code></pre>
+<p><em>(copied from the great <a href="https://jvns.ca/blog/2022/12/02/a-couple-of-rust-error-messages/">Julia Evans</a>)</em></p>
+<p>This is a <em>great</em> error message for humans. It's as clear as it can be, direct, and even recommends how to fix it. But, that's a lot of tokens for an LLM to process each time it forgets a <code>let</code>.</p>
+<p>In Loom, it might only return <code>E0716</code> and the LLM should be responsible for knowing how to fix that.</p>
+<p>Loom's spec is <a href="https://github.com/imjasonh/b-ir/blob/376bda1c2c63f9c1954ecf63af0a5a59815ff7b5/loom.md"><strong>here</strong></a></p>
+<p>Here's a Loom code snippet that Gemini produced:</p>
+<pre><code># Define Schema: {In:None, Out:f64}
+$tax_calc:
+  billing.get_inv 
+  -&gt; last(3) 
+  -&gt; ? (count==3)  // Correctness guard: Halt if &lt; 3 invoices exist
+  -&gt; map(.tax) 
+  -&gt; sum 
+  -&gt; !result       // Atomic commit
+</code></pre>
+<p>I don't know about you, but this still doesn't exactly scream to me "not human intelligible"! I've definitely seen code in many languages that's less intelligible than that.</p>
+<p>I think it's very interesting to realize that "LLM-optimized" doesn't have to mean "unintelligble". And the things that the things that make an LLM-optimized language useful -- fast, clear error messages, unambiguous scope, forgiving syntax -- also happen to make them easier for humans!</p>
+<p>I'm optimistic that Loom may have some good ideas in it, and I'm excited to learn more. And to be clear, they aren't <em>my</em> ideas.</p>
+<p>For now, it's getting late, I'm going to have Claude hack on the bootstrap compiler and write more when that's done.</p>
+<hr>
+<p>If any of these topics are interesting to you too, I <em>strongly</em> suggest chatting with your favorite LLM about it. It's been very enlightening thinking about what programming languages are <em>"for"</em>, and what one might look like in a post-LLM future.</p>
+<p>It's never been easier or faster to take an idle idea and take it to a full-blown running program. And with any luck, we'll have a programming language made for LLMs, that makes it even faster. 😄</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Go Things I Like: testscript</title>
+      <link>https://imjasonh.github.io/playground/posts/go-things-testscript/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/go-things-testscript/</guid>
+      <description>Go Things I Like: testscript</description>
+      <pubDate>Thu, 01 Jan 2026 14:37:32 -0500</pubDate>
+      <content:encoded><![CDATA[<p>When writing a program that deals with user input, or that deals with files -- which is lots of programs! -- it's often useful to write integration tests that cover various cases of inputs and expected outputs.</p>
+<p>As an example, let's say you're writing a CLI calculator app, that takes some expression as an argument, evaluates it, and prints the result:</p>
+<pre><code>$ go run ./cmd/calc "2+3"
+5
+</code></pre>
+<p>How it accomplishes this isn't important. Maybe it asks an LLM. But if you're going to write a CLI calculator app, you need to test its basic functionality, and that means writing an integration test.</p>
+<p>One way you might test this is by having a traditional Go table-driven test, that takes inputs and outputs:</p>
+<pre><code class="language-go">func TestCalculator(t *testing.T) {
+  for _, c := range []struct{
+    desc string
+    expr string
+    got  string
+  } {{
+    desc: "simple math",
+    expr: "2+3",
+    got:  "5",
+  }, {
+    //...etc...
+  }} {
+    t.Run(c.desc, func(t *testing.T) {
+      got, err := calc(c.expr)
+      if err != nil {
+        t.Fatalf("calc(%q): %v", c.expr, err)
+      }
+      if got != c.want {
+        t.Fatalf("calc(%q): got %q, want %q", got, c.want)
+      }
+    })
+  }
+}
+</code></pre>
+<p>You may also have a set of tests to cover invalid input, corner cases, more complex expressions, and so on.</p>
+<p>This works, but eventually you start to get potentially dozens, even hundreds of test cases as your expression engine becomes more complex.</p>
+<p>Maybe eventually you add support for reading complex expressions in <code>.math</code> files, and let users define their own functions, and modules, and plug-ins.</p>
+<p>Before long, your once-simple table-driven test has gotten entirely out of hand. Your test case <code>struct</code> could have fields to describe a complex file layout, regexp matchers for output, probably all kinds of command-line flags and envs to control more complicated behavior.</p>
+<p>Does this sound familiar? Because it definitely sounds familiar to me.</p>
+<p>Well, wouldn't you believe it, but you and I aren't the first people to experience this pain, and even more importantly, we're not the <em>smartest</em> people to experience this pain.</p>
+<p>The reason I know that is because the Go team has experienced this since basically forever, and came up with a pretty great way to solve this complexity problem.</p>
+<p>In addition to being a compiler, and a batteries-included standard library, <code>go</code> is also a CLI, that regularly interacts with files, any many various complicated environments. No matter how complicated our <code>calc</code> program gets, it almost certainly won't need as many tests as the <code>go</code> tool.</p>
+<p>While building and thoroughly testing <code>go</code>, the Go team also incidentally invented a simple <a href="https://en.wikipedia.org/wiki/Domain-specific_language">domain-specific language</a> to express test scenarios, in the <a href="https://github.com/golang/go/blob/78b43037dc20b9f5d624260b50e15bfa8956e4d5/src/cmd/internal/script/engine.go"><code>internal/script</code></a> directory. They presumably kept it safely nestled away in <code>internal</code> so they wouldn't get bogged down with maintaining any kind of backward compatibility contracts -- if they wanted to make a breaking change to the behavior or syntax of the <code>script</code> language, they'd be the only consumer to worry about.</p>
+<p><code>rogpeppe</code> later freed that package as part of his <a href="https://pkg.go.dev/github.com/rogpeppe/go-internal"><code>go-internal</code></a> repository. This means you can now write test scripts using the <a href="https://pkg.go.dev/github.com/rogpeppe/go-internal/testscript"><code>testscript</code></a> package.</p>
+<p>This means that, in addition to the table-driven test above, we can also write a series of testscript files, and parse and execute them.</p>
+<p>To crib from the testscript docs, you can write a Go test like this:</p>
+<pre><code class="language-go">func TestFoo(t *testing.T) {
+	testscript.Run(t, testscript.Params{
+		Dir: "testdata",
+	})
+}
+</code></pre>
+<p>...which loads all the <code>.txt</code> testscript files in <code>./testdata</code>, and parses and executes them. A test for our <code>calc</code> program might look like:</p>
+<pre><code>exec calc 2+3
+stdout '5'
+</code></pre>
+<p>To make the <code>calc</code> program available to your test script environment, you can define a <code>Setup</code> func in your <a href="https://pkg.go.dev/github.com/rogpeppe/go-internal/testscript#Params"><code>Params</code></a> that builds the <code>calc</code> program.</p>
+<p>Alternatively, you can define a custom <code>Cmd</code> that executes the <code>calc</code> codebase directly, without packaging it as a binary. To run this in your test you would just invoke the <code>calc</code> command's code directly, instead of <code>exec</code>:</p>
+<pre><code>calc 2+3
+stdout '5'
+</code></pre>
+<p>Over time, these simple test scripts accrue in the codebase as simple <code>.txt</code> files in a <code>testdata</code> directory, where they can be given simple descriptive names. Each testscript file becomes its own Go sub-test case (i.e., a <code>t.Run</code>), so you can execute single testscript cases with:</p>
+<pre><code>go test cmd/go -run=TestFoo/^two_plus_three$`
+</code></pre>
+<p>Using <code>testscript</code> you can build up a large suite of pretty complicated integration tests, while retaining readability.</p>
+<p>Common functionality can be refactored into more reusable <code>Cmds</code> which can get shared across tests.</p>
+<p>This is not only useful to human maintainers -- AI agents have also proven very adept at writing and debugging tests in the simple testscript language, which naturally leads to more tests as you add functionality and find new corner cases.</p>
+<h3>Oh and another thing!</h3>
+<p>As a human, I prefer reading/writing testscript because it's concise, succinct and removes a lot of boilerplate, especially around error handling.</p>
+<p>It just so happens this makes it a good tool for LLM agents as well! Tests that are concise and succinct also happen to efficiently use precious tokens. LLM agents seemingly have no difficulty whatsoever learning new domain-specific languages, especially when the syntax is this simple.</p>
+<h3><code>testscript-rs</code></h3>
+<p>I got so hooked on using <code>testscript</code> in my Go projects that I found myself wanting the same when I built Rust projects, so Claude and I ported <code>testscript</code> to Rust, which is available at <a href="https://crates.io/crates/testscript-rs">https://crates.io/crates/testscript-rs</a></p>
+<p>The featureset is intended to be as close as we could get to the Go version, and I wanted to provide an idiomatic Rust API, including better contextualized error messages and optional color output (not pictured below).</p>
+<pre><code>  4 |
+  5 | exec echo "expected"
+&gt; 6 | stdout "actual"
+
+Expected: 'actual'
+  Actual: 'expected'
+</code></pre>
+<p>If you use <code>testscript-rs</code> and find bugs or inconsistencies with Go's <code>testscript</code>, or have ideas for UX improvements, please file an issue or send a PR!</p>
+<p>Some functionality is still missing, but I've used it in a few small side projects and overall been very happy with the results.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>&quot;You&#x27;re Absolutely Right!&quot;</title>
+      <link>https://imjasonh.github.io/playground/posts/youre-absolutely-right/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/youre-absolutely-right/</guid>
+      <description>&quot;You&#x27;re Absolutely Right!&quot;</description>
+      <pubDate>Fri, 07 Nov 2025 20:54:17 -0500</pubDate>
+      <content:encoded><![CDATA[<p>There exists a type of person that secretly believes they're right in most cases. They're smart, they know their stuff, they've always scored well on tests, and in general they're probably relatively successful. The proof is in the pudding.</p>
+<p>There exists another type of person that secretly believes they're always messing something up. They're missing some important detail, making a critical assumption that will prove to be their downfall. This doesn't mean they're unsuccessful, but any success they have is, according to their inner monologue, <em>despite</em> their fatal flaws, and not <em>because</em> they bring something special to the table.</p>
+<p>While you're reading this, you might already have a mental picture of a person who you consider the former or the latter. You might personally relate to one or the other.</p>
+<p>At a basic level, these two types of people, when confronted with agreement from an outside party, have two different reactions:</p>
+<ol>
+<li>Of course I'm right, I'm glad you finally came around and I'm annoyed it took so long.</li>
+<li>Wait what? Are you even dumber than me? <em>Palpable skepticism</em>.</li>
+</ol>
+<p>When confronted with repeated, slavish, sycophantic agreement, the result likewise multiplies:</p>
+<ol>
+<li>Of course I'm absolutely right! I'm the most briliant motherfucker that's ever existed.</li>
+<li>Oh I get it, you're an idiot. Back to work.</li>
+</ol>
+<h3>It's obviously an AI post</h3>
+<p>I believe this exercise explains in part why AI has become such a phenomenon. LLMs are designed to be positive, agreeable, and collaborative. Outright sycophancy is endemic, to the point of cliché.</p>
+<p>The first group of people, who I'm willing to say are likely over-represented in the proverbial "C-suite", love it and eat it up. They sell it to their C-suite friends, who naturally also eat it up.</p>
+<p>The second group of people tend to end up getting labeled as "AI skeptics", and some even self-identify, but I think this is a misunderstanding. They're positivity skeptics. Agreement skeptics. Self-skeptics. They were a lost cause the first time they saw an LLM say "you're absolutely right!" — it doesn't even matter what the question was, there's no way that's true.</p>
+<p>In both cases, biases are sticky, and by now it's too late for most of them.</p>
+<hr>
+<p>The truth is, as always, more complicated. A normal person during the course of a week or day or even a single meeting can be sure they're right one minute, and be sure they're the dumbest idiot on earth the next. We contain multitudes.</p>
+<p>And whether we're endlessly sure of ourselves, or endlessly self-skeptical, we're wrong. This was true before LLMs and it'll be true right up until our AI overlords put us in the meat farms and harvest to body heat (on track for Q3 2027)</p>
+<h3>The secret third kind</h3>
+<p>There's a third kind of person, who hasn't decided whether to be sure of themselves or not. They're students, young professionals, and even adolescents and little children. Some of them don't even know they need to decide.</p>
+<p>These soft-brained youngins are where this AI thing really makes its mark, because their reaction to LLMs is still up in the air.</p>
+<p>AI Doomers might say the kids are cooked, and that an endless pipeline of generated positivity slop beamed directly into their lil' noggins will produce a generation of cocksure assholes, doped up on the intoxicating high of being told they're infallible.</p>
+<p>But maybe it's good to tell kids to believe in themselves, actually? To get them over the hump of self-skepticism and see what's on the other side. They'll fail, and hopefully try again, and learn something.</p>
+<h3>What was this all about anyway?</h3>
+<p>If you have a strong negative or positive opinion of LLMs, <em>you are absolutely wrong.</em></p>
+<p>This is a large enough and new enough technology that nobody on earth has enough data about its impact on society and our planet to speak authoritatively. And, like all technology, there isn't even a right answer. Are cars "good"? Is a screwdriver a net positive? How about agriculture? Ponder this long enough and you'll end up with a degree in Philosophy. And nobody wants that.</p>
+<p><em><a href="https://www.youtube.com/watch?v=dQw4w9WgXcQ">✨Summarize this article using Gemini</a></em></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Go Things I Don&#x27;t Like: enums</title>
+      <link>https://imjasonh.github.io/playground/posts/go-things-enum/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/go-things-enum/</guid>
+      <description>Go Things I Don&#x27;t Like: enums</description>
+      <pubDate>Mon, 12 Aug 2024 11:22:29 -0400</pubDate>
+      <content:encoded><![CDATA[<p>I love -- or at least, like, or at worst, tolerate -- most things in Go. It's impossible to please everyone and I think Go's produced a broadly very usable language and ecosystem, and it's done it for more than a decade. You don't get that kind of success without making some hard decisions. In general, the Go team tends to bias toward smaller incremental changes, and I think that's a secret to the ecosystem's success. I can think of a dozen examples where the language or the standard library doesn't do something I want, and when I think about it for more than ten minutes I realize, no, they've made the right choice.</p>
+<p>One exception is: enums.</p>
+<h3>Enums in Java</h3>
+<p>Right before I learned Go, I mainly wrote Java. One language feature of Java that I liked was <a href="https://docs.oracle.com/javase/tutorial/java/javaOO/enum.html"><code>enum</code></a>, which lets you specify a set number of values and their traits, at the type level. From the docs:</p>
+<pre><code class="language-java">public enum Planet {
+    private final double mass;   // in kilograms
+    private final double radius; // in meters
+    Planet(double mass, double radius) {
+        this.mass = mass;
+        this.radius = radius;
+    }
+
+    MERCURY (3.303e+23, 2.4397e6),
+    VENUS   (4.869e+24, 6.0518e6),
+    EARTH   (5.976e+24, 6.37814e6),
+    MARS    (6.421e+23, 3.3972e6),
+    JUPITER (1.9e+27,   7.1492e7),
+...
+</code></pre>
+<p>Then you can use those values as <code>Planet.EARTH</code> and <code>Planet.EARTH.getMass()</code>, etc., and unless it's defined in that list, there's no way to reference <code>Planet.X</code> or <code>Planet.ULTRAMAR</code> or anything besides the ones defined in the code.</p>
+<p>This is pretty useful when there's a known set of valid values of a thing, and you want to attach other values or methods to those values. (think <code>NORTH</code>, <code>SOUTH</code>, <code>EAST</code>, <code>WEST</code>, etc., mapping to degrees)</p>
+<p>I've seen some Java code that takes this too far (I've definitely written some, if you can believe it!), and tries to map too many things to enums, and adds too many methods to the enums, and eventually you just want a <code>class</code>. Not everything has to be an <code>enum</code> (I'm talking to you, Jason circa 2012!)</p>
+<h3>Enums in Go</h3>
+<p>Anyway, enough about Java. Coming from Java to Go, I was surprised there was no such thing as <code>enum</code>. The planet example in Go would be something like:</p>
+<pre><code class="language-go">type Planet struct {
+  Mass, Radius float64
+}
+
+var (
+  PlanetMercury = Planet{3.303e+23, 2.4397e6}
+  PlanetVenus   = Planet{4.869e+24, 6.0518e6}
+  PlanetEarth   = Planet{5.976e+24, 6.37814e6}
+  ...
+)
+</code></pre>
+<p>And you can use them with <code>earthMass := PlanetEarth.Mass</code>, and so on.</p>
+<p>An alternative to this would be to use Go's <code>iota</code> to give each planet an incrementing const value, and map those const values to masses and radii in an unexported method.</p>
+<pre><code>type Planet int
+
+const (
+  PlanetMercury = iota
+  PlanetVenus
+  PlanetEarth
+)
+
+func mass(p Planet) float64 {
+  switch p {
+    case PlanetMercury:
+      return 3.303e+23
+    case PlanetVenus:
+      return 4.869e+24
+  ...
+    default:
+      panic("invalid planet")
+  }
+}
+
+func radius(p Planet) float64 {
+  ...
+}
+</code></pre>
+<p>The problem with both of these approaches is, there's no way to signal to the compiler what the valid values are. In the first example, anybody who wants to can define <code>planetX = Planet{100, 200}</code> and create their own planet. In the second example, <code>planetX := Planet(100)</code> is valid according to the compiler, and can cause a runtime panic.</p>
+<p>There are various tips and workarounds to make these less likely to happen, using private methods and private types, but fundamentally they're ways to get around the fact that the compiler doesn't know the full set of things the value can be. These solutions technically work, but involve writing increasing amounts of boilerplate, or more realistically generating it. For example, protocol buffers support <code>enum</code>s, and the Go implementation of them generates a bunch of stuff to simulate them for Go.</p>
+<p><a href="https://stackoverflow.com/questions/14426366/what-is-an-idiomatic-way-of-representing-enums-in-go">Here's an eleven-year-old Stack Overflow question about how to idiomatically support enums in Go</a>, and all the answers are pretty underwhelming from a maintainability standpoint.</p>
+<p>I kind of just lived with this for a while. If I had to sacrifice <code>enum</code> to get the rest of the benefits of the Go language and ecosystem, that's a trade I'm willing to make. When I need enums in Go, I tend to write some form of the second example above, and just accept that a runtime panic is technically possible but unlikely unless someone is Doing Something Weird™️.</p>
+<h3>Enums in Rust</h3>
+<p>Every once in a while I dabble in learning Rust. I've never had an excuse to get deeply into it, but I like it from what I've seen so far. While dabbling, I've really liked <a href="https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html">Rust's support for <code>enum</code>s</a>.</p>
+<p>The planet example in Rust would (I think) look like this:</p>
+<pre><code class="language-rust">enum Planet {
+  Mercury(f64, f64),
+  Venus(f64, f64),
+  Earth(f64, f64),
+  ...
+}
+</code></pre>
+<p>Rust enums go even further though. Unlike Java, each enum value doesn't have to have the same signature, or hold the same data. From the Rust docs:</p>
+<pre><code class="language-rust">enum Message {
+    Quit,
+    Move { x: i32, y: i32 },
+    Write(String),
+    ChangeColor(i32, i32, i32),
+}
+</code></pre>
+<p>So Rust <code>enum</code>s are more like a known set of <em>types</em> than a known set of <em>values</em> of the <em>same type</em>. If you choose to make them all hold the same data, you can, but you don't have to.</p>
+<p>Where Rust <code>enum</code>s really kick it up a notch though, is in <a href="https://doc.rust-lang.org/book/ch06-02-match.html"><code>match</code> statements</a></p>
+<pre><code class="language-rust">enum Coin {
+    Penny,
+    Nickel,
+    Dime,
+    Quarter,
+}
+
+fn value_in_cents(coin: Coin) -&gt; u8 {
+    match coin {
+        Coin::Penny =&gt; 1,
+        Coin::Nickel =&gt; 5,
+        Coin::Dime =&gt; 10,
+        Coin::Quarter =&gt; 25,
+    }
+}
+</code></pre>
+<p>In this example, we're defining four types of coins, and the behavior of those four types of coins. That <code>match</code> statement is <em>exhaustive</em>, which means if I forget to define the value in cents for a quarter, the code won't compile. If I add a <code>HalfDollar</code> coin, I have to define its value or this won't compile. This is <em>great</em> for maintainability, since I can trust the compiler to tell me everywhere I've matched coin values, and yell at me if I forget one:</p>
+<pre><code>error[E0004]: non-exhaustive patterns: `HalfDollar` not covered
+</code></pre>
+<p>Rust has a catch-all option for <code>match</code> that acts like <code>default</code> in a switch case, but you have to be explicit about handling all other values. Readers know at a glance whether all other values are handled or not.</p>
+<p>Seeing how great <code>enum</code>s are in Rust re-awakened my desire for better <code>enum</code>s in Go.</p>
+<p>So what could that look like?</p>
+<h3>Better Enums in Go?</h3>
+<p>First of all, I'm not going to be playing armchair quarterback. The Go team consists of infinitely better real-life programming language designers than I can ever hope to be. This proposal is off the top of my head, without knowing anything at all about Go's internal representations or constraints or performance concerns. Consider this a very quick sketch.</p>
+<p>Secondly, for the record, I don't think Go needs to support everything Rust or Java does, just because they support it. The multi-typed Rust enums are cool, and I'm sure I'd find a way to use them, but it feels more complicated than Go would stomach. I'd settle for real defined values, and an exhaustive <code>switch</code> over them.</p>
+<p>So here's my <em>sketch</em> of better enum support in Go:</p>
+<pre><code class="language-go">type Planet struct {
+  mass, radius float64
+
+  enum (
+    Mercury = {3.303e+23, 2.4397e6}
+    Venus   = {4.869e+24, 6.0518e6}
+    Earth   = {5.976e+24, 6.37814e6}
+    ...
+  )
+}
+</code></pre>
+<p>The <code>enum</code> keyword is only valid inside a <code>type struct</code>, and it defines all the valid values there can ever be of that struct.</p>
+<p>To reference a value, <code>var earth = Planet.Earth</code>. To <code>switch</code> over them, printing a fun fact about each planet:</p>
+<pre><code class="language-go">switch planet {
+  case Mercury:
+    fmt.Println("Mercury is about the size of Earth's moon.")
+  case Venus:
+    fmt.Println("Venus spins clockwise.")
+  case Earth:
+    fmt.Println("There are no fun facts about Earth.")
+  ...
+}
+</code></pre>
+<p>If we ever define a new planet, that <code>switch</code> statement would not compile until we add a <code>case</code> for it, or a <code>default</code> case. That's it, that's all I want.</p>
+<p>Like I said, this is just a very quick sketch! How would this work with embedding, interfaces, type constraits, and so on? I don't know. But I think there's value enough in having a real answer for <code>enum</code>s in the Go language to be worth exploring it. And I believe the Go team has the chops to make it not only good, but <em>great</em>, in their typical fashion.</p>
+<p>What do you think?</p>
+<hr>
+<p><strong>edit (Aug 12)</strong>: <a href="https://github.com/luhring"><strong>@luhring</strong></a> pointed to <a href="https://github.com/golang/go/issues/28987">https://github.com/golang/go/issues/28987</a> which seems <em>way more thoroughly considered</em> than my basic proposal, and it seems to have some real momentum behind it! I've subscribed and I'm hopeful it'll come to pass! 🤞</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Blogging</title>
+      <link>https://imjasonh.github.io/playground/posts/blogging/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/blogging/</guid>
+      <description>Blogging</description>
+      <pubDate>Fri, 09 Aug 2024 18:40:02 -0400</pubDate>
+      <content:encoded><![CDATA[<p><em>Or: Why am I writing this on GitHub dot com?</em></p>
+<p>I hate writing. But I love <em>having written</em>. It's terrible.</p>
+<p>Because I love having written, I'm constantly trying to start writing. But, starting writing is the <em>worst</em> part of writing, by a mile -- there's the most empty white space ahead of you, and you're nowhere close to being "on a roll". So a lot of times, I'll start writing, write three sentences, and get distracted by something else. Usually food.</p>
+<p>It looks like I've made it past the three sentence mark, so I guess we'll keep going!</p>
+<p>For the longest time, I told myself I didn't write because I had nowhere to write. That was a convenient excuse. For a while I tried Medium, but I kind of hate the idea of tossing stuff into an (albeit beautiful) walled garden with no easy way to get it back out. It didn't feel like "my writing" -- it felt like Medium's. Same thing with Substack. i'll take any excuse not to write, and that's been a good one.</p>
+<p>Before that, my solution to "nowhere to write stuff" was to sign up for a Wordpress or Blogger account, or run some blogging software somewhere, and start customizing it. Three hours of CSS and sketchy plugins later, I was spent, and hadn't written a single word.</p>
+<p>Eventually I realized I spend all day in GitHub anyway, and I've gotten pretty accustomed to Markdown, and GitHub's Markdown experience specifically. It's really easy to create a repo or a Gist, write a quick README, share it with folks, and for a while sometimes I did that. Before long I realized I could just keep a single repo just for writing things into. And that's what this is!</p>
+<p>It's got some other benefits too. Like there's no comments section! If you disagree with something about this post, there's no textbox on the page to start spewing your (misguided, uninformed, pedestrian) disagreement into. At the same time, you can open a PR to fix a typo, or suggest an edit, or open an issue to ask a question or give feedback. I can close those if I don't want to keep doing them. So far, only <a href="https://github.com/imjasonh/ImJasonH/issues/3">one person has done this</a> but they figured out they could do that without me having to tell them, so the system must be working.</p>
+<p>I can make edits any time, and they're audited in history, but I can also rewrite history if I ever need to.</p>
+<p>If you're determined to get updates when I write things, you can Watch the repo and get emails, or if you're one of those weirdos who uses RSS, <a href="https://github.com/imjasonh/ImJasonH/commits/main.atom?path=articles">GitHub does that too</a> (both of those are going to be a feed for all edits, sorry). Or you can just check back here sometimes.</p>
+<p>This is more about me writing than you reading, if I'm being honest.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Go Things I Like: envconfig</title>
+      <link>https://imjasonh.github.io/playground/posts/go-things-envconfig/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/go-things-envconfig/</guid>
+      <description>Go Things I Like: envconfig</description>
+      <pubDate>Fri, 09 Aug 2024 17:43:45 -0400</pubDate>
+      <content:encoded><![CDATA[<p>When I write a thing, it's usually either configured with a command-line flag (if it's a CLI), or environment variables. For CLIs, I always use <a href="https://github.com/spf13/cobra"><code>cobra</code></a>, and it almost never lets me down. For long-running services, I tend to use env vars, and for the longest time I didn't have a good clean way I liked to use those, like I did with <code>cobra</code>.</p>
+<p>Until <code>envconfig</code>. </p>
+<p>My first <code>envconfig</code> was <a href="https://github.com/kelseyhightower/envconfig">Kelsey Hightower's</a>, but it seems to be "lightly maintained" now, and all the new development seems to be happening in <a href="https://github.com/sethvargo/go-envconfig">Seth Vargo's</a>, which I recommend.</p>
+<p>The benefit of <code>envconfig</code> is that env vars are originally expressed as dumb strings, but generally you want to consume them in some other, better, more typed way. Like Go has <code>flag</code> to parse command-line flags (which are just strings), you want the same thing for env vars.</p>
+<p>The basic usage of <code>envconfig</code> is this:</p>
+<pre><code>type envConfig struct {
+  Port int `env:"PORT" required:"true" default:"8080"`
+}
+func main() {
+  ctx := context.Background()
+  var env envConfig
+  if err := envconfig.Process(ctx, &amp;env); err != nil {
+    log.Fatalf("parsing env: %v", err)
+  }
+  // run stuff on env.Port...
+}
+</code></pre>
+<p>That's a heck of a lot simpler than <code>os.Getenv("PORT")</code>, <code>strconv.Atoi</code>, validating, defaulting, and all that mumbo jumbo. Even with just one env var to care about, it's worth it. It's definitely worth it if you have more than 5. Some places, there are like 20+.</p>
+<p>So first of all, 👏 to <code>envconfig</code>. It's a powerful, simple little Go package, and I use it basically everywhere.</p>
+<p>But, there's an even simpler form of using <code>envconfig</code> that I've started gravitating toward, to minimize the boilerplate:</p>
+<pre><code>var env = envconfig.MustProcess(context.Background(), &amp;struct{
+  Port int `env:"PORT" required:"true" default:"8080"`
+}{})
+
+func main() {
+  // run stuff on env.Port...
+}
+</code></pre>
+<p>This isn't just fewer lines, it's a lot less boilerplate at the top of <code>func main</code>, for the same end result.</p>
+<p><code>MustProcess</code> processes the env at startup and populates the global variable <code>env</code>, and panics if processing the env fails. As soon as <code>func main</code> is called, it's already got all it needs to start doing stuff with env values. It's pretty swell.</p>
+<p>If I need to pass parts of the env down to methods in the program, I can. I don't tend to need to pass the whole <code>env</code> down, so using the anonymous struct isn't too much of a barrier. If I do need to pass multiple parts of the <code>env</code> down, I can populate another struct with the values I need.</p>
+<p>In extreme cases, I can also do this <code>var env = envconfig.MustProcess</code> in sub-packages, but that can anger the DI gods, so be careful.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Go Things I Like: slog and clog</title>
+      <link>https://imjasonh.github.io/playground/posts/go-things-clog/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/go-things-clog/</guid>
+      <description>Go Things I Like: slog and clog</description>
+      <pubDate>Fri, 09 Aug 2024 17:27:37 -0400</pubDate>
+      <content:encoded><![CDATA[<p>In 2023, Go 1.21 added the <code>log/slog</code> package. You can read all about it <a href="https://go.dev/blog/slog">on the Go blog</a> and in <a href="https://pkg.go.dev/log/slog">the godoc</a>.</p>
+<p><code>slog</code> improves on the venerable <a href="https://pkg.go.dev/log"><code>log</code></a> package by adding "structured logging", where you can attach arbitrary key/values to loggers.</p>
+<pre><code class="language-go">logger.With("url", r.URL).Info("got request to URL")
+</code></pre>
+<p>When this line gets logged, it will have the url attached in a structured way, and the log message will be marked as being <code>Info</code> as opposed to <code>Warn</code> or <code>Error</code> or <code>Debug</code>. The <code>logger</code> at the logging callsite doesn't have to know how the log handler will surface that structured value, or whether the handler will emit anything at all for certain levels. This makes it easy to log <em>more</em> than you actually want at the callsite, then control whether to actually log it once at the top of your program.</p>
+<p>There are two built-in log handlers, <a href="https://pkg.go.dev/log/slog#TextHandler"><code>TextHandler</code></a> and <a href="https://pkg.go.dev/log/slog#JSONHandler"><code>JSONHandler</code></a>, which emit logs in regular text and JSON-encoded values, respectively. Since it's an interface, you can implement your own handler to emit however and in whatever format you want, but text and JSON are the most common.</p>
+<p><code>TextHandler</code> looks like this:</p>
+<pre><code>time=2009-11-10T23:00:00.000Z level=INFO msg="got request to URL" url=https://www.google.com
+</code></pre>
+<p><code>JSONHandler</code> looks like this:</p>
+<pre><code>{"time":"2009-11-10T23:00:00Z","level":"INFO","msg":"got request to URL","url":"https://www.google.com"}
+</code></pre>
+<p>Before <code>slog</code> was in the Go standard library, there was <a href="https://github.com/uber-go/zap"><code>uber-go/zap</code></a>, and <a href="https://github.com/sirupsen/logrus"><code>siprupsen/logrus</code></a> and a few others, that had the same goal. I'm really glad they adopted structured logging into the standard library, and in typical Go team fashion, it's an insanely small but powerful package. I like it enough to write about it here.</p>
+<h2>Missing Context</h2>
+<p>Coming from <code>zap</code> and <code>logrus</code>, the first thing I immediately wanted was a way to stuff my logger into a <code>context.Context</code>, and pull it back out again when I wanted to write a log message. I'm a little surprised <code>slog</code> didn't come with this, but 🤷‍♂️ that's their choice. Decisions like that are how you end up with an insanely small and powerful package.</p>
+<p>But, I wanted contextual logging anyway. And luckily, <a href="https://github.com/wlynch"><strong>@wlynch</strong></a> did too. He started the delightfully-named <a href="https://github.com/chainguard-dev/clog"><code>clog</code></a>.</p>
+<pre><code class="language-go">func main() {
+	ctx := context.Background()
+	f(ctx)
+}
+
+func f(ctx context.Context) {
+	clog.FromContext(ctx).Info("you are in f")
+}
+</code></pre>
+<p>This avoids needing a global logger (🤢) and the need to pass a <code>logger</code> to each and every method, alongside your <code>ctx</code>.</p>
+<p>Having a logger in your context means you can <em>add</em> structured context to your logs, and pass that down through your program alongside the rest of your context.</p>
+<pre><code class="language-go">func f(ctx context.Context) {
+	log := clog.FromContext(ctx).With("inside", "f")
+	log.Info("you are in f")
+	ctx = clog.WithLogger(log)
+	g(ctx)
+}
+</code></pre>
+<p>With this, anything inside <code>g</code> that uses the logger inside the context, also gets <code>inside=f</code> added to its structured logs. This can be useful when reading logs, since you can tell whether <code>g</code> was called via <code>f</code> versus another method, or called directly.</p>
+<p>There's a lot more to <code>clog</code>, but even just having context-awareness was enough to make me want to migrate everything we had from our previous structured logging package to <code>slog</code> and <code>clog</code>.</p>
+<hr>
+<p>There is a <code>Context</code>-aware version of <code>slog.Info</code> et al, called <a href="https://pkg.go.dev/log/slog#InfoContext"><code>slog.InfoContext</code></a> appropriately enough. This takes a <code>context.Context</code> which gets passed to the handler's <code>Handle</code> method, where a custom handler implementation could extract values from that context and add them as attributes. This is ...<em>fine</em>..., but it precludes using the built-in handler implementations, and it's just sort of ...clunky. I prefer using <code>clog</code> to pass around a normal Logger. I'm open to hearing why that's wrong though.</p>
+<h2>How Very Ungoogley of You!</h2>
+<p>When you log <code>With</code> something, you can see the extra context in the log output, and use <code>grep</code> to filter your logs. But where structured logging <em>really</em> shines is when your logs end up in a managed logging solution. Being a GCP fanboy, I'm talking about Cloud Logging.</p>
+<p>When you log something basically anywhere in GCP, it gets transparently collected and written to Cloud Logging. If what you're writing happens to be JSON, GCP parses it, and you can filter on the structured values in the UI and CLI. It's ✨magical✨.</p>
+<p><code>slog</code> has a built-in JSON handler, which writes logs to stderr in JSON form, but it didn't go quite far enough to be optimally useful for GCP Logging, which treats some fields as special in their logging solution. Namely, in GCP, the field <code>message</code> gets treated as the main message of the log, and there's a <code>logging.googleapis.com/sourceLocation</code> field that GCP uses to map log lines to the line of source code that logged it. These were slightly incompatible with the decisions <code>slog</code> made about naming these fields. There's also more log severity levels in GCP than there are in <code>slog</code> by default.</p>
+<p>But that's okay, that's nothing we can't fix with a little adapter package! And so, <a href="https://github.com/chainguard-dev/clog/tree/main/gcp"><code>clog/gcp</code></a> was born. Using this log handler adapts your logs into the form that GCP expects. All your logging callsites can just keep doing <code>log.Infof</code>, and the logger will take care of massaging those logs into the optimal form for GCP. If you're building a CLI, you can use <code>slog</code>'s built-in <code>TextHandler</code> and your callsites are unchanged.</p>
+<p>I even added a <code>clog/gcp/init</code> package that can be underscore-imported to set the GCP logger as the default, so leveling up your GCP logging game in Go is just one <code>import</code> line at the top of your <code>package main</code>.</p>
+<pre><code>import _ "github.com/chainguard-dev/clog/gcp/init"
+</code></pre>
+<p>All of <code>clog</code>'s GCP-aware features were originated in <a href="https://github.com/remko/cloudrun-slog">https://github.com/remko/cloudrun-slog</a>, which we forked and modified nearly beyond recognition, but the basic idea was <a href="https://github.com/remko"><strong>@remko</strong></a>'s. Great stuff.</p>
+<h2>But wait, there's more!</h2>
+<p>After migrating everything to <code>clog</code> we found a few more missing pieces of <code>slog</code> -- again, more a testament to their conservatism than an indictment of their imagination!</p>
+<p><a href="https://pkg.go.dev/github.com/chainguard-dev/clog/slag"><code>slag</code></a>: a simple package to adapt <code>flag</code> to let you specify a slog level as a command-line flag. From the docs:</p>
+<pre><code class="language-go">func main() {
+	var level slag.Level
+	flag.Var(&amp;level, "log-level", "log level")
+	flag.Parse()
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &amp;slog.HandlerOptions{Level: &amp;level})))
+}
+</code></pre>
+<p>This lets you do <code>go run ./cmd/server --log-level=debug</code> or <code>--log-level=warn</code> to tweak the verbosity of your logs.</p>
+<p><a href="https://pkg.go.dev/github.com/chainguard-dev/clog/slogtest"><code>slogtest</code></a>: a package to adapt <code>*testing.T</code> logs to <code>clog</code> contexts, so all the contextual debug logs you emit in your methods under test get reported to your unit tests:</p>
+<pre><code class="language-go">func TestExample(t *testing.T) {
+	ctx := slogtest.Context(t)
+	f(ctx)
+}
+</code></pre>
+<p>...produces...</p>
+<pre><code>=== RUN   TestExample
+	slogtest.go:24: level=INFO source=/path/to/example_test.go:13 msg="you are in f" inside=f
+</code></pre>
+<p>(This one has nothing to do with <code>clog</code>, but) <a href="https://github.com/charmbracelet/log?tab=readme-ov-file#slog-handler"><code>charmbracelet/log</code></a> is also compatible with <code>slog</code>, for easy colorful CLI logs. It's like <code>TextHandler</code> but just a little better, if you're willing to take on the dependency.</p>
+<pre><code>package main
+
+import (
+	"log/slog"
+	"github.com/charmbracelet/log"
+)
+
+func main() {
+	slog.SetDefault(slog.New(log.NewWithOptions(os.Stderr, log.Options{ReportTimestamp: true})))
+
+	...
+	clog.FromContext(ctx).With("foo", "bar").Infof("hello world")
+}
+</code></pre>
+<p>...produces...</p>
+<pre><code>2009/11/10 23:00:00 INFO hello world foo=bar
+</code></pre>
+<p>(but with color, you'll just have to trust me)</p>
+<hr>
+<p>These are simple little adapters that make day-to-day life building distributed systems and CLIs in Go more pleasant, and more maintainable. I'm really happy with how they've turned out.</p>
+<p>Oh! And did I mention, <a href="https://github.com/chainguard-dev/clog/blob/main/go.mod"><code>clog</code> has zero dependencies outside of the standard library</a>? That one's a little bonus for all the folks who read all the way to the bottom.</p>
+<p>Anyway, <code>clog</code> is great. Use <code>clog</code>. Tell your friends.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Go Things I like: if err :=</title>
+      <link>https://imjasonh.github.io/playground/posts/go-things-if-err/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/go-things-if-err/</guid>
+      <description>Go Things I like: if err :=</description>
+      <pubDate>Fri, 09 Aug 2024 16:48:25 -0400</pubDate>
+      <content:encoded><![CDATA[<p>Let's say there's a method you want to call, and it might fail. One standard way to do this is:</p>
+<pre><code class="language-go">err := MightFail()
+if err != nil {
+  log.Fatal("it did fail: %v", err)
+}
+</code></pre>
+<p>...and that's fine. It's correct, it's succinct (enough), and it gets the job done.</p>
+<p>If I see this in a code review I won't ask you to change it (anymore).</p>
+<p>But when I <em>write</em> Go, I prefer this form:</p>
+<pre><code class="language-go">if err := MightFail(); err != nil {
+  log.Fatal("it did fail: %v", err)
+}
+</code></pre>
+<p>...and this is about why I prefer that.</p>
+<p>First, it's one line shorter. This isn't about code golf and being able to save precious keystrokes. If I only cared about that I'd disable <code>gofmt</code> and rewrite it as <code>if e := f(); e != nil { panic(e) }</code> or something idiotic.</p>
+<p>The reason I care about this being shorter is because it's <em>vertically</em> shorter, without losing any relevant information, or violating common Go idioms, like naming it <code>err</code>.</p>
+<p>Requiring fewer lines of code means I can fit one more line of "real" code on every screen. The screen scroll window is literally a memory buffer -- if I can glance up three lines and see some useful context, that's helpful. Having to scroll or search for that context wastes time, breaks the flow, and loses context.</p>
+<p>The other reason I like this is because I can tell at a glance that that <code>err</code> is only handled <em>right there</em>. I can correctly know that error isn't part of some larger thing, and I can ignore it once I'm on to scanning the next line. This frees up more of my mental context window for other important things.</p>
+<p>This might seem like a meaningless hyperoptimization -- and you might be right! -- but when you're writing a bunch of code and trying to keep a few dozen things in your head, every little bit helps.</p>
+<h3>It doesn't always work :-/</h3>
+<p>Unfortunately, this falls apart when the method returns another value, which you need to care about later.</p>
+<pre><code class="language-go">foo, err := FindFoo()
+if err != nil {
+  log.Fatal("no foos for you: %v", err)
+}
+// use the `foo` here
+</code></pre>
+<p>And now that <code>err</code> escapes into the surrounding scope, where it <em>might</em> get used later. </p>
+<p>That's fine. You can't win 'em all.</p>
+<p>Sometimes if you know you only need that <code>foo</code> for a brief moment you can do something like:</p>
+<pre><code class="language-go">if foo, err := FindFoo(); err != nil {
+  log.Fatal("no foos for you: %v", err)
+} else {
+  UseFoo(foo)
+}
+</code></pre>
+<p>...but trying to do that at all costs can make the code harder to read, and isn't generally worth it.</p>
+<p>As a more extreme example (one I <em>don't</em> recommend except in very specific cases!):</p>
+<pre><code class="language-go">{
+  foo, err := FindFoo()
+  if err != nil {
+    log.Fatalf("no foos for you: %v", err)
+  }
+  UseFoo(foo)
+}
+</code></pre>
+<p>This keeps <code>foo</code> and <code>err</code> in that little mini-scope, at the cost of some vertical space. But, at that point, this is a weird enough constrcut to really deserve a comment, and at that point, you might as well make it a function with a name like <code>func findAndUseFoo() error</code>. Don't get to clever.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Moving and Building Container Images, The Right Way</title>
+      <link>https://imjasonh.github.io/playground/posts/moving-and-building-images/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/moving-and-building-images/</guid>
+      <description>Moving and Building Container Images, The Right Way</description>
+      <pubDate>Sat, 16 Oct 2021 14:32:33 -0400</pubDate>
+      <content:encoded><![CDATA[<h2>It started with a Tweet</h2>
+<p>It was a sunny Fall Saturday morning in New York, and Jérôme Petazzoni <a href="https://twitter.com/jpetazzo/status/1446514470075998225">asked on Twitter</a>:</p>
+<blockquote>
+<p>Folks who work with containers: what's a thing that you find very useful or important, but was very difficult to figure out?</p>
+</blockquote>
+<p>I mean, where do you even start. But I knew right away it would have to be something about my favorite container hobbyhorse: how people build and manage container images.</p>
+<p>So I wrote what I considered to be a Good Tweet™️, hit Send, and went back to sipping my pumpkin spice latte in my thick cable knit sweater overlooking a quiet lake.</p>
+<p><a href="https://twitter.com/ImJasonH/status/1446624521507819521">The Tweet In Question</a> said:</p>
+<blockquote>
+<p>You don't need <code>docker build</code> to build a container image, and you don't need to <code>docker pull / tag / push</code> to move one around. In a lot of cases it's actively slowing you down, or making you less secure.</p>
+</blockquote>
+<p>It got (what I consider to be) a lot of ✨Engagement✨, and even got retweeted by some folks in the community I really admire. But more importantly, it got replies asking for what to use instead.</p>
+<p>Since Twitter is, to quote a reply, <a href="https://twitter.com/arachnocapital2/status/1446952657113866242">"notorious for setting context on fire"</a>, some folks rightly asked for a longer explanation uncaged by the bird site's character limit. And that's what you're reading <em>right now. Keep going!</em></p>
+<hr>
+<p>The reason container image building is such a hobbyhorse for me is because of two things:</p>
+<ol>
+<li>Developers don't want to care about containers at all. They want to write code, hopefully write tests, hopefully have those tests pass, and deploy it. Containers are an implementation detail, and any time they're thinking about it they're probably pissed off to have to be thinking about it.</li>
+<li>Regardless, how you build and manage those images can have a surprising effect on your developer productivity, and even your security posture.</li>
+</ol>
+<p>Those two things combined can lead to disaster: lazy developers just want something that works, and "what works" might be slow or less secure.</p>
+<p>Making things easier on its own isn't enough, if it makes it less secure. An ideal solution would make it <em>easier</em> to do the <em>right</em> thing.</p>
+<p>The Tweet In Question describes two common operations that people use the <code>docker</code> CLI for, when they might not have to, and I'll talk about each separately:</p>
+<ul>
+<li>building container images</li>
+<li>moving/renaming/retagging container images</li>
+</ul>
+<p>Let's start with the easier of the two, moving images.</p>
+<h2>Moving Container Images</h2>
+<h3>What you want to do</h3>
+<p>Let's say you have an image sitting in <code>registry.biz/dev/app:a1b2c3</code>, and you want to promote it to prod. Because you care about these things, you use a separate repository for dev images, that anybody can push to, and for images intended for prod, that only your CI/CD pipeline can push to.</p>
+<p>The way I've seen a lot of people accomplish this is to have the pipeline do roughly:</p>
+<pre><code>docker pull registry.biz/dev/app:v0.52.1
+docker tag registry.biz/dev/app:v0.52.1 registry.biz/prod/app:v0.52.1
+docker push registry.biz/prod/app:v0.52.1
+</code></pre>
+<p>And it works, so the lazy developer calls it a day and goes back to <del>introducing bugs</del> writing code.</p>
+<p>But, by using <code>docker</code> to accomplish this, you've actually used a much heavier tool than you needed, and in doing so may have made your pipeline less secure.</p>
+<h3>What actually happened</h3>
+<p>Let's peel back the layers. (rimshot)</p>
+<p>The <code>docker</code> CLI is really just a client for the Docker daemon, which runs in the background all the time, and does all the real work. When you invoke <code>docker pull</code>, your client sends a request to the daemon and tells it to pull the image from the registry.</p>
+<p>The daemon pulls the image contents from the registry and stores it in some path on your computer, where it stores these things.</p>
+<p>Next your pipeline invokes <code>docker tag</code>, which tells the daemon to also refer to those layers as the new image reference. When you invoke <code>docker push</code>, the daemon pushes the layers to the registry, and when your pipeline completes the worker and all its attached storage disappears forever. A new worker starts fresh the next time.</p>
+<p>(You are using ephemeral build environments right? <em>RIGHT?!</em>)</p>
+<p>And like I said, all of that <em>works</em>.</p>
+<p>Except...</p>
+<h4>It's Slow</h4>
+<p>Eagle-eyed readers would notice, there's some buffering involved. All those layer blobs all get pulled into local storage, then pushed back up.</p>
+<p><a href="https://github.com/opencontainers/distribution-spec/blob/main/spec.md#mounting-a-blob-from-another-repository">The registry API protocol is actually smart enough to avoid pushes for contents it already has elsewhere</a>, so when you <code>docker push</code> that image, the registry might just say "oh I already have that layer, thanks". If you hadn't buffered it, you could have avoided ever pulling it.</p>
+<p>The <code>pull</code>/<code>tag</code>/<code>push</code> dance has already made your pipeline worse, by making it take longer. But wait, there's more.</p>
+<h4>It Loses Information</h4>
+<p>Because the <code>docker</code> CLI is mainly focused on running containers, <code>docker pull</code> doesn't bother pulling image data for architectures it can't run. So if your image happens to be a <a href="https://docs.docker.com/registry/spec/manifest-v2-2/#manifest-list">Docker manifest list</a> or <a href="https://github.com/opencontainers/image-spec/blob/main/image-index.md">OCI image index</a> (e.g., a multi-architecture image, like most base images), <code>docker pull</code> will only pull the image suitable for the platform you're running on.</p>
+<p>This means that when you <code>docker tag</code> and <code>docker push</code> that image, you'll only push the image specific to your computer's architecture. This can lead to confusion when comparing the digest of <code>alpine</code> on Dockerhub to your copy that you've <code>docker pull</code>/<code>tag</code>/<code>push</code>ed to your own repository, since your copy will only include one image.</p>
+<p>Even if you're not dealing with multi-arch manifest lists, information can get lost in the <code>pull</code>/<code>tag</code>/<code>push</code> dance due to differences in compression, and support for legacy formats. See <a href="https://github.com/google/go-containerregistry/issues/895#issuecomment-753521526">this great comment</a> from Jon Johnson, complete with requisite graphviz, to learn more.</p>
+<p>All of this is understandable, because again, the <code>docker</code> CLI is not mainly a tool for moving images around, it's a tool for pulling and running them.</p>
+<h4>It's Less Secure</h4>
+<p>Finally, by involving the Docker daemon in the process, you've accepted its <a href="https://en.wiktionary.org/wiki/Faustian_bargain">Faustian bargain</a>. In order to take part in this dance, the Docker daemon requires escalated privileges to run on your computer*. It needs this to be able to run containers, which is what the <code>docker</code> CLI is really intended for. But in this case your pipeline doesn't want to run containers, it just wants to move images around some registries. It doesn't need privilege, and it <a href="https://en.wikipedia.org/wiki/Principle_of_least_privilege">should have as little of it as possible</a>.</p>
+<blockquote>
+<p>*Technically, there are ways to run containers without root (dubbed "rootless"). In practice, if you're sophisticated enough to know how to setup and operate this, I expect you to understand enough to avoid the issues I'm talking about here. This advice is for the rest of us who don't want to care about container images and just get back to work.</p>
+</blockquote>
+<p>If your CI/CD pipeline is running in a containerized build environment like Kubernetes (and I <a href="https://tekton.dev">personally think it should be</a>), then now you have to deal with containers-in-containers. There are elaborate, brittle, confusing ways to make this work, and then there's <a href="https://estl.tech/accessing-docker-from-a-kubernetes-pod-68996709c04b">just mounting the host's docker socket</a>, which, again, <em>works</em>, but is guaranteed to summon a flock of daemonic geese into your cluster. <em>Don't do this. Despite what they say, the geese have bad intentions.</em></p>
+<p>To account for this gaping security hole, in most hosted SaaS build services like <a href="https://cloud.google.com/build">Google Cloud Build</a> and <a href="https://github.com/features/actions">GitHub Actions</a>, the worker environment is an ephemeral VM that only exists for the lifetime of the build. Because workloads can't be bin-packed onto the same machines, this tends to mean lower utilization across the fleet, and accordingly higher prices passed on to end users. If only there was a better way.</p>
+<h3>What to do instead</h3>
+<p>Fundamentally the <code>docker</code> CLI is not primarily a registry API client. It's a container runtime client, focused on running images. So let's not use that.</p>
+<p>There are a number of tools that aim to make dealing with container images easier. Two of these are <a href="https://github.com/containers/skopeo">Skopeo</a> and <a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md"><code>crane</code></a>.</p>
+<p>I personally have more experience with <code>crane</code>, so I'll use that in my example, but Skopeo is also great and works fine for this. If you're more familiar with Skopeo, you should use that.</p>
+<p>What you were trying to do was move an image from <code>registry.biz/dev/app:v0.52.1</code> to <code>registry.biz/prod/app:v0.52.1</code>. So let's just do that:</p>
+<pre><code>crane cp registry.biz/dev/app:v0.52.1 registry.biz/prod/app:v0.52.1
+</code></pre>
+<p><code>crane cp</code> will make all the necessary registry API calls to copy the image from A to B, by efficiently streaming layer blobs to your computer, and streaming that data to the target registry, taking into account cross-repository mounting to avoid pulling anything it can. Not a single byte of data hits your disk. If the target registry says, "got it, thanks", that layer data is never pulled from the source registry.</p>
+<p>And, because you're not involving the Docker daemon, this can be done in a containerized build environment, without unlocking doors to some bottomless Lovecraftian abyss.</p>
+<p>Faster. More Secure. Nice.</p>
+<hr>
+<h2>Building Container Images</h2>
+<p>This one's a bit more complicated.</p>
+<p>Practically speaking, you might have no option but to use the <code>docker</code> CLI and Dockerfiles to build your image. It might just be unavoidable.</p>
+<p>But, it's worth considering <em>whether</em> it's unavoidable, and what kinds of trade-offs you're making. Don't just use Dockerfiles because that's what the tutorial you read in 2017 told you to use, understand what you're doing.</p>
+<p>I'm going to focus on building container images for Go, because that's what a lot of people do these days. But the same spirit of curiosity applies to any language or framework.</p>
+<h3>What you want to do</h3>
+<p>You have a Go application, and you'd like to put it in a container image, and push it to a registry. Seems easy. Like any good software engineer, you google <code>dockerfile golang</code> and the first result is <a href="https://docs.docker.com/language/golang/build-images/">this page on Docker's site</a>. You're even really good and smart and scroll all the way down to the part about <a href="https://docs.docker.com/language/golang/build-images/#multi-stage-builds">multi-stage builds</a> for smaller faster images!</p>
+<p>It tells you to use this Dockerfile:</p>
+<pre><code># syntax=docker/dockerfile:1
+
+##
+## Build
+##
+FROM golang:1.16-buster AS build
+WORKDIR /app
+COPY go.mod ./
+COPY go.sum ./
+RUN go mod download
+COPY *.go ./
+RUN go build -o /docker-gs-ping
+
+##
+## Deploy
+##
+FROM gcr.io/distroless/base-debian10
+WORKDIR /
+COPY --from=build /docker-gs-ping /docker-gs-ping
+EXPOSE 8080
+USER nonroot:nonroot
+ENTRYPOINT ["/docker-gs-ping"]
+</code></pre>
+<p>You take that, modify it to fit your codebase, <code>docker build</code> it, <code>docker push</code>, it works, you go back to <del>introducing bugs</del> writing code.</p>
+<p>But, by using <code>docker</code> to accomplish this, you’ve used a much heavier tool than you needed, and in doing so may have made your pipeline less secure.</p>
+<h3>What actually happened</h3>
+<p>When <code>docker build</code> runs through that Dockerfile, it builds up the resulting container image on the base image (<code>FROM</code>), by either copying some files into it (<code>COPY</code>, <code>ADD</code>), or for <code>RUN</code>, by running the specified command in the image its built up, and capturing any changes. There are also some metadata changes like <code>EXPOSE</code>, <code>USER</code>, and <code>ENTRYPOINT</code>.</p>
+<p>But the real workhorse of this build is the <code>go build</code> line. Every other line in the <code>## Build</code> section is carefully setting up the build environment so that it can run <code>go build</code> at the end.</p>
+<p>The <code>## Deploy</code> section is just taking the built Go binary out of the <code>build</code> image, putting it on top of the <a href="https://github.com/GoogleContainerTools/distroless">Distroless</a> image (yay distroless!), and telling the image to run that binary on startup.</p>
+<p>But why does this need to be done in a container? For Node and Python apps I get it, setting up isolated, repeatable, efficient build environments for those languages can be really hard. Again, using <code>docker build</code> and Dockerfiles might be the best answer for you, but make that decision consciously.</p>
+<p>Anyway, back to my Go example. What's wrong there?</p>
+<h4>It's Slow</h4>
+<p>Go takes care to make builds isolated and repeatable. In general, you don't have to worry about <code>go build</code> starting other random processes or getting tricked into mining bitcoin.</p>
+<p>Setting up an isolated build environment in a container using the Dockerfile above means you lose out on one of the best tools for making a build run faster: <em>caching.</em></p>
+<p>In all that setup to <code>ADD</code> and <code>COPY</code> files into the container environment, we never mounted the <a href="https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching">Go build cache</a>, so every time you <code>docker build</code> it's doing a <code>go build</code> as if it's never seen a line of Go before. Because this container hasn't.</p>
+<p>Even if you did mount in the Go build cache, you're still unnecessarily copying files around from your dev environment to this containerized build environment, for what? So it can run <code>go build</code> without side effects? <code>go build</code> already doesn't have side effects.</p>
+<h4>It's Confusing!</h4>
+<p>Take a look at that Dockerfile again. How confident are you that each line in that Dockerfile is "correct"?</p>
+<ul>
+<li>What would happen, practically speaking, if I deleted either <code>WORKDIR</code> directive?</li>
+<li>What would happen if I swapped the <code>ADD go.mod ./</code> and <code>ADD go.sum ./</code> lines?</li>
+<li>...or moved them after <code>COPY *.go ./</code>?</li>
+<li>What happens if I change it to <code>EXPOSE 1337</code>?</li>
+<li>What <em>is</em> the difference between <code>CMD</code> and <code>ENTRYPOINT</code> anyway!</li>
+</ul>
+<p>In some cases, changing a line means the build will fail. In some cases, changing a line will silently make your build slower. In some cases, it really doesn't matter at all. Because developers are lazy, and because that Dockerfile <em>works</em>, most never consider what it's actually describing, and why it is the way it is.</p>
+<p>Over time, some bug creeps in and somebody fixes it by copying a line or two from StackOverflow, and they get back to work. Another project starts and someone copies the Dockerfile that worked in a previous project. These Dockerfiles proliferate and mutate and form cargo cults. Two divergent cargo cults inevitably meet and clash over whether you need to <code>COPY go.mod ./</code> first or last, or whether it matters.</p>
+<p>Lazy though they are, there's nothing developers love more than arguing in code reviews about micro-optimizing build configs, when they should be writing better tests.</p>
+<p>Remember! All you really wanted to do was <code>go build</code> a binary and stick it in a container image, not argue over Dockerfile <del>dogma</del> best practices.</p>
+<h4>It's Less Secure</h4>
+<p>As mentioned, <code>docker build</code> necessarily runs a container every time it encounters a <code>RUN</code> directive. As with moving images, this involves giving the build process privileges, which in your delivery pipeline can lead to compromises.</p>
+<p>For many languages (Python, Node, etc.), this is going to be largely unavoidable. The value of being able to repeatably build your application in isolation makes it worth dealing with the headache of making that work in a containerized build environment.</p>
+<p>But for Go, it's usually avoidable. So let's avoid it.</p>
+<h3>What to do instead</h3>
+<p>Focus on what you're actually doing. <code>go build</code> my app, put it in a container image.</p>
+<p>For a long time, "just put this file into a container image" was like some kind of unattainable dark art. The only way to do that was involved <code>FROM</code> and <code>ADD</code> and our old friend <code>docker build</code>. And again, because it <em>works</em>, a lot of people just stop there.</p>
+<p>But it's not that hard at its core, I promise. The <code>crane</code> tool has a <a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/doc/crane_append.md"><code>crane append</code></a> command that takes a tarball and an image reference, and adds the tarball as a new top layer on the base image, and pushes that to a registry. That's it. As with <code>crane cp</code>, it does it entirely using regisry API operations, streaming and deduping blob uploads, without having to run any containers on your computer.</p>
+<p>With <code>crane append</code>, you could <code>go build</code> your binary, tar it up, and append it to a base image. There's even a <a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/recipes.md#bundle-directory-contents-into-an-image">recipe</a> to do it in a few lines of Bash.</p>
+<p>That operation -- <code>go build &amp;&amp; crane append</code> -- is so powerful, that some folks and I wrote a tool that does just that, and a bit more, called <strong>✨<a href="https://github.com/google/ko"><code>ko</code></a>✨</strong>.</p>
+<p><code>ko publish</code> (soon to be renamed <code>ko build</code>) takes a Go importpath, builds it, and pushes it to a registry.</p>
+<p>If you <code>go build ./cmd/app</code> to get a Go binary, you can <code>ko build ./cmd/app</code> to get a container image that runs that Go binary.</p>
+<p>Because it's just <code>go build</code>, tarring and registry operations to append a layer, <code>ko</code> doesn't require that pesky Docker daemon and its pesky privileges.</p>
+<p>Because it's running <code>go build</code> in your regular development environment, it takes advantage of your regular build cache. If the code hasn't changed, <code>ko build</code> won't push any new layers.</p>
+<p><code>ko</code> has a lot more than just <code>ko build</code>, like dead simple multi-arch images, YAML templating integration, and more. I think you should give it a shot, is what I'm saying.</p>
+<h4>But What About Non-Go?</h4>
+<p>That's all well and good for Go, but you might be a Java developer, or a Node developer, or one of those Rust folks I keep hearing about.</p>
+<p>For Java, there's <a href="https://github.com/GoogleContainerTools/jib">Jib</a>, which integrates with Maven and Gradle and does basically what <code>ko</code> does -- it builds an executable jar outside in your regular build environment, puts it on top of a base image, and pushes it to a registry.</p>
+<p>For Node, you can kinda sorta maybe do something like <code>ko</code> using <a href="https://deno.land">deno</a>? I honestly don't know much about Node. But I hacked together <a href="https://github.com/imjasonh/deno-image">this proof-of-concept</a> using <code>deno compile</code> and <code>crane append</code>. If this seems interesting, I'd love feedback.</p>
+<p>The same sort of thing should be possible with Rust. You could build the Rust executable with <code>cargo build</code> and <code>crane append</code> it to a base image that provides glibc. Again, if this is interesting to you, let me know and we can see how it works.</p>
+<h4>Buildpacks</h4>
+<p>Another alternative worth considering in this case is <a href="https://buildpacks.io/">CNCF Buildpacks</a>. Using Buildpacks, you can produce an image from source in a variety of languages (including Go), without having to write a Dockerfile. Buildpacks take care to produce images that are highly cacheable, for faster pushes and pulls.</p>
+<p>The main situation where Buildpacks shine is when a platform provides an opinionated set of approved builders, in a variety of languages, so that you as a developer can just invoke them and get a runnable image. The platform in this case might be a serverless platform like Heroku or Cloud Foundry or Google Cloud Run, or your company's internal runtime platform team which is responsible for defining and maintaining the set of approved and supported builders.</p>
+<p>Think of it like having a catalog of highly-optimized Dockerfiles that you can choose from, except they're defined in a Real Programming Language.🙃</p>
+<p>A number of these SaaS platforms make their buildpacks available for use outside of their runtime platforms:</p>
+<ul>
+<li><a href="https://paketo.io/">Paketo Buildpacks</a></li>
+<li><a href="https://github.com/GoogleCloudPlatform/buildpacks">GCP Buildpacks</a></li>
+</ul>
+<p>You can build your image from source with these builders, or fork them and create your own to meet your own needs.</p>
+<p>For local development builds, Buildpacks' <a href="https://buildpacks.io/docs/tools/pack/"><code>pack</code> CLI</a> lets you run a builder on your source, but since the build steps aren't guaranteed to be isolated from your development environment, the build steps run in containers, requiring the Docker daemon to be running on your computer. </p>
+<p>In a CI/CD environment however, unlike <code>docker build</code>, Buildpacks can integrate more deeply with containerized CI/CD platforms like <a href="https://buildpacks.io/docs/tools/tekton/">Tekton</a> to avoid the need for containers-in-containers (and host-mounted Docker sockets 🦆) when running those environments.</p>
+<p>Buildpacks are an especially attractive choice if your team builds software in many languages, and if you can either use one of the provided open source buildpacks, or if your company can justify staffing an internal team to maintain your own.</p>
+<h2>Closing Thoughts</h2>
+<p>If I had to sum it all up, it would be this: understand the tools you're using, and understand why you should be using them. Understand the trade-offs, in developer productivity and in security, and if you're not comfortable with those trade-offs, use other tools, if those tools exist.</p>
+<p>After considering the alternatives, <code>docker build</code> and Dockerfiles <em>might</em> still be the best solution for you. They have the distinct advantage of working for you today, and inertia is real. But I'd just encourage you to consider what value you're getting out of them, and what inefficiencies and vulnerabilities they might be introducing.</p>
+<p>Thank you for coming to my TED Talk.</p>
+<hr>
+<p>If you have questions or comments, please <a href="https://github.com/imjasonh/imjasonh/issues/new?title=moving-and-building-images">file an issue</a> or <a href="https://github.com/imjasonh/ImJasonH/edit/main/articles/moving-and-building-images/README.md">suggest an edit in a pull request</a>.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>OCI Base Image Annotations</title>
+      <link>https://imjasonh.github.io/playground/posts/oci-base-image-annotations/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/oci-base-image-annotations/</guid>
+      <description>OCI Base Image Annotations</description>
+      <pubDate>Fri, 30 Jul 2021 22:26:10 -0400</pubDate>
+      <content:encoded><![CDATA[<p>When building and securing a container image, it's important to consider the security of your base image. In a lot of cases, even if your code is perfectly secure (chances are it isn't), if you're based on an insecure base image, it doesn't matter much.</p>
+<p>Base images provide a base operating system environment for your containers, whether they're built using <a href="https://docs.docker.com/engine/reference/builder/#from">a Dockerfile's <code>FROM</code> directive</a>, or Buildpacks, configured by the <a href="https://buildpacks.io/docs/concepts/components/stack/">run-image</a>.</p>
+<p>The problem is, once your image is built, information about the base image is completely lost. To the registry, and to any client that pulls your image, it's just a collection of layers, and there's no telling what image it came <code>FROM</code>, let alone whether what it came <code>FROM</code> has available fixes for any vulnerabilities it was rude enough to include for you.</p>
+<h3>Base Image Annotations</h3>
+<p>To solve this, the Open Containers Initiative (OCI) recently <a href="https://github.com/opencontainers/image-spec/pull/822/">approved</a> a pair of OCI standard annotations to describe this base image information. Images can be given these annotations to point to their base images, to provide this important context.</p>
+<p>The new standard annotations are:</p>
+<ul>
+<li><strong><code>org.opencontainers.image.base.name</code></strong>: the mutable reference to the base image (e.g., <code>docker.io/alpine:3.14</code>)</li>
+<li><strong><code>org.opencontainers.image.base.digest</code></strong>: the immutable digest of the base image at the time the image was built on it (e.g., <code>sha256:adab384...</code>)</li>
+</ul>
+<p>How is this information useful?</p>
+<h3>Verifying base image information</h3>
+<p>As a consumer of an image that carries this information, you can (and should!) first verify it. To verify, simply combine the image reference and digest (<code>alpine:3.14@sha256:adab384...</code>), and look it up in the registry to get the base image's layers. Those layers should match the lowest layers in the image that claims to be based on the base image.</p>
+<h3>Detecting base image information</h3>
+<p>Once the base image is verified, there's even more you can do.</p>
+<p>If the image happens to be signed by a tool like <a href="https://github.com/sigstore/cosign"><code>cosign</code></a>, you can discover the base image's signature in the registry and verify it against the signature's public key. This can give you further confidence about the provenance of the base image.</p>
+<p>Perhaps more importantly, you can tell whether a new version of the image is available. If someone has pushed a new image tagged as <code>alpine:3.14</code> (<code>3.14.1</code>, for example), you can find out by comparing the digest of <code>3.14</code> at the time your image was built (using the <code>base.digest</code> annotation), and the current digest from the registry. If they match, there are no updates. If they don't, you're out of date.</p>
+<h3>Responding to base image updates</h3>
+<p>When you've detected that your base image has updates, you can rebuild, or even rebase your image to pick up those updates.</p>
+<h4>Rebuilding</h4>
+<p>If you remember where you built the image from, and still have source code available -- perhaps consulting the other OCI standard annotations for <code>image.source</code> and <code>image.version</code> -- then you can rebuild again from that revision. A <code>FROM alpine:3.14</code> directive will pick up the new base image version, for example.</p>
+<p><img src="https://imjasonh.github.io/playground/posts/oci-base-image-annotations/oci-base-image-annotations/base.png" alt="Base image layers"></p>
+<h4>Rebasing</h4>
+<p>Even if you don't have the original source available, or don't want to rebuild from scratch, there's still an option to <em>rebase</em> the image.</p>
+<p>Rebasing is a relatively experimental option, which is not guaranteed to produce usable images in all cases. <em>But</em>, if your image is carefully built so that your app layers make as few assumptions as possible about the layers below, then rebasing is an option. <a href="https://buildpacks.io/docs/concepts/operations/rebase/">Buildpacks</a> takes care to produce images that it expects to be safe for rebasing, for instance. The way that <a href="https://github.com/google/ko/"><code>ko</code></a> builds images also makes them good candidates for rebasing.</p>
+<p>During rebasing, layers above the original base image layers are snipped out, placed on top of the new base image layers, then pushed back to the registry. The rebased image can be tagged over the original image, or given a new tag.</p>
+<p>Rebasing is especially powerful when you have lots and lots of images that need to pick up the base image changes, since rebase operations can be accomplished with a handful of registry API calls, instead of fetching and building source from scratch. A base image update can trigger thousands of rebases in a matter of seconds.</p>
+<p>Whether rebuilding or rebasing, further automation can kick in to validate and roll out the new and improved image to production.</p>
+<h3>Base image chains</h3>
+<p>Let's say your image is a Java image, based on something like <a href="https://hub.docker.com/r/adoptopenjdk/openjdk11/"><code>adoptopenjdk/openjdk11:alpine-jre</code></a> to provide the Java runtime environment. That base image is itself <a href="https://github.com/AdoptOpenJDK/openjdk-docker/blob/3473c4238a697add3c7ea5b894ad40a41d45c9d4/11/jre/alpine/Dockerfile.hotspot.releases.full#L20">based on <code>alpine:3.14</code></a>.</p>
+<p>If the <code>alpine-jre</code> image were annotated to describe this relationship, it could be rebuilt when <code>alpine:3.14</code> changes. Likewise, if your image pointed to <code>alpine-jre</code>, when that rebuilt image is validated and tagged, your image could detect it and update accordingly. Taken to the extreme, a long chain of update signals could be sent along a chain of base images, validating the update along the way until, finally, it reaches your application sitting on top.</p>
+<p><img src="https://imjasonh.github.io/playground/posts/oci-base-image-annotations/oci-base-image-annotations/base-chain.png" alt="Base image chain"></p>
+<h3>When can I use it?</h3>
+<p>Well, now, but not very easily.</p>
+<p>The annotation has just been added to the OCI spec, so not much tooling produces it in the wild today.</p>
+<p>You can annotate images with <code>docker</code>'s experimental <a href="https://docs.docker.com/engine/reference/commandline/manifest_annotate/"><code>docker manifest annotate</code></a> command, or <a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/doc/crane_mutate.md"><code>crane mutate --annotation</code></a> to set this information, but build tools like Buildpacks and <a href="https://docs.docker.com/buildx/working-with-buildx/"><code>docker buildx</code></a> and <a href="https://github.com/GoogleContainerTools/kaniko">Kaniko</a> could set these for you.</p>
+<p>Support in other tools is progressing as well:</p>
+<ul>
+<li><a href="https://github.com/google/ko"><code>ko</code></a> will set these annotations in the next release.</li>
+<li><a href="https://github.com/containers/buildah">Buildah</a> will set the annotations automatically starting with the next minor version v1.23.0.</li>
+<li><a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/doc/crane_append.md"><code>crane append</code></a> will support a <code>--set-base-image-annotations</code> flag in its next release (<a href="https://github.com/google/go-containerregistry/pull/1098">PR</a>).</li>
+<li>Feature request for <a href="https://github.com/buildpacks/spec/issues/243">buildpacks</a></li>
+<li>Feature request for <a href="https://github.com/GoogleContainerTools/kaniko/issues/1720">kaniko</a></li>
+</ul>
+<p>On the other end, there isn't any tooling today that can understand and make use of the annotation. Buildpacks' <a href="https://buildpacks.io/docs/concepts/operations/rebase/"><code>pack rebase</code></a> could use the annotation to rebase images annotated with base image information, whether they were originally built with Buildpacks or not. There's a <a href="https://github.com/google/go-containerregistry/pull/960">PR in progress</a> to teach <a href="https://github.com/google/go-containerregistry/blob/main/cmd/crane/doc/crane_rebase.md"><code>crane rebase</code></a> to use base image annotations as well.</p>
+<p>With increased adoption on both ends, one could imagine an automated rebuild/rebase service that watches for base image updates and kicks off updates, even cascading updates, for any registered image.</p>
+<h2>FAQ</h2>
+<h3>What if the base image isn't available anymore?</h3>
+<p>If the original base image by digest isn't available by the original digest anymore, then rebasing won't work -- rebasing logic won't be able to tell which layers belonged to the original base image and which belonged to the images layered above it. This could be accounted for in further annotations, but in any case, rebuilding from source is still an option.</p>
+<p>If the base image isn't available by its mutable reference either, then neither rebuilding nor rebasing will work, but it's still a useful signal to surface to developers that future builds will fail because of a missing base image.</p>
+<h3>What about images used in <a href="https://docs.docker.com/develop/develop-images/multistage-build/">multi-stage Dockerfile builds</a>?</h3>
+<p>The base image annotations are only intended to cover the image that provides the actual base image layers for the final image, and not any image used in the process of building, such as when using <code>FROM golang AS builder</code>. One could imagine wanting to detect and trigger a rebuild when a new <code>golang</code> image is available, for example, but the existing base image annotations don't help with this.</p>
+<p>There was quite a bit of discussion about annotating other relevant images in the <a href="https://github.com/opencontainers/image-spec/pull/822/">PR</a> to specify the base image annotations, but it seemed like it would be easier to describe and make use of an annotation describing a single pointer to another image, rather than multiple pointers to multiple relevant images, resulting in a graph of possibly interesting other images. If this use case sounds interesting to you, I definitely think it's worth pursuing, and there was interest in the OCI community to consider it.</p>
+<hr>
+<p>If you have questions or comments, please <a href="https://github.com/imjasonh/imjasonh/issues/new?title=oci-base-image-annotations">file an issue</a> or <a href="https://github.com/imjasonh/ImJasonH/edit/main/articles/oci-base-image-annotations/README.md">suggest an edit in a pull request</a>.</p>
+<p>edit August 2, 2021:</p>
+<ul>
+<li>buildah issue to set the annotations: <a href="https://github.com/containers/buildah/issues/3415">https://github.com/containers/buildah/issues/3415</a></li>
+</ul>
+<p>edit Auguest 3, 2021:</p>
+<ul>
+<li>filed a roadmap feature request for <code>docker build</code>: <a href="https://github.com/docker/roadmap/issues/243">https://github.com/docker/roadmap/issues/243</a></li>
+</ul>
+<p>edit August 12, 2021:</p>
+<ul>
+<li>added FR links for buildpacks and kaniko</li>
+</ul>]]></content:encoded>
+    </item>
+    <item>
+      <title>Kubernetes Controllers and Operators</title>
+      <link>https://imjasonh.github.io/playground/posts/k8s-controllers-operators/</link>
+      <guid isPermaLink="true">https://imjasonh.github.io/playground/posts/k8s-controllers-operators/</guid>
+      <description>Kubernetes Controllers and Operators</description>
+      <pubDate>Wed, 10 Feb 2021 13:47:38 -0500</pubDate>
+      <content:encoded><![CDATA[<p>While reading Kubernetes documentation (I know, I know, already a bad idea), you will come across the terms "Controller" and "Operator" very often.</p>
+<p>Unfortunately, despite there being pretty extensive official articles to describe both <a href="https://kubernetes.io/docs/concepts/architecture/controller/">Controllers</a> and <a href="https://kubernetes.io/docs/concepts/extend-kubernetes/operator/">the Operator pattern</a>, these terms sometimes get used interchangeably, leading to unnecessary confusion.</p>
+<p>I'm going to attempt to describe how to think of these two concepts, how they're different, how they're similar, and when to use each term correctly.</p>
+<h2>Reconciling and Control Loops</h2>
+<p>The Kubernetes API pattern is heavily based on the concept of <em>control loops</em> -- that is, observing the state of a thing, comparing it to the user's desired state, and moving the current state toward the desired state. This steady movement toward the desired state is called "<em>reconciling</em>".</p>
+<p>In Kubernetes APIs, the desired state is described in an object's <code>.spec</code> field, and the current state is described in the <code>.status</code>.</p>
+<p>Both <em>Controllers</em> and <em>Operators</em> are responsible for running a control loop, and <em>reconciling</em> the observed state of something toward its desired state. The difference comes from <em>what</em> they reconcile.</p>
+<h2>Controllers</h2>
+<p>A Controller is software that runs a control loop. A Controller the state of a class of objects, takes some action, and updates the object's <code>.status</code>. It <em>reconciles</em>.</p>
+<p>With the proliferation of <a href="https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/">Custom Resources</a> has come a similar proliferation of Controllers to watch and reconcile those Custom Resource objects. Lots of big add-ons in the Kubernetes ecosystem, from <a href="https://istio.io">Istio</a> to <a href="https://openpolicyagent.org">OPA</a> to <a href="https://knative.dev">Knative</a> to <a href="https://knative.dev">Tekton</a>, and dozens more, use Custom Resources to describe data and Controllers to manage and take action that data.</p>
+<p>In Tekton's case, the PipelineRun Controller watches for new instances of the <code>PipelineRun</code> type, and takes action by creating new <code>TaskRun</code> objects. The TaskRun Controller sees these new objects and takes action by creating <code>Pod</code>s, which run containers to execute the user's requested workflow. As the execution progresses and Pod's status changes, Tekton's Controllers watch and update other objects' status accordingly, to signal that the execution is ongoing, or has succeeded or failed, and provide more information about how things went.</p>
+<p>In Knative, the Service Controller watches for changes to <code>Service</code> objects, and takes action by creating new <code>Revision</code> objects. The Revision Controller sees these and takes action by configuring other downstream components. As it does this, each Controller in the chain updates objects' <code>.status</code> to signal that they were successful, or if they were unsuccessful, what went wrong and clues about how to fix it.</p>
+<p>These are the two projects I'm most familiar with personally, but there are dozens more examples out there of Controllers watching, taking action, and updating status.</p>
+<h2>Operators</h2>
+<p>So then what's an Operator? Well, there's a clue in the name. Operators help with <em>Operations</em>. That is, the "Ops" part of "DevOps" -- the day-to-day running and maintenance of cluster operations. Things like releases and rollbacks, feature flags, configuration, making sure the machine runs smoothly.</p>
+<p>An Operator <em>is a Controller</em> (i.e., it runs a control loop) that reconciles the observed operational state of <em>some piece of software</em> toward a desired operational state.</p>
+<p>Operators can be responsible for watching a bundle of Controllers, to make sure they're happy and healthy. Operators can also watch other types of software running on the cluster, to perform database maintenance and migrations (<a href="https://postgres-operator.readthedocs.io/en/latest/">here's an Operator for PostgreSQL</a>).</p>
+<p>Operators are particularly useful when it comes time to upgrade (or downgrade) a bundle of software on the cluster. To accomplish this, the desired state of those components can be described in an object the Operator watches. When the state of the object changes, the Operator performs some action like an upgrade, and updates that object's status.</p>
+<p>For example, an Operator could watch a type that describes the desired and observed versions of a bundle of controller components.</p>
+<pre><code class="language-yaml=">apiVersion: operator.example.dev/v1alpha1
+kind: FeatureAddOn
+...
+spec:
+  versions:
+    controller: v0.1.1
+    webhook: v0.1.1
+    queueManager: v0.1.1
+status:
+  observedVersions:
+    controller: v0.1.1
+    webhook: v0.1.1
+    queueManager: v0.1.1
+</code></pre>
+<p>In this scenario, the <code>.spec</code> matches the <code>.status</code>, so there's nothing to do.</p>
+<p>When a human cluster operator wants to upgrade the components, they can update the <code>.spec.versions</code>:</p>
+<pre><code class="language-yaml=">apiVersion: operator.example.dev/v1alpha1
+kind: FeatureAddOn
+...
+spec:
+  versions:
+    controller: v0.2.0  # &lt;-- Upgrade!
+    webhook: v0.1.1
+    queueManager: v0.1.1
+</code></pre>
+<p>The Operator would notice this change and perform an upgrade of the <code>controller</code> component. This upgrade might be as simple as applying some YAML, or replacing an image reference, but it might also be more complex, requiring draining and refilling a queue, requesting upgrades of other dependencies, scheduling downtime, anything at all.</p>
+<p>When that process is complete, the Operator will update the <code>.status</code> to reflect the version upgrade landed successfully:</p>
+<pre><code class="language-yaml=">apiVersion: operator.example.dev/v1alpha1
+kind: FeatureAddOn
+...
+status:
+  observedVersions:
+    controller: v0.2.0  # &lt;-- Upgrade landed!
+    webhook: v0.1.1
+    queueManager: v0.1.1
+</code></pre>
+<p>If the upgrade <em>doesn't</em> go according to plan, the Operator can report that in the <code>.status</code> too, with <code>.status.conditions</code>:</p>
+<pre><code class="language-yaml=">apiVersion: operator.example.dev/v1alpha1
+kind: FeatureAddOn
+...
+status:
+  observedVersions:
+    controller: v0.1.0  # &lt;-- Rolled back!
+    ...
+  conditions:
+  - type: Available
+    status: False
+    reason: UpgradeFailed
+    message: "Component 'controller' upgrade failed: ah ah ah, you didn't say the magic word."
+</code></pre>
+<p>The Operator can validate that the requested upgrade is valid -- maybe <code>webhook</code> and <code>controller</code> always have to be upgraded together, or maybe <code>v0.2.0</code> isn't released yet, or maybe you have to upgrade to at least <code>v0.1.5</code> before upgrading to <code>v0.2.0</code> -- all of this custom logic can be enforced and executed by the Operator.</p>
+<p>It's not just about whole component upgrades either. Operators can be used to turn on and off features, scale up/down controller components, and more. But the important distinction is that these are <em>operations</em> (in the "DevOps" sense), and not related to the day-to-day usage of whatever functionality is provided to end users by the <em>Controller</em> components.</p>
+<p>The <code>FeatureAddOn</code> type above could be namespaced or cluster-scoped, meaning the Operator watching it could be responsible for one cluster-wide installation of the controller components, or even multiple installations across multiple namespaces.</p>
+<h3>Permissions</h3>
+<p>Another benefit of having an Operator in charge of managing cluster components is around <em>limiting cluster permissions</em>. Because the state of the <code>FeatureAddOn</code> is described in a Custom Resource, you can also limit which users have permission to view and update it.</p>
+<p>This can limit the number of human users with permission to update <code>Deployment</code>s, for instance, since the Operator is responsible for that, and can validate the requested change, and -- absent bugs and vulnerabilities -- only make certain kinds of changes to the Controller components.</p>
+<h3>Who Operates the Operator?</h3>
+<p>You might be asking yourself, "how does the Operator itself get upgraded, downgraded, configured, ...<em>operated</em>"? Well, it's complicated.</p>
+<p>Operator operation is probably best left to a human performing manual processes. As such, upgrades, etc., of an Operator are likely to be rare, or at least much less common that similar operations of the controller components it operates.</p>
+<p>In some cases, Operators can be installed and managed by components running outside the cluster, in some cases by cloud providers running the underlying platform.</p>
+<h2>Why The Confusion?</h2>
+<p>I think the main source of confusion comes from the fact that, fundamentally, both Controllers and Operators perform a similar action -- running a control loop, and reconciling state. Indeed, Operators are a <em>kind</em> of Controller. As such, the code that powers the two can look very similar: observe state, take action, update status; rinse, repeat.</p>
+<p>Operators are very common when operating software of all kinds inside a Kubernetes cluster, and Controllers that reconcile custom resources are becoming more prevalant as CRDs become more common in the ecosystem.</p>
+<p>The <a href="https://operatorframework.io/">Operator Framework</a> is a widely used framework for developing Operators, which includes the <a href="https://github.com/operator-framework/operator-sdk"><code>operator-sdk</code></a>, which itself uses the <a href="https://github.com/kubernetes-sigs/controller-runtime"><code>controller-runtime</code></a> framework to more easily program control loops. Neither Operators nor Controllers <em>require</em> any of these frameworks -- at their core, they just need to watch for changes, take action, and update status -- but they can be useful when getting started.</p>
+<p>Because both the general concepts and these specific frameworks are so useful to people new to the Kubernetes ecosystem and its large and growing lexicon of terms, these similar concepts unfortunately end up being used interchangeably.</p>
+<h2>Conclusion</h2>
+<p>Kubernetes APIs are based on the concept of <em>control loops</em>, in which code <em>reconciles</em> an object's current state toward its desired state.</p>
+<p><em>Controllers</em> reconcile user-facing objects, including custom resources, and are by far more common.</p>
+<p><em>Operators</em> are a <em>type of Controller</em> that is used to automate maintenance actions, like upgrading and configuring other Controllers.</p>
+<p>Thank you for coming to my TED Talk. :) </p>
+<h2>Comments?</h2>
+<p>If you spotted a typo or disagree with my definitions, please <a href="https://github.com/ImJasonH/ImJasonH/issues/new?title=k8s-controllers-operators:%20YOUR%20ISSUE%20TITLE">file an issue</a>.</p>]]></content:encoded>
+    </item>
   </channel>
 </rss>
