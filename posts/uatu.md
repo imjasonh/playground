@@ -40,7 +40,7 @@ The first batch of Uatu runs on the Git server found five truly gnarly bugs (or,
 4. Some valid packfiles containing deltas pointing to objects later in the packfile would be wrongfully rejected
 5. Some ~abusively large packfiles could OOM the worker, instead of just being rejected
 
-I also ran some Uatu tests on a Cloudflare Workers backend for an online multiplayer version of the board game Empire Builder using WebSockets (also not the topic of this blog post), and that uncovered _fourteen_ bugs. And for each of them it reported exactly the scenario that caused the error, which made fixing it, and verifying the fix, easy.
+I also ran some Uatu tests on a Cloudflare Workers backend for an online multiplayer version of the board game [Empire Builder](https://boardgamegeek.com/boardgame/168/empire-builder) using WebSockets (also not the topic of this blog post), and that uncovered _fourteen_ bugs. And for each of them it reported exactly the scenario that caused the error, which made fixing it, and verifying the fix, easy.
 
 ## Uatu for Go
 
