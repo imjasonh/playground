@@ -57,3 +57,11 @@ This was a really fun experiment. It taught me a lot more about how Antithesis w
 It also helped me improve the quality of the some of the slop in this repo, and taught me a new strategy to prevent slop bugs in the future.
 
 It's such an ice-cold take at this point, but if we're going to be generating as much code as I think we are, we're going to need to push on the frontier of validating that code and keeping bugs from creeping in. Luckily we've got a ton of agents on our side to help us make the tools to improve all the code they write along the way.
+
+
+### Acknowledgements
+
+- [Antithesis](https://antithesis.com/), and their tools [Hegel](https://hegel.dev/) and [Bombadil](https://github.com/antithesishq/bombadil) (for TUI testing)
+- These Polar Signals blog posts ([1](https://www.polarsignals.com/blog/posts/2024/05/28/mostly-dst-in-go), [2](https://www.polarsignals.com/blog/posts/2025/07/08/dst-rust))
+- This [blog post by Phil Eaton](https://notes.eatonphil.com/2024-08-20-deterministic-simulation-testing.html)
+- Google's Gemini Neon 4 Medium
