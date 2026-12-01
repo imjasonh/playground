@@ -1,7 +1,7 @@
 [
   {
     "slug": "uatu",
-    "title": "Uatu: Deterministic Simulation Testing for Wasm",
+    "title": "Uatu: Deterministic State Testing for Wasm",
     "published": "2026-11-30",
     "updated": "2026-11-30"
   },
