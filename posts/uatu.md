@@ -1,4 +1,4 @@
-# Uatu: Deterministic State Testing for Wasm
+# Uatu: Deterministic Simulation Testing for Wasm
 
 ![Uatu, the Watcher, from Marvel's What If?](./uatu.png)
 
@@ -14,13 +14,13 @@ Unfortunately (for me; great for them), Antithesis costs money. This is because,
 
 You see, I wrote a highly scalable Git server on Cloudflare Workers, for fun. That's not the point of this post, I'll talk about that later some time. But the thing about this server, like most servers that do anything actually interesting, is that it has to juggle a lot of things. It accepts packfile bytes, it processes and stores them, it repacks them periodically, it generates and serves new ones. You know, Git stuff. Its scalability fundamentally comes from being a thin compute shell on top of the Cloudflare Cinematic Universe: Workers (using Rust and Wasm), Durable Objects, R2 blob storage.
 
-When such a complicated server does a bunch of things, you want to make sure it gets it all _...right._ And that means there's a _ton_ of different states to try to hit. What if a repack happens during a new push? Or while generating a particularly complicated packfile? Or while R2 is temporarily degraded and failing 1 in 6 requests? Or when two Worker instances are serving from different locations and have 3 seconds of [clock skew](https://en.wikipedia.org/wiki/Clock_skew) between them? Setting that up in an end-to-end test, even with an LLM's help, can get messy. What's a guy to do? Invent a new deterministic state testing harness, obviously.
+When such a complicated server does a bunch of things, you want to make sure it gets it all _...right._ And that means there's a _ton_ of different states to try to hit. What if a repack happens during a new push? Or while generating a particularly complicated packfile? Or while R2 is temporarily degraded and failing 1 in 6 requests? Or when two Worker instances are serving from different locations and have 3 seconds of [clock skew](https://en.wikipedia.org/wiki/Clock_skew) between them? Setting that up in an end-to-end test, even with an LLM's help, can get messy. What's a guy to do? Invent a new deterministic simulation testing harness, obviously.
 
-And fortunately (for me; Antithesis probably doesn't care), because Cloudflare Workers just sends requests to your Wasm blob, and all external dependencies are just RPCs to nearby services, this whole setup was relatively easy to deterministically-state-test! At least, a _ton_ easier than building a whole deterministic hypervisor. Those guys are nuts.
+And fortunately (for me; Antithesis probably doesn't care), because Cloudflare Workers just sends requests to your Wasm blob, and all external dependencies are just RPCs to nearby services, this whole setup was relatively easy to deterministically-simulation-test! At least, a _ton_ easier than building a whole deterministic hypervisor. Those guys are nuts.
 
 ## Uatu, the Watcher
 
-Uatu is a deterministic-state-testing VM harness, optimized for testing Wasm binaries. You can find it here: https://github.com/imjasonh/playground/tree/main/uatu
+Uatu is a DST VM harness, optimized for testing Wasm binaries. You can find it here: https://github.com/imjasonh/playground/tree/main/uatu
 
 Uatu uses [wasmtime](https://github.com/bytecodealliance/wasmtime) to run the Wasm server, with all sources of non-determinism stubbed out. Time is frozen until told otherwise. Random numbers aren't random at all. Network requests from the Git server only go to Cloudflare anyway, so those are stubbed to exhibit bad behavior when asked. If it reached out to the actual internet, those responses could be stubbed out in a similar way.
 
