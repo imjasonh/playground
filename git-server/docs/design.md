@@ -605,8 +605,10 @@ not yet folded into the totals.
 | Concurrent pushes | merged in the DO: disjoint refs all land; a same-ref race gets a per-ref `ng … fetch first` |
 | Repack vs push race | none by construction: the repack swap replaces only the ids it consumed; push appends commute |
 | Repack vs repack race | the second swap finds a consumed id gone, fails, and discards its staged output |
-| Crash mid-push | staged pack unreferenced; state untouched; multipart upload GC |
-| Push retry after dropped response | delta appends are idempotent (packs content-addressed, deduped by id) |
+| Rejected push | the Worker deletes the pack, index, and file-log segment it staged; pack ids are unique per push, so no state names them |
+| Corrupt pack | never published; a multipart upload is aborted, which drops its parts |
+| Crash mid-push | staged objects unreferenced; state untouched; R2's lifecycle rule expires an incomplete multipart upload |
+| Push retry after dropped response | none: git doesn't resend a receive-pack request and the Worker doesn't resend the delta; a replayed delta would append nothing twice (deduped by id) |
 
 Pushes originally CASed the whole state document, which capped a single repo
 at ~0.5 successful pushes/s (the CAS window spanned the entire push pipeline,

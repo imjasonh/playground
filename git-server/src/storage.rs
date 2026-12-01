@@ -205,6 +205,9 @@ pub struct MemStore {
     /// Counts of operations, for the cost-model assertions in tests: how many
     /// backend calls would each git operation make in production?
     pub ops: Arc<Mutex<OpCounts>>,
+    /// Multipart uploads started and neither completed nor aborted. R2 keeps
+    /// such an upload's parts, billed, until its lifecycle rule expires them.
+    open_uploads: Arc<Mutex<usize>>,
 }
 
 /// Operation counters mirroring R2's billing classes.
@@ -234,6 +237,12 @@ impl MemStore {
     /// the [`Store`] trait so production code can't depend on it).
     pub fn keys(&self) -> Vec<String> {
         self.objects.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Multipart uploads still open. Dropping an [`Uploader`] without
+    /// completing or aborting it leaves one open, as it would in R2.
+    pub fn open_uploads(&self) -> usize {
+        *self.open_uploads.lock().unwrap()
     }
 }
 
@@ -284,6 +293,7 @@ impl Store for MemStore {
         // R2 CreateMultipartUpload is Class A.
         crate::metrics::backend(crate::metrics::Op::R2ClassA, 0.0);
         self.ops.lock().unwrap().class_a += 1;
+        *self.open_uploads.lock().unwrap() += 1;
         Ok(Box::new(MemUploader {
             store: self.clone(),
             key: key.to_string(),
@@ -319,6 +329,7 @@ impl Uploader for MemUploader {
     async fn complete(self: Box<Self>) -> Result<u64> {
         crate::metrics::backend(crate::metrics::Op::R2ClassA, 0.0); // CompleteMultipartUpload
         self.store.ops.lock().unwrap().class_a += 1;
+        *self.store.open_uploads.lock().unwrap() -= 1;
         let len = self.buf.len() as u64;
         self.store
             .objects
@@ -331,6 +342,7 @@ impl Uploader for MemUploader {
     async fn abort(self: Box<Self>) -> Result<()> {
         crate::metrics::backend(crate::metrics::Op::R2ClassA, 0.0);
         self.store.ops.lock().unwrap().class_a += 1;
+        *self.store.open_uploads.lock().unwrap() -= 1;
         Ok(())
     }
 }

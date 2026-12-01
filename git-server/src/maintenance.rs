@@ -287,58 +287,71 @@ async fn repack_leased(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut w = PackWriter::new(oids.len() as u32);
-    let mut records: Vec<EntryRecord> = Vec::with_capacity(oids.len());
-    for (pack_id, rec) in &sources {
-        let (pack_id, rec) = (pack_id.clone(), rec.clone());
-        let oid = rec.oid;
-        let header_start = w.emitted();
-        // Copy the payload in ≤1 MiB pieces so a huge object is never
-        // resident (Workers isolate memory limit).
-        let stored_type = match rec.base_oid {
-            None => {
-                w.begin_full_precompressed(rec.stored_type, rec.size);
-                rec.stored_type
+    // An error part-way leaves the upload open; abort it so R2 drops the
+    // parts already written.
+    let copied: Result<Vec<EntryRecord>, String> = async {
+        let mut w = PackWriter::new(oids.len() as u32);
+        let mut records: Vec<EntryRecord> = Vec::with_capacity(oids.len());
+        for (pack_id, rec) in &sources {
+            let (pack_id, rec) = (pack_id.clone(), rec.clone());
+            let oid = rec.oid;
+            let header_start = w.emitted();
+            // Copy the payload in ≤1 MiB pieces so a huge object is never
+            // resident (Workers isolate memory limit).
+            let stored_type = match rec.base_oid {
+                None => {
+                    w.begin_full_precompressed(rec.stored_type, rec.size);
+                    rec.stored_type
+                }
+                Some(base) => {
+                    w.begin_ref_delta_precompressed(base, rec.payload_size);
+                    TYPE_REF_DELTA
+                }
+            };
+            let data_start = w.emitted();
+            let total = rec.data_end - rec.data_start;
+            let mut pos = 0u64;
+            while pos < total {
+                let piece = (total - pos).min(1024 * 1024);
+                let bytes = odb
+                    .read_compressed_range(&pack_id, &rec, pos, piece)
+                    .await?;
+                w.append_payload(&bytes);
+                pos += piece;
+                // Keep the writer's buffer bounded: stream out as we go.
+                if w.buffered() >= 4 * 1024 * 1024 {
+                    let chunk = w.take_chunk();
+                    uploader.write(&chunk).await.map_err(|e| e.to_string())?;
+                }
             }
-            Some(base) => {
-                w.begin_ref_delta_precompressed(base, rec.payload_size);
-                TYPE_REF_DELTA
-            }
-        };
-        let data_start = w.emitted();
-        let total = rec.data_end - rec.data_start;
-        let mut pos = 0u64;
-        while pos < total {
-            let piece = (total - pos).min(1024 * 1024);
-            let bytes = odb
-                .read_compressed_range(&pack_id, &rec, pos, piece)
-                .await?;
-            w.append_payload(&bytes);
-            pos += piece;
-            // Keep the writer's buffer bounded: stream out as we go.
-            if w.buffered() >= 4 * 1024 * 1024 {
-                let chunk = w.take_chunk();
-                uploader.write(&chunk).await.map_err(|e| e.to_string())?;
-            }
+            w.end_entry();
+            let data_end = w.emitted();
+            records.push(EntryRecord {
+                oid,
+                header_start,
+                data_start,
+                data_end,
+                stored_type,
+                final_type: rec.final_type,
+                size: rec.size,
+                payload_size: rec.payload_size,
+                base_oid: rec.base_oid,
+            });
+            let chunk = w.take_chunk();
+            uploader.write(&chunk).await.map_err(|e| e.to_string())?;
         }
-        w.end_entry();
-        let data_end = w.emitted();
-        records.push(EntryRecord {
-            oid,
-            header_start,
-            data_start,
-            data_end,
-            stored_type,
-            final_type: rec.final_type,
-            size: rec.size,
-            payload_size: rec.payload_size,
-            base_oid: rec.base_oid,
-        });
-        let chunk = w.take_chunk();
-        uploader.write(&chunk).await.map_err(|e| e.to_string())?;
+        let (tail, _sum) = w.finish();
+        uploader.write(&tail).await.map_err(|e| e.to_string())?;
+        Ok(records)
     }
-    let (tail, _sum) = w.finish();
-    uploader.write(&tail).await.map_err(|e| e.to_string())?;
+    .await;
+    let records = match copied {
+        Ok(records) => records,
+        Err(e) => {
+            let _ = uploader.abort().await;
+            return Err(e);
+        }
+    };
     let total_bytes = uploader.complete().await.map_err(|e| e.to_string())?;
 
     repo.store

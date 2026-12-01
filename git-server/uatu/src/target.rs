@@ -12,7 +12,7 @@ use git_server::object::{parse_commit, parse_tree, ObjType, Oid};
 use git_server::odb::{index_key, pack_key, Odb};
 use git_server::refs::RepoState;
 use git_server::storage::{MemStore, Store};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -38,6 +38,14 @@ pub struct WorkerOpMeta {
     pub saw_backend_fault: bool,
     /// The refs of each repository state the operation loaded, in order.
     pub loaded: Vec<Snapshot>,
+    /// Pack, index, and file-log keys the operation wrote or started a
+    /// multipart upload for.
+    pub written: BTreeSet<String>,
+    /// Multipart uploads the operation started, mapped to whether its last
+    /// complete or abort call failed.
+    pub uploads: BTreeMap<u64, bool>,
+    /// The state store reported that the operation's push landed a ref.
+    pub push_landed: bool,
 }
 
 /// Pluggable [`Target`] implementation for testing `git-server` under
@@ -81,6 +89,9 @@ impl Target for GitServerTarget {
                 had_r2_transient: false,
                 saw_backend_fault: false,
                 loaded: Vec::new(),
+                written: BTreeSet::new(),
+                uploads: BTreeMap::new(),
+                push_landed: false,
             },
             label,
         )
@@ -150,6 +161,30 @@ impl Target for GitServerTarget {
         }
 
         match (&req, &resp) {
+            (HostReq::R2Put { key, .. }, _) => {
+                if is_staged_key(key) {
+                    meta.written.insert(key.clone());
+                }
+            }
+            (HostReq::R2UploadStart { key }, HostResp::UploadId(id)) => {
+                if is_staged_key(key) {
+                    meta.written.insert(key.clone());
+                }
+                meta.uploads.insert(*id, false);
+            }
+            (HostReq::R2UploadComplete { upload_id } | HostReq::R2UploadAbort { upload_id }, _) => {
+                if let Some(close_failed) = meta.uploads.get_mut(upload_id) {
+                    *close_failed = matches!(resp, HostResp::StorageErr(_));
+                }
+            }
+            (HostReq::DoApplyPush { .. }, HostResp::Json(json)) => {
+                meta.push_landed = serde_json::from_str::<serde_json::Value>(json)
+                    .is_ok_and(|v| v["applied"] == serde_json::Value::Bool(true));
+            }
+            _ => {}
+        }
+
+        match (&req, &resp) {
             (HostReq::DoLoad { .. }, HostResp::Json(json)) => {
                 if let Ok((state, _, _)) = serde_json::from_str::<(RepoState, u64, i64)>(json) {
                     meta.loaded.push(Snapshot {
@@ -186,6 +221,7 @@ impl Target for GitServerTarget {
         ledger: &mut PropertyLedger,
     ) -> String {
         let step = ctx.step;
+        self.check_staged_cleanup(meta, step, ledger);
         let res: GuestResult =
             serde_json::from_slice(result_bytes).expect("valid GuestResult json");
         match (&meta.op, res) {
@@ -499,6 +535,59 @@ impl Target for GitServerTarget {
         }
         s
     }
+}
+
+impl GitServerTarget {
+    /// Checks that a finished operation left no open multipart upload, and
+    /// that a push that landed no ref left none of the objects it wrote.
+    fn check_staged_cleanup(&self, meta: &WorkerOpMeta, step: u64, ledger: &mut PropertyLedger) {
+        let open: Vec<u64> = meta
+            .uploads
+            .iter()
+            .filter(|(id, close_failed)| {
+                !**close_failed && self.backend.r2.uploads.contains_key(id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ledger.always("multipart_upload_closed", open.is_empty(), step, || {
+            format!(
+                "{} finished with multipart upload(s) {open:?} neither completed nor aborted",
+                meta_label(&meta.op)
+            )
+        });
+
+        if matches!(meta.op, OpMeta::Repack { .. } | OpMeta::HttpRepack)
+            || meta.push_landed
+            || meta.saw_backend_fault
+        {
+            return;
+        }
+        let left: Vec<&String> = meta
+            .written
+            .iter()
+            .filter(|k| self.backend.r2.objects.contains_key(*k))
+            .collect();
+        ledger.always(
+            "unlanded_push_leaves_no_objects",
+            left.is_empty(),
+            step,
+            || {
+                format!(
+                    "{} landed no ref but left {left:?} in storage",
+                    meta_label(&meta.op)
+                )
+            },
+        );
+        if left.is_empty() && !meta.written.is_empty() {
+            ledger.sometimes("unlanded_push_cleaned_up", true);
+        }
+    }
+}
+
+/// Whether `key` names a pack, a pack index, or a file-log segment or shard,
+/// the objects a push stages before the state store decides whether it lands.
+fn is_staged_key(key: &str) -> bool {
+    key.contains("/pack/") || key.contains("/filelog/")
 }
 
 // ---------------------------------------------------------------------------

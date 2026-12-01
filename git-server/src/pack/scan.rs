@@ -56,7 +56,7 @@ pub struct ScanEntry {
 #[derive(Debug)]
 pub struct ScannedPack {
     pub entries: Vec<ScanEntry>,
-    /// The pack's trailing SHA-1 (also its identity: packs are content-addressed).
+    /// The pack's trailing SHA-1.
     pub checksum: [u8; 20],
     /// Total pack size in bytes, trailer included.
     pub total_len: u64,
