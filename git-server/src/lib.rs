@@ -40,6 +40,7 @@
 //! See `docs/design.md` for the full architecture, streaming strategy, cost
 //! model, and repacking design.
 
+pub mod advert;
 pub mod blame;
 pub(crate) mod cache;
 pub mod diff;

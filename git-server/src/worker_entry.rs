@@ -17,6 +17,7 @@
 //!   ([`crate::registry::list_all`]) and runs pack consolidation on the ones
 //!   that need it.
 
+use crate::advert::EdgeAdvertCache;
 use crate::http::{GitHttp, Request as HttpRequest};
 use crate::metrics::{BackendTimer, Op};
 use crate::protocol::BodyStream;
@@ -747,6 +748,8 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response>
         std::rc::Rc::new(R2Store::new(&env)?),
         std::rc::Rc::new(DoStateStore { env: env.clone() }),
     );
+    let host = req.url()?.host_str().unwrap_or_default().to_string();
+    server = server.with_advert_cache(std::rc::Rc::new(EdgeAdvertCache::new(&host)));
     // Optional override for zones with a higher request-body cap
     // (Business/Enterprise); defaults to the Free/Pro 100 MB limit.
     if let Some(limit) = env

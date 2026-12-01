@@ -15,6 +15,7 @@
 //! | `GET /api/<repo>/blame/<refish>/<path>` | JSON line-level blame |
 //! | `POST /api/<repo>/repack` | run pack consolidation now |
 
+use crate::advert::{AdvertCache, NoAdvertCache};
 use crate::protocol::{self, BodyStream, BufferedBody};
 use crate::refs::StateStore;
 use crate::repo::Repo;
@@ -149,6 +150,9 @@ pub const DEFAULT_PUSH_LIMIT_BYTES: u64 = 100_000_000;
 pub struct GitHttp {
     pub store: std::rc::Rc<dyn Store>,
     pub states: std::rc::Rc<dyn StateStore>,
+    /// Stored receive-pack advertisements; [`NoAdvertCache`] unless the
+    /// caller provides one.
+    pub adverts: std::rc::Rc<dyn AdvertCache>,
     /// Per-push body limit ([`DEFAULT_PUSH_LIMIT_BYTES`] unless overridden —
     /// e.g. raised on Business/Enterprise zones, lowered in tests).
     pub push_limit_bytes: u64,
@@ -159,6 +163,7 @@ impl GitHttp {
         GitHttp {
             store,
             states,
+            adverts: std::rc::Rc::new(NoAdvertCache),
             push_limit_bytes: DEFAULT_PUSH_LIMIT_BYTES,
         }
     }
@@ -167,7 +172,14 @@ impl GitHttp {
         self.push_limit_bytes = bytes;
         self
     }
+
+    pub fn with_advert_cache(mut self, adverts: std::rc::Rc<dyn AdvertCache>) -> GitHttp {
+        self.adverts = adverts;
+        self
+    }
 }
+
+const RECEIVE_PACK_ADVERT_CONTENT_TYPE: &str = "application/x-git-receive-pack-advertisement";
 
 fn query_param<'q>(query: Option<&'q str>, key: &str) -> Option<&'q str> {
     query?
@@ -290,13 +302,20 @@ impl GitHttp {
                     protocol::advertise_upload_pack_v2(),
                 )
             }
-            Some("git-receive-pack") => match repo.load_state().await {
-                Ok(loaded) => Response::ok(
-                    "application/x-git-receive-pack-advertisement",
-                    protocol::advertise_receive_pack(&loaded.state),
-                ),
-                Err(e) => Response::error(500, &e),
-            },
+            Some("git-receive-pack") => {
+                let now_ms = crate::metrics::now_ms() as i64;
+                if let Some(advert) = self.adverts.get(repo_name, now_ms).await {
+                    return Response::ok(RECEIVE_PACK_ADVERT_CONTENT_TYPE, advert);
+                }
+                match repo.load_state().await {
+                    Ok(loaded) => {
+                        let advert = protocol::advertise_receive_pack(&loaded.state);
+                        self.adverts.put(repo_name, &advert, now_ms).await;
+                        Response::ok(RECEIVE_PACK_ADVERT_CONTENT_TYPE, advert)
+                    }
+                    Err(e) => Response::error(500, &e),
+                }
+            }
             _ => Response::error(400, "dumb HTTP protocol is not supported"),
         }
     }
@@ -648,5 +667,187 @@ mod tests {
         );
         assert_eq!(query_param(Some("a=1&b=2"), "b"), Some("2"));
         assert_eq!(query_param(None, "x"), None);
+    }
+}
+
+#[cfg(test)]
+mod advert_cache_tests {
+    use super::*;
+    use crate::advert::{AdvertCache, MemAdvertCache};
+    use crate::refs::{
+        LoadResult, MemStateStore, PushApplied, PushDelta, RefDelta, RepackSwap, StateError,
+    };
+    use crate::storage::MemStore;
+    use async_trait::async_trait;
+    use futures::executor::block_on;
+    use std::rc::Rc;
+
+    const ZERO: &str = "0000000000000000000000000000000000000000";
+    const A: &str = "1111111111111111111111111111111111111111";
+    const B: &str = "2222222222222222222222222222222222222222";
+    const MAIN: &str = "refs/heads/main";
+    const RECEIVE_PACK_QUERY: &str = "service=git-receive-pack";
+    const UPLOAD_PACK_QUERY: &str = "service=git-upload-pack";
+
+    struct BrokenStates;
+
+    #[async_trait(?Send)]
+    impl StateStore for BrokenStates {
+        async fn load(&self, _repo: &str) -> Result<LoadResult, StateError> {
+            Err(StateError::Backend("do unavailable".into()))
+        }
+        async fn apply_push(
+            &self,
+            _repo: &str,
+            _delta: &PushDelta,
+        ) -> Result<PushApplied, StateError> {
+            Err(StateError::Backend("do unavailable".into()))
+        }
+        async fn apply_repack(&self, _repo: &str, _swap: &RepackSwap) -> Result<bool, StateError> {
+            Err(StateError::Backend("do unavailable".into()))
+        }
+        async fn repack_lease(
+            &self,
+            _repo: &str,
+            _holder: &str,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<bool, StateError> {
+            Err(StateError::Backend("do unavailable".into()))
+        }
+        async fn repack_unlease(&self, _repo: &str, _holder: &str) -> Result<(), StateError> {
+            Err(StateError::Backend("do unavailable".into()))
+        }
+    }
+
+    fn seed_push(states: &MemStateStore, old: &str, new: &str) {
+        let delta = PushDelta {
+            ref_updates: vec![RefDelta {
+                name: MAIN.into(),
+                old: old.into(),
+                new: new.into(),
+            }],
+            new_pack: None,
+            filelog: None,
+            last_push_ms: 1,
+        };
+        block_on(states.apply_push("repo", &delta)).unwrap();
+    }
+
+    fn server(states: Rc<dyn StateStore>, cache: Rc<MemAdvertCache>) -> GitHttp {
+        GitHttp::new(Rc::new(MemStore::new()), states).with_advert_cache(cache)
+    }
+
+    fn get_advert(
+        http: &GitHttp,
+        query: &'static str,
+        git_protocol: Option<&'static str>,
+    ) -> Response {
+        let req = Request {
+            method: "GET",
+            path: "/repo.git/info/refs",
+            query: Some(query),
+            git_protocol,
+            content_encoding: None,
+            cf_ray: None,
+        };
+        block_on(http.handle(&req, &mut BufferedBody::new(Vec::new()), "nonce"))
+    }
+
+    fn post_receive_pack(http: &GitHttp, body: Vec<u8>) -> Response {
+        let req = Request {
+            method: "POST",
+            path: "/repo.git/git-receive-pack",
+            query: None,
+            git_protocol: None,
+            content_encoding: None,
+            cf_ray: None,
+        };
+        block_on(http.handle(&req, &mut BufferedBody::new(body), "nonce"))
+    }
+
+    fn body_bytes(resp: Response) -> Vec<u8> {
+        match resp.body {
+            Body::Full(bytes) => bytes,
+            Body::Stream(_) => panic!("advertisement bodies are fully materialized"),
+        }
+    }
+
+    fn pkt_line(data: &str) -> Vec<u8> {
+        format!("{:04x}{data}", data.len() + 4).into_bytes()
+    }
+
+    #[test]
+    fn receive_pack_advert_within_ttl_skips_the_state_load() {
+        let states = Rc::new(MemStateStore::new());
+        seed_push(&states, ZERO, A);
+        states.reset_op_count();
+        let cache = Rc::new(MemAdvertCache::new());
+        let http = server(states.clone(), cache.clone());
+
+        let first = get_advert(&http, RECEIVE_PACK_QUERY, None);
+        assert_eq!(first.status, 200);
+        let first = body_bytes(first);
+        let second = body_bytes(get_advert(&http, RECEIVE_PACK_QUERY, None));
+
+        assert_eq!(first, second);
+        assert_eq!(states.op_count(), 1);
+        assert_eq!(cache.hits(), 1);
+    }
+
+    #[test]
+    fn upload_pack_advert_is_not_cached() {
+        let states = Rc::new(MemStateStore::new());
+        let cache = Rc::new(MemAdvertCache::new());
+        let http = server(states, cache.clone());
+
+        let resp = get_advert(&http, UPLOAD_PACK_QUERY, Some("version=2"));
+        assert_eq!(resp.status, 200);
+        let now = crate::metrics::now_ms() as i64;
+        assert_eq!(block_on(cache.get("repo", now)), None);
+        assert_eq!(cache.hits(), 0);
+    }
+
+    #[test]
+    fn failed_state_load_is_a_500_and_nothing_is_cached() {
+        let cache = Rc::new(MemAdvertCache::new());
+        let http = server(Rc::new(BrokenStates), cache.clone());
+
+        let resp = get_advert(&http, RECEIVE_PACK_QUERY, None);
+        assert_eq!(resp.status, 500);
+        let now = crate::metrics::now_ms() as i64;
+        assert_eq!(block_on(cache.get("repo", now)), None);
+    }
+
+    #[test]
+    fn stale_advertisement_cannot_delete_a_ref_that_moved() {
+        let states = Rc::new(MemStateStore::new());
+        seed_push(&states, ZERO, A);
+        let cache = Rc::new(MemAdvertCache::new());
+        let http = server(states.clone(), cache.clone());
+        get_advert(&http, RECEIVE_PACK_QUERY, None);
+        assert_eq!(cache.hits(), 0);
+
+        seed_push(&states, A, B);
+        let stale =
+            String::from_utf8_lossy(&body_bytes(get_advert(&http, RECEIVE_PACK_QUERY, None)))
+                .into_owned();
+        assert!(
+            stale.contains(&format!("{A} {MAIN}")),
+            "advertisement was not served from cache"
+        );
+        assert_eq!(cache.hits(), 1);
+
+        let mut body = pkt_line(&format!("{A} {ZERO} {MAIN}\0report-status\n"));
+        body.extend_from_slice(b"0000");
+        let resp = post_receive_pack(&http, body);
+        let text = String::from_utf8_lossy(&body_bytes(resp)).into_owned();
+
+        assert!(
+            text.contains(&format!("ng {MAIN}")),
+            "push was not rejected: {text}"
+        );
+        let loaded = block_on(states.load("repo")).unwrap();
+        assert_eq!(loaded.state.refs.get(MAIN).map(String::as_str), Some(B));
     }
 }
