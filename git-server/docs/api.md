@@ -96,6 +96,8 @@ Repository summary — the one call for "is this repo usable, and how big?".
   "refs": 3,                  // ref count
   "packs": 1,                 // stored pack count
   "retired": 0,               // packs/segments awaiting deferred deletion
+  "inline_packs": 0,          // packs stored in the state document, not yet in R2
+  "inline_bytes": 0,          // pack, index, and file-log bytes of those packs
   "objects": 12345,
   "bytes": 6789012,           // total stored pack bytes
   "version": 7                // monotonic state version

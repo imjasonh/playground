@@ -62,6 +62,11 @@ state — per-ref CAS, git's actual contract. Maintenance (repack) applies a
   entire multi-second push pipeline was one conflict window, capping goodput
   at ~0.5 pushes/s per repo regardless of concurrency.
 
+A small push can skip R2 entirely: its pack, index, and file-log segment ride
+in the state document's `inline` map until the next repack writes them to
+R2. Every reader sees them through the same state load. See
+[Small pushes stored inline](#small-pushes-stored-inline).
+
 There are deliberately **no loose objects**: every object arrives in a pack
 and stays in a pack. There is also deliberately **no `list` on hot paths** —
 the pack manifest in the state document replaces R2 `List` (Class A, the
@@ -133,6 +138,31 @@ client ──pack stream──▶ Worker ──┬─▶ R2 (one put up to 5 MiB
    file-log appends commute with racing pushes. Only after this does
    report-status say `ok` — so every derived view is consistent the instant
    the client sees success.
+
+### Small pushes stored inline
+
+A push whose pack stayed in memory (under the 5 MiB spill limit), whose
+file-log segment isn't sharded, and whose objects fit
+`InlinePolicy::PRODUCTION` (64 KiB per push, 256 KiB per repository) sends
+its bytes in the push delta instead of writing them to R2:
+
+* The Worker checks the budget against the state it loaded, and the Durable
+  Object checks it again against the current state. When a racing push
+  filled the budget, the object refuses the delta without changing
+  anything, and the Worker writes the objects to R2 and applies the delta
+  again without them.
+* `InlineOverlay` wraps the R2 store and the state store for one request.
+  Each state load copies the inline objects into a read-through map, so the
+  odb, fetches, and the file APIs read them by their R2 keys.
+* A repack reads inline packs like any other, writes the consolidated pack
+  to R2, and drops the consumed ids from the `inline` map. Inline ids never
+  enter `retired`, because there is nothing in R2 to delete.
+
+The uatu harness checks the tier's invariants after every Durable Object
+write: each listed pack is backed by R2 or by the state but not both, every
+inline id is a listed pack, and the inline total stays within the budget.
+[`inline-small-pushes.md`](inline-small-pushes.md) models what the tier
+saves.
 
 ## Fetch (upload-pack, protocol v2): copy, don't compress
 
