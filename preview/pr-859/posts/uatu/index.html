@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Uatu: Deterministic Simulation Testing using Wasm · Posts</title>
+<title>Uatu: Deterministic Simulation Testing for Wasm · Posts</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="alternate" type="application/rss+xml" title="Posts" href="../feed.xml">
@@ -189,11 +189,12 @@ h1 {
   </nav>
   <article>
     <header>
-      <h1>Uatu: Deterministic Simulation Testing using Wasm</h1>
+      <h1>Uatu: Deterministic Simulation Testing for Wasm</h1>
       <p class="meta"><span class="published">Published November 30, 2026</span></p>
 
     </header>
     <div class="body">
+<p><img src="./uatu.png" alt="Uatu, the Watcher, from Marvel&#x27;s What If?"></p>
 <p>The best thing about coding agents is you can ask them to do totally unreasonable things, and they'll just get to work. This is also the worst thing about them, but maybe we'll talk about that later.</p>
 <p>For example, if you want to have high confidence that their slop is bug-free (or, at least, bug-lite), you can ask a coding agent to write a bajillion unit tests, integration tests, end-to-end tests, whatever, until you have high confidence that all the different code paths are hit. It's never been easier to get to 100% test coverage, if that's the kind of thing that gets you excited.</p>
 <p>But, 100% test coverage doesn't tell you everything -- for example, <a href="https://en.wikipedia.org/wiki/Mutation_testing">mutation testing</a> can tell you if a nominally-covered line of code has a logic bug by mutating the line to see whether it changes the resulting behavior. And, chasing <em>and maintaining</em> 100% test coverage is a serious engineering task, even if you have an army of gung-ho agent yes-men. Not every piece of software can be as good as <a href="https://www.sqlite.org/testing.html">SQLite</a>.</p>

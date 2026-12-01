@@ -5,14 +5,15 @@
     <link>https://imjasonh.github.io/playground/preview/pr-859/posts/</link>
     <description>Posts from Playground.</description>
     <atom:link href="https://imjasonh.github.io/playground/preview/pr-859/posts/feed.xml" rel="self" type="application/rss+xml"/>
-    <lastBuildDate>Mon, 30 Nov 2026 20:07:41 -0500</lastBuildDate>
+    <lastBuildDate>Mon, 30 Nov 2026 20:09:34 -0500</lastBuildDate>
     <item>
-      <title>Uatu: Deterministic Simulation Testing using Wasm</title>
+      <title>Uatu: Deterministic Simulation Testing for Wasm</title>
       <link>https://imjasonh.github.io/playground/preview/pr-859/posts/uatu/</link>
       <guid isPermaLink="true">https://imjasonh.github.io/playground/preview/pr-859/posts/uatu/</guid>
-      <description>Uatu: Deterministic Simulation Testing using Wasm</description>
+      <description>Uatu: Deterministic Simulation Testing for Wasm</description>
       <pubDate>Mon, 30 Nov 2026 15:12:23 -0500</pubDate>
-      <content:encoded><![CDATA[<p>The best thing about coding agents is you can ask them to do totally unreasonable things, and they'll just get to work. This is also the worst thing about them, but maybe we'll talk about that later.</p>
+      <content:encoded><![CDATA[<p><img src="https://imjasonh.github.io/playground/preview/pr-859/posts/uatu/uatu.png" alt="Uatu, the Watcher, from Marvel&#x27;s What If?"></p>
+<p>The best thing about coding agents is you can ask them to do totally unreasonable things, and they'll just get to work. This is also the worst thing about them, but maybe we'll talk about that later.</p>
 <p>For example, if you want to have high confidence that their slop is bug-free (or, at least, bug-lite), you can ask a coding agent to write a bajillion unit tests, integration tests, end-to-end tests, whatever, until you have high confidence that all the different code paths are hit. It's never been easier to get to 100% test coverage, if that's the kind of thing that gets you excited.</p>
 <p>But, 100% test coverage doesn't tell you everything -- for example, <a href="https://en.wikipedia.org/wiki/Mutation_testing">mutation testing</a> can tell you if a nominally-covered line of code has a logic bug by mutating the line to see whether it changes the resulting behavior. And, chasing <em>and maintaining</em> 100% test coverage is a serious engineering task, even if you have an army of gung-ho agent yes-men. Not every piece of software can be as good as <a href="https://www.sqlite.org/testing.html">SQLite</a>.</p>
 <p>Another approach is that of <a href="https://antithesis.com/">Antithesis</a>, which is to run the code in a VM that tracks all the many states of the program that have and haven't been hit yet, enforce a set of invariants, explore all states, and report when any state violates an invariant. So instead of writing some monstrosity end-to-end test which sends every conceivable type of request under every conceivable kind of system state, you set up a virtual environment and tell Antithesis' VM that for any combination of states, these invariants must hold. To test this, Antithesis' harness produces all the possible states, and checks the invariants. This results in a much more thorough view into your codebase, and can find real bugs that you'd never even thought to test for.</p>
