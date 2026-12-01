@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lean-verifying ESP32-C3 Rust firmware for Sigstore-verified OTA updates · Posts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="alternate" type="application/rss+xml" title="Posts" href="../feed.xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=Source+Sans+3:ital,wght@0,400;0,600;1,400&display=swap">
+<style>
+:root {
+  color-scheme: light dark;
+  --font-text: "Source Serif 4", Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+  --font-ui: "Source Sans 3", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --bg: #f7f5f0;
+  --ink: #1b1a17;
+  --muted: #5a564e;
+  --meta-updated: #8f887c;
+  --rule: #e4e0d8;
+  --link: #1d4ed8;
+  --link-hover: #1e3a8a;
+  --code-bg: #ece8e0;
+  --quote: #3f3c36;
+  --alert-bg: #efebe3;
+  --alert-border: #c9c3b6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1916;
+    --ink: #f2efe8;
+    --muted: #b7b1a6;
+    --meta-updated: #7a756c;
+    --rule: #3a3731;
+    --link: #93c5fd;
+    --link-hover: #bfdbfe;
+    --code-bg: #26231e;
+    --quote: #d8d2c6;
+    --alert-bg: #24211c;
+    --alert-border: #4a453c;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(1.125rem, 1.06rem + 0.3vw, 1.25rem);
+  font-weight: 400;
+  line-height: 1.6;
+  letter-spacing: normal;
+  color: var(--ink);
+  background: var(--bg);
+}
+main {
+  width: min(65ch, 100%);
+  margin: 0 auto;
+  padding: clamp(2.25rem, 7vw, 5rem) clamp(1.25rem, 5vw, 2.25rem) 5rem;
+}
+a {
+  color: var(--link);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+a:hover { color: var(--link-hover); }
+a:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 3px;
+}
+.crumbs {
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+  margin: 0 0 2.75rem;
+}
+.crumbs a { color: var(--muted); }
+.crumbs a:hover { color: var(--link); }
+h1 {
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(2rem, 1.5rem + 2vw, 3rem);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.2;
+  text-wrap: balance;
+  margin: 0 0 0.5rem;
+}
+.meta {
+  margin: 0.85rem 0 0;
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.meta .updated { color: var(--meta-updated); }
+
+  article header {
+    margin-bottom: 2.4rem;
+    padding-bottom: 1.6rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .body {
+    overflow-wrap: break-word;
+    hanging-punctuation: first;
+    hyphens: auto;
+  }
+  .body > *:first-child { margin-top: 0; }
+  .body h2, .body h3, .body h4 {
+    font-optical-sizing: auto;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    text-wrap: balance;
+    margin: 1.5em 0 0.5em;
+  }
+  .body h2 { font-size: 1.5em; }
+  .body h3 { font-size: 1.25em; }
+  .body h4 { font-size: 1.125em; }
+  .body p, .body ul, .body ol { margin: 0 0 1em; }
+  .body li { margin: 0.28em 0; }
+  .body li::marker { color: var(--muted); }
+  .body img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 1.6em auto;
+    border-radius: 2px;
+  }
+  .body code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.86em;
+    background: var(--code-bg);
+    padding: 0.12em 0.34em;
+    border-radius: 4px;
+    hyphens: none;
+  }
+  .body pre {
+    overflow: auto;
+    padding: 1em 1.1em;
+    background: var(--code-bg);
+    margin: 0 0 1.2em;
+    font-size: 0.9em;
+    line-height: 1.45;
+    border-radius: 6px;
+  }
+  .body pre code { background: none; padding: 0; }
+  .body blockquote {
+    margin: 0 0 1.15em;
+    padding: 0.15em 0 0.15em 1.05em;
+    border-left: 2px solid var(--rule);
+    color: var(--quote);
+  }
+  .body blockquote p:last-child { margin-bottom: 0; }
+  .body hr {
+    border: 0;
+    border-top: 1px solid var(--rule);
+    margin: 2.1em 0;
+  }
+  .alert {
+    margin: 0 0 1.2em;
+    padding: 1em 1.1em;
+    background: var(--alert-bg);
+    border: 1px solid var(--alert-border);
+    border-radius: 8px;
+    font-style: normal;
+    hyphens: none;
+  }
+  .alert-label {
+    margin: 0 0 0.4em;
+    font-family: var(--font-ui);
+    font-size: 0.82rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+  }
+  .alert p:last-child { margin-bottom: 0; }
+</style>
+</head><body>
+<main>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <a href="../../">Playground</a>
+    · <a href="../">Posts</a>
+    · <a href="../feed.xml">RSS</a>
+  </nav>
+  <article>
+    <header>
+      <h1>Lean-verifying ESP32-C3 Rust firmware for Sigstore-verified OTA updates</h1>
+      <p class="meta"><span class="published">Published December 1, 2026</span></p>
+
+    </header>
+    <div class="body">
+<p>A few weeks ago, DeepMind published <a href="https://google-deepmind.github.io/code-verification/">AlphaProof Code: Verifying Signal’s Security at the Machine-Code Level</a>, which describes a method for taking some security sensitive code -- in this case, Signal's reference implementation -- and verifying that it's correct and bug-free.</p>
+<p>Formal verification is having a bit of a ✨moment✨ in the AI era, for two reasons:</p>
+<ol>
+<li>It's increasingly vital that we have a way to verify that code that we didn't write and probably didn't read is correct, and</li>
+<li>The gold-standard methods for formally verifying correctness, using relatively esoteric and dense languages like <a href="https://lean-lang.org/">Lean</a>, is becoming more accessible, since agents write it all anyway!</li>
+</ol>
+<p>Eagle-eyed readers might spot a few problems though.</p>
+<ol>
+<li>How can we ensure that the slop code written in a traditional programming language matches the formally verified version in Lean?</li>
+<li>How can we ensure that the Lean version describes a <em>correct</em> implementation?</li>
+</ol>
+<p>I've seen a few half-hearted attempts to solve (1), by for example having an agent keep the real-code version and the formally-verified version in sync using prompts and its judgement. This seems, to me, misguided. If you don't trust an agent to write the code correctly in the first place, so much that you make it write and formally-verify a shadow copy of it, why do you trust its judgment in keeping the two copies in sync? Make it make sense.</p>
+<p>This was why I was intrigued to hear about <a href="https://google-deepmind.github.io/code-verification/">AlphaProof Code</a>, which handles things another way. Instead of having two different copies, it compiles the real-code version to <a href="https://en.wikipedia.org/wiki/Assembly_language">assembly code</a>, then formally-verifies that the assembly is sound.</p>
+<p>This neatly resolves the fundamental issue, since both copies have a shared copy to agree on. Some code, say in Rust, produces assembly, and Lean verifies that assembly does not violate any logical conditions. The only thing to keep in sync is that the Rust code compiles to the same assembly (compilers can be convinced to produce reproducible outputs), and that Lean is verifying that same assembly.</p>
+<p>I had to try it out.</p>
+<h3>Intro to Microcontrollers and Embedded Firmware</h3>
+<p>About 8 months ago, during my inter-work period, I got a simple ESP32 microcontroller board from Micro Center. <a href="https://www.microcenter.com/product/613822/inland-esp32-wroom-32d-module">This one</a>, if you're curious. I tinkered with it, sent it some code to blink a light, got it connected to my home WiFi to send data to the cloud, stuff like that. At some point I got curious about how <a href="https://en.wikipedia.org/wiki/Internet_of_things">IoT</a> devices do <a href="https://en.wikipedia.org/wiki/Over-the-air_update">OTA updates</a>, and discovered it was actually pretty simple, if you trusted a server to serve you blobs that you blindly downloaded and ran.</p>
+    </div>
+  </article>
+</main>
+<script src="../whbiab.js" data-app="posts-esp32c3-sigstore-lean"></script>
+</body></html>
