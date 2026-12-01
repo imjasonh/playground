@@ -34,8 +34,8 @@ Cloudflare Worker this way.
 
 A command guest is an ordinary WASI preview1 program that exports
 `_start`, for example from `wasi-sdk`, `wasm32-wasip1` Rust, TinyGo, or Go
-with `GOOS=wasip1 GOARCH=wasm`. `uatu exec` runs Go test binaries this way
-(see [Go tests](#go-tests)). Each instance runs one operation:
+with `GOOS=wasip1 GOARCH=wasm`. `uatu exec` runs Go and Rust test binaries
+this way (see [Go tests](#go-tests) and [Rust tests](#rust-tests)). Each instance runs one operation:
 
 - The operation's bytes are the program's stdin.
 - The result is a `CommandOutput` with the exit code, stdout, and stderr.
@@ -151,7 +151,8 @@ recipe. Recipes go to the same failure database that `explore --db`
 uses. When `UATU_DB` is set, `uatu exec` first replays the recipes there
 for the same binary and test, and a test whose saved recipe still fails
 fails without a search. Relative paths in `UATU_DB` and `UATU_REPLAY`
-are relative to the package directory, where `go test` runs the binary.
+are relative to the package directory, where `go test` and `cargo test`
+run the binary.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -162,8 +163,8 @@ are relative to the package directory, where `go test` runs the binary.
 | `UATU_DB` | `uatu` in the temporary directory | The failure database: where recipes of failing runs go, and, when set, which run first |
 | `UATU_REPLAY` | none | A recipe to replay instead of searching |
 
-`uatu exec` runs any WASI program, not only Go tests. Without `-test.`
-flags, it runs the whole program as one test.
+`uatu exec` runs any WASI program, not only test binaries. A program
+without `-test.` flags or libtest's usage text runs as one test.
 
 These limits apply:
 
@@ -178,6 +179,26 @@ These limits apply:
   a pseudo-random generator and each test runs once.
 - uatu compiles the binary each time it starts, which takes a few seconds
   for a Go test binary, including for a replay.
+
+## Rust tests
+
+A Rust crate can write its uatu tests as ordinary `#[test]` functions with
+the [Rust SDK](rust/README.md), and run them with `cargo test`, using
+`uatu exec` as the runner for `wasm32-wasip1`:
+
+```bash
+cargo build --release --manifest-path uatu/Cargo.toml
+cd life-stl
+CARGO_TARGET_WASM32_WASIP1_RUNNER="$PWD/../uatu/target/release/uatu exec" \
+  cargo test --target wasm32-wasip1 --test uatu
+```
+
+`uatu exec` recognizes a libtest binary by its usage text. It lists the
+tests and runs each one with `--exact --nocapture`, keeping `--ignored`
+and `--include-ignored`, and searches it the way it searches a Go test,
+with the same variables and limits. It prints libtest's `test ... ok`
+lines and summary itself, and it shows a test's output only when the test
+fails.
 
 ## Usage
 
@@ -212,7 +233,10 @@ A Go app imports the [Go SDK](go/README.md) in its tests. Add the module
 with a `replace` directive to `../uatu/go`, as
 [`liquid`](../liquid/go.mod) does. CI selects every Go app whose `go.mod`
 requires the SDK and runs the packages that import it under
-`uatu exec`.
+`uatu exec`. A Rust app adds the [Rust SDK](rust/README.md) as a
+dev-dependency with a path to `../uatu/rust`, as
+[`life-stl`](../life-stl/Cargo.toml) does, and CI runs the integration
+tests that call it.
 
 `fuzz` generates stdin and checks only that the guest doesn't trap. To
 model the environment behind `uatu.call` or inject faults, write a harness: a crate in `<app>/uatu/` that implements
@@ -229,11 +253,13 @@ model the environment behind `uatu.call` or inject faults, write a harness: a cr
 3. In `<app>/uatu/src/main.rs`, implement `Target` and pass the default
    guest path to `uatu::cli::run_target`.
 
-The `uatu` job in CI finds each `<app>/uatu/` crate and each Go app that
-requires the SDK, and runs `.github/scripts/test-uatu-app.sh` on it. For a
-harness, that runs format, clippy, tests, `check-determinism`, and a short
-`explore`. For a Go app, it builds `uatu` and runs
+The `uatu` job in CI finds each `<app>/uatu/` crate and each app that uses
+the Go or Rust SDK, and runs `.github/scripts/test-uatu-app.sh` on it. For
+a harness, that runs format, clippy, tests, `check-determinism`, and a
+short `explore`. For a Go app, it builds `uatu` and runs
 `GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` with `UATU_SEED=1`.
+For a Rust app, it runs `cargo test --target wasm32-wasip1` with
+`uatu exec` as the runner, also with `UATU_SEED=1`.
 
 ## Source layout
 
@@ -251,9 +277,10 @@ harness, that runs format, clippy, tests, `check-determinism`, and a short
 | `src/shrink.rs` | The shrinker |
 | `src/db.rs` | The failure database |
 | `src/command.rs` | `CommandTarget`, the target behind `fuzz` and `exec` |
-| `src/exec.rs` | `uatu exec`, which runs Go tests and other WASI programs |
+| `src/exec.rs` | `uatu exec`, which runs Go and Rust tests and other WASI programs |
 | `src/cli.rs` | `run_target`, the CLI for harness binaries |
 | `go/` | The Go SDK |
+| `rust/` | The Rust SDK |
 | `src/main.rs` | The `uatu` command |
 
 ## Test

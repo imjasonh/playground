@@ -203,3 +203,14 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ./generate-examples.sh
 ```
+
+`tests/uatu.rs` checks that the mesh of any small volume is closed,
+consistently wound, and encloses its solid cells. Plain `cargo test` runs
+it once on a random volume. Under [uatu](../uatu/rust/README.md), it runs
+100 volumes and shrinks a failing one:
+
+```bash
+cargo build --release --manifest-path ../uatu/Cargo.toml
+CARGO_TARGET_WASM32_WASIP1_RUNNER="$PWD/../uatu/target/release/uatu exec" \
+  cargo test --target wasm32-wasip1 --test uatu
+```
