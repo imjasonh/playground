@@ -24,8 +24,10 @@
 //!   same ids makes the swap fail, discarding the staged output.
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// Metadata for one stored pack.
@@ -72,6 +74,55 @@ pub struct RepoState {
     /// this list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired: Vec<RetiredId>,
+    /// Packs whose bytes live in this document instead of R2, by pack id.
+    /// Every key names a listed pack. A repack writes them to R2 inside its
+    /// consolidated pack and drops them here in the same swap.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inline: BTreeMap<String, InlinePack>,
+}
+
+/// A small push's stored objects, kept in the state document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InlinePack {
+    pub pack: Blob,
+    pub index: Blob,
+    /// The file-log segment, absent when the push changed no paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filelog: Option<Blob>,
+}
+
+impl InlinePack {
+    pub fn bytes(&self) -> u64 {
+        let filelog = self.filelog.as_ref().map_or(0, |f| f.0.len());
+        (self.pack.0.len() + self.index.0.len() + filelog) as u64
+    }
+}
+
+/// Immutable bytes, shared between clones of the state and serialized as
+/// base64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blob(pub Arc<[u8]>);
+
+impl Blob {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Blob(bytes.into())
+    }
+}
+
+impl Serialize for Blob {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&BASE64.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Blob {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        BASE64
+            .decode(s)
+            .map(Blob::new)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// One deferred-deletion entry: a superseded pack/segment id and the swap
@@ -109,8 +160,26 @@ impl RepoState {
     /// file-log segment unless their id is already listed, re-point HEAD if
     /// its target vanished, and stamp `last_push_ms`. If nothing landed the
     /// state is untouched, and the caller deletes what it staged.
+    ///
+    /// A delta that carries inline bytes is refused whole, with
+    /// `inline_refused` set and the state untouched, when they would push
+    /// the document's inline total past the delta's `inline_budget`. The
+    /// caller then writes the objects to R2 and applies again.
     pub fn merge_push(&mut self, delta: &PushDelta) -> PushApplied {
         const ZERO: &str = "0000000000000000000000000000000000000000";
+        if let Some(inline) = &delta.inline {
+            let listed = delta
+                .new_pack
+                .as_ref()
+                .is_some_and(|p| self.inline.contains_key(&p.id));
+            if !listed && self.inline_bytes() + inline.bytes() > delta.inline_budget {
+                return PushApplied {
+                    results: Vec::new(),
+                    applied: false,
+                    inline_refused: true,
+                };
+            }
+        }
         let mut results = Vec::with_capacity(delta.ref_updates.len());
         let mut any_ok = false;
         for u in &delta.ref_updates {
@@ -131,6 +200,7 @@ impl RepoState {
             return PushApplied {
                 results,
                 applied: false,
+                inline_refused: false,
             };
         }
 
@@ -147,6 +217,9 @@ impl RepoState {
         if let Some(pack) = &delta.new_pack {
             if !self.packs.iter().any(|p| p.id == pack.id) {
                 self.packs.push(pack.clone());
+                if let Some(inline) = &delta.inline {
+                    self.inline.insert(pack.id.clone(), inline.clone());
+                }
             }
         }
         if let Some(seg) = &delta.filelog {
@@ -158,7 +231,13 @@ impl RepoState {
         PushApplied {
             results,
             applied: true,
+            inline_refused: false,
         }
+    }
+
+    /// Total bytes of the packs, indexes, and segments held inline.
+    pub fn inline_bytes(&self) -> u64 {
+        self.inline.values().map(InlinePack::bytes).sum()
     }
 
     /// Apply a repack's swap against the current state (pure — shared by the
@@ -194,6 +273,7 @@ impl RepoState {
         }
 
         if !swap.remove_packs.is_empty() {
+            let inline_ids: HashSet<String> = self.inline.keys().cloned().collect();
             let new_pack = match &swap.new_pack {
                 Some(p) => p,
                 None => return false, // consolidation without a result pack
@@ -233,8 +313,16 @@ impl RepoState {
             self.filelog = filelog;
 
             // Retire the consumed ids (pack ids ∪ filelog ids — a push's
-            // segment shares its pack's id, so dedupe).
+            // segment shares its pack's id, so dedupe). Inline ids have no
+            // R2 objects to delete later. In-flight readers already hold
+            // their bytes, so they leave the document now.
+            for id in &swap.remove_packs {
+                self.inline.remove(id);
+            }
             for id in swap.remove_packs.iter().chain(&swap.remove_filelog) {
+                if inline_ids.contains(id.as_str()) {
+                    continue;
+                }
                 if !self.retired.iter().any(|r| &r.id == id) {
                     self.retired.push(RetiredId {
                         id: id.clone(),
@@ -277,6 +365,13 @@ pub struct PushDelta {
     pub filelog: Option<String>,
     /// Wall-clock time (epoch ms) stamped as the accepted-push time.
     pub last_push_ms: i64,
+    /// The push's objects, when they go in the state document instead of
+    /// R2. Requires `new_pack`; the filelog segment, if any, shares its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<InlinePack>,
+    /// The most inline bytes the document may hold after this push.
+    #[serde(default)]
+    pub inline_budget: u64,
 }
 
 /// Result of [`StateStore::apply_push`].
@@ -287,6 +382,10 @@ pub struct PushApplied {
     pub results: Vec<Option<String>>,
     /// True iff at least one ref landed and the state was persisted.
     pub applied: bool,
+    /// True when the inline objects didn't fit the budget. Nothing was
+    /// checked or applied, and `results` is empty.
+    #[serde(default)]
+    pub inline_refused: bool,
 }
 
 /// One repack run's manifest change: replace a set of consumed pack ids
@@ -528,6 +627,8 @@ mod tests {
             new_pack: None,
             filelog: None,
             last_push_ms: 42,
+            inline: None,
+            inline_budget: 0,
         }
     }
 
@@ -675,6 +776,8 @@ mod tests {
             new_pack: Some(pack("p3")),
             filelog: Some("p3".into()),
             last_push_ms: 1,
+            inline: None,
+            inline_budget: 0,
         });
         let ok = state.merge_repack(&swap(&["p1", "p2"], "m-1", &[], None));
         assert!(ok, "push appends never invalidate a repack swap");
@@ -720,6 +823,129 @@ mod tests {
         assert!(state.retired.is_empty());
         let ids: Vec<&str> = state.packs.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["m-2"]);
+    }
+
+    fn inline_delta(id: &str, refname: &str, oid: &str, len: usize, budget: u64) -> PushDelta {
+        let mut d = delta(&[(refname, ZERO, oid)]);
+        d.new_pack = Some(pack(id));
+        d.filelog = Some(id.to_string());
+        d.inline = Some(InlinePack {
+            pack: Blob::new(vec![1; len]),
+            index: Blob::new(vec![2; len]),
+            filelog: Some(Blob::new(vec![3; len])),
+        });
+        d.inline_budget = budget;
+        d
+    }
+
+    #[test]
+    fn merge_push_stores_inline_bytes_with_the_pack() {
+        let mut state = RepoState::empty();
+        let out = state.merge_push(&inline_delta(
+            "p-1",
+            "refs/heads/main",
+            &"a".repeat(40),
+            10,
+            100,
+        ));
+        assert!(out.applied && !out.inline_refused);
+        assert_eq!(state.inline_bytes(), 30);
+        assert!(state.inline.contains_key("p-1"));
+    }
+
+    #[test]
+    fn merge_push_refuses_inline_over_budget_untouched() {
+        let mut state = RepoState::empty();
+        assert!(
+            state
+                .merge_push(&inline_delta(
+                    "p-1",
+                    "refs/heads/a",
+                    &"a".repeat(40),
+                    10,
+                    50
+                ))
+                .applied
+        );
+        let before = state.clone();
+        let out = state.merge_push(&inline_delta(
+            "p-2",
+            "refs/heads/b",
+            &"b".repeat(40),
+            10,
+            50,
+        ));
+        assert!(out.inline_refused && !out.applied);
+        assert!(out.results.is_empty());
+        assert_eq!(state, before, "a refused push changes nothing");
+    }
+
+    #[test]
+    fn merge_push_replayed_inline_delta_is_not_refused() {
+        let mut state = RepoState::empty();
+        let d = inline_delta("p-1", "refs/heads/main", &"a".repeat(40), 10, 30);
+        assert!(state.merge_push(&d).applied);
+        let replay = state.merge_push(&d);
+        assert!(!replay.inline_refused, "its bytes are already counted");
+        assert_eq!(state.inline_bytes(), 30);
+    }
+
+    #[test]
+    fn merge_push_all_stale_inline_stores_nothing() {
+        let mut state = RepoState::empty();
+        let mut d = inline_delta("p-1", "refs/heads/main", &"a".repeat(40), 10, 100);
+        d.ref_updates[0].old = "b".repeat(40);
+        assert!(!state.merge_push(&d).applied);
+        assert!(state.inline.is_empty());
+    }
+
+    #[test]
+    fn merge_repack_drops_consumed_inline_without_retiring() {
+        let mut state = RepoState::empty();
+        state.merge_push(&inline_delta(
+            "p1",
+            "refs/heads/a",
+            &"a".repeat(40),
+            10,
+            1000,
+        ));
+        state.merge_push(&inline_delta(
+            "p2",
+            "refs/heads/b",
+            &"b".repeat(40),
+            10,
+            1000,
+        ));
+        state.merge_push(&inline_delta(
+            "p3",
+            "refs/heads/c",
+            &"c".repeat(40),
+            10,
+            1000,
+        ));
+        assert!(state.merge_repack(&swap(&["p1", "p2"], "m-1", &["p1", "p2"], Some("m-1"))));
+        let inline: Vec<&str> = state.inline.keys().map(String::as_str).collect();
+        assert_eq!(inline, vec!["p3"]);
+        assert!(state.retired.is_empty(), "inline ids have nothing in R2");
+    }
+
+    #[test]
+    fn inline_pack_round_trips_through_json() {
+        let mut state = RepoState::empty();
+        state.merge_push(&inline_delta("p1", "refs/heads/a", &"a".repeat(40), 3, 100));
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(
+            json.contains("\"AQEB\""),
+            "base64, not a number array: {json}"
+        );
+        let back: RepoState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, state);
+    }
+
+    #[test]
+    fn blob_rejects_invalid_base64() {
+        let err = serde_json::from_str::<Blob>("\"not base64!\"").unwrap_err();
+        assert!(err.to_string().contains("Invalid"), "{err}");
     }
 
     #[test]

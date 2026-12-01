@@ -27,6 +27,8 @@ sha1 = "0.11"
 # same compressor runs natively and on wasm32 (no C toolchain).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
+# Inline pack bytes travel inside the JSON state document.
+base64 = "0.22"
 async-trait = "0.1"
 futures = "0.3"
 # Generator-style async streams for the fetch response path: packs are
