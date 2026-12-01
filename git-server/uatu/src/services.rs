@@ -5,7 +5,7 @@
 use crate::protocol::{HostReq, HostResp};
 use git_server::refs::{PushDelta, RepackSwap, RepoState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uatu::choices::Choices;
 use uatu_cf::{DoFaultConfig, R2FaultConfig, SimR2};
 
@@ -46,6 +46,9 @@ pub struct DoStats {
 pub struct DoRepoEntry {
     pub state: RepoState,
     pub version: u64,
+    /// The refs of every version this repo has committed, so a cached
+    /// advertisement can be checked against history.
+    pub ref_versions: BTreeSet<BTreeMap<String, String>>,
     pub lease_until_ms: i64,
     pub lease_holder: Option<String>,
 }
@@ -162,6 +165,7 @@ impl SimBackend {
                 let applied = entry.state.merge_push(&delta);
                 if applied.applied {
                     entry.version += 1;
+                    entry.ref_versions.insert(entry.state.refs.clone());
                     if let Err(e) = faults.maybe_unknown_outcome("apply_push", choices) {
                         self.do_stats.errors_injected += 1;
                         return HostResp::StateBackendErr(e);

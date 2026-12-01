@@ -386,7 +386,14 @@ impl Target for GitServerTarget {
                     body.len()
                 )
             }
-            (OpMeta::InfoRefs { service }, GuestResult::Http { status, body, .. }) => {
+            (
+                OpMeta::InfoRefs { service },
+                GuestResult::Http {
+                    status,
+                    headers,
+                    body,
+                },
+            ) => {
                 if status == 200 {
                     let valid = git_server::pktline::parse_all(&body).is_ok();
                     ledger.always("info_refs_200_valid_pktline", valid, step, || {
@@ -394,6 +401,9 @@ impl Target for GitServerTarget {
                     });
                     if valid {
                         ledger.sometimes("info_refs_succeeded", true);
+                        if *service == "git-receive-pack" {
+                            check_advertisement(&self.backend, &body, &headers, step, ledger);
+                        }
                     }
                 }
                 format!("done info-refs({service}) -> HTTP {status}")
@@ -965,4 +975,53 @@ fn host_resp_tag(resp: &HostResp) -> String {
         HostResp::StateConflict => "Err(Conflict)".to_string(),
         HostResp::StateBackendErr(_) => "Err(DO)".to_string(),
     }
+}
+
+fn check_advertisement(
+    backend: &SimBackend,
+    body: &[u8],
+    headers: &[(String, String)],
+    step: u64,
+    ledger: &mut PropertyLedger,
+) {
+    let Some(refs) = advertised_refs(body) else {
+        ledger.always("advert_parses_refs", false, step, || {
+            "receive-pack advertisement did not parse".to_string()
+        });
+        return;
+    };
+    let Some(entry) = backend.durable.repos.get(REPO_NAME) else {
+        return;
+    };
+    let committed = refs.is_empty() || entry.ref_versions.contains(&refs);
+    ledger.always("advert_refs_were_committed", committed, step, || {
+        format!("advertised refs {refs:?} were never a committed version")
+    });
+    if headers.iter().any(|(k, _)| k == "x-uatu-advert-hit") {
+        ledger.sometimes("advert_served_from_cache", true);
+        ledger.sometimes("advert_from_cache_was_behind", refs != entry.state.refs);
+    }
+}
+
+/// The refs in a receive-pack advertisement, keyed by name. `None` when the
+/// body is not a well-formed advertisement.
+fn advertised_refs(body: &[u8]) -> Option<BTreeMap<String, String>> {
+    let pkts = git_server::pktline::parse_all(body).ok()?;
+    let mut refs = BTreeMap::new();
+    for pkt in pkts {
+        let git_server::pktline::Pkt::Data(bytes) = pkt else {
+            continue;
+        };
+        let line = bytes.split(|b| *b == 0).next()?;
+        let line = std::str::from_utf8(line).ok()?.trim_end_matches('\n');
+        if line.starts_with("# service=") {
+            continue;
+        }
+        let (oid, name) = line.split_once(' ')?;
+        if name == "capabilities^{}" {
+            continue;
+        }
+        refs.insert(name.to_string(), oid.to_string());
+    }
+    Some(refs)
 }

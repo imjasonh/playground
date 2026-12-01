@@ -13,6 +13,7 @@ mod protocol;
 
 use abi::{RawDelivery, RawPollOutcome};
 use async_trait::async_trait;
+use git_server::advert::MemAdvertCache;
 use git_server::http::{GitHttp, Request};
 use git_server::maintenance::{repack_with_budget, RepackBudget};
 use git_server::protocol::BufferedBody;
@@ -51,6 +52,7 @@ struct IoBridge {
 type BoxedTask = Pin<Box<dyn Future<Output = GuestResult>>>;
 
 thread_local! {
+    static ADVERTS: MemAdvertCache = MemAdvertCache::new();
     static IO_BRIDGE: RefCell<IoBridge> = RefCell::new(IoBridge::default());
     static ACTIVE_TASK: RefCell<Option<BoxedTask>> = RefCell::new(None);
 }
@@ -397,7 +399,9 @@ async fn run_op(op: GuestOp) -> GuestResult {
         } => {
             let store: Rc<dyn Store> = Rc::new(SimStore);
             let states: Rc<dyn StateStore> = Rc::new(SimStateStore);
-            let server = GitHttp::new(store, states);
+            let adverts = ADVERTS.with(MemAdvertCache::clone);
+            let hits_before = adverts.hits();
+            let server = GitHttp::new(store, states).with_advert_cache(Rc::new(adverts.clone()));
 
             let (path_only, query) = match path.split_once('?') {
                 Some((p, q)) => (p, Some(q)),
@@ -420,7 +424,10 @@ async fn run_op(op: GuestOp) -> GuestResult {
             let mut stream = BufferedBody::new(body);
             let resp = server.handle(&req, &mut stream, &nonce).await;
             let status = resp.status;
-            let out_headers = vec![("content-type".to_string(), resp.content_type)];
+            let mut out_headers = vec![("content-type".to_string(), resp.content_type)];
+            if adverts.hits() > hits_before {
+                out_headers.push(("x-uatu-advert-hit".to_string(), "1".to_string()));
+            }
             match resp.body.into_bytes().await {
                 Ok(bytes) => GuestResult::Http {
                     status,
