@@ -85,7 +85,7 @@ for app in "${apps[@]}"; do
       set -euo pipefail
       cd "$app"
       read -r -a playwright_browsers <<< "$(node -p "(require('./package.json').playwrightBrowsers || ['chromium']).join(' ')")"
-      npx playwright install --with-deps "${playwright_browsers[@]}"
+      bash "$repo_root/.github/scripts/install-playwright.sh" "${playwright_browsers[@]}"
       npm run test:e2e
     )
     e2e_status=$?

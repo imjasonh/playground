@@ -887,6 +887,7 @@ jobs:
           bash .github/scripts/discover-go-modules_test.sh
           bash .github/scripts/check-whbiab-web_test.sh
           bash .github/scripts/check-no-binaries_test.sh
+          bash .github/scripts/install-playwright_test.sh
 
   lean:
     name: Lean proofs
