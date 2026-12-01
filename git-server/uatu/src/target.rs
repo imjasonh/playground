@@ -8,6 +8,7 @@ use crate::oracle::{self, FetchOutcome, FetchRequest, Snapshot};
 use crate::protocol::{GuestResult, HostReq, HostResp};
 use crate::services::{FaultConfig, SimBackend};
 use crate::workload::{GitClientModel, OpMeta, PushStatus, REPO_NAME};
+use git_server::inline::ObjectOverlay;
 use git_server::object::{parse_commit, parse_tree, ObjType, Oid};
 use git_server::odb::{index_key, pack_key, Odb};
 use git_server::refs::RepoState;
@@ -28,6 +29,9 @@ pub const PUSH_ACCEPTED_AFTER_QUIET: &str = "push_accepted_after_quiet";
 /// operation deadline, so an operation already in flight can finish and one
 /// retried push can run after it.
 const PUSH_RECOVERY_MS: i64 = 2 * DEFAULT_OP_DEADLINE_MS;
+
+/// The guest's inline budget: `SIM_INLINE_POLICY` in `guest/src/lib.rs`.
+const SIM_INLINE_BUDGET_BYTES: u64 = 4 * 1024;
 
 /// Per-worker metadata tracked alongside each `git-server` Worker VM.
 #[derive(Debug, Clone)]
@@ -515,6 +519,11 @@ impl Target for GitServerTarget {
             self.backend.r2.stats.deletes > 0,
         );
         ledger.sometimes("repack_busy_lease", self.backend.do_stats.leases_busy > 0);
+        let stats = &self.backend.do_stats;
+        ledger.sometimes("inline_push_accepted", stats.inline_pushes > 0);
+        ledger.sometimes("push_stored_in_r2", stats.r2_pushes > 0);
+        ledger.sometimes("inline_refused_by_state_store", stats.inline_refused > 0);
+        ledger.sometimes("repack_flushed_inline_packs", stats.inline_flushed > 0);
     }
 
     fn state_fingerprint(&self) -> String {
@@ -649,44 +658,76 @@ fn check_git_server_invariants(
     });
 
     let mut missing_pack_key = None;
+    let mut both_tiers = None;
     for p in &state.packs {
         let pk = pack_key(REPO_NAME, &p.id);
         let ik = index_key(REPO_NAME, &p.id);
-        if !backend.r2.objects.contains_key(&pk) {
+        let in_r2 = [&pk, &ik].map(|k| backend.r2.objects.contains_key(k));
+        if state.inline.contains_key(&p.id) {
+            if in_r2.contains(&true) {
+                both_tiers = Some(p.id.clone());
+            }
+            continue;
+        }
+        if !in_r2[0] {
             missing_pack_key = Some(pk);
             break;
         }
-        if !backend.r2.objects.contains_key(&ik) {
+        if !in_r2[1] {
             missing_pack_key = Some(ik);
             break;
         }
     }
     ledger.always(
-        "pack_manifest_backed_by_r2",
+        "pack_manifest_backed",
         missing_pack_key.is_none(),
         step,
         || {
             format!(
-                "active pack missing in R2: {missing_pack_key:?} (packs={:?}, retired={:?})",
+                "active pack in neither R2 nor the state: {missing_pack_key:?} (packs={:?}, inline={:?}, retired={:?})",
                 state.packs.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                state.inline.keys().collect::<Vec<_>>(),
                 state.retired
             )
         },
     );
+    ledger.always(
+        "pack_stored_in_one_tier",
+        both_tiers.is_none(),
+        step,
+        || format!("inline pack {both_tiers:?} also has objects in R2"),
+    );
 
     let mut missing_fl_key = None;
     for f in &state.filelog {
+        let inline = state.inline.get(f).is_some_and(|i| i.filelog.is_some());
         let fk = filelog_key(REPO_NAME, f);
-        if !backend.r2.objects.contains_key(&fk) {
+        if !inline && !backend.r2.objects.contains_key(&fk) {
             missing_fl_key = Some(fk);
             break;
         }
     }
     ledger.always(
-        "filelog_manifest_backed_by_r2",
+        "filelog_manifest_backed",
         missing_fl_key.is_none(),
         step,
-        || format!("active filelog segment missing in R2: {missing_fl_key:?}"),
+        || format!("active filelog segment in neither R2 nor the state: {missing_fl_key:?}"),
+    );
+
+    let orphan_inline = state
+        .inline
+        .keys()
+        .find(|id| !seen_packs.contains(id.as_str()))
+        .cloned();
+    ledger.always("inline_ids_listed", orphan_inline.is_none(), step, || {
+        format!("inline pack {orphan_inline:?} is not in RepoState.packs")
+    });
+    let inline_bytes = state.inline_bytes();
+    ledger.always(
+        "inline_budget_respected",
+        inline_bytes <= SIM_INLINE_BUDGET_BYTES,
+        step,
+        || format!("state holds {inline_bytes} inline bytes, budget {SIM_INLINE_BUDGET_BYTES}"),
     );
 
     let mut active_in_retired = None;
@@ -704,10 +745,12 @@ fn check_git_server_invariants(
     );
 
     if missing_pack_key.is_none() && !state.refs.is_empty() {
-        let mem = MemStore::default();
+        let r2 = MemStore::default();
         for (k, v) in &backend.r2.objects {
-            let _ = block_on_ready(mem.put(k, v.clone()));
+            let _ = block_on_ready(r2.put(k, v.clone()));
         }
+        let mem = ObjectOverlay::new(&r2);
+        mem.absorb(REPO_NAME, state);
         let pack_ids: Vec<String> = state.packs.iter().map(|p| p.id.clone()).collect();
         git_server::odb::clear_index_cache_for_test();
         let odb = match block_on_ready(Odb::open(&mem, REPO_NAME, &pack_ids)) {

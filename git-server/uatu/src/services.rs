@@ -39,6 +39,14 @@ pub struct DoStats {
     pub leases_busy: u64,
     pub leases_expired_takeover: u64,
     pub errors_injected: u64,
+    /// Applied pushes whose objects went in the state document.
+    pub inline_pushes: u64,
+    /// Applied pushes whose objects went to R2.
+    pub r2_pushes: u64,
+    /// Pushes refused because their inline objects didn't fit the budget.
+    pub inline_refused: u64,
+    /// Repack swaps that consumed inline packs.
+    pub inline_flushed: u64,
 }
 
 /// One repo's Durable Object state.
@@ -160,7 +168,15 @@ impl SimBackend {
                 };
                 let entry = self.durable.repos.entry(repo.clone()).or_default();
                 let applied = entry.state.merge_push(&delta);
+                if applied.inline_refused {
+                    self.do_stats.inline_refused += 1;
+                }
                 if applied.applied {
+                    match (&delta.inline, &delta.new_pack) {
+                        (Some(_), _) => self.do_stats.inline_pushes += 1,
+                        (None, Some(_)) => self.do_stats.r2_pushes += 1,
+                        (None, None) => {}
+                    }
                     entry.version += 1;
                     if let Err(e) = faults.maybe_unknown_outcome("apply_push", choices) {
                         self.do_stats.errors_injected += 1;
@@ -177,7 +193,14 @@ impl SimBackend {
                     Err(e) => return HostResp::StateBackendErr(format!("bad RepackSwap: {e}")),
                 };
                 let entry = self.durable.repos.entry(repo.clone()).or_default();
+                let consumes_inline = swap
+                    .remove_packs
+                    .iter()
+                    .any(|id| entry.state.inline.contains_key(id));
                 let ok = entry.state.merge_repack(&swap);
+                if ok && consumes_inline {
+                    self.do_stats.inline_flushed += 1;
+                }
                 if ok {
                     entry.version += 1;
                     self.do_stats.repack_swaps_ok += 1;
