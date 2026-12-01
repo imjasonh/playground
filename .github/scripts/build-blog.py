@@ -305,7 +305,7 @@ def copy_local_assets(markdown: str, post_dir: Path, dest_dir: Path) -> None:
 _HEADING_RE = re.compile(r"^(#{1,6}) (.+)$")
 _UL_RE = re.compile(r"^([-*]) (.+)$")
 _OL_RE = re.compile(r"^(\d+)\. (.+)$")
-_HR_RE = re.compile(r"^(\*\*\*|---)\s*$")
+_HR_RE = re.compile(r"^(\*{3,}|-{3,})\s*$")
 _ALERT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$", re.I)
 
 
@@ -346,13 +346,7 @@ def markdown_to_html(text: str) -> str:
             continue
         if line.startswith(">"):
             quote_lines: list[str] = []
-            while i < n and (lines[i].startswith(">") or not lines[i].strip()):
-                if not lines[i].strip():
-                    if i + 1 < n and lines[i + 1].startswith(">"):
-                        quote_lines.append("")
-                        i += 1
-                        continue
-                    break
+            while i < n and lines[i].startswith(">"):
                 raw = lines[i][1:]
                 if raw.startswith(" "):
                     raw = raw[1:]
