@@ -37,6 +37,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Draws for tests/uatu.rs (see ../uatu/rust).
+uatu = { package = "uatu-sdk", path = "../uatu/rust" }
 
 # Small, fast wasm artifact for the browser app.
 [profile.wasm-release]

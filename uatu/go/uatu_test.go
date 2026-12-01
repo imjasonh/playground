@@ -29,10 +29,37 @@ func TestIntRangeFullWidth(t *testing.T) {
 	_ = IntRange(-1<<63, 1<<63-1)
 }
 
+func TestChanceCertain(t *testing.T) {
+	for range 100 {
+		if Chance(0, 10) {
+			t.Fatal("Chance(0, 10) = true")
+		}
+		if !Chance(10, 10) {
+			t.Fatal("Chance(10, 10) = false")
+		}
+		if !Chance(11, 10) {
+			t.Fatal("Chance(11, 10) = false")
+		}
+	}
+}
+
+func TestChanceRate(t *testing.T) {
+	n := 0
+	for range 10000 {
+		if Chance(1, 4) {
+			n++
+		}
+	}
+	if n < 2000 || n > 3000 {
+		t.Errorf("Chance(1, 4) was true %d times in 10000", n)
+	}
+}
+
 func TestPanics(t *testing.T) {
 	for name, f := range map[string]func(){
 		"Intn(0)":        func() { Intn(0) },
 		"IntRange(1, 0)": func() { IntRange(1, 0) },
+		"Chance(1, 0)":   func() { Chance(1, 0) },
 		"Pick(nil)":      func() { Pick[int](nil) },
 		"Bytes(-1)":      func() { Bytes(-1) },
 	} {

@@ -47,7 +47,7 @@ playground/
 ├── litestream/            # Go: fork of benbjohnson/litestream (git subtree + patches; see PATCHES.md)
 ├── mapvelopes/            # Rust Cloudflare Worker: envelope PDFs with a route map
 ├── tank-commander/        # Rust CLI: Tank Commander balance/fun simulator (skirmish/platoon/combined)
-├── uatu/                  # Rust: deterministic Wasm hypervisor + explorer; harnesses in <app>/uatu/, Go SDK in uatu/go/
+├── uatu/                  # Rust: deterministic Wasm hypervisor + explorer; harnesses in <app>/uatu/, Go SDK in uatu/go/, Rust SDK in uatu/rust/
 ├── uatu-cf/               # Rust library: simulated R2, KV, and Durable Object faults for uatu harnesses
 ├── testtrace/             # Go library: parent OpenTelemetry spans on the running test's span
 ├── gitdb/                 # Go CLI (Go module + Go tests)
@@ -227,10 +227,13 @@ Rust apps that depend on it with a path dependency (`path =
 Any top-level directory can also hold a [Uatu](uatu/README.md) harness crate
 in its `uatu/` subdirectory. `git-server/uatu` and `rails-server/uatu` are
 two. Rust discovery skips them. A Go app writes its uatu tests in Go instead,
-with the SDK in `uatu/go` (`liquid` does). The `uatu` job in `test.yml` tests
-each harness, and runs each Go app whose `go.mod` requires the SDK with
-`GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'`. A change under the app,
-`uatu/`, or `uatu-cf/` selects it.
+with the SDK in `uatu/go` (`liquid` does). A Rust app can write them as
+`#[test]` functions with the SDK in `uatu/rust` (`life-stl` does). The
+`uatu` job in `test.yml` tests each harness, runs each Go app whose `go.mod`
+requires the Go SDK with `GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'`,
+and runs each Rust app with a path dependency on the Rust SDK with
+`cargo test --target wasm32-wasip1` and `uatu exec` as the runner. A change
+under the app, `uatu/`, or `uatu-cf/` selects it.
 
 ### iOS apps
 
@@ -380,7 +383,7 @@ neither a deploy nor a comment.
 Every push to `main` and every pull request runs a `discover` job that finds
 which apps changed (`.github/scripts/discover-changed-apps.sh`). Then each
 ecosystem runs as its own job on its own runner and tests **only the changed
-apps of that type**: browser apps, Go, Rust, uatu harnesses and Go uatu tests, iOS, macOS, ESP32 firmware,
+apps of that type**: browser apps, Go, Rust, uatu harnesses and Go and Rust uatu tests, iOS, macOS, ESP32 firmware,
 nescript's example ROMs, pasta, the posts catalog, the site index, and the cache and discovery
 scripts. A job-level `if` skips an
 ecosystem with no changes, so it never starts a runner. On the first push to
@@ -491,9 +494,11 @@ another top-level module with a relative path is also selected when that
 directory changes, so a change under `kube/` tests `git-k8s` too. A change under
 `wehadababyitsaboy/go/` selects that module and every Go app that replaces it.
 A change under `uatu/` selects `uatu`, `uatu-cf`, every `<app>/uatu/`
-harness, and every Go app that requires the SDK in `uatu/go`, except that a
-change under `uatu/go/` selects only those Go apps. A change under `uatu-cf/`
-selects `uatu-cf` and every harness, and no Go app.
+harness, every Go app that requires the SDK in `uatu/go`, and every Rust app
+that depends on the SDK in `uatu/rust`, except that a change under `uatu/go/`
+selects only those Go apps and a change under `uatu/rust/` only those Rust
+apps (and `uatu/rust` itself in the Rust job). A change under `uatu-cf/`
+selects `uatu-cf` and every harness, and no SDK app.
 `inkbot-esp32/` and `esp32-ble/` have
 a `Cargo.toml` but are excluded from Rust discovery because they need the espup
 Xtensa toolchain. `discover-esp32-apps.sh` finds them by the
@@ -510,7 +515,7 @@ pinned Wrangler version) selects every Cloudflare Worker app, and a change to
 | Browser | `index.html` **and** `package.json` with a `test` script | `npm ci` → `npm test` → `npm run test:e2e` (if defined; installs Playwright Chromium first) |
 | Go | `go.mod` | `gofmt` (`.github/scripts/check-gofmt.sh` fails the Go job when `gofmt` would change a `.go` file outside `vendor` and `testdata`) → `go build ./...` → `go test -race ./...`. `cloudrun-sqlite` builds and tests with `GOFLAGS=-tags=vfs`, and `litestream` runs the packages that upstream's CI unit-tests, with `-tags vfs` for the root package |
 | Rust | `Cargo.toml` | `cargo fmt --check` → `cargo clippy --locked --all-targets -D warnings` → `cargo test --locked`; Cloudflare Worker apps (with `wrangler.toml`) also run wasm clippy + a release `wasm32-unknown-unknown` build, then `wrangler deploy --dry-run` with the Wrangler version pinned in `.github/wrangler/package.json` (`.github/scripts/check-worker-deploy-build.sh`, with a decoy `package.json` like wrangler-action creates) so Test covers the deploy artifact path. It fails when that Wrangler doesn't recognize a `wrangler.toml` key. Crates set `[lints.rust] unused = "deny"` so unused methods fail even without clippy. |
-| uatu | `<app>/uatu/Cargo.toml`, or a `go.mod` that requires `github.com/imjasonh/playground/uatu/go` (or any change under `uatu/`, `uatu-cf/`, or `.github/scripts/*uatu*`) via `discover-uatu-apps.sh` | `test-uatu-app.sh`. A harness: `cargo fmt --check` and `cargo clippy --locked` on `guest/` (wasm32) and the harness → `cargo test --locked --release` → `check-determinism` → `explore`. A Go app: build `uatu` → `UATU_SEED=1 GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` on the packages that import the SDK. Uploads replay recipes as an artifact on failure |
+| uatu | `<app>/uatu/Cargo.toml`, a `go.mod` that requires `github.com/imjasonh/playground/uatu/go`, or a `Cargo.toml` path dependency on `../uatu/rust` (or any change under `uatu/`, `uatu-cf/`, or `.github/scripts/*uatu*`) via `discover-uatu-apps.sh` | `test-uatu-app.sh`. A harness: `cargo fmt --check` and `cargo clippy --locked` on `guest/` (wasm32) and the harness → `cargo test --locked --release` → `check-determinism` → `explore`. A Go app: build `uatu` → `UATU_SEED=1 GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` on the packages that import the SDK. A Rust SDK app: build `uatu` → `UATU_SEED=1 CARGO_TARGET_WASM32_WASIP1_RUNNER='uatu exec' cargo test --target wasm32-wasip1` on the integration tests that call the SDK. Uploads replay recipes as an artifact on failure |
 | pasta | `pasta/` / `.pasta/` / lintable sources (`.go`, `.js`, `.ts`, `.tsx`, `.jsx`, `.rs`, `.swift`, `.sh`, `.yml`, `.yaml`, `.html`, `.css`, `.toml`, `.tf`, `.tfvars`, `.hcl`, …) via `discover-pasta.sh` | `go build ./pasta/cmd/pasta` → `pasta test .pasta` → `pasta -fail-on=warning ./...` |
 | posts | any file under `posts/`, or `.github/scripts/build-blog*` / `test-blog.sh` / `discover-blog*` / the blog page templates, via `discover-blog.sh` | `python3 .github/scripts/build-blog_test.py` and `bash .github/scripts/discover-blog_test.sh` |
 | site index | `.github/pages/index.html.tmpl`, `render-index.py`, `publish-site-index.sh`, or the index discovery/test scripts, via `discover-index.sh` | `python3 .github/scripts/render-index_test.py` and `bash .github/scripts/discover-index_test.sh` |
@@ -1135,6 +1140,7 @@ bundle exec fastlane test
 | `stream-boids/` | Renders a flock of boids on the CPU and streams it with a generated soundtrack to YouTube Live through ffmpeg. One boid per viewer up to `BOID_CAP` (10,000), a gold named boid per member who chatted in the last 30 minutes, a viewer HUD, and banners, bells, and pushes for Super Chats and memberships. ffmpeg restarts with backoff and rereads the stream key, and a YouTube stream with Auto-stop off keeps the broadcast up while a preempted Spot VM comes back. Secrets live in Secret Manager with no versions in Terraform. `cmd/fake-youtube` serves a fake YouTube Data API with a control page for running locally. `terraform/` builds an apko base with ffmpeg 9.0 from `apk.cgr.dev/chainguard`, puts the program on it with ko for linux/amd64 and linux/arm64, and runs it on a one-VM Spot managed instance group on Container-Optimized OS, by default an `n4a-highcpu-2` at 1280x720 and 30 fps; `deploy-gcp.yml` applies it. The VM is disabled by default (`running = false`): the stack stays applied with no VM, so re-enabling is a one-line flip to `true` | `go test -race ./...` (`TestStreamsToFile` streams to a file with real ffmpeg against the fake API, and skips without ffmpeg and ffprobe) |
 | `testtrace/` | Library that parents OpenTelemetry spans on the span of the Go test that starts them. `Install` wraps the TracerProvider in `TestMain`. Spans started from `t.Context()` pick up that span with no further call. `Hook(t)` names the span after the test | `go test -race ./...` |
 | `uatu/go/` | Library (package `uatu`) that lets a Go test draw values (`Intn`, `Bool`, `Pick`, and others) that uatu chooses, records, and shrinks, and report `Always` and `Sometimes` properties. Under `GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` the draws are uatu's choices; under plain `go test` they come from a pseudo-random generator seeded from `UATU_SEED`. `liquid` uses it | `go test -race ./...`; the uatu job runs the apps that use it under uatu |
+| `uatu/rust/` | Library (crate `uatu-sdk`, imported as `uatu`) that lets a Rust test draw values (`range`, `bool`, `chance`, `pick`, and others) that uatu chooses, records, and shrinks, and report `always!` and `sometimes` properties. Under `cargo test --target wasm32-wasip1` with `uatu exec` as the runner the draws are uatu's choices, and a panic exits with status 101 so uatu shows it; under plain `cargo test` they come from a pseudo-random generator seeded from `UATU_SEED`. `life-stl` uses it | `cargo test` + clippy; the uatu job runs the apps that use it under uatu |
 | `wehadababyitsaboy/go/` | Library (package `whbiab`) that sends one usage ping from a Go CLI to the `wehadababyitsaboy` bucket: `Execute` runs a cobra root command and sends `CLIENT/ARGS?bob=wehadababyitsaboy` for the subcommand and the flag names that ran, then waits for the request. `gitdb`, `ocidb`, `liquid`, and `node-image` use it. It sends no flag value or positional argument, honors `DO_NOT_TRACK=1` and `WHBIAB_DISABLE=1`, and sends nothing from a test binary | `go test -race ./...` (a local server stands in for the bucket) |
 
 ## Current Rust apps
@@ -1146,9 +1152,9 @@ bundle exec fastlane test
 | `inkbot/` | E-ink frame host + Slack `@inkbot` — Cloudflare Worker | `cargo test` + clippy + wasm build |
 | `git-server/` | git smart-HTTP server on R2 + Durable Objects — Cloudflare Worker | `cargo test` (incl. real-git integration) + clippy + wasm build |
 | `git-fuse/` | read-only FUSE adapter for git-server (mount commits/refs as files) — CLI, not a Worker | `cargo test` (incl. e2e over real FUSE mounts; skips without `/dev/fuse`) + clippy |
-| `life-stl/` | Conway's Game of Life → 3D-printable STL (Z = time); self-supporting causality braces (default) or breakaway supports | `cargo test` + clippy |
+| `life-stl/` | Conway's Game of Life → 3D-printable STL (Z = time); self-supporting causality braces (default) or breakaway supports | `cargo test` + clippy; the uatu job runs `tests/uatu.rs` (mesh properties) under uatu |
 | `tank-commander/` | Monte Carlo simulator for [Tank Commander](https://github.com/imjasonh/tank-commander) — skirmish 1v1, platoon 3v3, combined arms (drama + stalemate metrics) | `cargo test` + clippy |
-| `uatu/` | Deterministic Wasm hypervisor and coverage-guided explorer. Runs many instances of a guest with fuel limits, a virtual clock, edge coverage, and exact snapshots, and checks `always`, `sometimes`, and `eventually` properties. Guests speak a poll ABI or are WASI commands, with host calls through Asyncify (`uatu.call`); `uatu fuzz` fuzzes any WASI program. Every run records its choices, so failures replay, shrink, and go to a failure database. `uatu exec` runs a `GOOS=wasip1` Go test binary (`go test -exec 'uatu exec'`) many times per test, with draws and properties from the Go SDK in `uatu/go`, and shrinks the first failing run. Harnesses live in `<app>/uatu/` (`git-server/uatu` and `rails-server/uatu`) | `cargo test` + clippy (WAT fixtures, including a hand-asyncified guest and a guest that draws through `uatu.draw`) |
+| `uatu/` | Deterministic Wasm hypervisor and coverage-guided explorer. Runs many instances of a guest with fuel limits, a virtual clock, edge coverage, and exact snapshots, and checks `always`, `sometimes`, and `eventually` properties. Guests speak a poll ABI or are WASI commands, with host calls through Asyncify (`uatu.call`); `uatu fuzz` fuzzes any WASI program. Every run records its choices, so failures replay, shrink, and go to a failure database. `uatu exec` runs a `GOOS=wasip1` Go test binary (`go test -exec 'uatu exec'`) or a `wasm32-wasip1` libtest binary (Cargo's runner) many times per test, with draws and properties from the Go SDK in `uatu/go` or the Rust SDK in `uatu/rust`, and shrinks the first failing run. Harnesses live in `<app>/uatu/` (`git-server/uatu` and `rails-server/uatu`) | `cargo test` + clippy (WAT fixtures, including a hand-asyncified guest and a guest that draws through `uatu.draw`) |
 | `uatu-cf/` | Library of simulated Cloudflare services for uatu harnesses: an R2 bucket and a KV namespace with fault injection, and Durable Object storage faults | `cargo test` + clippy |
 | `mapvelopes/` | envelope PDFs with the sender-to-recipient route as the background (requires a Google Maps key; sizes #10, #9, Monarch, #6¾, A7) | `cargo test` + clippy + wasm build |
 | `y/` | One-user microblog (D1 + R2); 260-char posts, images, RSS, passkeys | `cargo test` + clippy + wasm build |

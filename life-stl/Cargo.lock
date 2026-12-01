@@ -473,6 +473,7 @@ dependencies = [
  "serde_json",
  "stl_io",
  "tempfile",
+ "uatu-sdk",
  "wasm-bindgen",
  "whbiab",
  "zip",
@@ -837,6 +838,10 @@ dependencies = [
  "displaydoc",
  "zerovec",
 ]
+
+[[package]]
+name = "uatu-sdk"
+version = "0.1.0"
 
 [[package]]
 name = "unicode-ident"

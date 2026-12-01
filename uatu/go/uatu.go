@@ -5,8 +5,8 @@
 // draw is a choice that uatu records. uatu runs each test many times with
 // different choices, and when a run fails, it shrinks the choices toward
 // zero and replays the smallest failing run. Draws shrink toward their
-// smallest value: [Intn] toward 0, [IntRange] toward lo, [Bool] toward
-// false, and [Pick] toward the first item.
+// smallest value: [Intn] toward 0, [IntRange] toward lo, [Bool] and
+// [Chance] toward false, and [Pick] toward the first item.
 //
 // Without uatu, draws come from a pseudo-random generator seeded from the
 // UATU_SEED environment variable, or from a random seed that the package
@@ -49,6 +49,21 @@ func IntRange(lo, hi int) int {
 // Bool draws a bool.
 func Bool() bool {
 	return draw(2) == 1
+}
+
+// Chance draws true with probability num/den. It draws nothing when the
+// answer is certain. Chance panics if den <= 0.
+func Chance(num, den int) bool {
+	if den <= 0 {
+		panic(fmt.Sprintf("uatu: Chance(%d, %d) needs den > 0", num, den))
+	}
+	if num <= 0 {
+		return false
+	}
+	if num >= den {
+		return true
+	}
+	return draw(uint64(den)) >= uint64(den-num)
 }
 
 // Float64 draws a float64 in [0, 1).

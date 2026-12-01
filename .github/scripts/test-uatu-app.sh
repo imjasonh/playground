@@ -5,7 +5,9 @@
 # lints, tests, a determinism check, and a coverage-guided exploration
 # campaign. A Go app that requires the uatu Go SDK gets
 # `GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` over each package whose
-# tests import the SDK.
+# tests import the SDK. A Rust app that depends on the uatu Rust SDK gets
+# `cargo test --target wasm32-wasip1` with `uatu exec` as the runner, over
+# each integration test that calls the SDK.
 #
 # Failing runs write replay recipes to the failure database UATU_DB when it
 # is set.
@@ -18,16 +20,23 @@ app="${1:?usage: test-uatu-app.sh APP}"
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 harness_dir="$repo_root/$app/uatu"
 sdk=github.com/imjasonh/playground/uatu/go
+rust_sdk_dep='path[[:space:]]*=[[:space:]]*"\.\./uatu/rust/?"'
 
 export CARGO_INCREMENTAL=0
 if [[ -n "${UATU_DB:-}" ]]; then
   mkdir -p "$UATU_DB"
 fi
 
-test_go_app() {
+# build_uatu builds the uatu CLI and prints its path.
+build_uatu() {
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/uatu/target}"
-  (cd "$repo_root/uatu" && cargo build --locked --release)
-  local uatu="$CARGO_TARGET_DIR/release/uatu"
+  (cd "$repo_root/uatu" && cargo build --locked --release >&2)
+  echo "$CARGO_TARGET_DIR/release/uatu"
+}
+
+test_go_app() {
+  local uatu
+  uatu=$(build_uatu)
 
   cd "$repo_root/$app"
   local listed pkgs
@@ -43,6 +52,26 @@ test_go_app() {
   # A fixed seed keeps CI reproducible, as the Rust harnesses' --seed does.
   UATU_SEED="${UATU_SEED:-1}" GOOS=wasip1 GOARCH=wasm \
     go test -exec "$uatu exec" "${pkgs[@]}"
+}
+
+test_rust_sdk_app() {
+  local uatu
+  uatu=$(build_uatu)
+
+  cd "$repo_root/$app"
+  rustup target add wasm32-wasip1
+  local tests=() file
+  for file in tests/*.rs; do
+    if [[ -f "$file" ]] && grep -q 'uatu::' "$file"; then
+      tests+=(--test "$(basename "$file" .rs)")
+    fi
+  done
+  if ((${#tests[@]} == 0)); then
+    echo "test-uatu-app.sh: no test in $app/tests calls the uatu Rust SDK" >&2
+    exit 1
+  fi
+  UATU_SEED="${UATU_SEED:-1}" CARGO_TARGET_WASM32_WASIP1_RUNNER="$uatu exec" \
+    cargo test --locked --target wasm32-wasip1 "${tests[@]}"
 }
 
 test_rust_harness() {
@@ -76,7 +105,9 @@ if [[ -f "$harness_dir/Cargo.toml" ]]; then
   test_rust_harness
 elif [[ -f "$repo_root/$app/go.mod" ]] && grep "$sdk " "$repo_root/$app/go.mod" | grep -qv '// indirect'; then
   test_go_app
+elif [[ -f "$repo_root/$app/Cargo.toml" ]] && grep -Eq "$rust_sdk_dep" "$repo_root/$app/Cargo.toml"; then
+  test_rust_sdk_app
 else
-  echo "test-uatu-app.sh: $app has no uatu harness ($harness_dir/Cargo.toml) and does not require $sdk" >&2
+  echo "test-uatu-app.sh: $app has no uatu harness ($harness_dir/Cargo.toml) and uses neither SDK" >&2
   exit 1
 fi

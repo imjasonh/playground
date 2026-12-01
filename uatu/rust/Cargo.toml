@@ -1,0 +1,12 @@
+[package]
+name = "uatu-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Draws values that the uatu simulator chooses and reports properties to it from Rust tests"
+repository = "https://github.com/imjasonh/playground"
+readme = "README.md"
+publish = false
+
+[lints.rust]
+unused = "deny"
