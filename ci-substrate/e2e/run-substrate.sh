@@ -142,6 +142,17 @@ if [[ -n "${WORKER_REQUESTS}" ]]; then
   workerpool_edits+=(-e "s#^\([[:space:]]*\)limits: #\1requests: ${WORKER_REQUESTS}\n&#")
 fi
 sed -e '' "${workerpool_edits[@]}" "${OVERLAY}/workerpool.yaml" | kubectl apply -f -
+# The WorkerPool controller creates deployment/ci-runner-base asynchronously;
+# wait for it to appear before rollout status.
+deadline=$((SECONDS + 60))
+while ! kubectl -n ci-substrate-workers get deployment/ci-runner-base >/dev/null 2>&1; do
+  if ((SECONDS >= deadline)); then
+    echo "deployment/ci-runner-base did not appear within 60s" >&2
+    kubectl -n ci-substrate-workers get workerpools -o wide || true
+    exit 1
+  fi
+  sleep 1
+done
 kubectl -n ci-substrate-workers rollout status deployment/ci-runner-base --timeout=300s || {
   kubectl -n ci-substrate-workers get pods -o wide || true
   kubectl -n ci-substrate-workers describe pods | tail -40 || true
