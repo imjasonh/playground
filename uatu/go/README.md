@@ -33,6 +33,7 @@ func TestStack(t *testing.T) {
 | `Intn(n)` | an int in [0, n) | 0 |
 | `IntRange(lo, hi)` | an int in [lo, hi] | `lo` |
 | `Bool()` | a bool | `false` |
+| `Chance(num, den)` | `true` with probability `num`/`den` | `false` |
 | `Float64()` | a float64 in [0, 1) | 0 |
 | `Pick(items)` | one of `items` | the first item |
 | `Bytes(n)` | `n` bytes | zero bytes |
