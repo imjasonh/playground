@@ -1,32 +1,32 @@
-# Lean-verifying ESP32-C3 Rust firmware for Sigstore-verified OTA updates
+# Lean-verifying ESP32-C3 Rust bootloader for Sigstore-verified OTA updates
 
-A few weeks ago, DeepMind published [AlphaProof Code: Verifying Signal’s Security at the Machine-Code Level](https://google-deepmind.github.io/code-verification/), which describes a method for taking some security sensitive code -- in this case, Signal's reference implementation -- and verifying that it's correct and bug-free.
+A few weeks ago, DeepMind published [AlphaProof Code: Verifying Signal’s Security at the Machine-Code Level](https://google-deepmind.github.io/code-verification/), which describes a method for taking some security-sensitive code -- in this case, Signal's reference implementation -- and verifying that its security properties are sound.
 
 Formal verification is having a bit of a ✨moment✨ in the AI era, for two reasons:
 
-1. It's increasingly vital that we have a way to verify that code that we didn't write and probably didn't read is correct, and
-2. The gold-standard methods for formally verifying correctness, using relatively esoteric and dense languages like [Lean](https://lean-lang.org/), is becoming more accessible, since agents write it all anyway!
+1. It's increasingly vital that we have a way to verify code that we didn't write and probably didn't read is correct, and
+2. The gold-standard methods for formally verifying correctness, using relatively esoteric and dense languages like [Lean](https://lean-lang.org/), are becoming more accessible, since agents write it all anyway!
 
 Eagle-eyed readers might spot a few problems though.
 
 1. How can we ensure that the slop code written in a traditional programming language matches the formally verified version in Lean?
 2. How can we ensure that the Lean version describes a _correct_ implementation?
 
-I've seen a few half-hearted attempts to solve (1), by for example having an agent keep the real-code version and the formally-verified version in sync using prompts and its judgement. This seems, to me, misguided. If you don't trust an agent to write the code correctly in the first place, so much that you make it write and formally-verify a shadow copy of it, why do you trust its judgment in keeping the two copies in sync? Make it make sense.
+I've seen a few half-hearted attempts to solve (1), by for example having an agent keep the real-code version and the formally verified version in sync using prompts and its judgment. This seems, to me, misguided. If you don't trust an agent to write the code correctly in the first place, so much that you make it write and formally verify a shadow copy of it, why do you trust its judgment in keeping the two copies in sync? Make it make sense.
 
-This was why I was intrigued to hear about [AlphaProof Code](https://google-deepmind.github.io/code-verification/), which handles things another way. Instead of having two different copies, it compiles the real-code version to [assembly code](https://en.wikipedia.org/wiki/Assembly_language), then formally-verifies that the assembly is sound.
+This was why I was intrigued to hear about [AlphaProof Code](https://google-deepmind.github.io/code-verification/), which handles things another way. Instead of having two different copies, it compiles the real-code version to [machine code](https://en.wikipedia.org/wiki/Machine_code) in an [ELF file](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format), then formally verifies that the machine code is sound.
 
-This neatly resolves the fundamental issue, since both copies have a shared copy to agree on. Some code, say in Rust, produces assembly, and Lean verifies that assembly does not violate any logical conditions. The only thing to keep in sync is that the Rust code compiles to the same assembly (compilers can be convinced to produce reproducible outputs), and that Lean is verifying that same assembly.
+This neatly resolves the fundamental issue, since both sides agree on the same artifact -- and it's the one that actually gets run. Some code, say in Rust, produces a binary, and Lean verifies that binary's instructions does not violate any logical conditions. The only thing to keep in sync is that the Rust code compiles to the same machine code (compilers can be convinced to produce reproducible outputs), and that Lean is verifying that same binary code.
 
-I had to try it out.
+I _had_ to try it out.
 
 ## Intro to Microcontrollers and Embedded Firmware
 
 About 8 months ago, during my inter-work period, I got a simple ESP32 microcontroller board from Micro Center. [This one](https://www.microcenter.com/product/613822/inland-esp32-wroom-32d-module), if you're curious. I tinkered with it, sent it some code to blink a light, got it connected to my home WiFi to send data to the cloud, stuff like that.
 
-At some point I got curious about how [IoT](https://en.wikipedia.org/wiki/Internet_of_things) devices do [OTA updates](https://en.wikipedia.org/wiki/Over-the-air_update), and discovered it was actually pretty simple, if you trusted a server to serve you blobs that you blindly downloaded and ran. Maybe you give the device a public key to trust, and the server signs the new blob with its private key. This works great, and [PKI](https://en.wikipedia.org/wiki/Public_key_infrastructure) is notoriously ~simple and enjoyable~ a nightmarish circus of flaming chainsaws you must juggle naked.
+At some point I got curious about how [IoT](https://en.wikipedia.org/wiki/Internet_of_things) devices do [OTA updates](https://en.wikipedia.org/wiki/Over-the-air_update), and discovered it was actually pretty simple, if you trusted a server to serve you blobs that you blindly downloaded and ran. Maybe you give the device a public key to trust, and the server signs the new blob with its private key. This works great, and [PKI](https://en.wikipedia.org/wiki/Public_key_infrastructure) is notoriously ~~simple and enjoyable~~ a nightmarish circus of flaming chainsaws you must juggle naked.
 
-From my experience with [Sigstore](https://www.sigstore.dev/) I knew there was a better way. Instead of baking a public key into the device, you could bake in a trust policy, and sign the blob using a short-lived certificate based on a short-lived OIDC token minted from [your CI environment of choice](https://docs.sigstore.dev/quickstart/quickstart-ci/#using-cosign-within-your-ci-system). Sure, there's the problem of updating the trust policy, but that's ~[basically solved](https://theupdateframework.io/)~ another topic for another blog post.
+From my experience with [Sigstore](https://www.sigstore.dev/) I knew there was a better way. Instead of baking a public key into the device, you could bake in a trust policy, and sign the blob using a short-lived certificate based on a short-lived OIDC token minted from [your CI environment of choice](https://docs.sigstore.dev/quickstart/quickstart-ci/#using-cosign-within-your-ci-system). Sure, there's the problem of updating the trust policy, but that's ~~[basically solved](https://theupdateframework.io/)~~ another topic for another blog post.
 
 So back in May I put all that together and wrote a [Rust firmware that supports Sigstore-signed OTA updates](https://github.com/imjasonh/esp32). If you tell it to update an image that my CI workflow didn't sign, it will refuse and keep on chugging. If your update is signed correctly, it downloads the new firmware, puts it into its inactive slot, points the bootloader at that slot, and reboots itself.
 
@@ -42,17 +42,17 @@ In accordance with the Old Laws, you can't start a project like this without buy
 
 This chip uses [RISC-V](https://en.wikipedia.org/wiki/RISC-V) instead of the previous microcontroller's Xtensa 32-bit architecture, which is nice, since there's an existing model of the RISC-V architecture in Lean. It was a sign.
 
-So the agent got to work and chugged out _an ungodly amount of Lean_ -- 870k lines of it! -- to be able to prove everything from the ground up, include CRC32, ECDSA, Ed25519, SHA-256, Base64*, JSON parsing, TUF policies, CA certitificate parsing, the works.
+So the agent got to work and chugged out _an ungodly amount of Lean_ -- 870k lines of it! -- to be able to prove everything from the ground up, including CRC32, ECDSA, Ed25519, SHA-256, Base64*, JSON parsing, TUF policies, CA certificate parsing, the works.
 
 > *I didn't know at the time that base64 could even be that spicy, [...and yet](https://calif.io/java4shell)!
 
-At the end of a few weeks of on-and-off Lean-proving, it was done: https://github.com/imjasonh/playground/pull/710 -- Behold! A fully Lean-proved bootloader with OTA update verification using Sigstore. Every CPU instruction accounted for in the proof.
+At the end of a few weeks of on-and-off Lean-proving, it was done: https://github.com/imjasonh/playground/pull/710 -- Behold! A fully Lean-proved bootloader with OTA update verification using Sigstore. Every CPU instruction accounted for in the proof (that it can).
 
-It depends on a few third-party crates like [`ed25519_dalek`](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/) and [`p256`](https://docs.rs/p256/latest/p256/) and [`base64`](https://docs.rs/base64/latest/base64/), which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that `cargo build` produces, updating any dependency means we have to re-prove the whole thing, which takes a few hours.
+It depends on a few third-party crates like [`ed25519_dalek`](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/) and [`p256`](https://docs.rs/p256/latest/p256/), which it also Lean-verifies by extension, but since the Lean proof has to match exactly the binary that `cargo build` produces, updating any dependency means we have to re-prove the whole thing, which takes a few hours.
 
 Because I don't care at all about performance, I'm sure this thing is going to be hella-slow and hella-battery-hungry anyway, and again, any updates to the code to fix that would require a multi-hour CI run, so don't hold your breath. I did actually see it boot and OTA-update a few times though, and that was enough for me.
 
-Updating the trust policy to support other publishers is also technically feasible, but making that secure requires physically burning an [eFuse](https://en.wikipedia.org/wiki/EFuse) on the device that can't be undone, so I haven't bothered tested that. If Sigstore ever has to emergency-rotate their root of trust maybe I'll give it a shot.
+Updating the trust policy to support other publishers is also technically feasible, but making that secure requires physically burning an [eFuse](https://en.wikipedia.org/wiki/EFuse) on the device that can't be undone, so I haven't bothered testing that. If Sigstore ever has to emergency-rotate their root of trust, maybe I'll give it a shot.
 
 ## Conclusion
 
