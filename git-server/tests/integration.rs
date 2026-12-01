@@ -619,6 +619,80 @@ fn incremental_repack_converges_within_budget() {
 /// the edge before the Worker runs. Enforcing (a shrunken) limit locally
 /// keeps the harness honest about production behavior, per docs/design.md
 /// "Size limits".
+/// Pushing a commit the server already has to a new ref sends a pack with no
+/// objects, and every such pack is byte for byte the same. Each push still
+/// gets its own pack id, so a repack that retires and later sweeps one of
+/// them leaves the next one in place. Content-addressed ids would give the
+/// second push the retired id, and the sweep would delete a live pack.
+#[test]
+fn identical_empty_packs_survive_the_repack_sweep() {
+    use futures::executor::block_on;
+    use git_server::maintenance::{repack_with_budget, RepackBudget, RepackOutcome};
+    use git_server::odb::{index_key, pack_key};
+    use git_server::repo::Repo;
+
+    let server = TestServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q", "-b", "main", "."]);
+    git(&src, &["remote", "add", "origin", &server.url("empty")]);
+    write_file(&src, "f.txt", "1\n");
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-q", "-m", "one"]);
+    git(&src, &["push", "-q", "origin", "main"]);
+
+    let repo = Repo {
+        store: &server.store,
+        states: &server.states,
+        name: "empty",
+    };
+    let budget = RepackBudget {
+        grace_ms: 0,
+        ..Default::default()
+    };
+    let empty_pack_ids = || -> Vec<String> {
+        let state = block_on(repo.load_state()).unwrap().state;
+        state
+            .packs
+            .iter()
+            .filter(|p| p.objects == 0)
+            .map(|p| p.id.clone())
+            .collect()
+    };
+
+    git(&src, &["push", "-q", "origin", "main:refs/heads/copy1"]);
+    let first = empty_pack_ids();
+    assert_eq!(first.len(), 1, "git sent an empty pack");
+    assert!(matches!(
+        block_on(repack_with_budget(&repo, "r1", &budget)).unwrap(),
+        RepackOutcome::Repacked { .. }
+    ));
+    let state = block_on(repo.load_state()).unwrap().state;
+    assert!(state.retired.iter().any(|r| r.id == first[0]));
+
+    git(&src, &["push", "-q", "origin", "main:refs/heads/copy2"]);
+    let second = empty_pack_ids();
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0], first[0], "an identical pack gets a new id");
+
+    // Sweeps the first empty pack, then folds the second.
+    block_on(repack_with_budget(&repo, "r2", &budget)).unwrap();
+    let state = block_on(repo.load_state()).unwrap().state;
+    for pack in &state.packs {
+        for key in [pack_key("empty", &pack.id), index_key("empty", &pack.id)] {
+            assert!(
+                block_on(server.store.get(&key)).unwrap().is_some(),
+                "{key} is in the manifest but not in storage"
+            );
+        }
+    }
+    git(tmp.path(), &["clone", "-q", &server.url("empty"), "check"]);
+    let check = tmp.path().join("check");
+    git(&check, &["fsck", "--strict"]);
+    git(&check, &["rev-parse", "origin/copy2"]);
+}
+
 #[test]
 fn rejects_push_over_size_limit() {
     let server = TestServer::start_with_push_limit(256 * 1024);

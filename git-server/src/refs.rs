@@ -31,7 +31,10 @@ use std::sync::{Arc, Mutex};
 /// Metadata for one stored pack.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PackMeta {
-    /// Content id: hex of the pack's trailing SHA-1. Also its R2 key stem.
+    /// Unique id and R2 key stem: `p-{nonce}` for a push, `m-{nonce}` for
+    /// a repack. Never derived from the pack's bytes. Every zero-object pack
+    /// is byte for byte the same, and the sweep that deletes a retired id
+    /// must not delete a later push's pack.
     pub id: String,
     /// Pack size in bytes (drives repack scheduling).
     pub bytes: u64,
@@ -103,10 +106,9 @@ impl RepoState {
     /// Per ref, in order: succeeds iff the ref's current value equals the
     /// claimed `old` (missing ref ≡ all-zeros), else fails with
     /// `fetch first`. If at least one ref landed: append the pack and
-    /// file-log segment (idempotently, so a retried delta can't
-    /// double-append), re-point HEAD if its target vanished, and stamp
-    /// `last_push_ms`. If nothing landed the state is untouched and the
-    /// staged pack becomes an orphan for the sweep.
+    /// file-log segment unless their id is already listed, re-point HEAD if
+    /// its target vanished, and stamp `last_push_ms`. If nothing landed the
+    /// state is untouched, and the caller deletes what it staged.
     pub fn merge_push(&mut self, delta: &PushDelta) -> PushApplied {
         const ZERO: &str = "0000000000000000000000000000000000000000";
         let mut results = Vec::with_capacity(delta.ref_updates.len());
@@ -598,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_push_retry_is_idempotent() {
+    fn merge_push_replay_is_idempotent() {
         let a = "a".repeat(40);
         let mut d = delta(&[("refs/heads/main", ZERO, &a)]);
         d.new_pack = Some(PackMeta {
@@ -609,9 +611,9 @@ mod tests {
         d.filelog = Some("p-1".into());
         let mut state = RepoState::empty();
         assert!(state.merge_push(&d).applied);
-        // A retried delta (dropped response) must not double-append; the
-        // ref update itself reports `fetch first` (old no longer matches)
-        // but pack/filelog stay single.
+        // A replayed delta must not double-append; the ref update itself
+        // reports `fetch first` (old no longer matches) but pack/filelog
+        // stay single.
         state.merge_push(&d);
         assert_eq!(state.packs.len(), 1);
         assert_eq!(state.filelog.len(), 1);

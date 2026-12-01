@@ -183,7 +183,7 @@ workstreams, and this doc's algorithm is designed so repacking can land first
 | Atomic cutover | one DO CAS swaps manifest pack/segment ids |
 | Reader isolation | manifest snapshot per request; packs immutable |
 | No delete-under-reader | deferred deletion + grace-period orphan sweep |
-| Crash / timeout | staged packs unreferenced until CAS; content-addressed; resumable path checkpoints |
+| Crash / timeout | staged packs unreferenced until CAS; unique ids; resumable path checkpoints |
 | Racing push wins | push CASes the manifest; a stale repack CAS conflicts, aborts, and discards its staged pack (swept) |
 | One repack at a time | per-repo Durable Object single-writer (+ a lease flag) |
 | Delta resolvability | consolidation copies all objects of selected packs (drops nothing); GC honors the retain-delta-bases rule |

@@ -1034,6 +1034,19 @@ pub struct PushOutcome {
     pub applied: bool,
 }
 
+/// A push after resolution and validation, before the state store call.
+enum StagedPush {
+    /// No command is valid; the errors are per command.
+    Rejected(Vec<Option<String>>),
+    /// The delta to apply. `updates` maps each of its ref updates back to a
+    /// command index; `errors` holds the commands already rejected.
+    Ready {
+        delta: PushDelta,
+        updates: Vec<usize>,
+        errors: Vec<Option<String>>,
+    },
+}
+
 /// Zip commands with their per-command errors into report-status results.
 fn to_results(commands: &[RefUpdate], errors: Vec<Option<String>>) -> Vec<RefResult> {
     commands
@@ -1064,6 +1077,11 @@ impl<'a> Repo<'a> {
     /// loaded at request start; it drives the odb view and file-log build,
     /// but ref freshness is decided at apply time, so concurrent pushes to
     /// disjoint refs all land.
+    ///
+    /// A push that lands nothing deletes the pack, index, and file-log
+    /// segment it staged. Pack ids are unique per push, so no state can
+    /// reference them. When the state store call itself fails, the push may
+    /// have landed with its response lost, so the staged objects stay.
     pub async fn apply_push(
         &self,
         commands: Vec<RefUpdate>,
@@ -1071,10 +1089,75 @@ impl<'a> Repo<'a> {
         state: RepoState,
         now_ms: i64,
     ) -> Result<PushOutcome, String> {
+        let pack_id = ingested.as_ref().map(|(id, _, _)| id.clone());
+        let (delta, updates, mut errors) =
+            match self.stage_push(&commands, ingested, &state, now_ms).await {
+                Ok(StagedPush::Ready {
+                    delta,
+                    updates,
+                    errors,
+                }) => (delta, updates, errors),
+                Ok(StagedPush::Rejected(errors)) => {
+                    self.discard_staged(pack_id.as_deref(), false).await;
+                    return Ok(PushOutcome {
+                        results: to_results(&commands, errors),
+                        applied: false,
+                    });
+                }
+                Err(e) => {
+                    self.discard_staged(pack_id.as_deref(), true).await;
+                    return Err(e);
+                }
+            };
+
+        // Merge-apply against the current state: per-ref CAS decides
+        // freshness; the pack/filelog appends commute with racing pushes.
+        let applied = self
+            .states
+            .apply_push(self.name, &delta)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !applied.applied {
+            self.discard_staged(pack_id.as_deref(), delta.filelog.is_some())
+                .await;
+        }
+        for (i, result) in updates.iter().zip(applied.results) {
+            errors[*i] = result;
+        }
+        Ok(PushOutcome {
+            results: to_results(&commands, errors),
+            applied: applied.applied,
+        })
+    }
+
+    /// Delete what a push staged under `pack_id`. Best effort: a failed
+    /// delete leaves an unreferenced object, which nothing reads.
+    async fn discard_staged(&self, pack_id: Option<&str>, filelog: bool) {
+        let Some(id) = pack_id else {
+            return;
+        };
+        let _ = self.store.delete(&pack_key(self.name, id)).await;
+        let _ = self.store.delete(&index_key(self.name, id)).await;
+        crate::odb::forget_index(self.name, id);
+        if filelog {
+            let _ = delete_filelog(self.store, self.name, id).await;
+        }
+    }
+
+    /// Resolve, index, and validate a push, and write its file-log segment.
+    /// Returns the delta to send to the state store, or the per-command
+    /// errors when no command is valid.
+    async fn stage_push(
+        &self,
+        commands: &[RefUpdate],
+        ingested: Option<(String, ScannedPack, Option<Vec<u8>>)>,
+        state: &RepoState,
+        now_ms: i64,
+    ) -> Result<StagedPush, String> {
         // Resolve + index the new pack (if the push carried one). Append the
         // in-memory index onto `odb` — do not reopen every prior pack index
         // from R2 (that was ~P Class B reads for no new information).
-        let mut odb = self.odb(&state).await?;
+        let mut odb = self.odb(state).await?;
         let new_pack: Option<PackMeta> = match &ingested {
             Some((pack_id, scanned, bytes)) => {
                 let _t = crate::timing::Phase::start("push: resolve+index");
@@ -1134,12 +1217,7 @@ impl<'a> Repo<'a> {
         }
 
         if updates.is_empty() {
-            // Nothing valid to apply; the staged pack (if any) is an orphan
-            // for the sweep.
-            return Ok(PushOutcome {
-                results: to_results(&commands, errors),
-                applied: false,
-            });
+            return Ok(StagedPush::Rejected(errors));
         }
 
         // Build the file-log segment for the new commits. Typical pushes
@@ -1149,7 +1227,7 @@ impl<'a> Repo<'a> {
         let mut filelog_id = None;
         if let Some(meta) = &new_pack {
             let _t = crate::timing::Phase::start("push: filelog build");
-            let segment = self.build_filelog_segment(&odb, &meta.id, &state).await?;
+            let segment = self.build_filelog_segment(&odb, &meta.id, state).await?;
             if !segment.records.is_empty() {
                 let bytes = segment.to_bytes();
                 if bytes.len() > 2 * FILELOG_SHARD_TARGET_BYTES {
@@ -1169,25 +1247,16 @@ impl<'a> Repo<'a> {
             }
         }
 
-        // Merge-apply against the current state: per-ref CAS decides
-        // freshness; the pack/filelog appends commute with racing pushes.
         let delta = PushDelta {
             ref_updates: updates.iter().map(|(_, u)| u.clone()).collect(),
-            new_pack: new_pack.clone(),
+            new_pack,
             filelog: filelog_id,
             last_push_ms: now_ms,
         };
-        let applied = self
-            .states
-            .apply_push(self.name, &delta)
-            .await
-            .map_err(|e| e.to_string())?;
-        for ((i, _), result) in updates.iter().zip(applied.results) {
-            errors[*i] = result;
-        }
-        Ok(PushOutcome {
-            results: to_results(&commands, errors),
-            applied: applied.applied,
+        Ok(StagedPush::Ready {
+            delta,
+            updates: updates.into_iter().map(|(i, _)| i).collect(),
+            errors,
         })
     }
 
@@ -2411,6 +2480,107 @@ mod tests {
             assert!(ingest.finish().await.is_err());
             assert_eq!(store.open_uploads(), 0, "the upload was aborted");
             assert!(store.get(&pack_key("r", "p-bad")).await.unwrap().is_none());
+        });
+    }
+
+    /// A pack holding one commit with one file, and the commit's id.
+    fn commit_pack(message: &str) -> (Vec<u8>, Oid) {
+        let blob = message.as_bytes();
+        let blob_id = crate::object::hash_object(ObjType::Blob, blob);
+        let mut tree = b"100644 f\0".to_vec();
+        tree.extend_from_slice(&blob_id.0);
+        let tree_id = crate::object::hash_object(ObjType::Tree, &tree);
+        let commit = format!(
+            "tree {}\nauthor A <a@example.com> 0 +0000\ncommitter A <a@example.com> 0 +0000\n\n{message}\n",
+            tree_id.to_hex()
+        );
+        let commit_id = crate::object::hash_object(ObjType::Commit, commit.as_bytes());
+        let mut writer = crate::pack::write::PackWriter::new(3);
+        writer.add_full(ObjType::Blob, blob);
+        writer.add_full(ObjType::Tree, &tree);
+        writer.add_full(ObjType::Commit, commit.as_bytes());
+        (writer.finish().0, commit_id)
+    }
+
+    /// Ingest `pack` under `nonce` and apply `commands` against the current
+    /// state. Returns the pack id and the outcome.
+    async fn push(
+        repo: &Repo<'_>,
+        nonce: &str,
+        pack: &[u8],
+        commands: Vec<RefUpdate>,
+    ) -> (String, PushOutcome) {
+        let mut ingest = PackIngest::start(repo, nonce).unwrap();
+        ingest.feed(pack).await.unwrap();
+        let ingested = ingest.finish().await.unwrap();
+        let id = ingested.0.clone();
+        let state = repo.load_state().await.unwrap().state;
+        let outcome = repo
+            .apply_push(commands, Some(ingested), state, 0)
+            .await
+            .unwrap();
+        (id, outcome)
+    }
+
+    fn create_main(new: Oid) -> Vec<RefUpdate> {
+        vec![RefUpdate {
+            name: "refs/heads/main".to_string(),
+            old: Oid::ZERO,
+            new,
+        }]
+    }
+
+    fn keys_naming(store: &MemStore, pack_id: &str) -> Vec<String> {
+        store
+            .keys()
+            .into_iter()
+            .filter(|k| k.contains(pack_id))
+            .collect()
+    }
+
+    #[test]
+    fn rejected_push_deletes_what_it_staged() {
+        block_on(async {
+            let store = MemStore::new();
+            let states = crate::refs::MemStateStore::new();
+            let repo = ingest_repo(&store, &states);
+
+            let (pack, first) = commit_pack("one");
+            let (landed, out) = push(&repo, "one", &pack, create_main(first)).await;
+            assert!(out.applied);
+            let kept = keys_naming(&store, &landed);
+            assert!(kept.iter().any(|k| k.ends_with(".pack")));
+            assert!(kept.iter().any(|k| k.ends_with(".idx")));
+            assert!(kept.iter().any(|k| k.contains("/filelog/")));
+
+            // Stale old value: the state store refuses it after the pack,
+            // index, and file-log segment are written.
+            let (pack, second) = commit_pack("two");
+            let (stale, out) = push(&repo, "two", &pack, create_main(second)).await;
+            assert!(!out.applied);
+            assert_eq!(out.results[0].error.as_deref(), Some("fetch first"));
+            assert_eq!(keys_naming(&store, &stale), Vec::<String>::new());
+
+            // A target the pack doesn't carry is refused before the state
+            // store is called.
+            let (pack, _) = commit_pack("three");
+            let missing = crate::object::hash_object(ObjType::Commit, b"absent");
+            let update = vec![RefUpdate {
+                name: "refs/heads/other".to_string(),
+                old: Oid::ZERO,
+                new: missing,
+            }];
+            let (orphan, out) = push(&repo, "three", &pack, update).await;
+            assert!(!out.applied);
+            assert_eq!(
+                out.results[0].error.as_deref(),
+                Some("missing necessary objects")
+            );
+            assert_eq!(keys_naming(&store, &orphan), Vec::<String>::new());
+
+            assert_eq!(keys_naming(&store, &landed), kept);
+            let state = repo.load_state().await.unwrap().state;
+            assert_eq!(state.packs.len(), 1);
         });
     }
 }

@@ -183,8 +183,8 @@ The DO (already the single writer) applies it atomically against its
 Two pushes to different branches now **both land**, in DO-arrival order. A
 true same-ref race still fails cleanly for the loser — but per-ref, with the
 other refs in its push unaffected, matching stock git behavior on a busy
-remote. The loser's staged pack becomes an orphan for the existing sweep,
-exactly as today.
+remote. The loser's staged pack stays unreferenced, exactly as today. (Since
+then, a push that lands nothing deletes what it staged.)
 
 #### Why this is the right lever
 
@@ -221,8 +221,9 @@ exactly as today.
   express as "fail if any pack id I consumed is gone" — or simply keep the
   versioned commit path alongside for maintenance.
 * **Idempotency/retries**: DO transactions are atomic; a Worker retry after a
-  dropped response must not double-append the pack (dedupe by pack id —
-  already content-addressed).
+  dropped response must not double-append the pack (dedupe by pack id). (As
+  built, the Worker doesn't retry, and pack ids are unique per push rather
+  than content-addressed.)
 
 #### Secondary lever (independent): shrink the push cycle itself
 

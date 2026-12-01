@@ -175,8 +175,10 @@ pull bandwidth from the source is free ingress on the Workers side.
 
 * **Single writer.** The DO owns the job and all state transitions; no races
   with pushes or with itself.
-* **Content-addressed packs.** Re-running a batch is idempotent — packs are
-  named by their checksum, and state advances only by CAS.
+* **Unique pack ids.** Re-running a batch writes a new pack under a new id
+  and deletes nothing, and state advances only by CAS. Ids are never derived
+  from pack bytes: identical packs must not share an id that the repack
+  sweep could delete.
 * **Crash/timeout mid-batch** leaves either a completed+indexed pack or a
   discarded staged upload; the batch cursor never advances on partial work, so
   the next wake retries cleanly.
