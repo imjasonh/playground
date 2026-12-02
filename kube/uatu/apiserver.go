@@ -54,11 +54,14 @@ type apiServer struct {
 	watchers  map[*watchStream]struct{}
 
 	// Fault injection and observation controls.
-	streamingLists bool
-	lagClients     map[string]bool
-	faultFn        func(clientID string, r *http.Request) *apierrors.StatusError
-	onWrite        func(gvr schema.GroupVersionResource, subresource string, oldObj, newObj *unstructured.Unstructured)
-	stats          apiStats
+	streamingLists   bool
+	cutStreamingList int // if > 0, cut the next N streaming lists before initial-events-end bookmark
+	ambiguousWrite   func(clientID string, r *http.Request) *apierrors.StatusError
+	latency          time.Duration
+	lagClients       map[string]bool
+	faultFn          func(clientID string, r *http.Request) *apierrors.StatusError
+	onWrite          func(gvr schema.GroupVersionResource, subresource string, oldObj, newObj *unstructured.Unstructured)
+	stats            apiStats
 }
 
 type apiStats struct {
@@ -215,6 +218,64 @@ func (s *apiServer) DropWatches() {
 	}
 }
 
+// SetAmbiguousWrite installs a hook that, when it returns a non-nil StatusError
+// for a write request, commits the write to storage and emits watch events as
+// normal, then returns that error to the caller (simulating a 504/reset after
+// etcd commit).
+func (s *apiServer) SetAmbiguousWrite(fn func(clientID string, r *http.Request) *apierrors.StatusError) {
+	s.mu.Lock()
+	s.ambiguousWrite = fn
+	s.mu.Unlock()
+}
+
+// SetLatency injects artificial latency on non-watch requests (respecting
+// request context cancellation, so client/sharder timeouts fire realistically).
+func (s *apiServer) SetLatency(d time.Duration) {
+	s.mu.Lock()
+	s.latency = d
+	s.mu.Unlock()
+}
+
+// SetCutStreamingLists causes the next n streaming lists (sendInitialEvents)
+// to close mid-stream before sending the k8s.io/initial-events-end bookmark.
+func (s *apiServer) SetCutStreamingLists(n int) {
+	s.mu.Lock()
+	s.cutStreamingList = n
+	s.mu.Unlock()
+}
+
+// SendWatchError sends an in-band Kubernetes ERROR watch event on all active
+// watch streams and closes them (e.g., 410 Expired or 500 InternalError).
+func (s *apiServer) SendWatchError(se *apierrors.StatusError) {
+	st := se.ErrStatus
+	st.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}
+	frame := encodeRawWatchEvent("ERROR", st)
+	s.mu.Lock()
+	ws := make([]*watchStream, 0, len(s.watchers))
+	for w := range s.watchers {
+		ws = append(ws, w)
+	}
+	s.mu.Unlock()
+	for _, w := range ws {
+		w.enqueueAndClose(frame)
+	}
+}
+
+// CorruptWatches injects a truncated JSON frame into all active watch streams
+// and closes them, simulating a proxy reset mid-event (io.ErrUnexpectedEOF).
+func (s *apiServer) CorruptWatches() {
+	truncated := []byte(`{"type":"MODIFIED","object":{"metadata":{"name":"trunc`)
+	s.mu.Lock()
+	ws := make([]*watchStream, 0, len(s.watchers))
+	for w := range s.watchers {
+		ws = append(ws, w)
+	}
+	s.mu.Unlock()
+	for _, w := range ws {
+		w.enqueueAndClose(truncated)
+	}
+}
+
 // Stats returns a snapshot of API server counters.
 func (s *apiServer) Stats() apiStats {
 	s.mu.Lock()
@@ -269,6 +330,33 @@ func (s *apiServer) SeedDelete(gvr schema.GroupVersionResource, ns, name string,
 	defer s.mu.Unlock()
 	_, err := s.deleteLocked(gvr, ns, name, opts)
 	return err
+}
+
+// SeedRaw stores an object directly into etcd-like storage bypassing SMD schema
+// validation (simulating an undecodable / schema-drifted object in etcd) and
+// emits the corresponding ADDED/MODIFIED watch event.
+func (s *apiServer) SeedRaw(gvr schema.GroupVersionResource, obj *unstructured.Unstructured) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	def := s.resources[gvr]
+	c := obj.DeepCopy()
+	c.SetAPIVersion(gvr.GroupVersion().String())
+	c.SetKind(def.kind)
+	key := objKey(c.GetNamespace(), c.GetName())
+	live := s.objects[gvr][key]
+	if live == nil {
+		c.SetUID(s.newUIDLocked())
+		c.SetGeneration(1)
+		c.SetResourceVersion(s.nextRVLocked())
+		s.objects[gvr][key] = c.DeepCopy()
+		s.emitLocked(gvr, key, "ADDED", nil, c)
+		return
+	}
+	c.SetUID(live.GetUID())
+	c.SetGeneration(live.GetGeneration() + 1)
+	c.SetResourceVersion(s.nextRVLocked())
+	s.objects[gvr][key] = c.DeepCopy()
+	s.emitLocked(gvr, key, "MODIFIED", live, c)
 }
 
 // RunGC simulates kube-controller-manager's garbage collector: any object with
@@ -327,7 +415,19 @@ func (s *apiServer) roundTrip(clientID string, req *http.Request) (*http.Respons
 	s.mu.Lock()
 	s.stats.Requests++
 	faultFn := s.faultFn
+	ambigFn := s.ambiguousWrite
+	lat := s.latency
 	s.mu.Unlock()
+
+	if lat > 0 && req.URL.Query().Get("watch") != "1" && req.URL.Query().Get("watch") != "true" {
+		t := time.NewTimer(lat)
+		select {
+		case <-t.C:
+		case <-req.Context().Done():
+			t.Stop()
+			return nil, req.Context().Err()
+		}
+	}
 
 	if faultFn != nil {
 		if se := faultFn(clientID, req); se != nil {
@@ -376,6 +476,8 @@ func (s *apiServer) roundTrip(clientID string, req *http.Request) (*http.Respons
 		return statusResponse(req, apierrors.NewNotFound(gvr.GroupResource(), name+"/status")), nil
 	}
 
+	var resp *http.Response
+	isWrite := false
 	switch req.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -383,6 +485,7 @@ func (s *apiServer) roundTrip(clientID string, req *http.Request) (*http.Respons
 		}
 		return s.handleGetLocked(req, gvr, ns, name), nil
 	case http.MethodPost:
+		isWrite = true
 		s.stats.Writes++
 		var obj unstructured.Unstructured
 		if err := obj.UnmarshalJSON(body); err != nil {
@@ -392,8 +495,9 @@ func (s *apiServer) roundTrip(clientID string, req *http.Request) (*http.Respons
 		if err != nil {
 			return s.errResponseLocked(req, err), nil
 		}
-		return jsonResponse(req, http.StatusCreated, created.Object), nil
+		resp = jsonResponse(req, http.StatusCreated, created.Object)
 	case http.MethodPut:
+		isWrite = true
 		s.stats.Writes++
 		var obj unstructured.Unstructured
 		if err := obj.UnmarshalJSON(body); err != nil {
@@ -403,16 +507,18 @@ func (s *apiServer) roundTrip(clientID string, req *http.Request) (*http.Respons
 		if err != nil {
 			return s.errResponseLocked(req, err), nil
 		}
-		return jsonResponse(req, http.StatusOK, updated.Object), nil
+		resp = jsonResponse(req, http.StatusOK, updated.Object)
 	case http.MethodPatch:
+		isWrite = true
 		s.stats.Writes++
 		ct := strings.Split(req.Header.Get("Content-Type"), ";")[0]
 		updated, err := s.patchLocked(gvr, ns, name, sub, ct, q, body)
 		if err != nil {
 			return s.errResponseLocked(req, err), nil
 		}
-		return jsonResponse(req, http.StatusOK, updated.Object), nil
+		resp = jsonResponse(req, http.StatusOK, updated.Object)
 	case http.MethodDelete:
+		isWrite = true
 		s.stats.Writes++
 		var opts metav1.DeleteOptions
 		if len(body) > 0 {
@@ -422,10 +528,17 @@ func (s *apiServer) roundTrip(clientID string, req *http.Request) (*http.Respons
 		if err != nil {
 			return s.errResponseLocked(req, err), nil
 		}
-		return jsonResponse(req, http.StatusOK, respObj), nil
+		resp = jsonResponse(req, http.StatusOK, respObj)
 	default:
 		return statusResponse(req, apierrors.NewMethodNotSupported(gvr.GroupResource(), req.Method)), nil
 	}
+	if isWrite && ambigFn != nil {
+		if se := ambigFn(clientID, req); se != nil {
+			// Write ALREADY committed above; return error to caller!
+			return statusResponse(req, se), nil
+		}
+	}
+	return resp, nil
 }
 
 func (s *apiServer) errResponseLocked(req *http.Request, err error) *http.Response {
@@ -1234,13 +1347,14 @@ type watchStream struct {
 	partialMeta bool
 	pw          *io.PipeWriter
 
-	mu      sync.Mutex
-	lag     bool
-	queue   [][]byte
-	held    [][]byte
-	closed  bool
-	notify  chan struct{}
-	closeCh chan struct{}
+	mu              sync.Mutex
+	lag             bool
+	queue           [][]byte
+	held            [][]byte
+	closeAfterQueue bool
+	closed          bool
+	notify          chan struct{}
+	closeCh         chan struct{}
 }
 
 func (w *watchStream) enqueue(frame []byte) {
@@ -1254,6 +1368,21 @@ func (w *watchStream) enqueue(frame []byte) {
 	} else {
 		w.queue = append(w.queue, frame)
 	}
+	w.mu.Unlock()
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (w *watchStream) enqueueAndClose(frame []byte) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.queue = append(w.queue, frame)
+	w.closeAfterQueue = true
 	w.mu.Unlock()
 	select {
 	case w.notify <- struct{}{}:
@@ -1307,12 +1436,16 @@ func (w *watchStream) pump(ctx context.Context) {
 			batch = w.queue
 			w.queue = nil
 		}
+		doneAfter := w.closeAfterQueue
 		w.mu.Unlock()
 
 		for _, frame := range batch {
 			if _, err := w.pw.Write(frame); err != nil {
 				return
 			}
+		}
+		if doneAfter {
+			return
 		}
 
 		select {
@@ -1399,15 +1532,21 @@ func (s *apiServer) handleWatch(clientID string, req *http.Request, gvr schema.G
 		for _, o := range objs {
 			ws.queue = append(ws.queue, encodeWatchEvent("ADDED", o, ws.partialMeta))
 		}
-		bm := map[string]any{
-			"apiVersion": gvr.GroupVersion().String(),
-			"kind":       s.resources[gvr].kind,
-			"metadata": map[string]any{
-				"resourceVersion": strconv.FormatInt(snapRV, 10),
-				"annotations":     map[string]string{"k8s.io/initial-events-end": "true"},
-			},
+		if s.cutStreamingList > 0 {
+			// Cut the streaming list BEFORE the initial-events-end bookmark!
+			s.cutStreamingList--
+			ws.closeAfterQueue = true
+		} else {
+			bm := map[string]any{
+				"apiVersion": gvr.GroupVersion().String(),
+				"kind":       s.resources[gvr].kind,
+				"metadata": map[string]any{
+					"resourceVersion": strconv.FormatInt(snapRV, 10),
+					"annotations":     map[string]string{"k8s.io/initial-events-end": "true"},
+				},
+			}
+			ws.queue = append(ws.queue, encodeRawWatchEvent("BOOKMARK", bm))
 		}
-		ws.queue = append(ws.queue, encodeRawWatchEvent("BOOKMARK", bm))
 	} else {
 		// Replay history strictly after startRV.
 		for _, ev := range s.history {

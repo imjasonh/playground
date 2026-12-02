@@ -60,6 +60,11 @@ mid-stream watch drops, per-client watch lag, and transient HTTP errors.
   (`TestUatuOwnWritesAdversarial`): `WatchSelector` label flipping into/out of
   the cache, relist-while-lagged, external child deletion, and `maxOwnWriteAge`
   expiry.
+- [`degraded_test.go`](degraded_test.go) (`TestUatuDegradedAPIServer`):
+  ambiguous writes (etcd commit succeeded, client sees `504`), read-only etcd
+  (`NOSPACE`), in-band watch `ERROR` events, truncated watch frames, streaming
+  list cuts (`maxListCuts` fallback), high API latency, and corrupt/schema-drifted
+  objects in etcd alongside healthy siblings.
 
 ## Running
 
