@@ -89,7 +89,7 @@ class AudioOut {
   }
 
   resume() {
-    if (this.suspended) this.ctx.resume().catch(() => {});
+    if (this.suspended) { this.ctx.resume().catch(() => {}); }
   }
 
   set muted(on) {
@@ -99,11 +99,11 @@ class AudioOut {
   push = (left, right) => {
     this.l[this.n] = left;
     this.r[this.n] = right;
-    if (++this.n === BATCH) this.flush();
+    if (++this.n === BATCH) { this.flush(); }
   };
 
   flush() {
-    if (this.n === 0) return;
+    if (this.n === 0) { return; }
     if (this.node) {
       this.node.port.postMessage({
         l: this.l.slice(0, this.n),
@@ -182,19 +182,19 @@ export class Player {
   }
 
   reset() {
-    if (this.rom) this.load(this.rom);
+    if (this.rom) { this.load(this.rom); }
   }
 
   setPaused(paused) {
-    if (!this.nes) return;
+    if (!this.nes) { return; }
     this.paused = paused;
-    if (paused) this.stop();
+    if (paused) { this.stop(); }
     else this.start();
   }
 
   setMuted(muted) {
     this.muted = muted;
-    if (this.audio) this.audio.muted = muted;
+    if (this.audio) { this.audio.muted = muted; }
   }
 
   buttonDown(player, button) {
@@ -206,21 +206,21 @@ export class Player {
   }
 
   start() {
-    if (this.raf || !this.nes) return;
+    if (this.raf || !this.nes) { return; }
     this.last = 0;
     this.acc = 0;
     this.raf = requestAnimationFrame(this.tick);
   }
 
   stop() {
-    if (this.raf) cancelAnimationFrame(this.raf);
+    if (this.raf) { cancelAnimationFrame(this.raf); }
     this.raf = 0;
     this.audio?.clear();
   }
 
   tick = (now) => {
     this.raf = requestAnimationFrame(this.tick);
-    if (this.last) this.acc += Math.min(now - this.last, MAX_CATCH_UP_MS);
+    if (this.last) { this.acc += Math.min(now - this.last, MAX_CATCH_UP_MS); }
     else this.acc = FRAME_MS;
     this.last = now;
     let ran = false;

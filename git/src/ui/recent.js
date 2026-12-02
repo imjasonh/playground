@@ -34,10 +34,10 @@ export function createRecent(ctx) {
       const button = el('button', 'preset');
       button.type = 'button';
       button.appendChild(el('span', 'p-name', preset.label));
-      if (preset.note) button.appendChild(el('span', 'p-note', preset.note));
+      if (preset.note) { button.appendChild(el('span', 'p-note', preset.note)); }
       button.addEventListener('click', () => {
         dom.urlInput.value = preset.url;
-        if (preset.ref) dom.refInput.value = preset.ref;
+        if (preset.ref) { dom.refInput.value = preset.ref; }
         ctx.startClone();
       });
       dom.presetList.appendChild(button);
@@ -88,7 +88,7 @@ export function createRecent(ctx) {
       const open = editor.hidden;
       editor.hidden = !open;
       proxyBtn.setAttribute('aria-expanded', String(open));
-      if (open) editor.querySelector('input').focus();
+      if (open) { editor.querySelector('input').focus(); }
     });
     actions.appendChild(proxyBtn);
 
@@ -154,7 +154,7 @@ export function createRecent(ctx) {
 
   /** Short, human label for the proxy a repo will use. */
   function proxyLabel(corsProxy) {
-    if (!corsProxy) return 'directly (no proxy)';
+    if (!corsProxy) { return 'directly (no proxy)'; }
     try {
       return `via ${new URL(corsProxy).hostname}`;
     } catch {
@@ -164,7 +164,7 @@ export function createRecent(ctx) {
 
   /** Fill the IndexedDB usage meter, hiding it when the API is unavailable. */
   async function renderStorageUsage() {
-    if (!dom.storageUsage) return;
+    if (!dom.storageUsage) { return; }
     const label = describeStorage(await storageEstimate());
     dom.storageUsage.textContent = label ? `Storage: ${label}` : '';
     dom.storageUsage.hidden = !label;

@@ -20,35 +20,35 @@ function createMemFs() {
     const prefix = d === '/' ? '/' : `${d}/`;
     const names = new Set();
     for (const key of nodes.keys()) {
-      if (key === d || !key.startsWith(prefix)) continue;
+      if (key === d || !key.startsWith(prefix)) { continue; }
       const rest = key.slice(prefix.length);
-      if (rest && !rest.includes('/')) names.add(rest);
+      if (rest && !rest.includes('/')) { names.add(rest); }
     }
     return [...names];
   };
   const fail = (code) => Object.assign(new Error(code), { code });
   const promises = {
     async readdir(p) {
-      if (nodes.get(norm(p)) !== 'dir') throw fail('ENOENT');
+      if (nodes.get(norm(p)) !== 'dir') { throw fail('ENOENT'); }
       return childrenOf(p);
     },
     async mkdir(p) {
-      if (nodes.has(norm(p))) throw fail('EEXIST');
+      if (nodes.has(norm(p))) { throw fail('EEXIST'); }
       nodes.set(norm(p), 'dir');
     },
     async rmdir(p) {
-      if (childrenOf(p).length) throw fail('ENOTEMPTY');
+      if (childrenOf(p).length) { throw fail('ENOTEMPTY'); }
       nodes.delete(norm(p));
     },
     async unlink(p) {
-      if (!nodes.has(norm(p))) throw fail('ENOENT');
+      if (!nodes.has(norm(p))) { throw fail('ENOENT'); }
       nodes.delete(norm(p));
     },
     async writeFile(p) {
       nodes.set(norm(p), 'file');
     },
     async lstat(p) {
-      if (!nodes.has(norm(p))) throw fail('ENOENT');
+      if (!nodes.has(norm(p))) { throw fail('ENOENT'); }
       const type = nodes.get(norm(p));
       return { isDirectory: () => type === 'dir', isFile: () => type === 'file' };
     },

@@ -51,9 +51,9 @@ class FakeGame implements Game {
   }
 
   async sendKeys(keys: string): Promise<Observation> {
-    if (this.ended) return this.observe();
+    if (this.ended) { return this.observe(); }
     for (const key of keys) {
-      if (this.ended) break;
+      if (this.ended) { break; }
       this.apply(key);
     }
     return this.observe();

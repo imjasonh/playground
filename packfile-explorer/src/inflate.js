@@ -75,7 +75,7 @@ export function makePakoStreamInflate(pako, { chunkSize = 1 << 20 } = {}) {
     let pos = offset + head.length;
     while (!inflator.ended && !inflator.err && pos < reader.size) {
       const chunk = await reader.read(pos, Math.min(chunkSize, reader.size - pos));
-      if (chunk.length === 0) break;
+      if (chunk.length === 0) { break; }
       inflator.push(chunk);
       pos += chunk.length;
     }

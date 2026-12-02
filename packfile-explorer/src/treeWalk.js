@@ -9,11 +9,11 @@ import { parseCommit, parseTree } from "./gitObject.js";
 /** Resolve a commit oid to its root tree oid (or return a tree oid as-is). */
 export function rootTreeOf(oid, byOid, contentByOid) {
   const entry = byOid.get(oid);
-  if (!entry) return null;
-  if (entry.typeName === "tree") return oid;
+  if (!entry) { return null; }
+  if (entry.typeName === "tree") { return oid; }
   if (entry.typeName === "commit") {
     const content = contentByOid.get(oid);
-    if (!content) return null;
+    if (!content) { return null; }
     return parseCommit(content).tree;
   }
   return null;
@@ -33,10 +33,10 @@ export function walkTree(treeOid, byOid, contentByOid, { maxEntries = 50000 } = 
 
   while (stack.length > 0 && out.length < maxEntries) {
     const { oid, prefix } = stack.pop();
-    if (!oid || seen.has(oid)) continue;
+    if (!oid || seen.has(oid)) { continue; }
     seen.add(oid);
     const content = contentByOid.get(oid);
-    if (!content) continue;
+    if (!content) { continue; }
     // Push children in reverse so the flat list keeps tree order.
     const entries = parseTree(content);
     for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -68,18 +68,18 @@ export function walkTree(treeOid, byOid, contentByOid, { maxEntries = 50000 } = 
  */
 export function pathIndex(treeOid, contentByOid, { maxEntries = 200000 } = {}) {
   const paths = new Map();
-  if (!treeOid) return paths;
+  if (!treeOid) { return paths; }
   paths.set(treeOid, "");
   const queue = [treeOid];
   for (let q = 0; q < queue.length && paths.size < maxEntries; q += 1) {
     const oid = queue[q];
     const content = contentByOid.get(oid);
-    if (!content) continue;
+    if (!content) { continue; }
     const prefix = paths.get(oid);
     for (const entry of parseTree(content)) {
-      if (paths.has(entry.oid) || entry.type === "commit") continue;
+      if (paths.has(entry.oid) || entry.type === "commit") { continue; }
       paths.set(entry.oid, prefix ? `${prefix}/${entry.name}` : entry.name);
-      if (entry.type === "tree") queue.push(entry.oid);
+      if (entry.type === "tree") { queue.push(entry.oid); }
     }
   }
   return paths;
@@ -91,7 +91,7 @@ export function pathIndex(treeOid, contentByOid, { maxEntries = 200000 } = {}) {
  */
 export function searchPaths(entries, query) {
   const q = (query || "").trim();
-  if (!q) return entries;
+  if (!q) { return entries; }
   if (q.includes("*")) {
     const re = globToRegExp(q);
     return entries.filter((e) => re.test(e.path));

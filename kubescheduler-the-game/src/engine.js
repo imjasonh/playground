@@ -98,13 +98,13 @@ export class Game {
   }
   log(level, msg) {
     this.state.events.push({ tick: this.state.tick, level, msg });
-    if (this.state.events.length > MAX_EVENTS) this.state.events.shift();
+    if (this.state.events.length > MAX_EVENTS) { this.state.events.shift(); }
   }
 
   // --- node lifecycle ------------------------------------------------------
   addNode(typeKey, zone, instant = false) {
     const spec = INSTANCE_TYPES[typeKey];
-    if (!spec) throw new Error(`unknown instance type ${typeKey}`);
+    if (!spec) { throw new Error(`unknown instance type ${typeKey}`); }
     this.state.nodeSeq += 1;
     const z = zone || ZONES[this.state.nodeSeq % ZONES.length];
     // Random k8s-style name (e.g. node-xugjs); seq still backs the stable id.
@@ -129,16 +129,16 @@ export class Game {
       createdTick: this.state.tick,
     };
     this.state.nodes.push(node);
-    if (instant) this.reconcileDaemonSets(node);
+    if (instant) { this.reconcileDaemonSets(node); }
     else this.log("info", `Provisioning ${node.name} (${typeKey}, ${z})…`);
     return node;
   }
 
   /** Ensure every applicable DaemonSet has a pod on this (Ready) node. */
   reconcileDaemonSets(node) {
-    if (node.status !== "Ready") return;
+    if (node.status !== "Ready") { return; }
     for (const ds of DAEMONSETS) {
-      if (ds.nodeSelector && !selectorMatches(ds.nodeSelector, node.labels)) continue;
+      if (ds.nodeSelector && !selectorMatches(ds.nodeSelector, node.labels)) { continue; }
       const present = node.podIds.some((id) => this.state.pods.get(id)?.daemonOf === ds.name);
       if (!present) {
         const pod = createDaemonPod(ds, node, this.state.tick);
@@ -162,14 +162,14 @@ export class Game {
         this.state.pods.delete(id);
         continue;
       }
-      if (p) keep.push(id);
+      if (p) { keep.push(id); }
     }
     node.podIds = keep;
   }
 
   cordon(nodeId) {
     const node = this.nodeById(nodeId);
-    if (!node || node.status === "Provisioning") return;
+    if (!node || node.status === "Provisioning") { return; }
     if (node.status === "Cordoned") {
       node.status = "Ready";
       this.log("info", `Uncordoned ${node.name}.`);
@@ -183,17 +183,17 @@ export class Game {
    *  DaemonSet pods are left running, exactly like `kubectl drain`. */
   drain(nodeId) {
     const node = this.nodeById(nodeId);
-    if (!node) return;
+    if (!node) { return; }
     const pods = this.workloadPodsOnNode(node);
     for (const pod of pods) this.evictPod(pod, node, DRAIN_EVICT_PEN, "drain");
-    if (node.status !== "Reclaiming" && node.status !== "Upgrading") node.status = "Cordoned";
+    if (node.status !== "Reclaiming" && node.status !== "Upgrading") { node.status = "Cordoned"; }
     this.log("warn", `Drained ${node.name} (${pods.length} pod(s) rescheduled; daemonsets kept).`);
   }
 
   /** Terminate a node. Workload pods still on it are forcibly evicted. */
   deleteNode(nodeId) {
     const node = this.nodeById(nodeId);
-    if (!node) return;
+    if (!node) { return; }
     const pods = this.workloadPodsOnNode(node);
     for (const pod of pods) this.evictPod(pod, node, FORCE_EVICT_PEN, "force-delete");
     this.purgeDaemonPods(node);
@@ -249,8 +249,8 @@ export class Game {
    */
   upgradeNode(nodeId) {
     const node = this.nodeById(nodeId);
-    if (!node) return { ok: false, reason: "node not found" };
-    if (node.minor >= this.state.clusterMinor) return { ok: false, reason: "already up to date" };
+    if (!node) { return { ok: false, reason: "node not found" }; }
+    if (node.minor >= this.state.clusterMinor) { return { ok: false, reason: "already up to date" }; }
     if (["Provisioning", "Upgrading", "Reclaiming"].includes(node.status)) {
       return { ok: false, reason: `node is ${node.status.toLowerCase()}` };
     }
@@ -265,10 +265,10 @@ export class Game {
 
   /** When every remaining node is on the current version, the rollout is complete. */
   checkUpgradeComplete() {
-    if (!this.state.upgradePending) return;
+    if (!this.state.upgradePending) { return; }
     // An empty cluster is not a finished rollout — terminating every outdated
     // node must not award the bonus.
-    if (this.state.nodes.length === 0) return;
+    if (this.state.nodes.length === 0) { return; }
     const outdated = this.state.nodes.some((n) => n.minor < this.state.clusterMinor);
     if (!outdated) {
       this.state.upgradePending = false;
@@ -290,14 +290,14 @@ export class Game {
     const s = this.state;
     const r = this.rng;
     let sp = s.spotPrice + (0.45 - s.spotPrice) * 0.03 + (r() - 0.5) * 0.05;
-    if (r() < 0.004) sp += 0.25 + r() * 0.2; // occasional demand spike toward on-demand
+    if (r() < 0.004) { sp += 0.25 + r() * 0.2; } // occasional demand spike toward on-demand
     s.spotPrice = Math.max(0.2, Math.min(0.95, sp));
 
     for (const node of [...s.nodes]) {
-      if (!node.spot) continue;
+      if (!node.spot) { continue; }
       if (node.status === "Reclaiming") {
         node.spotWarnTicksLeft -= 1;
-        if (node.spotWarnTicksLeft <= 0) this.reclaimSpotNode(node);
+        if (node.spotWarnTicksLeft <= 0) { this.reclaimSpotNode(node); }
         continue;
       }
       if (node.status === "Ready" || node.status === "Cordoned") {
@@ -321,10 +321,10 @@ export class Game {
   schedulePod(podId, nodeId) {
     const pod = this.podById(podId);
     const node = this.nodeById(nodeId);
-    if (!pod || !node) return { ok: false, reasons: ["pod or node not found"] };
-    if (pod.status !== "Pending") return { ok: false, reasons: ["pod is not pending"] };
+    if (!pod || !node) { return { ok: false, reasons: ["pod or node not found"] }; }
+    if (pod.status !== "Pending") { return { ok: false, reasons: ["pod is not pending"] }; }
     const fit = evaluateFit(pod, node, this.podsOnNode(node));
-    if (!fit.ok) return fit;
+    if (!fit.ok) { return fit; }
 
     pod.status = "Running";
     pod.nodeId = node.id;
@@ -343,7 +343,7 @@ export class Game {
   /** Place a single pending pod on its best feasible node, if any. */
   autoPlaceOne(podId) {
     const pod = this.podById(podId);
-    if (!pod || pod.status !== "Pending") return { ok: false, reasons: ["not pending"] };
+    if (!pod || pod.status !== "Pending") { return { ok: false, reasons: ["not pending"] }; }
     const best = bestNodeFor(pod, this.schedulableNodes(), (nid) =>
       this.podsOnNode(this.nodeById(nid))
     );
@@ -367,13 +367,13 @@ export class Game {
       const best = bestNodeFor(pod, this.schedulableNodes(), (nid) =>
         this.podsOnNode(this.nodeById(nid))
       );
-      if (best) this.schedulePod(pod.id, best.node.id);
+      if (best) { this.schedulePod(pod.id, best.node.id); }
     }
   }
 
   /** The instance type the autoscaler would provision to host this pod. */
   scaleUpTypeForPod(pod) {
-    if (pod.gpu > 0) return "g4dn.xlarge";
+    if (pod.gpu > 0) { return "g4dn.xlarge"; }
     if (pod.nodeSelector && pod.nodeSelector.disktype === "ssd") {
       return pod.mem > 8192 ? "r5.2xlarge" : "c5d.2xlarge";
     }
@@ -386,7 +386,7 @@ export class Game {
 
   runAutoScaler() {
     const s = this.state;
-    if (s.scaleCooldown > 0) s.scaleCooldown -= 1;
+    if (s.scaleCooldown > 0) { s.scaleCooldown -= 1; }
 
     // Automated rolling upgrade: bring outdated nodes up one at a time. We only
     // start a new one when nothing is already booting/upgrading, which keeps the
@@ -404,7 +404,7 @@ export class Game {
               (n.status === "Ready" || n.status === "Cordoned") && n.minor < s.clusterMinor
           )
           .sort((a, b) => this.workloadPodsOnNode(a).length - this.workloadPodsOnNode(b).length)[0];
-        if (outdated) this.upgradeNode(outdated.id);
+        if (outdated) { this.upgradeNode(outdated.id); }
       }
     }
 
@@ -437,11 +437,11 @@ export class Game {
         // Highest priority first so scarce ssd workloads aren't starved.
         const queue = [...other].sort((a, b) => b.priority - a.priority);
         for (const pod of queue) {
-          if (budget <= 0) break;
+          if (budget <= 0) { break; }
           const type = this.scaleUpTypeForPod(pod);
           if (type !== "c5.2xlarge") {
             // one specialized node hosts several such pods — don't over-add
-            if (usedSpecial.has(type)) continue;
+            if (usedSpecial.has(type)) { continue; }
             usedSpecial.add(type);
           }
           this.addNode(type);
@@ -522,8 +522,8 @@ export class Game {
     s.metrics.spawnedTotal += spawned.length;
 
     // 3. automation
-    if (s.autoSchedule) this.runAutoScheduler();
-    if (s.autoScale) this.runAutoScaler();
+    if (s.autoSchedule) { this.runAutoScheduler(); }
+    if (s.autoScale) { this.runAutoScaler(); }
 
     // 4. advance running jobs, track idleness (daemonset-only nodes count idle)
     for (const node of s.nodes) {
@@ -531,13 +531,13 @@ export class Game {
         const p = s.pods.get(id);
         return p && p.kind !== "daemon";
       });
-      if (!hasWorkload && node.status === "Ready") node.idleTicks += 1;
+      if (!hasWorkload && node.status === "Ready") { node.idleTicks += 1; }
       else node.idleTicks = 0;
     }
     for (const pod of [...s.pods.values()]) {
       if (pod.status === "Running" && pod.remainingTicks != null) {
         pod.remainingTicks -= 1;
-        if (pod.remainingTicks <= 0) this.finishPod(pod);
+        if (pod.remainingTicks <= 0) { this.finishPod(pod); }
       }
     }
 
@@ -545,7 +545,7 @@ export class Game {
     let pendingCount = 0;
     for (const id of s.pendingIds) {
       const pod = s.pods.get(id);
-      if (!pod) continue;
+      if (!pod) { continue; }
       pendingCount += 1;
       pod.pendingTicks += 1;
       if (!pod.slaBreached && pod.pendingTicks > SLA_PENDING_TICKS) {
@@ -583,7 +583,7 @@ export class Game {
   /** A pod reached the end of its lifetime: free its resources. */
   finishPod(pod) {
     const node = this.nodeById(pod.nodeId);
-    if (node) node.podIds = node.podIds.filter((id) => id !== pod.id);
+    if (node) { node.podIds = node.podIds.filter((id) => id !== pod.id); }
     pod.status = "Completed";
     this.state.pods.delete(pod.id);
     if (pod.kind === "job") {
@@ -603,7 +603,7 @@ export class Game {
     const up = this.state.nodes.filter((n) =>
       ["Ready", "Cordoned", "Draining", "Reclaiming"].includes(n.status)
     );
-    if (up.length === 0) return 0;
+    if (up.length === 0) { return 0; }
     let sum = 0;
     for (const node of up) {
       const used = this.podsOnNode(node).reduce(
@@ -626,14 +626,14 @@ export class Game {
 
   avgLatencySeconds() {
     const m = this.state.metrics;
-    if (m.latencyCount === 0) return 0;
+    if (m.latencyCount === 0) { return 0; }
     return m.latencySum / m.latencyCount / TICKS_PER_SECOND;
   }
 
   runningCount() {
     let n = 0;
     for (const p of this.state.pods.values()) {
-      if (p.status === "Running" && p.kind !== "daemon") n += 1;
+      if (p.status === "Running" && p.kind !== "daemon") { n += 1; }
     }
     return n;
   }

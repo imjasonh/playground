@@ -11,14 +11,14 @@ import { refLabel, refValue, parseRefValue } from '../repoSource.js';
 export function createHistory(ctx) {
   const { state, store, dom } = ctx;
 
-  if (dom.compareSelect) dom.compareSelect.addEventListener('change', onCompareChange);
+  if (dom.compareSelect) { dom.compareSelect.addEventListener('change', onCompareChange); }
 
   function toggle() {
     const open = !state.historyOpen;
     store.setState({ historyOpen: open, historyPath: null });
     dom.historyPanel.hidden = !open;
     dom.historyBtn.setAttribute('aria-pressed', String(open));
-    if (open) load();
+    if (open) { load(); }
   }
 
   /** Open the panel scoped to a single file's commit history. */
@@ -45,7 +45,7 @@ export function createHistory(ctx) {
   /** The current ref descriptor, tolerating sources without getCurrentRef. */
   function currentRef() {
     const source = state.source;
-    if (source && typeof source.getCurrentRef === 'function') return source.getCurrentRef();
+    if (source && typeof source.getCurrentRef === 'function') { return source.getCurrentRef(); }
     return { type: 'branch', name: source ? source.getCurrentBranch() : '' };
   }
 
@@ -54,7 +54,7 @@ export function createHistory(ctx) {
   }
 
   async function load() {
-    if (!state.source) return;
+    if (!state.source) { return; }
     const path = state.historyPath;
     dom.historyBranch.textContent = path || currentLabel();
     renderCompare();
@@ -62,7 +62,7 @@ export function createHistory(ctx) {
     try {
       const commits = path ? await loadFileLog(path) : await state.source.log(100);
       dom.commitList.replaceChildren();
-      if (path) dom.commitList.appendChild(backRow());
+      if (path) { dom.commitList.appendChild(backRow()); }
       if (commits.length === 0) {
         dom.commitList.appendChild(
           el('li', 'commit-item muted', path ? 'No commits touched this file.' : 'No history.')
@@ -79,7 +79,7 @@ export function createHistory(ctx) {
 
   function loadFileLog(path) {
     const source = state.source;
-    if (typeof source.fileLog === 'function') return source.fileLog(path, 100);
+    if (typeof source.fileLog === 'function') { return source.fileLog(path, 100); }
     return source.log(100); // source without per-file history: show full log
   }
 
@@ -91,7 +91,7 @@ export function createHistory(ctx) {
   function renderCompare() {
     const select = dom.compareSelect;
     const wrap = dom.historyCompare;
-    if (!select) return;
+    if (!select) { return; }
     const source = state.source;
     const canCompare =
       !state.historyPath && ctx.showCompare && source && typeof source.changedFiles === 'function';
@@ -100,20 +100,20 @@ export function createHistory(ctx) {
     const options = [];
     if (canCompare) {
       for (const b of state.branches || []) {
-        if (current.type === 'branch' && current.name === b.name) continue;
+        if (current.type === 'branch' && current.name === b.name) { continue; }
         options.push(['branch', b.name, `Branch: ${b.name}`]);
       }
       for (const t of state.tags || []) {
-        if (current.type === 'tag' && current.name === t) continue;
+        if (current.type === 'tag' && current.name === t) { continue; }
         options.push(['tag', t, `Tag: ${t}`]);
       }
     }
 
     if (!options.length) {
-      if (wrap) wrap.hidden = true;
+      if (wrap) { wrap.hidden = true; }
       return;
     }
-    if (wrap) wrap.hidden = false;
+    if (wrap) { wrap.hidden = false; }
     select.replaceChildren();
     const placeholder = el('option', null, 'Compare with…');
     placeholder.value = '';
@@ -128,7 +128,7 @@ export function createHistory(ctx) {
 
   function onCompareChange() {
     const value = dom.compareSelect.value;
-    if (!value || !ctx.showCompare) return;
+    if (!value || !ctx.showCompare) { return; }
     // Reset so re-selecting the same ref fires again, then diff current -> picked.
     dom.compareSelect.value = '';
     ctx.showCompare(currentRef(), parseRefValue(value));
@@ -149,8 +149,8 @@ export function createHistory(ctx) {
     item.appendChild(el('p', 'commit-msg', commitSummary(commit.message)));
     const meta = el('div', 'commit-meta');
     meta.appendChild(el('span', 'commit-oid', shortOid(commit.oid)));
-    if (commit.author.name) meta.appendChild(el('span', null, commit.author.name));
-    if (commit.timestamp) meta.appendChild(el('span', null, relativeTime(commit.timestamp)));
+    if (commit.author.name) { meta.appendChild(el('span', null, commit.author.name)); }
+    if (commit.timestamp) { meta.appendChild(el('span', null, relativeTime(commit.timestamp))); }
     item.appendChild(meta);
 
     if ((ctx.browseRef || ctx.showCommitDiff) && commit.oid) {

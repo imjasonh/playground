@@ -155,7 +155,7 @@ function showScreen(name) {
 }
 
 function setStatus(node, text, kind = "") {
-  if (!node) return;
+  if (!node) { return; }
   node.textContent = text;
   node.dataset.kind = kind;
 }
@@ -197,7 +197,7 @@ function createPeerConnection() {
 
   pc.addEventListener("track", (event) => {
     const [stream] = event.streams;
-    if (stream) attachRemoteStream(stream);
+    if (stream) { attachRemoteStream(stream); }
   });
 
   pc.addEventListener("connectionstatechange", () => {
@@ -225,17 +225,17 @@ function createPeerConnection() {
 // candidates (non-trickle). A timeout guards browsers that never fire
 // "complete".
 function waitForIceGatheringComplete(pc, timeoutMs = ICE_GATHER_TIMEOUT_MS) {
-  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  if (pc.iceGatheringState === "complete") { return Promise.resolve(); }
   return new Promise((resolve) => {
     let settled = false;
     const finish = () => {
-      if (settled) return;
+      if (settled) { return; }
       settled = true;
       pc.removeEventListener("icegatheringstatechange", check);
       resolve();
     };
     const check = () => {
-      if (pc.iceGatheringState === "complete") finish();
+      if (pc.iceGatheringState === "complete") { finish(); }
     };
     pc.addEventListener("icegatheringstatechange", check);
     setTimeout(finish, timeoutMs);
@@ -268,7 +268,7 @@ async function startAsHost() {
     el["share-invite"].classList.remove("hidden");
   }
   // Offer to scan the guest's reply with the camera, where supported.
-  if ("BarcodeDetector" in window) el["scan-reply"].classList.remove("hidden");
+  if ("BarcodeDetector" in window) { el["scan-reply"].classList.remove("hidden"); }
   attachLocalPreview();
   setStatus(el["invite-status"], "Waiting for a reply code…");
   showScreen("screen-invite");
@@ -361,12 +361,12 @@ function handleChannelMessage(data) {
       finalizeIncomingFile();
     } else if (msg.kind === LOCATION_KIND) {
       const loc = parseLocationMessage(msg);
-      if (loc) renderLocation("them", loc);
+      if (loc) { renderLocation("them", loc); }
     } else if (msg.kind === LOCATION_STOP_KIND) {
       renderExtraNote("Peer stopped sharing live location.");
     } else if (msg.kind === CAPTION_KIND) {
       const cap = parseCaptionMessage(msg);
-      if (cap) handleRemoteCaption(cap);
+      if (cap) { handleRemoteCaption(cap); }
     }
     return;
   }
@@ -379,14 +379,14 @@ function handleChannelMessage(data) {
 
 function sendChat() {
   const text = el["chat-input"].value.trim();
-  if (!text || !state.channel || state.channel.readyState !== "open") return;
+  if (!text || !state.channel || state.channel.readyState !== "open") { return; }
   state.channel.send(JSON.stringify(createChatMessage(text)));
   addChatLine("me", text);
   el["chat-input"].value = "";
 }
 
 async function sendFiles(files) {
-  if (!state.channel || state.channel.readyState !== "open") return;
+  if (!state.channel || state.channel.readyState !== "open") { return; }
   for (const file of files) {
     await sendOneFile(file);
   }
@@ -412,7 +412,7 @@ async function sendOneFile(file) {
 }
 
 function waitForDrain(channel) {
-  if (channel.bufferedAmount < BUFFER_HIGH) return Promise.resolve();
+  if (channel.bufferedAmount < BUFFER_HIGH) { return Promise.resolve(); }
   return new Promise((resolve) => {
     const onLow = () => {
       channel.removeEventListener("bufferedamountlow", onLow);
@@ -447,7 +447,7 @@ function enterCall() {
 }
 
 function toggleTrack(kind) {
-  if (!state.localStream) return true;
+  if (!state.localStream) { return true; }
   const tracks =
     kind === "video"
       ? state.localStream.getVideoTracks()
@@ -470,8 +470,8 @@ function hangup() {
     for (const t of state.screenStream.getTracks()) t.stop();
     state.screenStream = null;
   }
-  if (state.channel) try { state.channel.close(); } catch {}
-  if (state.pc) try { state.pc.close(); } catch {}
+  if (state.channel) { try { state.channel.close(); } catch {} }
+  if (state.pc) { try { state.pc.close(); } catch {} }
   if (state.localStream) {
     for (const t of state.localStream.getTracks()) t.stop();
   }
@@ -487,22 +487,22 @@ function hangup() {
 function enableExtras(on) {
   const ids = ["share-location", "toggle-live-location", "share-screen"];
   for (const id of ids) {
-    if (el[id]) el[id].disabled = !on;
+    if (el[id]) { el[id].disabled = !on; }
   }
   // getDisplayMedia isn't available everywhere (notably most mobile browsers).
   const canScreenShare =
     typeof navigator !== "undefined" &&
     navigator.mediaDevices &&
     typeof navigator.mediaDevices.getDisplayMedia === "function";
-  if (el["share-screen"]) el["share-screen"].disabled = !on || !canScreenShare;
-  if (on) reflectGeolocationPermission();
+  if (el["share-screen"]) { el["share-screen"].disabled = !on || !canScreenShare; }
+  if (on) { reflectGeolocationPermission(); }
 }
 
 // Reflect the current Geolocation permission in the hint text via the
 // Permissions API, where supported. Purely informational — the actual prompt
 // still happens on first use.
 async function reflectGeolocationPermission() {
-  if (!el["perm-hint"]) return;
+  if (!el["perm-hint"]) { return; }
   if (!("geolocation" in navigator)) {
     el["perm-hint"].textContent = "Geolocation isn't supported in this browser.";
     return;
@@ -539,7 +539,7 @@ async function shareLocationOnce() {
     renderExtraNote("Geolocation isn't supported here.", "error");
     return;
   }
-  if (!channelOpen()) return;
+  if (!channelOpen()) { return; }
   el["share-location"].disabled = true;
   try {
     const position = await getPosition({ enableHighAccuracy: true, timeout: 10000 });
@@ -557,14 +557,14 @@ async function shareLocationOnce() {
 function toggleLiveLocation() {
   if (state.watchId != null) {
     stopLiveLocation();
-    if (channelOpen()) state.channel.send(JSON.stringify(createLocationStop()));
+    if (channelOpen()) { state.channel.send(JSON.stringify(createLocationStop())); }
     return;
   }
-  if (!("geolocation" in navigator) || !channelOpen()) return;
+  if (!("geolocation" in navigator) || !channelOpen()) { return; }
   state.watchId = navigator.geolocation.watchPosition(
     (position) => {
       const msg = createLocationMessage(position, { live: true });
-      if (channelOpen()) state.channel.send(JSON.stringify(msg));
+      if (channelOpen()) { state.channel.send(JSON.stringify(msg)); }
       renderLocation("me", parseLocationMessage(msg));
     },
     (err) => {
@@ -587,7 +587,7 @@ function stopLiveLocation() {
 
 function setLiveLocationButton(on) {
   const btn = el["toggle-live-location"];
-  if (!btn) return;
+  if (!btn) { return; }
   btn.textContent = on ? "Live location on" : "Live location off";
   btn.classList.toggle("off", !on);
 }
@@ -628,7 +628,7 @@ async function shareScreen() {
 }
 
 async function stopScreenShare() {
-  if (!state.screenStream) return;
+  if (!state.screenStream) { return; }
   for (const t of state.screenStream.getTracks()) t.stop();
   state.screenStream = null;
   const sender =
@@ -648,7 +648,7 @@ async function stopScreenShare() {
 
 function setScreenShareButton(on) {
   const btn = el["share-screen"];
-  if (!btn) return;
+  if (!btn) { return; }
   btn.textContent = on ? "Stop sharing screen" : "Share screen";
   btn.classList.toggle("off", on);
 }
@@ -667,7 +667,7 @@ function channelOpen() {
 
 async function shareInvite() {
   const url = el["invite-link"].value;
-  if (!url) return;
+  if (!url) { return; }
   try {
     await navigator.share({
       title: "Join my private WebRTC call",
@@ -682,7 +682,7 @@ async function shareInvite() {
 // --- Live captions (Web Speech API) ---
 
 function toggleCaptions() {
-  if (state.captionsOn) stopCaptions();
+  if (state.captionsOn) { stopCaptions(); }
   else startCaptions();
 }
 
@@ -759,13 +759,13 @@ function stopCaptions() {
 
 function setCaptionButton(on) {
   const btn = el["toggle-captions"];
-  if (!btn) return;
+  if (!btn) { return; }
   btn.textContent = on ? "Captions on" : "Captions off";
   btn.classList.toggle("active", on);
 }
 
 function sendCaption(text, final) {
-  if (!channelOpen()) return;
+  if (!channelOpen()) { return; }
   const lang = state.recognition ? state.recognition.lang : undefined;
   try {
     state.channel.send(JSON.stringify(createCaptionMessage(text, final, lang)));
@@ -778,8 +778,8 @@ function sendCaption(text, final) {
 
 function enableCaptionSettings() {
   populateCaptionLanguages();
-  if (el["caption-lang"]) el["caption-lang"].disabled = !isTranslatorSupported(window);
-  if (el["toggle-speak"]) el["toggle-speak"].disabled = !isSpeechSynthesisSupported(window);
+  if (el["caption-lang"]) { el["caption-lang"].disabled = !isTranslatorSupported(window); }
+  if (el["toggle-speak"]) { el["toggle-speak"].disabled = !isSpeechSynthesisSupported(window); }
   const bits = [];
   if (!isTranslatorSupported(window)) {
     bits.push("On-device translation needs the Translator API (Chrome).");
@@ -787,14 +787,14 @@ function enableCaptionSettings() {
   if (!isSpeechSynthesisSupported(window)) {
     bits.push("Text-to-speech isn't available in this browser.");
   }
-  if (el["caption-hint"]) el["caption-hint"].textContent = bits.join(" ");
+  if (el["caption-hint"]) { el["caption-hint"].textContent = bits.join(" "); }
   // Warm up the SpeechSynthesis voice list (populated asynchronously).
-  if (isSpeechSynthesisSupported(window)) window.speechSynthesis.getVoices();
+  if (isSpeechSynthesisSupported(window)) { window.speechSynthesis.getVoices(); }
 }
 
 function populateCaptionLanguages() {
   const select = el["caption-lang"];
-  if (!select || select.dataset.filled === "1") return;
+  if (!select || select.dataset.filled === "1") { return; }
   for (const lang of COMMON_LANGUAGES) {
     const option = document.createElement("option");
     option.value = lang.code;
@@ -810,7 +810,7 @@ async function handleRemoteCaption(cap) {
 
   if (!target || !isTranslatorSupported(window) || !shouldTranslate(source, target)) {
     updateCaption(el["remote-caption"], cap.text, cap.final);
-    if (cap.final) speakCaption(cap.text, source || undefined);
+    if (cap.final) { speakCaption(cap.text, source || undefined); }
     return;
   }
 
@@ -832,7 +832,7 @@ async function handleRemoteCaption(cap) {
 
 function getTranslator(source, target) {
   const key = translatorKey(source, target);
-  if (state.translators.has(key)) return state.translators.get(key);
+  if (state.translators.has(key)) { return state.translators.get(key); }
   const promise = (async () => {
     const T = window.Translator;
     const config = { sourceLanguage: baseLanguage(source), targetLanguage: baseLanguage(target) };
@@ -856,17 +856,17 @@ async function translateText(text, source, target) {
 }
 
 function speakCaption(text, lang) {
-  if (!state.speakOn || !text || !isSpeechSynthesisSupported(window)) return;
+  if (!state.speakOn || !text || !isSpeechSynthesisSupported(window)) { return; }
   const utterance = new window.SpeechSynthesisUtterance(text);
-  if (lang) utterance.lang = lang;
+  if (lang) { utterance.lang = lang; }
   const voice = pickVoice(window.speechSynthesis.getVoices(), lang);
-  if (voice) utterance.voice = voice;
+  if (voice) { utterance.voice = voice; }
   window.speechSynthesis.speak(utterance);
 }
 
 function setSpeakButton(on) {
   const btn = el["toggle-speak"];
-  if (!btn) return;
+  if (!btn) { return; }
   btn.textContent = on ? "🔊 Speak on" : "🔊 Speak off";
   btn.classList.toggle("active", on);
 }
@@ -874,7 +874,7 @@ function setSpeakButton(on) {
 // Show a caption line, replacing any interim text. Final lines linger briefly
 // then clear so the overlay doesn't hold stale text.
 function updateCaption(node, text, final) {
-  if (!node) return;
+  if (!node) { return; }
   clearTimeout(node._captionTimer);
   node.textContent = text || "";
   node.classList.toggle("hidden", !text);
@@ -955,12 +955,12 @@ function upsertFileRow(meta, dir, verb) {
 function updateFileRow(row, meta, progress, doneVerb) {
   const bar = row.querySelector("progress");
   bar.value = Math.max(0, Math.min(1, progress));
-  if (doneVerb) row.querySelector(".file-note").textContent = doneVerb;
+  if (doneVerb) { row.querySelector(".file-note").textContent = doneVerb; }
 }
 
 function finalizeIncomingFile() {
   const assembler = state.incoming;
-  if (!assembler) return;
+  if (!assembler) { return; }
   const meta = assembler.meta;
   const blob = assembler.toBlob();
   const url = URL.createObjectURL(blob);
@@ -1004,7 +1004,7 @@ function renderExtraNote(text, kind = "") {
 }
 
 function renderLocation(who, loc) {
-  if (!loc) return;
+  if (!loc) { return; }
   const card = extraCard(who);
   const head = document.createElement("div");
   head.className = "extra-head";
@@ -1033,8 +1033,8 @@ function renderLocation(who, loc) {
   card.append(body);
 
   const bits = [];
-  if (Number.isFinite(loc.accuracy)) bits.push(`accuracy ${formatAccuracy(loc.accuracy)}`);
-  if (loc.ts) bits.push(new Date(loc.ts).toLocaleTimeString());
+  if (Number.isFinite(loc.accuracy)) { bits.push(`accuracy ${formatAccuracy(loc.accuracy)}`); }
+  if (loc.ts) { bits.push(new Date(loc.ts).toLocaleTimeString()); }
   if (bits.length) {
     const sub = document.createElement("div");
     sub.className = "extra-sub";
@@ -1064,7 +1064,7 @@ function showQr(container, text, caption) {
   } catch (err) {
     // Too much data for a QR (unusually large SDP) — fall back to the link.
     container.classList.add("hidden");
-    if (!(err instanceof QrCapacityError)) throw err;
+    if (!(err instanceof QrCapacityError)) { throw err; }
   }
 }
 
@@ -1077,7 +1077,7 @@ function stopScanner() {
 }
 
 async function startScanner(onResult) {
-  if (!("BarcodeDetector" in window)) return;
+  if (!("BarcodeDetector" in window)) { return; }
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -1100,7 +1100,7 @@ async function startScanner(onResult) {
   };
 
   const tick = async () => {
-    if (stopped) return;
+    if (stopped) { return; }
     try {
       const codes = await detector.detect(video);
       if (codes.length && codes[0].rawValue) {

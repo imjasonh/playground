@@ -134,20 +134,20 @@ export async function init() {
   // shared, deduplicated index is future work.
   ctx.repoIndexId = () => {
     const source = state.source;
-    if (!source) return null;
+    if (!source) { return null; }
     return source.url || source.fullName || 'demo';
   };
   ctx.onDefaultBranch = () => {
     const source = state.source;
-    if (!source || typeof source.getDefaultBranch !== 'function') return false;
+    if (!source || typeof source.getDefaultBranch !== 'function') { return false; }
     const def = source.getDefaultBranch();
-    if (!def) return false;
+    if (!def) { return false; }
     const ref = currentRef();
     return ref.type === 'branch' && ref.name === def;
   };
   ctx.contentIndexKey = () => {
-    if (!state.source) return null;
-    if (!ctx.onDefaultBranch()) return {}; // ephemeral: don't persist non-default refs
+    if (!state.source) { return null; }
+    if (!ctx.onDefaultBranch()) { return {}; } // ephemeral: don't persist non-default refs
     return { repoId: ctx.repoIndexId(), oid: state.headOid || '' };
   };
   // Web URL for the active file on its origin host (GitHub/GitLab/Bitbucket),
@@ -155,7 +155,7 @@ export async function init() {
   // whether to offer the "Open" link and where it points.
   ctx.fileWebUrl = (path, lines) => {
     const source = state.source;
-    if (!source || !source.url) return null;
+    if (!source || !source.url) { return null; }
     return fileWebUrl(source.url, { ref: currentRef().name, path, lines: lines || null });
   };
   // The viewer calls this when a line number is clicked, so the selection
@@ -207,7 +207,7 @@ export async function init() {
   } else {
     // No explicit deep link: reopen the last repo/ref/file if we remember one.
     const last = loadLastSession();
-    if (last) applyDeepLink(last);
+    if (last) { applyDeepLink(last); }
   }
 
   window.gitBrowser = { openDemo, openSource, state, store, search, contentSearch, pollNow: pollForUpdates };
@@ -224,10 +224,10 @@ export async function init() {
     dom.updateBtn.addEventListener('click', onUpdate);
     dom.historyBtn.addEventListener('click', () => history.toggle());
     dom.fileBlameBtn.addEventListener('click', () => {
-      if (state.activePath) showBlame(state.activePath);
+      if (state.activePath) { showBlame(state.activePath); }
     });
     dom.fileHistoryBtn.addEventListener('click', () => {
-      if (state.activePath) history.showFile(state.activePath);
+      if (state.activePath) { history.showFile(state.activePath); }
     });
     dom.findBtn.addEventListener('click', () => palette.open());
     dom.searchBtn.addEventListener('click', () => contentSearchUI.open());
@@ -238,7 +238,7 @@ export async function init() {
 
     document.addEventListener('keydown', onGlobalKey);
     dom.palette.addEventListener('click', (e) => {
-      if (e.target === dom.palette) palette.close();
+      if (e.target === dom.palette) { palette.close(); }
     });
     dom.paletteInput.addEventListener('keydown', (e) => palette.onKey(e));
   }
@@ -251,20 +251,20 @@ export async function init() {
     if (mod && event.shiftKey && key === 'f' && state.source) {
       event.preventDefault();
       palette.close();
-      if (contentSearchUI.isOpen()) contentSearchUI.close();
+      if (contentSearchUI.isOpen()) { contentSearchUI.close(); }
       else contentSearchUI.open();
       return;
     }
     if (mod && !event.shiftKey && key === 'p' && state.source) {
       event.preventDefault();
       contentSearchUI.close();
-      if (palette.isOpen()) palette.close();
+      if (palette.isOpen()) { palette.close(); }
       else palette.open();
       return;
     }
     if (event.key === 'Escape') {
-      if (palette.isOpen()) palette.close();
-      if (contentSearchUI.isOpen()) contentSearchUI.close();
+      if (palette.isOpen()) { palette.close(); }
+      if (contentSearchUI.isOpen()) { contentSearchUI.close(); }
     }
   }
 
@@ -331,7 +331,7 @@ export async function init() {
     // Stash any access token for this host in session storage so the clone (and
     // later fetches) can authenticate. Never persisted to disk or logged.
     const token = dom.tokenInput ? dom.tokenInput.value.trim() : '';
-    if (token) rememberToken(parsed.host, token);
+    if (token) { rememberToken(parsed.host, token); }
 
     // Non-blocking heads-up when IndexedDB is nearly full. A small repo may
     // still fit, so warn rather than block; a real overflow surfaces a clear
@@ -393,7 +393,7 @@ export async function init() {
       showBrowser();
       tree.resetScroll();
       await refreshRepo(load);
-      if (!load.active) return;
+      if (!load.active) { return; }
       viewer.showPlaceholder();
       syncHash();
     } finally {
@@ -403,7 +403,7 @@ export async function init() {
 
   /** Start or stop the upstream poller to match the current source. */
   function syncPoller() {
-    if (state.source && capabilitiesOf(state.source).fetch) poller.start();
+    if (state.source && capabilitiesOf(state.source).fetch) { poller.start(); }
     else poller.stop();
   }
 
@@ -425,16 +425,16 @@ export async function init() {
       source.listBranches(),
       typeof source.listTags === 'function' ? source.listTags().catch(() => []) : [],
     ]);
-    if (!load.active) return;
+    if (!load.active) { return; }
     store.setState({ branches, tags });
     renderRefPicker();
 
     await reloadFiles(load);
-    if (!load.active) return;
+    if (!load.active) { return; }
 
     try {
       const head = await source.headCommit();
-      if (!load.active) return;
+      if (!load.active) { return; }
       store.setState({ headOid: head ? head.oid : null });
       renderHead(head);
     } catch {
@@ -442,12 +442,12 @@ export async function init() {
       dom.repoMeta.textContent = '';
     }
 
-    if (state.historyOpen) history.load();
+    if (state.historyOpen) { history.load(); }
   }
 
   async function reloadFiles(load) {
     const files = await state.source.listFiles();
-    if (!load.active) return;
+    if (!load.active) { return; }
     const fileTree = buildFileTree(files);
     store.setState({
       files,
@@ -486,7 +486,7 @@ export async function init() {
   /** The current ref descriptor, tolerating sources without getCurrentRef. */
   function currentRef() {
     const source = state.source;
-    if (source && typeof source.getCurrentRef === 'function') return source.getCurrentRef();
+    if (source && typeof source.getCurrentRef === 'function') { return source.getCurrentRef(); }
     return { type: 'branch', name: source ? source.getCurrentBranch() : '' };
   }
 
@@ -514,7 +514,7 @@ export async function init() {
   }
 
   function appendRefGroup(select, label, entries) {
-    if (!entries.length) return;
+    if (!entries.length) { return; }
     const group = el('optgroup');
     group.label = label;
     for (const [type, name, text] of entries) {
@@ -532,20 +532,20 @@ export async function init() {
   /** Apply a ref via setRef when supported, else fall back to setBranch. */
   function applyRef(ref) {
     const source = state.source;
-    if (typeof source.setRef === 'function') return source.setRef(ref);
-    if (ref.type === 'branch') return source.setBranch(ref.name);
+    if (typeof source.setRef === 'function') { return source.setRef(ref); }
+    if (ref.type === 'branch') { return source.setBranch(ref.name); }
     return Promise.reject(new Error('This source cannot browse tags or commits.'));
   }
 
   /** Switch the view to any ref (branch / tag / commit) and refresh. */
   async function switchRef(ref, { quiet = false } = {}) {
-    if (!state.source) return;
+    if (!state.source) { return; }
     busyDepth += 1;
     const load = loads.begin();
     try {
       await applyRef(ref);
       await refreshRepo(load);
-      if (!load.active) return; // a newer switch/update superseded us
+      if (!load.active) { return; } // a newer switch/update superseded us
 
       // Re-open the active file on the new ref if it still exists.
       if (state.activePath && state.fileSet.has(state.activePath)) {
@@ -555,16 +555,16 @@ export async function init() {
         viewer.showPlaceholder();
         syncHash();
       }
-      if (!quiet) toast(`Switched to ${refLabel(ref)}`);
+      if (!quiet) { toast(`Switched to ${refLabel(ref)}`); }
     } catch (err) {
-      if (load.active) toast(`Could not switch: ${err.message}`, 'error');
+      if (load.active) { toast(`Could not switch: ${err.message}`, 'error'); }
     } finally {
       busyDepth -= 1;
     }
   }
 
   async function onUpdate() {
-    if (!state.source) return;
+    if (!state.source) { return; }
     busyDepth += 1;
     const load = loads.begin();
     const btn = dom.updateBtn;
@@ -585,7 +585,7 @@ export async function init() {
         toast(updateMessage(result, pulled), result.updated && result.changed ? 'success' : undefined);
       }
     } catch (err) {
-      if (load.active) toast(`Update failed: ${err.message}`, 'error');
+      if (load.active) { toast(`Update failed: ${err.message}`, 'error'); }
     } finally {
       // The button belongs to this invocation, so always restore it.
       btn.disabled = false;
@@ -606,8 +606,8 @@ export async function init() {
    */
   async function pollForUpdates() {
     const source = state.source;
-    if (!source || busyDepth > 0) return;
-    if (!capabilitiesOf(source).fetch || typeof source.checkForUpdates !== 'function') return;
+    if (!source || busyDepth > 0) { return; }
+    if (!capabilitiesOf(source).fetch || typeof source.checkForUpdates !== 'function') { return; }
 
     let peek;
     try {
@@ -616,8 +616,8 @@ export async function init() {
       return; // a transient peek failure; try again next tick, quietly
     }
     // Bail if the world moved under us while we were on the network.
-    if (state.source !== source || busyDepth > 0) return;
-    if (!peek || !peek.hasUpdates) return;
+    if (state.source !== source || busyDepth > 0) { return; }
+    if (!peek || !peek.hasUpdates) { return; }
 
     await autoUpdate();
   }
@@ -632,16 +632,16 @@ export async function init() {
     const load = loads.begin();
     try {
       const result = await source.update();
-      if (!load.active) return;
+      if (!load.active) { return; }
       await refreshRepo(load);
-      if (!load.active) return;
+      if (!load.active) { return; }
       await syncContentIndex(result);
       if (state.activePath && state.fileSet.has(state.activePath)) {
         openFile(state.activePath);
       }
       if (result && result.updated && result.changed) {
         const pulled = await aheadSummary(result);
-        if (load.active) toast(autoUpdateMessage(pulled), 'success');
+        if (load.active) { toast(autoUpdateMessage(pulled), 'success'); }
       }
     } catch {
       // A background fetch failure is non-fatal and intentionally silent; the
@@ -657,14 +657,14 @@ export async function init() {
    * falls back to a lazy full rebuild on the next search.
    */
   async function syncContentIndex(result) {
-    if (!result || !result.changed) return;
-    if (!ctx.onDefaultBranch()) return;
+    if (!result || !result.changed) { return; }
+    if (!ctx.onDefaultBranch()) { return; }
     const source = state.source;
-    if (!source || typeof source.changedFiles !== 'function') return;
+    if (!source || typeof source.changedFiles !== 'function') { return; }
     const { oldOid, newOid } = result;
-    if (!oldOid || !newOid || oldOid === newOid) return;
+    if (!oldOid || !newOid || oldOid === newOid) { return; }
     const repoId = ctx.repoIndexId();
-    if (!repoId) return;
+    if (!repoId) { return; }
     try {
       // Pass the tips as explicit commit refs so they resolve as oids (not ref
       // names) regardless of source.
@@ -690,7 +690,7 @@ export async function init() {
 
   /** How many commits the fetch brought in, as a phrase ('' when none/unknown). */
   async function aheadSummary(result) {
-    if (!result || !result.updated || !result.changed) return '';
+    if (!result || !result.updated || !result.changed) { return ''; }
     try {
       const recent = await state.source.log(100);
       return newCommitsPhrase(countNewCommits(recent, result.oldOid));
@@ -703,7 +703,7 @@ export async function init() {
     if (!result || result.updated === false) {
       return 'Demo data is static — nothing to update.';
     }
-    if (!result.changed) return 'Already up to date.';
+    if (!result.changed) { return 'Already up to date.'; }
     return pulled ? `${pulled} pulled from the remote.` : 'Updated from remote.';
   }
 
@@ -741,7 +741,7 @@ export async function init() {
       } catch {
         meta = null; // be forgiving: fall back to treating it as a normal file
       }
-      if (!view.active) return;
+      if (!view.active) { return; }
     }
 
     // A submodule is a gitlink with no blob in this clone — there's nothing to
@@ -756,11 +756,11 @@ export async function init() {
     try {
       bytes = await state.source.readFile(path);
     } catch (err) {
-      if (view.active) viewer.showReadError(err.message);
+      if (view.active) { viewer.showReadError(err.message); }
       return;
     }
 
-    if (!view.active) return; // a newer open / diff superseded this one
+    if (!view.active) { return; } // a newer open / diff superseded this one
     viewer.render(path, bytes, { lines, meta });
     syncHash();
   }
@@ -809,10 +809,10 @@ export async function init() {
     try {
       changes = await state.source.changedFiles(baseRef, headRef);
     } catch (err) {
-      if (view.active) viewer.showReadError(err.message);
+      if (view.active) { viewer.showReadError(err.message); }
       return;
     }
-    if (!view.active) return;
+    if (!view.active) { return; }
 
     viewer.renderDiff({
       title,
@@ -826,8 +826,8 @@ export async function init() {
   async function loadFileDiff(change, baseRef, headRef) {
     let oldBytes = new Uint8Array(0);
     let newBytes = new Uint8Array(0);
-    if (change.status !== 'added') oldBytes = await state.source.readFile(change.path, baseRef);
-    if (change.status !== 'removed') newBytes = await state.source.readFile(change.path, headRef);
+    if (change.status !== 'added') { oldBytes = await state.source.readFile(change.path, baseRef); }
+    if (change.status !== 'removed') { newBytes = await state.source.readFile(change.path, headRef); }
     if (isBinaryExtension(change.path) || looksBinary(oldBytes) || looksBinary(newBytes)) {
       return { binary: true };
     }
@@ -851,10 +851,10 @@ export async function init() {
     try {
       rows = await state.source.blame(path);
     } catch (err) {
-      if (view.active) viewer.showReadError(err.message);
+      if (view.active) { viewer.showReadError(err.message); }
       return;
     }
-    if (!view.active) return; // a newer open / diff / blame superseded this one
+    if (!view.active) { return; } // a newer open / diff / blame superseded this one
 
     if (!rows || !rows.length) {
       // The source supports blame in general but has no per-commit history for
@@ -873,11 +873,11 @@ export async function init() {
 
   /** The shareable view state for what's currently on screen, or null. */
   function currentHashState() {
-    if (!state.source) return null;
+    if (!state.source) { return null; }
     const hashState = { repo: state.source.url || 'demo', ref: refValue(currentRef()) };
     if (state.activePath) {
       hashState.file = state.activePath;
-      if (state.lines) hashState.lines = state.lines;
+      if (state.lines) { hashState.lines = state.lines; }
     }
     return hashState;
   }
@@ -888,13 +888,13 @@ export async function init() {
    * URL already matches, so our own writes don't echo back through hashchange.
    */
   function syncHash({ replace = false } = {}) {
-    if (restoring) return;
+    if (restoring) { return; }
     const hashState = currentHashState();
     saveLastSession(hashState);
     const next = encodeHashState(hashState);
     const inUrl = location.hash.replace(/^#/, '');
     lastHash = next;
-    if (next === inUrl) return;
+    if (next === inUrl) { return; }
     if (replace) {
       const base = location.pathname + location.search;
       history.replaceState(null, '', next ? `${base}#${next}` : base);
@@ -907,7 +907,7 @@ export async function init() {
 
   function onHashChange() {
     const inUrl = location.hash.replace(/^#/, '');
-    if (inUrl === (lastHash || '')) return; // our own write, ignore
+    if (inUrl === (lastHash || '')) { return; } // our own write, ignore
     lastHash = inUrl;
     applyDeepLink(parseHash(location.hash));
   }
@@ -949,14 +949,14 @@ export async function init() {
 
   /** Open the repo/ref/file described by a parsed hash state. */
   async function applyDeepLink(parsed) {
-    if (!parsed || restoring) return;
+    if (!parsed || restoring) { return; }
     restoring = true;
     try {
       // 1. Make sure the right repository is open.
       const openRepo = state.source ? state.source.url || 'demo' : null;
       if (openRepo !== parsed.repo) {
         const opened = await openForDeepLink(parsed.repo);
-        if (!opened) return; // couldn't open here (e.g. not cloned); URL prefilled
+        if (!opened) { return; } // couldn't open here (e.g. not cloned); URL prefilled
       }
       // 2. Switch to the requested ref if needed (quietly — no "Switched to…").
       const targetRef = parsed.ref ? parseRefValue(parsed.ref) : null;
@@ -974,7 +974,7 @@ export async function init() {
       // Canonicalize the hash to what actually loaded (e.g. a missing file is
       // dropped), but only when a repo is open so a prefilled URL stays linkable.
       // Replace (don't push) so restoring doesn't leave a junk history entry.
-      if (state.source) syncHash({ replace: true });
+      if (state.source) { syncHash({ replace: true }); }
     }
   }
 

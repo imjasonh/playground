@@ -61,7 +61,7 @@ function addTurnError(offsets, curvature) {
       inTurn = false;
       error = 0;
     }
-    if (inTurn) offsets[i] += error;
+    if (inTurn) { offsets[i] += error; }
   }
 }
 function clampAndSmooth(offsets) {
@@ -164,7 +164,7 @@ class Skier {
     return pos;
   }
   update(dt) {
-    if (this.finished) return;
+    if (this.finished) { return; }
     this.elapsed += dt;
     const warmup = Math.min(this.elapsed / this.WARMUP_DURATION, 1);
     const warmupFactor = 0.3 + 0.7 * warmup * warmup;
@@ -195,8 +195,8 @@ class Skier {
         const worldSpeed = this.prevPosition.distanceTo(this.mesh.position) / dt;
         const heading = Math.atan2(moveDir.x, moveDir.z);
         let dHeading = heading - this.prevHeading;
-        if (dHeading > Math.PI) dHeading -= 2 * Math.PI;
-        if (dHeading < -Math.PI) dHeading += 2 * Math.PI;
+        if (dHeading > Math.PI) { dHeading -= 2 * Math.PI; }
+        if (dHeading < -Math.PI) { dHeading += 2 * Math.PI; }
         this.prevHeading = heading;
         const centripetalAccel = worldSpeed * dHeading / dt;
         targetLean = Math.atan2(centripetalAccel, GRAVITY);

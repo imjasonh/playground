@@ -45,7 +45,7 @@ export function setStatus(el, message, { error = false } = {}) {
 // Object content, resident for small packs or prefetched for the selected
 // object in a large pack. Returns null when content is not available.
 function contentFor(session, oid) {
-  if (!oid) return null;
+  if (!oid) { return null; }
   if (session.contentByOid && session.contentByOid.has(oid)) {
     return session.contentByOid.get(oid);
   }
@@ -72,7 +72,7 @@ function rawFor(session, obj) {
 function packEntryFor(session, obj) {
   if (session.packBytes) {
     const raw = rawFor(session, obj);
-    if (!raw) return null;
+    if (!raw) { return null; }
     const slice = session.packBytes.subarray(raw.offset, raw.offset + raw.packedSize);
     return annotatePackEntrySlice(slice, raw);
   }
@@ -88,13 +88,13 @@ function packEntryFor(session, obj) {
  * the oid.
  */
 function objectLabel(session, obj) {
-  if (!obj || !obj.oid) return null;
+  if (!obj || !obj.oid) { return null; }
   const path = session.pathByOid?.get(obj.oid);
-  if (path != null) return path === "" ? "/" : path;
+  if (path != null) { return path === "" ? "/" : path; }
   if (obj.typeName === "commit" || obj.typeName === "tag") {
     const content = session.contentByOid?.get(obj.oid);
-    if (!content) return null;
-    if (obj.typeName === "commit") return commitSubject(content);
+    if (!content) { return null; }
+    if (obj.typeName === "commit") { return commitSubject(content); }
     const tag = parseTag(content);
     return tag.tag || null;
   }
@@ -105,7 +105,7 @@ function objectLabel(session, obj) {
 function commitSubject(content) {
   const text = decodeUtf8(content);
   const split = text.indexOf("\n\n");
-  if (split === -1) return null;
+  if (split === -1) { return null; }
   const line = text.slice(split + 2).split("\n", 1)[0].trim();
   return line || null;
 }
@@ -168,7 +168,7 @@ export function markSelected(el, oid) {
   for (const row of el.querySelectorAll('[aria-current="true"]')) {
     row.removeAttribute("aria-current");
   }
-  if (!oid) return;
+  if (!oid) { return; }
   const row = el.querySelector(`[data-oid="${oid}"]`);
   if (row) {
     row.setAttribute("aria-current", "true");
@@ -277,7 +277,7 @@ export function renderOverview(el, session, state) {
     ["Max delta depth", String(stats.maxDepth)],
   ];
   const unresolved = session.unresolved?.length || 0;
-  if (unresolved > 0) figures.push(["Unresolved", unresolved.toLocaleString()]);
+  if (unresolved > 0) { figures.push(["Unresolved", unresolved.toLocaleString()]); }
 
   replaceHtml(
     el,
@@ -614,7 +614,7 @@ export function renderDetail(el, obj, session) {
 }
 
 function storedAs(obj) {
-  if (obj.deltaType === "none") return "whole object";
+  if (obj.deltaType === "none") { return "whole object"; }
   return `${obj.deltaType}-delta, depth ${obj.depth}`;
 }
 
@@ -636,9 +636,9 @@ function contentSection(obj, content, session, { deltaParsed, deltaBaseOid }) {
     return section("Content", `<p class="empty">Content isn't available.</p>`);
   }
 
-  if (obj.typeName === "commit") return commitSection(parseCommit(content));
-  if (obj.typeName === "tree") return treeSection(parseTree(content), session);
-  if (obj.typeName === "tag") return tagSection(parseTag(content));
+  if (obj.typeName === "commit") { return commitSection(parseCommit(content)); }
+  if (obj.typeName === "tree") { return treeSection(parseTree(content), session); }
+  if (obj.typeName === "tag") { return tagSection(parseTag(content)); }
 
   const parts = [];
   const dataUrl = imageDataUrl(content);
@@ -653,7 +653,7 @@ function contentSection(obj, content, session, { deltaParsed, deltaBaseOid }) {
     );
     parts.push(binary ? renderSegmentedHex(content, segments) : renderSegmentedText(content, segments));
   } else if (binary) {
-    if (!dataUrl) parts.push(renderHexEditor(content, [], { maxBytes: BINARY_PREVIEW_BYTES }));
+    if (!dataUrl) { parts.push(renderHexEditor(content, [], { maxBytes: BINARY_PREVIEW_BYTES })); }
   } else {
     const text = decodeUtf8(content);
     const shown =
@@ -663,8 +663,8 @@ function contentSection(obj, content, session, { deltaParsed, deltaBaseOid }) {
     parts.push(`<pre class="content">${escapeHtml(shown)}</pre>`);
   }
   let kind = "Text";
-  if (dataUrl) kind = "Image";
-  else if (binary) kind = "Binary";
+  if (dataUrl) { kind = "Image"; }
+  else if (binary) { kind = "Binary"; }
   return section(`${kind} · ${formatBytes(content.length)}`, parts.join(""));
 }
 
@@ -674,14 +674,14 @@ function commitSection(commit) {
   const subject = nl === -1 ? text : text.slice(0, nl);
   const body = nl === -1 ? "" : text.slice(nl + 1).replace(/^\n+/, "");
   const parts = [`<p class="commit-subject">${escapeHtml(subject || "(no message)")}</p>`];
-  if (body) parts.push(`<pre class="commit-body">${escapeHtml(body)}</pre>`);
+  if (body) { parts.push(`<pre class="commit-body">${escapeHtml(body)}</pre>`); }
   parts.push('<dl class="facts">');
-  if (commit.author) parts.push(fact("Author", identityHtml(commit.author)));
+  if (commit.author) { parts.push(fact("Author", identityHtml(commit.author))); }
   if (commit.committer && commit.committer.raw !== commit.author?.raw) {
     parts.push(fact("Committer", identityHtml(commit.committer)));
   }
-  if (commit.tree) parts.push(fact("Tree", oidLink(commit.tree)));
-  if (commit.parents.length === 0) parts.push(fact("Parents", '<span class="muted">none (root commit)</span>'));
+  if (commit.tree) { parts.push(fact("Tree", oidLink(commit.tree))); }
+  if (commit.parents.length === 0) { parts.push(fact("Parents", '<span class="muted">none (root commit)</span>')); }
   else parts.push(fact(commit.parents.length === 1 ? "Parent" : "Parents", commit.parents.map(oidLink).join(" ")));
   parts.push('</dl>');
   return section("Commit", parts.join(""));
@@ -690,10 +690,10 @@ function commitSection(commit) {
 function tagSection(tag) {
   const parts = ['<dl class="facts">'];
   parts.push(fact("Name", escapeHtml(tag.tag || "")));
-  if (tag.object) parts.push(fact("Points at", `${oidLink(tag.object)} <span class="muted">${escapeHtml(tag.type || "")}</span>`));
-  if (tag.tagger) parts.push(fact("Tagger", identityHtml(tag.tagger)));
+  if (tag.object) { parts.push(fact("Points at", `${oidLink(tag.object)} <span class="muted">${escapeHtml(tag.type || "")}</span>`)); }
+  if (tag.tagger) { parts.push(fact("Tagger", identityHtml(tag.tagger))); }
   parts.push('</dl>');
-  if (tag.message) parts.push(`<pre class="commit-body">${escapeHtml(tag.message)}</pre>`);
+  if (tag.message) { parts.push(`<pre class="commit-body">${escapeHtml(tag.message)}</pre>`); }
   return section("Tag", parts.join(""));
 }
 
@@ -703,9 +703,9 @@ const ENTRY_KIND = {
 };
 
 function entryKind(entry) {
-  if (ENTRY_KIND[entry.type]) return ENTRY_KIND[entry.type];
-  if (entry.mode === "120000") return "link";
-  if (entry.mode === "100755") return "exec";
+  if (ENTRY_KIND[entry.type]) { return ENTRY_KIND[entry.type]; }
+  if (entry.mode === "120000") { return "link"; }
+  if (entry.mode === "100755") { return "exec"; }
   return "file";
 }
 
@@ -857,7 +857,7 @@ function oidLink(oid) {
 }
 
 function identityHtml(id) {
-  if (!id.name) return escapeHtml(id.raw);
+  if (!id.name) { return escapeHtml(id.raw); }
   const when = id.date ? id.date.toISOString().replace("T", " ").replace(/:\d\d\.\d+Z$/, " UTC") : "";
   return (
     `${escapeHtml(id.name)} <span class="muted">&lt;${escapeHtml(id.email)}&gt;</span>` +
@@ -870,8 +870,8 @@ function metricOption(value, label, current) {
 }
 
 function metricLabel(metric) {
-  if (metric === "blobs") return "Blobs";
-  if (metric === "inflated") return "Inflated";
+  if (metric === "blobs") { return "Blobs"; }
+  if (metric === "inflated") { return "Inflated"; }
   return "Packed";
 }
 
@@ -885,14 +885,14 @@ function signed(n) {
 
 function signedBytes(n) {
   let sign = "";
-  if (n > 0) sign = "+";
-  else if (n < 0) sign = "−";
+  if (n > 0) { sign = "+"; }
+  else if (n < 0) { sign = "−"; }
   return `${sign}${formatBytes(Math.abs(n))}`;
 }
 
 function previewBytes(bytes, max) {
   let text = decodeUtf8(bytes.subarray(0, max)).replace(/[^\x20-\x7e]/g, "·");
-  if (bytes.length > max) text += "…";
+  if (bytes.length > max) { text += "…"; }
   return text;
 }
 

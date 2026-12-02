@@ -58,23 +58,23 @@ export async function fetchPack(proxyBase, base, { wants, deepen = 1, onProgress
     let received = 0;
     for (;;) {
       const { value, done } = await streamReader.read();
-      if (done) break;
-      if (!value || !value.length) continue;
+      if (done) { break; }
+      if (!value || !value.length) { continue; }
       const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
       received += chunk.length;
-      if (onBytes) onBytes({ received, total: totalBytes });
+      if (onBytes) { onBytes({ received, total: totalBytes }); }
       reader.push(chunk);
     }
     result = reader.finish();
   } else {
     const bytes = new Uint8Array(await res.arrayBuffer());
-    if (onBytes) onBytes({ received: bytes.length, total: totalBytes ?? bytes.length });
+    if (onBytes) { onBytes({ received: bytes.length, total: totalBytes ?? bytes.length }); }
     const { sidebandLines } = splitUploadPackResult(bytes);
     const { pack, progress, error } = demuxSideband(sidebandLines);
     result = { pack, progress, error, control: [] };
   }
 
-  if (result.error) throw new Error(`server error: ${result.error.trim()}`);
+  if (result.error) { throw new Error(`server error: ${result.error.trim()}`); }
   if (result.pack.length === 0) {
     throw new Error("no pack data returned");
   }
@@ -86,7 +86,7 @@ async function formatHttpError(what, res) {
   let detail = "";
   try {
     const text = (await res.text()).replace(/\s+/g, " ").trim();
-    if (text) detail = `: ${text.slice(0, 180)}`;
+    if (text) { detail = `: ${text.slice(0, 180)}`; }
   } catch {
     detail = "";
   }

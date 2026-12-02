@@ -41,7 +41,7 @@ const SIZE = [
 let failures = 0;
 function check(name, ok, detail = "") {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok ? "" : ` ${detail}`}`);
-  if (!ok) failures++;
+  if (!ok) { failures++; }
 }
 
 function boot() {
@@ -178,7 +178,7 @@ function steeredMiss(gap) {
     const after = logo(0);
     if (!atWall && after.x === SIZE[0].rx && before.x !== SIZE[0].rx) {
       atWall = after;
-      if (!after.down) yReversedEarly = true;
+      if (!after.down) { yReversedEarly = true; }
     }
   });
   return { atWall, yReversedEarly, peak };
@@ -219,9 +219,9 @@ function steeredMiss(gap) {
   for (let f = 0; f < total; f++) {
     emu.runFrames(1);
     const cur = [logo(0), logo(1)];
-    if (overlap(cur[0], cur[1])) overlaps++;
+    if (overlap(cur[0], cur[1])) { overlaps++; }
     for (const n of [0, 1]) {
-      if (cur[n].x > SIZE[n].rx || cur[n].y > SIZE[n].ry) outOfRange++;
+      if (cur[n].x > SIZE[n].rx || cur[n].y > SIZE[n].ry) { outOfRange++; }
       const wallX = cur[n].x === 0 || cur[n].x === SIZE[n].rx;
       const wallY = cur[n].y === 0 || cur[n].y === SIZE[n].ry;
       if ((cur[n].right !== prev[n].right && !wallX) || (cur[n].down !== prev[n].down && !wallY)) {

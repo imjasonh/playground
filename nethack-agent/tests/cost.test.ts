@@ -74,7 +74,7 @@ describe("token cost", () => {
     const reported = await readReportedCost(
       async () => {
         calls += 1;
-        if (calls < 3) return { usage: million };
+        if (calls < 3) { return { usage: million }; }
         return { usage: million, cost: { rawCostCents: 180, chargedCents: 180 } };
       },
       {

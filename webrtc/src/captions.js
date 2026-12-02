@@ -30,24 +30,24 @@ export function createCaptionMessage(text, final = false, lang = "") {
     text: text.slice(0, MAX_CAPTION_LENGTH),
     final: Boolean(final),
   };
-  if (typeof lang === "string" && lang) msg.lang = lang;
+  if (typeof lang === "string" && lang) { msg.lang = lang; }
   return msg;
 }
 
 // Validate + normalize an incoming caption message. Returns a clean object or
 // null when the payload isn't a usable caption.
 export function parseCaptionMessage(msg) {
-  if (!msg || msg.kind !== CAPTION_KIND) return null;
-  if (typeof msg.text !== "string") return null;
+  if (!msg || msg.kind !== CAPTION_KIND) { return null; }
+  if (typeof msg.text !== "string") { return null; }
   const out = { text: msg.text.slice(0, MAX_CAPTION_LENGTH), final: Boolean(msg.final) };
-  if (typeof msg.lang === "string" && msg.lang) out.lang = msg.lang;
+  if (typeof msg.lang === "string" && msg.lang) { out.lang = msg.lang; }
   return out;
 }
 
 // Return the SpeechRecognition constructor for the given global scope, or null
 // when the browser doesn't support it. `webkit`-prefixed in Chrome/Safari.
 export function getSpeechRecognition(scope = globalThis) {
-  if (!scope) return null;
+  if (!scope) { return null; }
   return scope.SpeechRecognition || scope.webkitSpeechRecognition || null;
 }
 
@@ -68,8 +68,8 @@ export function collectTranscript(results, startIndex = 0) {
   for (let i = Math.max(0, startIndex); i < results.length; i += 1) {
     const result = results[i];
     const alt = result && result[0];
-    if (!alt || typeof alt.transcript !== "string") continue;
-    if (result.isFinal) final += alt.transcript;
+    if (!alt || typeof alt.transcript !== "string") { continue; }
+    if (result.isFinal) { final += alt.transcript; }
     else interim += alt.transcript;
   }
   return { interim: interim.trim(), final: final.trim() };

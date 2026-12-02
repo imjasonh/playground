@@ -13,7 +13,7 @@ export const DEFAULT_PROXY = "https://cors.isomorphic-git.org";
  */
 export function normalizeRepoUrl(input) {
   let value = (input || "").trim();
-  if (!value) throw new Error("enter a repository URL");
+  if (!value) { throw new Error("enter a repository URL"); }
   value = value.replace(/\/+$/, "");
 
   if (/^[\w.-]+\/[\w.-]+$/.test(value)) {
@@ -54,7 +54,7 @@ export function uploadPackUrl(base) {
  */
 export function proxied(proxyBase, targetUrl) {
   const proxy = (proxyBase || "").trim().replace(/\/+$/, "");
-  if (!proxy) return targetUrl;
-  if (proxy.endsWith("?")) return `${proxy}${targetUrl}`;
+  if (!proxy) { return targetUrl; }
+  if (proxy.endsWith("?")) { return `${proxy}${targetUrl}`; }
   return `${proxy}/${targetUrl.replace(/^https?:\/\//, "")}`;
 }

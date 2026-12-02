@@ -85,7 +85,7 @@ export class RoomClient {
 
   sendDraft(buildEdges, movePath) {
     const now = performance.now();
-    if (now - this.lastDraftSentAt < 65) return;
+    if (now - this.lastDraftSentAt < 65) { return; }
     this.lastDraftSentAt = now;
     this.send({
       type: "draft",

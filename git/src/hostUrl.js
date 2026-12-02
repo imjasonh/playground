@@ -44,27 +44,27 @@ const PROVIDERS = [
  * @returns {?string}  a web URL for the file, or null when the host is unknown
  */
 export function fileWebUrl(repoUrl, { ref, path, lines } = {}) {
-  if (!repoUrl || !ref || !path) return null;
+  if (!repoUrl || !ref || !path) { return null; }
   let parsed;
   try {
     parsed = new URL(repoUrl);
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') { return null; }
 
   const provider = PROVIDERS.find((p) => p.match(parsed.hostname));
-  if (!provider) return null;
+  if (!provider) { return null; }
 
   // owner/repo slug from the path, minus a trailing ".git".
   const segments = parsed.pathname.split('/').filter(Boolean);
-  if (segments.length < 2) return null;
+  if (segments.length < 2) { return null; }
   segments[segments.length - 1] = segments[segments.length - 1].replace(/\.git$/i, '');
   const slug = segments.map(encodeURIComponent).join('/');
 
   let url =
     `${parsed.protocol}//${parsed.host}` +
     provider.blob(slug, encodeSegments(ref), encodeSegments(path));
-  if (lines && lines.start) url += provider.anchor(lines);
+  if (lines && lines.start) { url += provider.anchor(lines); }
   return url;
 }

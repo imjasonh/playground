@@ -167,7 +167,7 @@ export async function resolveObjects(parsed, computeOid, { onProgress = null } =
     let base;
     if (raw.type === OBJ_OFS_DELTA) {
       base = byOffset.get(raw.baseOffset);
-      if (!base) throw new Error(`missing ofs-delta base at ${raw.baseOffset}`);
+      if (!base) { throw new Error(`missing ofs-delta base at ${raw.baseOffset}`); }
     } else {
       base = rawByOid.get(raw.baseOid);
       if (!base) {
@@ -242,7 +242,7 @@ export async function resolveObjects(parsed, computeOid, { onProgress = null } =
         stillPending.push(raw);
       }
     }
-    if (stillPending.length === pending.length) break;
+    if (stillPending.length === pending.length) { break; }
     pending.length = 0;
     pending.push(...stillPending);
   }
@@ -263,8 +263,8 @@ export async function resolveObjects(parsed, computeOid, { onProgress = null } =
     const type = finalTypeByOffset.get(raw.offset);
     const depth = depthByOffset.get(raw.offset);
     let deltaType = "none";
-    if (raw.type === OBJ_OFS_DELTA) deltaType = "ofs";
-    else if (raw.type === OBJ_REF_DELTA) deltaType = "ref";
+    if (raw.type === OBJ_OFS_DELTA) { deltaType = "ofs"; }
+    else if (raw.type === OBJ_REF_DELTA) { deltaType = "ref"; }
     let baseOid = null;
     if (deltaType === "ofs") {
       const base = byOffset.get(raw.baseOffset);
@@ -291,7 +291,7 @@ export async function resolveObjects(parsed, computeOid, { onProgress = null } =
       depth: depth == null ? -1 : depth,
     };
     resolved.push(entry);
-    if (entry.oid) byOid.set(entry.oid, entry);
+    if (entry.oid) { byOid.set(entry.oid, entry); }
   }
 
   return { objects: resolved, byOid, byOffset, contentByOid, unresolved };

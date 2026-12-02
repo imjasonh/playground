@@ -67,7 +67,7 @@ export function keyTable() {
 }
 
 export function keyBinding(event) {
-  if (event.metaKey || event.ctrlKey || event.altKey) return null;
+  if (event.metaKey || event.ctrlKey || event.altKey) { return null; }
   return KEYS[event.code] ?? null;
 }
 
@@ -83,14 +83,14 @@ export function padButtons(pad) {
   const held = new Set();
   const pressed = (i) => Boolean(pad.buttons[i]?.pressed);
   const axis = (i) => pad.axes[i] ?? 0;
-  if (pressed(1) || pressed(3)) held.add(BUTTON.A);
-  if (pressed(0) || pressed(2)) held.add(BUTTON.B);
-  if (pressed(8)) held.add(BUTTON.SELECT);
-  if (pressed(9)) held.add(BUTTON.START);
-  if (pressed(12) || axis(1) < -AXIS_THRESHOLD) held.add(BUTTON.UP);
-  if (pressed(13) || axis(1) > AXIS_THRESHOLD) held.add(BUTTON.DOWN);
-  if (pressed(14) || axis(0) < -AXIS_THRESHOLD) held.add(BUTTON.LEFT);
-  if (pressed(15) || axis(0) > AXIS_THRESHOLD) held.add(BUTTON.RIGHT);
+  if (pressed(1) || pressed(3)) { held.add(BUTTON.A); }
+  if (pressed(0) || pressed(2)) { held.add(BUTTON.B); }
+  if (pressed(8)) { held.add(BUTTON.SELECT); }
+  if (pressed(9)) { held.add(BUTTON.START); }
+  if (pressed(12) || axis(1) < -AXIS_THRESHOLD) { held.add(BUTTON.UP); }
+  if (pressed(13) || axis(1) > AXIS_THRESHOLD) { held.add(BUTTON.DOWN); }
+  if (pressed(14) || axis(0) < -AXIS_THRESHOLD) { held.add(BUTTON.LEFT); }
+  if (pressed(15) || axis(0) > AXIS_THRESHOLD) { held.add(BUTTON.RIGHT); }
   return held;
 }
 

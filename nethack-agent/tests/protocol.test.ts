@@ -6,7 +6,7 @@ describe("parseAction", () => {
   it("reads a fenced JSON action", () => {
     const parsed = parseAction('```json\n{"keys":"l","note":"mark moved"}\n```');
     assert.equal(parsed.ok, true);
-    if (!parsed.ok) return;
+    if (!parsed.ok) { return; }
     assert.equal(parsed.action.keys, "l");
     assert.equal(parsed.action.note, "mark moved");
     assert.equal(parsed.action.quit, false);
@@ -15,14 +15,14 @@ describe("parseAction", () => {
   it("uses the last action object when prose contains braces", () => {
     const parsed = parseAction('thinking {not json}\n{"keys":"j"}');
     assert.equal(parsed.ok, true);
-    if (!parsed.ok) return;
+    if (!parsed.ok) { return; }
     assert.equal(parsed.action.keys, "j");
   });
 
   it("keeps a nested save object on the action", () => {
     const parsed = parseAction('{"keys":"l","save":{"name":"step","keys":"l"}}');
     assert.equal(parsed.ok, true);
-    if (!parsed.ok) return;
+    if (!parsed.ok) { return; }
     assert.equal(parsed.action.keys, "l");
     assert.deepEqual(parsed.action.save, { name: "step", keys: "l" });
   });
@@ -35,7 +35,7 @@ describe("parseAction", () => {
   it("accepts escape in keys", () => {
     const parsed = parseAction('{"keys":"\\u001b"}');
     assert.equal(parsed.ok, true);
-    if (!parsed.ok) return;
+    if (!parsed.ok) { return; }
     assert.equal(parsed.action.keys, "\u001b");
   });
 

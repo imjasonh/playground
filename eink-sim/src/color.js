@@ -3,14 +3,14 @@
 // under `node --test` without a DOM.
 
 export function clamp255(value) {
-  if (value < 0) return 0;
-  if (value > 255) return 255;
+  if (value < 0) { return 0; }
+  if (value > 255) { return 255; }
   return value | 0;
 }
 
 export function clamp01(value) {
-  if (value < 0) return 0;
-  if (value > 1) return 1;
+  if (value < 0) { return 0; }
+  if (value > 1) { return 1; }
   return value;
 }
 
@@ -78,10 +78,10 @@ for (let i = 0; i < 256; i++) {
 
 // Convert sRGB channel in [0, 255] to linear light in [0, 1].
 export function srgbToLinear(v) {
-  if (v <= 0) return 0;
-  if (v >= 255) return 1;
+  if (v <= 0) { return 0; }
+  if (v >= 255) { return 1; }
   const i = v | 0;
-  if (i === v) return SRGB_TO_LINEAR_LUT[i];
+  if (i === v) { return SRGB_TO_LINEAR_LUT[i]; }
   // Linear interpolation in the 256-entry LUT is accurate to < 1e-5 and fast.
   const f = v - i;
   return SRGB_TO_LINEAR_LUT[i] * (1 - f) + SRGB_TO_LINEAR_LUT[i + 1] * f;
@@ -89,8 +89,8 @@ export function srgbToLinear(v) {
 
 // Convert linear light in [0, 1] to sRGB in [0, 255].
 export function linearToSrgb(lin) {
-  if (lin <= 0) return 0;
-  if (lin >= 1) return 255;
+  if (lin <= 0) { return 0; }
+  if (lin >= 1) { return 255; }
   const s =
     lin <= 0.0031308 ? 12.92 * lin : 1.055 * lin ** (1 / 2.4) - 0.055;
   return s * 255;
@@ -182,7 +182,7 @@ export function makeColorMatcher(colors, metric = "redmean") {
         if (d < bestDist) {
           bestDist = d;
           best = i;
-          if (d === 0) break;
+          if (d === 0) { break; }
         }
       }
       return best;
@@ -202,7 +202,7 @@ export function makeColorMatcher(colors, metric = "redmean") {
         if (d < bestDist) {
           bestDist = d;
           best = i;
-          if (d === 0) break;
+          if (d === 0) { break; }
         }
       }
       return best;
@@ -237,7 +237,7 @@ export function makeColorMatcher(colors, metric = "redmean") {
         if (d < bestDist) {
           bestDist = d;
           best = i;
-          if (d === 0) break;
+          if (d === 0) { break; }
         }
       }
       return best;
@@ -281,7 +281,7 @@ export function makeColorMatcher(colors, metric = "redmean") {
         if (d < bestDist) {
           bestDist = d;
           best = i;
-          if (d === 0) break;
+          if (d === 0) { break; }
         }
       }
       return best;
@@ -323,7 +323,7 @@ export function makeColorMatcher(colors, metric = "redmean") {
         if (d < bestDist) {
           bestDist = d;
           best = i;
-          if (d === 0) break;
+          if (d === 0) { break; }
         }
       }
       return best;
@@ -344,7 +344,7 @@ export function nearestColorIndex(r, g, b, colors, metric = "redmean") {
       if (d < bestDist) {
         bestDist = d;
         best = i;
-        if (d === 0) break;
+        if (d === 0) { break; }
       }
     }
     return best;

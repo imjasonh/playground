@@ -30,9 +30,9 @@ function escapeHtml(value) {
  */
 function safeUrl(url) {
   const u = String(url || '').trim();
-  if (!u) return null;
-  if (/^(https?:|mailto:)/i.test(u)) return u;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return null; // some other scheme — reject
+  if (!u) { return null; }
+  if (/^(https?:|mailto:)/i.test(u)) { return u; }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(u)) { return null; } // some other scheme — reject
   return u; // relative path, absolute path, anchor, or protocol-relative
 }
 
@@ -64,7 +64,7 @@ function parseInline(input) {
   // 3. Images: ![alt](url "title").
   s = s.replace(/!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"([^"]*)")?\s*\)/g, (m, alt, url, title) => {
     const safe = safeUrl(url);
-    if (!safe) return hold(escapeHtml(alt));
+    if (!safe) { return hold(escapeHtml(alt)); }
     const t = title ? ` title="${escapeHtml(title)}"` : '';
     return hold(`<img src="${escapeHtml(safe)}" alt="${escapeHtml(alt)}"${t}>`);
   });
@@ -73,7 +73,7 @@ function parseInline(input) {
   s = s.replace(/\[([^\]]+)\]\(\s*([^)\s]+)(?:\s+"([^"]*)")?\s*\)/g, (m, label, url, title) => {
     const safe = safeUrl(url);
     const inner = parseInline(label);
-    if (!safe) return hold(inner); // drop the unsafe URL, keep the text
+    if (!safe) { return hold(inner); } // drop the unsafe URL, keep the text
     const t = title ? ` title="${escapeHtml(title)}"` : '';
     return hold(anchor(safe, inner, t));
   });
@@ -135,7 +135,7 @@ function splitTableRow(row) {
 }
 
 function isTableDelimiter(line) {
-  if (!line || !line.includes('-')) return false;
+  if (!line || !line.includes('-')) { return false; }
   const cells = splitTableRow(line);
   return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c));
 }
@@ -143,9 +143,9 @@ function isTableDelimiter(line) {
 function alignmentOf(cell) {
   const left = cell.startsWith(':');
   const right = cell.endsWith(':');
-  if (left && right) return 'center';
-  if (right) return 'right';
-  if (left) return 'left';
+  if (left && right) { return 'center'; }
+  if (right) { return 'right'; }
+  if (left) { return 'left'; }
   return '';
 }
 
@@ -168,7 +168,7 @@ function renderParagraph(lines) {
   lines.forEach((line, idx) => {
     const hardBreak = /\s{2,}$/.test(line);
     html += parseInline(line.trim());
-    if (idx < lines.length - 1) html += hardBreak ? '<br>' : ' ';
+    if (idx < lines.length - 1) { html += hardBreak ? '<br>' : ' '; }
   });
   return `<p>${html}</p>`;
 }

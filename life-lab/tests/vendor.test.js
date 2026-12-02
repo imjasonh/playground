@@ -29,8 +29,8 @@ test('all relative imports of vendored modules resolve', () => {
     const dir = stack.pop();
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const p = join(dir, entry.name);
-      if (entry.isDirectory()) stack.push(p);
-      else if (entry.name.endsWith('.js')) jsFiles.push(p);
+      if (entry.isDirectory()) { stack.push(p); }
+      else if (entry.name.endsWith('.js')) { jsFiles.push(p); }
     }
   }
   assert.ok(jsFiles.length >= 3, 'expected vendored JS modules');

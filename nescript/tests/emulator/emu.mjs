@@ -30,11 +30,11 @@ function pushSample(state, left, right) {
     state.right = nextRight;
   }
   let l = left;
-  if (l < -1) l = -1;
-  else if (l > 1) l = 1;
+  if (l < -1) { l = -1; }
+  else if (l > 1) { l = 1; }
   let r = right;
-  if (r < -1) r = -1;
-  else if (r > 1) r = 1;
+  if (r < -1) { r = -1; }
+  else if (r > 1) { r = 1; }
   state.left[state.length] = (l * 32767) | 0;
   state.right[state.length] = (r * 32767) | 0;
   state.length++;

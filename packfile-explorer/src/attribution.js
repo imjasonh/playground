@@ -18,8 +18,8 @@ export const UNATTRIBUTED = "(no commit)";
 
 /** Group identities by lowercase email, falling back to the raw line. */
 function authorKey(identity) {
-  if (!identity) return "(unknown)";
-  if (identity.email) return identity.email.toLowerCase();
+  if (!identity) { return "(unknown)"; }
+  if (identity.email) { return identity.email.toLowerCase(); }
   return identity.raw || "(unknown)";
 }
 
@@ -30,7 +30,7 @@ function parentsFirst(commits) {
   const done = new Set();
   const order = [];
   for (const start of sorted) {
-    if (done.has(start.oid)) continue;
+    if (done.has(start.oid)) { continue; }
     const stack = [{ commit: start, next: 0 }];
     while (stack.length > 0) {
       const frame = stack[stack.length - 1];
@@ -61,9 +61,9 @@ function diffTrees(newTree, oldTree, contentByOid, visit) {
   const stack = [[newTree, oldTree]];
   while (stack.length > 0) {
     const [newOid, oldOid] = stack.pop();
-    if (newOid === oldOid) continue;
+    if (newOid === oldOid) { continue; }
     const newContent = contentByOid.get(newOid);
-    if (!newContent) continue;
+    if (!newContent) { continue; }
     const oldContent = oldOid ? contentByOid.get(oldOid) : null;
     const old = new Map();
     if (oldContent) {
@@ -71,7 +71,7 @@ function diffTrees(newTree, oldTree, contentByOid, visit) {
     }
     for (const entry of parseTree(newContent)) {
       const prev = old.get(entry.name);
-      if (prev && prev.oid === entry.oid) continue;
+      if (prev && prev.oid === entry.oid) { continue; }
       if (entry.type === "tree") {
         stack.push([entry.oid, prev && prev.type === "tree" ? prev.oid : null]);
       } else if (entry.type === "blob") {
@@ -93,9 +93,9 @@ function diffTrees(newTree, oldTree, contentByOid, visit) {
 export function attributeBlobs({ objects, byOid, contentByOid }) {
   const commits = [];
   for (const obj of objects) {
-    if (obj.typeName !== "commit" || !obj.oid) continue;
+    if (obj.typeName !== "commit" || !obj.oid) { continue; }
     const content = contentByOid.get(obj.oid);
-    if (!content) continue;
+    if (!content) { continue; }
     const parsed = parseCommit(content);
     commits.push({
       oid: obj.oid,
@@ -124,16 +124,16 @@ export function attributeBlobs({ objects, byOid, contentByOid }) {
       byKey.set(key, row);
     }
     // Commits arrive oldest first, so the name ends up as the latest one used.
-    if (identity && identity.name) row.name = identity.name;
-    if (identity && identity.email) row.email = identity.email;
+    if (identity && identity.name) { row.name = identity.name; }
+    if (identity && identity.email) { row.email = identity.email; }
     return row;
   };
 
   const credited = new Set();
   const credit = (row, oid) => {
-    if (credited.has(oid)) return;
+    if (credited.has(oid)) { return; }
     const obj = byOid.get(oid);
-    if (!obj || obj.typeName !== "blob") return;
+    if (!obj || obj.typeName !== "blob") { return; }
     credited.add(oid);
     row.blobs += 1;
     row.packed += obj.packedSize;
@@ -155,7 +155,7 @@ export function attributeBlobs({ objects, byOid, contentByOid }) {
   let totalPacked = 0;
   let totalInflated = 0;
   for (const obj of objects) {
-    if (obj.typeName !== "blob") continue;
+    if (obj.typeName !== "blob") { continue; }
     totalBlobs += 1;
     totalPacked += obj.packedSize;
     totalInflated += obj.size;
@@ -195,7 +195,7 @@ export function rankAuthors(attribution, { metric = "packed", limit = 10 } = {})
     .map((row) => ({ row, value: value(row) }))
     .filter((r) => r.value > 0);
   let total = attribution.totalPacked;
-  if (metric === "blobs") total = attribution.totalBlobs;
-  else if (metric === "inflated") total = attribution.totalInflated;
+  if (metric === "blobs") { total = attribution.totalBlobs; }
+  else if (metric === "inflated") { total = attribution.totalInflated; }
   return { top, other, special, total };
 }

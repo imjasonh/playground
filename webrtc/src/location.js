@@ -28,9 +28,9 @@ export function createLocationMessage(position, { live = false } = {}) {
     live: Boolean(live),
     ts: Number.isFinite(position.timestamp) ? position.timestamp : Date.now(),
   };
-  if (Number.isFinite(coords.accuracy)) msg.accuracy = coords.accuracy;
-  if (Number.isFinite(coords.heading)) msg.heading = coords.heading;
-  if (Number.isFinite(coords.speed)) msg.speed = coords.speed;
+  if (Number.isFinite(coords.accuracy)) { msg.accuracy = coords.accuracy; }
+  if (Number.isFinite(coords.heading)) { msg.heading = coords.heading; }
+  if (Number.isFinite(coords.speed)) { msg.speed = coords.speed; }
   return msg;
 }
 
@@ -42,13 +42,13 @@ export function createLocationStop() {
 // Validate + normalize an incoming location message. Returns a clean object or
 // null when the payload isn't a usable location.
 export function parseLocationMessage(msg) {
-  if (!msg || msg.kind !== LOCATION_KIND) return null;
+  if (!msg || msg.kind !== LOCATION_KIND) { return null; }
   const { lat, lon } = msg;
-  if (!isValidLat(lat) || !isValidLon(lon)) return null;
+  if (!isValidLat(lat) || !isValidLon(lon)) { return null; }
   const out = { lat, lon, live: Boolean(msg.live), ts: Number.isFinite(msg.ts) ? msg.ts : null };
-  if (Number.isFinite(msg.accuracy)) out.accuracy = msg.accuracy;
-  if (Number.isFinite(msg.heading)) out.heading = msg.heading;
-  if (Number.isFinite(msg.speed)) out.speed = msg.speed;
+  if (Number.isFinite(msg.accuracy)) { out.accuracy = msg.accuracy; }
+  if (Number.isFinite(msg.heading)) { out.heading = msg.heading; }
+  if (Number.isFinite(msg.speed)) { out.speed = msg.speed; }
   return out;
 }
 
@@ -62,21 +62,21 @@ export function isValidLon(lon) {
 
 // Format a coordinate pair for display, e.g. "40.71280, -74.00600".
 export function formatCoords(lat, lon, digits = 5) {
-  if (!isValidLat(lat) || !isValidLon(lon)) return "";
+  if (!isValidLat(lat) || !isValidLon(lon)) { return ""; }
   return `${lat.toFixed(digits)}, ${lon.toFixed(digits)}`;
 }
 
 // Human-friendly accuracy, e.g. "±12 m" or "±1.3 km".
 export function formatAccuracy(meters) {
-  if (!Number.isFinite(meters) || meters < 0) return "";
-  if (meters >= 1000) return `±${Math.round(meters / 100) / 10} km`;
+  if (!Number.isFinite(meters) || meters < 0) { return ""; }
+  if (meters >= 1000) { return `±${Math.round(meters / 100) / 10} km`; }
   return `±${Math.round(meters)} m`;
 }
 
 // Build a provider-neutral map URL for a coordinate. OpenStreetMap needs no API
 // key and works without a backend of ours.
 export function mapsLink(lat, lon, zoom = 16) {
-  if (!isValidLat(lat) || !isValidLon(lon)) return "";
+  if (!isValidLat(lat) || !isValidLon(lon)) { return ""; }
   const z = Number.isFinite(zoom) ? zoom : 16;
   return `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=${z}/${lat}/${lon}`;
 }

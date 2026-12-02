@@ -27,7 +27,7 @@ export const LOW_STORAGE_BYTES = 50 * 1024 * 1024;
  * @returns {Promise<StorageEstimate|null>}
  */
 export async function storageEstimate(nav = globalThis.navigator) {
-  if (!nav || !nav.storage || typeof nav.storage.estimate !== 'function') return null;
+  if (!nav || !nav.storage || typeof nav.storage.estimate !== 'function') { return null; }
   try {
     const { usage = 0, quota = 0 } = (await nav.storage.estimate()) || {};
     const available = Math.max(0, quota - usage);
@@ -40,7 +40,7 @@ export async function storageEstimate(nav = globalThis.navigator) {
 
 /** Short human label for a usage meter, or '' when there's nothing to show. */
 export function describeStorage(est) {
-  if (!est || !est.quota) return '';
+  if (!est || !est.quota) { return ''; }
   const pct = Math.round(est.ratio * 100);
   return `${formatBytes(est.usage)} of ${formatBytes(est.quota)} used (${pct}%)`;
 }

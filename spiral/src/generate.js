@@ -28,7 +28,7 @@ function groupByLength(entries) {
   for (let len = MIN_LEN; len <= MAX_LEN; len += 1) byLen[len] = [];
   for (const entry of entries) {
     const len = entry.word.length;
-    if (len >= MIN_LEN && len <= MAX_LEN) byLen[len].push(entry.word);
+    if (len >= MIN_LEN && len <= MAX_LEN) { byLen[len].push(entry.word); }
   }
   return byLen;
 }
@@ -71,7 +71,7 @@ function spansFromWords(words, fromStart) {
 function cluesAreUnique(spans) {
   const seen = new Set();
   for (const span of spans) {
-    if (seen.has(span.clue)) return false;
+    if (seen.has(span.clue)) { return false; }
     seen.add(span.clue);
   }
   return true;
@@ -109,7 +109,7 @@ function spanKey(span) {
  * @param {number} size
  */
 export function partitionsInterlock(inward, outward, size) {
-  if (inward.length < 2 || outward.length < 2) return false;
+  if (inward.length < 2 || outward.length < 2) { return false; }
 
   const inSeams = seamsFromLengths(
     inward.map((s) => Math.abs(s.start - s.end) + 1),
@@ -123,12 +123,12 @@ export function partitionsInterlock(inward, outward, size) {
   );
 
   for (const seam of inSeams) {
-    if (outSeams.has(seam)) return false;
+    if (outSeams.has(seam)) { return false; }
   }
 
   const outKeys = new Set(outward.map(spanKey));
   for (const span of inward) {
-    if (outKeys.has(spanKey(span))) return false;
+    if (outKeys.has(spanKey(span))) { return false; }
   }
   return true;
 }
@@ -176,7 +176,7 @@ function findInterlockedOutward(inwardWords, usedWords, size, letters) {
       forbiddenSeams: inwardSeams,
       forbiddenWords: forbidden.size > 0 ? forbidden : null,
     });
-    if (!staggered) return null;
+    if (!staggered) { return null; }
 
     let clean = true;
     const seen = new Set();
@@ -187,11 +187,11 @@ function findInterlockedOutward(inwardWords, usedWords, size, letters) {
       }
       seen.add(word);
     }
-    if (!clean) continue;
+    if (!clean) { continue; }
 
     const inward = spansFromWords(inwardWords, true);
     const outward = spansFromWords(staggered, false);
-    if (!partitionsInterlock(inward, outward, size)) return null;
+    if (!partitionsInterlock(inward, outward, size)) { return null; }
     return staggered;
   }
   return null;
@@ -223,7 +223,7 @@ export function generatePuzzle(options = {}) {
 
   function search() {
     nodes += 1;
-    if (nodes > maxNodes) return false;
+    if (nodes > maxNodes) { return false; }
 
     if (letters.length === size) {
       return Boolean(
@@ -237,13 +237,13 @@ export function generatePuzzle(options = {}) {
       const limit = Math.min(pool.length, len <= 4 ? 40 : 60);
       for (let i = 0; i < limit; i += 1) {
         const word = pool[i];
-        if (usedWords.has(word)) continue;
+        if (usedWords.has(word)) { continue; }
         for (const ch of word) letters.push(ch);
         const rev = reverseString(letters.join(""));
         if (isValidOutwardSuffix(rev, WORD_SET, SUFFIX_SET, MIN_LEN, MAX_LEN)) {
           inwardWords.push(word);
           usedWords.add(word);
-          if (search()) return true;
+          if (search()) { return true; }
           usedWords.delete(word);
           inwardWords.pop();
         }
@@ -253,7 +253,7 @@ export function generatePuzzle(options = {}) {
     return false;
   }
 
-  if (!search()) return null;
+  if (!search()) { return null; }
 
   const letterStr = letters.join("");
   const outwardWords = findInterlockedOutward(
@@ -262,7 +262,7 @@ export function generatePuzzle(options = {}) {
     size,
     letterStr,
   );
-  if (!outwardWords) return null;
+  if (!outwardWords) { return null; }
 
   const puzzle = {
     size,
@@ -271,8 +271,8 @@ export function generatePuzzle(options = {}) {
     outward: spansFromWords(outwardWords, false),
     seed,
   };
-  if (!cluesAreUnique([...puzzle.inward, ...puzzle.outward])) return null;
-  if (!partitionsInterlock(puzzle.inward, puzzle.outward, size)) return null;
+  if (!cluesAreUnique([...puzzle.inward, ...puzzle.outward])) { return null; }
+  if (!partitionsInterlock(puzzle.inward, puzzle.outward, size)) { return null; }
   return puzzle;
 }
 
@@ -282,14 +282,14 @@ export function generatePuzzle(options = {}) {
  */
 export function validatePuzzle(puzzle) {
   const { letters, inward, outward, size } = puzzle;
-  if (letters.length !== size) return false;
-  if (!/^[A-Z]+$/.test(letters)) return false;
-  if (!cluesAreUnique([...inward, ...outward])) return false;
-  if (!partitionsInterlock(inward, outward, size)) return false;
+  if (letters.length !== size) { return false; }
+  if (!/^[A-Z]+$/.test(letters)) { return false; }
+  if (!cluesAreUnique([...inward, ...outward])) { return false; }
+  if (!partitionsInterlock(inward, outward, size)) { return false; }
 
   for (const span of inward) {
     const slice = letters.slice(span.start - 1, span.end);
-    if (slice !== span.word) return false;
+    if (slice !== span.word) { return false; }
   }
 
   const reversed = reverseString(letters);
@@ -297,7 +297,7 @@ export function validatePuzzle(puzzle) {
   for (const span of outward) {
     const expectedLen = Math.abs(span.start - span.end) + 1;
     const slice = reversed.slice(pos, pos + expectedLen);
-    if (slice !== span.word) return false;
+    if (slice !== span.word) { return false; }
     pos += expectedLen;
   }
   return pos === size;
@@ -317,7 +317,7 @@ export function generatePuzzleWithRetry(options = {}) {
       seed: (seed + i * 0x9e3779b9) >>> 0,
       maxNodes: options.maxNodes ?? size * 8000,
     });
-    if (puzzle && validatePuzzle(puzzle)) return puzzle;
+    if (puzzle && validatePuzzle(puzzle)) { return puzzle; }
   }
   return null;
 }

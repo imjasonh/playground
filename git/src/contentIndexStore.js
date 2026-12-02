@@ -48,14 +48,14 @@ function createNullStore() {
  */
 export function createIndexStore(options = {}) {
   let idb = null;
-  if (options.indexedDB !== undefined) idb = options.indexedDB;
-  else if (typeof indexedDB !== 'undefined') idb = indexedDB;
-  if (!idb) return createNullStore();
+  if (options.indexedDB !== undefined) { idb = options.indexedDB; }
+  else if (typeof indexedDB !== 'undefined') { idb = indexedDB; }
+  if (!idb) { return createNullStore(); }
 
   let dbPromise = null;
 
   function openDB() {
-    if (dbPromise) return dbPromise;
+    if (dbPromise) { return dbPromise; }
     dbPromise = new Promise((resolve, reject) => {
       let req;
       try {
@@ -115,7 +115,7 @@ export function createIndexStore(options = {}) {
   }
 
   async function load(repoId, oid) {
-    if (!repoId) return null;
+    if (!repoId) { return null; }
     try {
       let record;
       await withStore('readonly', (store) => {
@@ -124,7 +124,7 @@ export function createIndexStore(options = {}) {
           record = req.result;
         };
       });
-      if (!record || record.oid !== oid) return null;
+      if (!record || record.oid !== oid) { return null; }
       return record.data ?? null;
     } catch {
       return null;
@@ -132,7 +132,7 @@ export function createIndexStore(options = {}) {
   }
 
   async function save(repoId, oid, data) {
-    if (!repoId) return false;
+    if (!repoId) { return false; }
     try {
       await withStore('readwrite', (store) => {
         store.put({ repoId, oid, data, savedAt: Date.now() });
@@ -144,7 +144,7 @@ export function createIndexStore(options = {}) {
   }
 
   async function remove(repoId) {
-    if (!repoId) return false;
+    if (!repoId) { return false; }
     try {
       await withStore('readwrite', (store) => {
         store.delete(repoId);

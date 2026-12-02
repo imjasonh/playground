@@ -42,11 +42,11 @@ function collectImports() {
     const source = read(rel);
     for (const match of source.matchAll(importRe)) {
       const mod = basename(match[3]);
-      if (match[1]) pairs.add(`${match[1]}@${mod}`); // default import
+      if (match[1]) { pairs.add(`${match[1]}@${mod}`); } // default import
       const named = match[2] || '';
       for (const raw of named.split(',')) {
         const name = raw.trim().split(/\s+as\s+/)[0].trim();
-        if (name) pairs.add(`${name}@${mod}`);
+        if (name) { pairs.add(`${name}@${mod}`); }
       }
     }
   }

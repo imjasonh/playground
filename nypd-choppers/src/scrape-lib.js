@@ -5,10 +5,10 @@
 // adsb.lol / ADSBExchange-compatible aircraft record -> our compact sample.
 // Returns null when the record has no usable position.
 export function normalizeAircraft(ac, nowSec) {
-  if (!ac || typeof ac !== "object") return null;
+  if (!ac || typeof ac !== "object") { return null; }
   const lat = num(ac.lat);
   const lon = num(ac.lon);
-  if (lat == null || lon == null) return null;
+  if (lat == null || lon == null) { return null; }
 
   const ground = ac.alt_baro === "ground";
   const alt = typeof ac.alt_baro === "number" ? ac.alt_baro : null;
@@ -47,7 +47,7 @@ export function groupByLocalDate(samples, timeZone = "America/New_York") {
   const byDate = new Map();
   for (const s of samples) {
     const date = localDateString(s.t * 1000, timeZone);
-    if (!byDate.has(date)) byDate.set(date, []);
+    if (!byDate.has(date)) { byDate.set(date, []); }
     byDate.get(date).push(s);
   }
   return byDate;
@@ -76,7 +76,7 @@ export function mergeDay(existing, newSamples, date, timeZone = "America/New_Yor
   let added = 0;
   for (const s of newSamples) {
     const key = `${s.hex}|${s.t}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key)) { continue; }
     seen.add(key);
     merged.push(s);
     added += 1;

@@ -30,12 +30,12 @@ function encodeEntryHeader(type, size) {
   const bytes = [];
   let first = (type << 4) | (size & 0x0f);
   let rest = Math.floor(size / 16);
-  if (rest > 0) first |= 0x80;
+  if (rest > 0) { first |= 0x80; }
   bytes.push(first);
   while (rest > 0) {
     let c = rest & 0x7f;
     rest = Math.floor(rest / 128);
-    if (rest > 0) c |= 0x80;
+    if (rest > 0) { c |= 0x80; }
     bytes.push(c);
   }
   return Uint8Array.from(bytes);
@@ -60,7 +60,7 @@ function encodeDeltaSize(n) {
   do {
     let c = v & 0x7f;
     v = Math.floor(v / 128);
-    if (v > 0) c |= 0x80;
+    if (v > 0) { c |= 0x80; }
     bytes.push(c);
   } while (v > 0);
   return Uint8Array.from(bytes);
