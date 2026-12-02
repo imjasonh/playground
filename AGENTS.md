@@ -63,7 +63,6 @@ playground/
 ├── mcu-lab-backend/             # Go: Cloud Run App Attest OTLP collector + ELF/DWARF symbolizer for mcu-lab → Cloud Monitoring & Cloud Trace
 ├── ios/                   # the single "Playground" iOS app (SwiftUI; TestFlight CD)
 ├── kanoodle/              # example app with tests (JS + Jest + Playwright)
-├── qr-quine/              # QR symbol that encodes a data URL of itself
 ├── queens/                # generate and play Queens and Two Not Touch puzzles (JS + Node tests)
 ├── rails/                 # Empire Builder crayon rails web app (Canvas + vendored Wasm + Node tests)
 ├── rails-server/          # Rust Cloudflare Worker + Wasm engine + 1000-game AI simulator for rails (not a Pages app)
@@ -109,7 +108,6 @@ its root. This is the same rule used by deploy and preview workflows.
 | `chrome-extension/` | no | Chrome extension; no `index.html` |
 | `image-diff/` | yes | Pixel-by-pixel image comparison; JS modules, npm scripts, tests |
 | `kanoodle/` | yes | Client-side JS modules, npm scripts, tests |
-| `qr-quine/` | yes | QR symbol whose payload is a data URL of itself; JS modules, npm scripts, tests |
 | `queens/` | yes | Queens and Two Not Touch puzzle generator and player; JS modules, npm scripts, tests |
 | `rails/` | yes | Empire Builder crayon rails web app; Canvas + vendored Wasm built from `rails-server/`, Node tests |
 | `read-receipt/` | yes | Read pasted Markdown word by word and share a receipt link; JS modules, vendored marked and DOMPurify, tests |
@@ -1092,7 +1090,6 @@ bundle exec fastlane test
 | `hex-sudoku/` | Generate 16×16 sudoku boards in the hex digits 0-9 and A-F. Easy, medium, and hard levels set the solving techniques a board needs; none needs guessing | Node test runner |
 | `image-diff/` | Drop two images and compare them pixel by pixel; different pixels tint red | Node test runner |
 | `kanoodle/` | Kanoodle puzzle game (5×11 board, 12 pieces) | Jest + Playwright |
-| `qr-quine/` | QR symbol that encodes a `data:` URL of itself | Node test runner |
 | `queens/` | Generate and play Queens (one queen per row, column, and region) and Two Not Touch (two stars each) on phones. Four levels set the board size and the hardest solving rule a puzzle needs; every puzzle has one solution and needs no guessing. Hints point out wrong marks, then explain the next step. Workers build puzzles off the main thread, and the URL seed shares a puzzle | Node test runner |
 | `read-receipt/` | Paste Markdown and read it one word at a time: click or tap anywhere, or press Right Arrow or Space, and held keys don't count. The page keeps the highlighted word near the middle of the screen. After a 5-word burst, steps faster than 400 words a minute are refused, and a doc whose link would pass 32,000 characters is turned away before reading. The last word gives a receipt link that holds the compressed doc, the reading time, and the finish time in its fragment, with a SHA-256 proof over a secret that is public in the source, so the receipt isn't secure. Opening the link checks the proof and the speed limit and shows the times and words a minute in a banner above the doc. Renders with vendored marked and sanitizes with the Sanitizer API, or vendored DOMPurify where `setHTML` is missing (`npm run vendor`) | Node test runner |
 | `life-lab/` | Draw Life gen 0, preview the printable Z-stack in 3D, export STL / Bambu 3MF (wasm from `life-stl/`; rebuild via `life-lab/build-wasm.sh`) | Node test runner |
