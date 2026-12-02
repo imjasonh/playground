@@ -5,36 +5,7 @@
     <link>https://imjasonh.github.io/playground/preview/pr-875/posts/</link>
     <description>Posts from Playground.</description>
     <atom:link href="https://imjasonh.github.io/playground/preview/pr-875/posts/feed.xml" rel="self" type="application/rss+xml"/>
-    <lastBuildDate>Wed, 02 Dec 2026 16:09:17 +0000</lastBuildDate>
-    <item>
-      <title>Mermaid Diagrams in Blog Posts</title>
-      <link>https://imjasonh.github.io/playground/preview/pr-875/posts/mermaid-diagrams/</link>
-      <guid isPermaLink="true">https://imjasonh.github.io/playground/preview/pr-875/posts/mermaid-diagrams/</guid>
-      <description>Mermaid Diagrams in Blog Posts</description>
-      <pubDate>Wed, 02 Dec 2026 16:09:17 +0000</pubDate>
-      <content:encoded><![CDATA[<p>Posts in this playground can now include <a href="https://mermaid.js.org/">Mermaid</a> diagrams using standard <code> ```mermaid </code> fenced code blocks. At build time, <code>build-blog.py</code> extracts each block, renders it to a high-DPI PNG with <code>mermaid-cli</code>, and embeds the image directly in both the HTML page and the RSS feed.</p>
-<h2>A small diagram</h2>
-<p>Compact diagrams render inline at their natural size without needing a separate view:</p>
-<figure class="mermaid-diagram">
-  <img src="https://imjasonh.github.io/playground/preview/pr-875/posts/mermaid-diagrams/mermaid-1.png" alt="Mermaid flowchart" width="552" height="61">
-</figure>
-<h2>A large diagram</h2>
-<p>When a diagram is wider or taller than the reading column, it scales down to fit the page and becomes clickable so you can open the full-resolution PNG in a new tab.</p>
-<figure class="mermaid-diagram mermaid-diagram-large">
-  <a href="https://imjasonh.github.io/playground/preview/pr-875/posts/mermaid-diagrams/mermaid-2.png" target="_blank" rel="noopener noreferrer" title="Open full-size diagram in a new tab">
-    <img src="https://imjasonh.github.io/playground/preview/pr-875/posts/mermaid-diagrams/mermaid-2.png" alt="Mermaid sequence diagram" width="784" height="320">
-  </a>
-  <figcaption>Click diagram to open full size in a new tab</figcaption>
-</figure>
-<h2>Another diagram type</h2>
-<p>Mermaid supports flowcharts, sequence diagrams, state diagrams, entity-relationship diagrams, and more. Here is a state diagram showing how a diagram is classified at build time:</p>
-<figure class="mermaid-diagram mermaid-diagram-large">
-  <a href="https://imjasonh.github.io/playground/preview/pr-875/posts/mermaid-diagrams/mermaid-3.png" target="_blank" rel="noopener noreferrer" title="Open full-size diagram in a new tab">
-    <img src="https://imjasonh.github.io/playground/preview/pr-875/posts/mermaid-diagrams/mermaid-3.png" alt="Mermaid state diagram" width="399" height="759">
-  </a>
-  <figcaption>Click diagram to open full size in a new tab</figcaption>
-</figure>]]></content:encoded>
-    </item>
+    <lastBuildDate>Tue, 01 Dec 2026 10:36:03 -0500</lastBuildDate>
     <item>
       <title>Uatu: Deterministic Simulation Testing for Wasm</title>
       <link>https://imjasonh.github.io/playground/preview/pr-875/posts/uatu/</link>
