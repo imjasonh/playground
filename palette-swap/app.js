@@ -265,7 +265,7 @@ function loadPaletteList() {
 function paintFile(file) {
   const url = URL.createObjectURL(file);
   const image = new Image();
-  image.onload = function () {
+  image.onload = () => {
     URL.revokeObjectURL(url);
     let width = image.naturalWidth;
     let height = image.naturalHeight;
@@ -280,7 +280,7 @@ function paintFile(file) {
     clearResults();
     runSoon();
   };
-  image.onerror = function () {
+  image.onerror = () => {
     URL.revokeObjectURL(url);
     setStatus("That file could not be read as an image.");
   };
@@ -311,17 +311,17 @@ async function boot() {
   setStatus("Upload an image.");
 }
 
-select.addEventListener("change", function () {
+select.addEventListener("change", () => {
   const palette = selectedPalette();
   if (palette) {
     showSwatches(palette.rgb);
   }
   runSoon();
 });
-benchButton.addEventListener("click", function () {
+benchButton.addEventListener("click", () => {
   runSoon();
 });
-fileInput.addEventListener("change", function () {
+fileInput.addEventListener("change", () => {
   const file = fileInput.files && fileInput.files[0];
   if (file) {
     paintFile(file);

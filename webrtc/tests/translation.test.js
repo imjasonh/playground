@@ -51,7 +51,7 @@ test("feature detectors read the given scope", () => {
   assert.equal(isLanguageDetectorSupported({ LanguageDetector: {} }), true);
   assert.equal(isLanguageDetectorSupported({}), false);
   assert.equal(
-    isSpeechSynthesisSupported({ speechSynthesis: {}, SpeechSynthesisUtterance: function () {} }),
+    isSpeechSynthesisSupported({ speechSynthesis: {}, SpeechSynthesisUtterance: function SpeechSynthesisUtterance() {} }),
     true,
   );
   assert.equal(isSpeechSynthesisSupported({ speechSynthesis: {} }), false);

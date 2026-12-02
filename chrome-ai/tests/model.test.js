@@ -279,7 +279,7 @@ test('usageOf returns null without a usable window', () => {
 
 test('measureUsage uses whichever measure method the session has', async () => {
   const current = {
-    measureContextUsage: async function(input) {
+    async measureContextUsage(input) {
       assert.equal(this, current);
       return input.length;
     },
