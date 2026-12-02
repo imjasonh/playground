@@ -208,7 +208,24 @@ func analyzerRules(t *testing.T, names ...string) string {
 }
 
 func TestRunFix_quiet(t *testing.T) {
-	rules := analyzerRules(t, "js_debugger", "js_no_ternary")
+	rules := analyzerRules(t, "js_debugger")
+	writeFile(t, filepath.Join(rules, "inline_hint", "inline_hint.cue"), `package inline_hint
+import "github.com/imjasonh/pasta/schema"
+inline_hint: schema.#Analyzer & {
+	name: "inline_hint"
+	version: "0.1.0"
+	facts: {}
+	rules: inline_hint: {
+		name: "inline_hint"
+		doc: "hint test rule"
+		languages: ["javascript"]
+		requires: []
+		provides: []
+		match: {node: "ternary_expression"}
+		diagnose: {severity: "hint", message: "ternary expression"}
+	}
+}
+`, 0o644)
 	src := filepath.Join(t.TempDir(), "a.js")
 	writeFile(t, src, "debugger;\nconst x = a ? b : c;\n", 0o644)
 	run := func(flags ...string) (string, int) {
