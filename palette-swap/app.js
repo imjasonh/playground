@@ -252,7 +252,7 @@ function loadPaletteList() {
       setStatus(wrote.error);
       return;
     }
-    palettes.set(item.id, { id: item.id, name: item.name, count: item.count, rgb: rgb });
+    palettes.set(item.id, { id: item.id, name: item.name, count: item.count, rgb });
     const option = document.createElement("option");
     option.value = item.id;
     option.textContent = item.name + " (" + item.count + ")";
