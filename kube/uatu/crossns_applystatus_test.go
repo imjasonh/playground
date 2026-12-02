@@ -221,8 +221,7 @@ func TestUatuCrossNamespaceOwnAndApplyStatus(t *testing.T) {
 			crossNS := uatu.Intn(3)
 			rt := uatu.Pick(routes)
 			st := uatu.Pick(statuses)
-			existing := srv.GetObject(routerGVR, "ns-a", name)
-			if existing == nil {
+			if existing := srv.GetObject(routerGVR, "ns-a", name); existing == nil {
 				_, _ = srv.SeedCreate(routerGVR, &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "uatu.example.dev/v1",
 					"kind":       "Router",

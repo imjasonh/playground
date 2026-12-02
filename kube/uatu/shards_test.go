@@ -161,13 +161,12 @@ func TestUatuShardsAndHandover(t *testing.T) {
 	// Seed 2 Ledger objects.
 	ledgerNames := []string{"l0", "l1"}
 	for _, name := range ledgerNames {
-		_, err := srv.SeedCreate(ledgerGVR, &unstructured.Unstructured{Object: map[string]any{
+		if _, err := srv.SeedCreate(ledgerGVR, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "uatu.example.dev/v1",
 			"kind":       "Ledger",
 			"metadata":   map[string]any{"name": name, "namespace": "default"},
 			"spec":       map[string]any{"target": int64(1 + uatu.Intn(3))},
-		}}, "ext")
-		if err != nil {
+		}}, "ext"); err != nil {
 			t.Fatalf("seed ledger %s: %v", name, err)
 		}
 	}

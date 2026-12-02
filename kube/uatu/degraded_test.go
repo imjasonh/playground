@@ -77,13 +77,12 @@ func TestUatuDegradedAPIServer(t *testing.T) {
 
 	names := []string{"d0", "d1"}
 	// Seed d0 so every run has an active object to degrade against.
-	_, err := srv.SeedCreate(counterGVR, &unstructured.Unstructured{Object: map[string]any{
+	if _, err := srv.SeedCreate(counterGVR, &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "uatu.example.dev/v1",
 		"kind":       "Counter",
 		"metadata":   map[string]any{"name": "d0", "namespace": "default"},
 		"spec":       map[string]any{"target": int64(2)},
-	}}, "ext")
-	if err != nil {
+	}}, "ext"); err != nil {
 		t.Fatalf("seed d0: %v", err)
 	}
 

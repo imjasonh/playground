@@ -231,8 +231,7 @@ func TestUatuReconcileOwnershipAndFinalizers(t *testing.T) {
 			children := uatu.Intn(3)
 			note := uatu.Pick(notes)
 			tag := uatu.Pick(tags)
-			existing := srv.GetObject(widgetGVR, "default", name)
-			if existing == nil {
+			if existing := srv.GetObject(widgetGVR, "default", name); existing == nil {
 				_, _ = srv.SeedCreate(widgetGVR, &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "uatu.example.dev/v1",
 					"kind":       "Widget",

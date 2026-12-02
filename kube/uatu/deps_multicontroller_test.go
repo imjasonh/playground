@@ -157,7 +157,7 @@ func TestUatuMultiControllerDepsAndOwnWrites(t *testing.T) {
 	consumers := []string{"c0", "c1"}
 
 	for i, p := range producers {
-		_, err := srv.SeedCreate(producerGVR, &unstructured.Unstructured{Object: map[string]any{
+		if _, err := srv.SeedCreate(producerGVR, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "uatu.example.dev/v1",
 			"kind":       "Producer",
 			"metadata":   map[string]any{"name": p, "namespace": "default"},
@@ -166,13 +166,12 @@ func TestUatuMultiControllerDepsAndOwnWrites(t *testing.T) {
 				"value":      int64(i + 1),
 				"label":      labels[i],
 			},
-		}}, "ext")
-		if err != nil {
+		}}, "ext"); err != nil {
 			t.Fatalf("seed producer %s: %v", p, err)
 		}
 	}
 	for i, c := range consumers {
-		_, err := srv.SeedCreate(consumerGVR, &unstructured.Unstructured{Object: map[string]any{
+		if _, err := srv.SeedCreate(consumerGVR, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "uatu.example.dev/v1",
 			"kind":       "Consumer",
 			"metadata":   map[string]any{"name": c, "namespace": "default"},
@@ -180,8 +179,7 @@ func TestUatuMultiControllerDepsAndOwnWrites(t *testing.T) {
 				"watchName":  cmNames[i],
 				"watchLabel": labels[i],
 			},
-		}}, "ext")
-		if err != nil {
+		}}, "ext"); err != nil {
 			t.Fatalf("seed consumer %s: %v", c, err)
 		}
 	}

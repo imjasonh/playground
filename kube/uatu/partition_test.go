@@ -150,13 +150,12 @@ func TestUatuPartitionAndSplitBrain(t *testing.T) {
 
 	ledgerNames := []string{"p0", "p1", "p2"}
 	for _, name := range ledgerNames {
-		_, err := srv.SeedCreate(ledgerGVR, &unstructured.Unstructured{Object: map[string]any{
+		if _, err := srv.SeedCreate(ledgerGVR, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "uatu.example.dev/v1",
 			"kind":       "Ledger",
 			"metadata":   map[string]any{"name": name, "namespace": "default"},
 			"spec":       map[string]any{"target": int64(1 + uatu.Intn(3))},
-		}}, "ext")
-		if err != nil {
+		}}, "ext"); err != nil {
 			t.Fatalf("seed ledger %s: %v", name, err)
 		}
 	}

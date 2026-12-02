@@ -82,13 +82,12 @@ func TestUatuOwnWritesAdversarial(t *testing.T) {
 
 	names := []string{"ow0", "ow1"}
 	// Seed ow0 matching env=prod.
-	_, err := srv.SeedCreate(counterGVR, &unstructured.Unstructured{Object: map[string]any{
+	if _, err := srv.SeedCreate(counterGVR, &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "uatu.example.dev/v1",
 		"kind":       "Counter",
 		"metadata":   map[string]any{"name": "ow0", "namespace": "default", "labels": map[string]any{"env": "prod"}},
 		"spec":       map[string]any{"target": int64(2)},
-	}}, "ext")
-	if err != nil {
+	}}, "ext"); err != nil {
 		t.Fatalf("seed ow0: %v", err)
 	}
 

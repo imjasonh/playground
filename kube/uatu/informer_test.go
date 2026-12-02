@@ -162,8 +162,7 @@ func TestUatuInformerAndOwnWrites(t *testing.T) {
 		switch uatu.Intn(7) {
 		case 0: // Create or update target
 			target := uatu.Intn(4)
-			existing := srv.GetObject(counterGVR, "default", name)
-			if existing == nil {
+			if existing := srv.GetObject(counterGVR, "default", name); existing == nil {
 				_, _ = srv.SeedCreate(counterGVR, &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "uatu.example.dev/v1",
 					"kind":       "Counter",
