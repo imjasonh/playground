@@ -25,22 +25,37 @@ css_zero_unit: schema.#Analyzer & {
 		provides: []
 
 		match: {
-			node: "integer_value"
-			children: [{
-				capture: "unit"
-				pattern: {node: "unit"}
-			}]
-			where: [{op: "matches", args: ["@_root", "^0(px|em|rem|pt|pc|in|cm|mm|ex|ch|vh|vw|vmin|vmax)$"]}]
+			node: "declaration"
+			children: [
+				{
+					capture: "prop"
+					pattern: {node: "property_name"}
+				},
+				{
+					capture: "zero"
+					pattern: {
+						node: "integer_value"
+						children: [{
+							capture: "unit"
+							pattern: {node: "unit"}
+						}]
+					}
+				},
+			]
+			where: [
+				{op: "not_matches", args: ["@prop", "^--"]},
+				{op: "matches", args: ["@zero", "^0(px|em|rem|pt|pc|in|cm|mm|ex|ch|vh|vw|vmin|vmax)$"]},
+			]
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "the unit on zero is meaningless; just write `0`"
 		}
 
-		// Replace the entire integer_value with just `0`.
+		// Replace the integer_value with just `0`.
 		rewrite: edits: [{
-			target:      "_root"
+			target:      "zero"
 			replacement: "0"
 		}]
 	}
