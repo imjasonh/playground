@@ -157,6 +157,70 @@ def test_markdown_escapes_html() -> None:
     check("&amp;" in html, "ampersand escaped")
 
 
+def test_markdown_html_p_and_img() -> None:
+    md = (
+        '<p align="center">'
+        '<img src="./esp32c3.png" alt="XIAO ESP32-C3" width="10%"></img>'
+        "</p>\n\n"
+        '<img src="https://example.com/a.png" width="200" height="100" />\n'
+    )
+    rendered = bb.markdown_to_html(md)
+    check(
+        '<p align="center"><img src="./esp32c3.png" alt="XIAO ESP32-C3" width="10%"></p>'
+        in rendered,
+        f"centered html img: {rendered}",
+    )
+    check("<p><p" not in rendered, "p block not double-wrapped")
+    check("</img>" not in rendered, "stray closing img tag stripped")
+    check(
+        '<p><img src="https://example.com/a.png" width="200" height="100"></p>' in rendered,
+        f"standalone html img: {rendered}",
+    )
+
+
+def test_markdown_html_img_rejects_unsafe_attrs() -> None:
+    cases = [
+        '<img src="javascript:alert(1)">',
+        '<img src="./pic.png" onerror="alert(1)">',
+        '<p onclick="alert(1)"><img src="./pic.png"></p>',
+        '<p align="center"><script>alert(1)</script></p>',
+    ]
+    for md in cases:
+        rendered = bb.markdown_to_html(md)
+        check("<img " not in rendered or "onerror" not in rendered, f"onerror escaped: {rendered}")
+        check("<p onclick" not in rendered, f"onclick escaped: {rendered}")
+        check('<img src="javascript:' not in rendered, f"js scheme escaped: {rendered}")
+        check("<script>" not in rendered, f"script inside p escaped: {rendered}")
+
+
+def test_copies_html_img_and_ignores_code_examples() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "posts").mkdir()
+        (root / "posts" / "board.png").write_bytes(b"png")
+        (root / "posts" / "app.md").write_text(
+            "# Hi\n\n"
+            '<p align="center"><img src="./board.png" alt="board" width="10%"></img></p>\n\n'
+            'Inline `<img src="./not-real.png">` and fenced:\n\n'
+            "```html\n"
+            '<img src="./also-not-real.png">\n'
+            "```\n"
+        )
+        dest = root / "out"
+        bb.build(root, dest, base_url="https://example.com/posts")
+        check((dest / "app" / "board.png").is_file(), "html img copied")
+        page = (dest / "app" / "index.html").read_text()
+        check(
+            '<p align="center"><img src="./board.png" alt="board" width="10%"></p>' in page,
+            f"rendered html img in page: {page}",
+        )
+        feed = (dest / "feed.xml").read_text()
+        check(
+            'src="https://example.com/posts/app/board.png"' in feed,
+            "html img src absolutized in feed",
+        )
+
+
 def test_underscore_emphasis_skips_identifiers() -> None:
     html = bb.render_inline("see file_match and _before_ LLMs")
     check("file_match" in html, "identifier underscores kept")
