@@ -240,7 +240,7 @@ export function gameDataOf(state) {
   if (!state || typeof state !== "object") return null;
   if (state.game_data && typeof state.game_data === "object") return state.game_data;
   if (state.gameData && typeof state.gameData === "object") return state.gameData;
-  if (Object.prototype.hasOwnProperty.call(state, "playTimeSeconds")) return state;
+  if (Object.hasOwn(state, "playTimeSeconds")) return state;
   return null;
 }
 
