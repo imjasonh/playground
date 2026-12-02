@@ -40,7 +40,7 @@ js_no_unneeded_ternary: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "ternary that should be a boolean or ||"
 		}
 	}
@@ -59,7 +59,7 @@ js_no_unneeded_ternary: schema.#Analyzer & {
 			where: [{op: "same_ident", args: ["@cond", "@cons"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "x ? x : y"
 		}
 	}

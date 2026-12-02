@@ -56,7 +56,7 @@ export function createHistory(ctx) {
   async function load() {
     if (!state.source) return;
     const path = state.historyPath;
-    dom.historyBranch.textContent = path ? path : currentLabel();
+    dom.historyBranch.textContent = path || currentLabel();
     renderCompare();
     dom.commitList.replaceChildren(el('li', 'commit-item muted', 'Loading…'));
     try {

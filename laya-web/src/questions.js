@@ -12,7 +12,7 @@ export function parseOptionLine(line) {
   }
   const label = trimmed.slice(0, colon).trim();
   const description = trimmed.slice(colon + 1).trim();
-  return { label, description: description ? description : null };
+  return { label, description: description || null };
 }
 
 export function linesOf(text) {
