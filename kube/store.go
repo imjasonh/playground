@@ -259,6 +259,13 @@ func (s *store[T, P]) beginList() {
 func (s *store[T, P]) replace(items map[Key]*T, bad map[Key]*decodeError) (changes []change[T], fresh []*decodeError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
+	prevWrites := make(map[Key]*ownWrite[T], len(s.writes))
+	for k, w := range s.writes {
+		if w.live(now) {
+			prevWrites[k] = w
+		}
+	}
 	clear(s.writes)
 	s.listing = false
 	for k, e := range bad {
@@ -267,21 +274,39 @@ func (s *store[T, P]) replace(items map[Key]*T, bad map[Key]*decodeError) (chang
 		}
 	}
 	s.skipped = bad
+	var toRemove []Key
 	for _, byName := range s.objs {
 		for name, old := range byName {
 			k := Key{Namespace: metaOf[T, P](old).Namespace, Name: name}
 			if _, ok := items[k]; !ok {
-				changes = append(changes, change[T]{old: old})
+				toRemove = append(toRemove, k)
+				prev := old
+				if w, ok := prevWrites[k]; ok {
+					prev = w.obj
+					delete(prevWrites, k)
+				}
+				if prev != nil {
+					changes = append(changes, change[T]{old: prev})
+				}
 			}
 		}
 	}
-	for _, c := range changes {
-		s.removeLocked(metaOf[T, P](c.old).Key())
+	for _, k := range toRemove {
+		s.removeLocked(k)
 	}
-	for _, obj := range items {
+	for k, w := range prevWrites {
+		if _, ok := items[k]; !ok && w.obj != nil {
+			changes = append(changes, change[T]{old: w.obj})
+		}
+	}
+	for k, obj := range items {
 		old := s.putLocked(obj)
-		if old == nil || metaOf[T, P](old).ResourceVersion != metaOf[T, P](obj).ResourceVersion {
-			changes = append(changes, change[T]{old: old, new: obj})
+		prev := old
+		if w, ok := prevWrites[k]; ok {
+			prev = w.obj
+		}
+		if prev == nil || metaOf[T, P](prev).ResourceVersion != metaOf[T, P](obj).ResourceVersion {
+			changes = append(changes, change[T]{old: prev, new: obj})
 		}
 	}
 	return changes, fresh

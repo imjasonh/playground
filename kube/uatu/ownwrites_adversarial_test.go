@@ -201,6 +201,15 @@ func TestUatuOwnWritesAdversarial(t *testing.T) {
 	unmatched := sawUnmatched
 	mu.Unlock()
 
+	if !converged {
+		for _, c := range srv.ListObjects(counterGVR) {
+			t.Logf("counter %s/%s labels=%v spec=%v status=%v gen=%d", c.GetNamespace(), c.GetName(), c.GetLabels(), c.Object["spec"], c.Object["status"], c.GetGeneration())
+		}
+		for _, cm := range srv.ListObjects(cmGVR) {
+			t.Logf("cm %s/%s labels=%v anns=%v data=%v", cm.GetNamespace(), cm.GetName(), cm.GetLabels(), cm.GetAnnotations(), cm.Object["data"])
+		}
+	}
+
 	uatu.Always(t, "watch_selector_never_reconciled_unmatched", !unmatched,
 		"controller reconciled a Counter that did not match WatchSelector env=prod")
 	uatu.Always(t, "ownwrites_adversarial_converged", converged,
