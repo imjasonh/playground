@@ -59,6 +59,7 @@ type apiServer struct {
 	ambiguousWrite   func(clientID string, r *http.Request) *apierrors.StatusError
 	latency          time.Duration
 	lagClients       map[string]bool
+	lagGVRs          map[schema.GroupVersionResource]bool
 	faultFn          func(clientID string, r *http.Request) *apierrors.StatusError
 	onWrite          func(gvr schema.GroupVersionResource, subresource string, oldObj, newObj *unstructured.Unstructured)
 	stats            apiStats
@@ -105,6 +106,7 @@ func newAPIServer() *apiServer {
 		watchers:       map[*watchStream]struct{}{},
 		streamingLists: true,
 		lagClients:     map[string]bool{},
+		lagGVRs:        map[schema.GroupVersionResource]bool{},
 	}
 	// Register built-in resources that kube controllers and tests use.
 	builtins := []resourceDef{
@@ -185,6 +187,33 @@ func (s *apiServer) SetWatchLag(clientID string, lag bool) {
 			w.setLag(true)
 		}
 	}
+}
+
+// SetWatchLagGVR pauses or resumes watch delivery for a single GVR across all
+// clients, simulating per-resource watch cache lag in kube-apiserver.
+func (s *apiServer) SetWatchLagGVR(gvr schema.GroupVersionResource, lag bool) {
+	s.mu.Lock()
+	if lag {
+		s.lagGVRs[gvr] = true
+	} else {
+		delete(s.lagGVRs, gvr)
+	}
+	var affected []*watchStream
+	for w := range s.watchers {
+		if w.gvr == gvr {
+			affected = append(affected, w)
+		}
+	}
+	s.mu.Unlock()
+	for _, w := range affected {
+		w.setLag(lag || s.isClientLagged(w.clientID))
+	}
+}
+
+func (s *apiServer) isClientLagged(clientID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lagClients[clientID]
 }
 
 // Compact advances the compaction watermark past the current resourceVersion,
@@ -1512,7 +1541,7 @@ func (s *apiServer) handleWatch(clientID string, req *http.Request, gvr schema.G
 		fsel:        fsel,
 		partialMeta: wantsPartialMeta(req.Header.Get("Accept")),
 		pw:          pw,
-		lag:         s.lagClients[clientID],
+		lag:         s.lagClients[clientID] || s.lagGVRs[gvr],
 		notify:      make(chan struct{}, 1),
 		closeCh:     make(chan struct{}),
 	}

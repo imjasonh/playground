@@ -65,6 +65,16 @@ mid-stream watch drops, per-client watch lag, and transient HTTP errors.
   (`NOSPACE`), in-band watch `ERROR` events, truncated watch frames, streaming
   list cuts (`maxListCuts` fallback), high API latency, and corrupt/schema-drifted
   objects in etcd alongside healthy siblings.
+- [`deps_multicontroller_test.go`](deps_multicontroller_test.go)
+  (`TestUatuMultiControllerDepsAndOwnWrites`): two controllers in one `Manager`
+  sharing a `ConfigMap` cache (`Producer` owning/updating/relabeling/pruning via
+  `ownWrites`, `Consumer` reading via `Get` and `List` with `MatchingLabels`)
+  under per-GVR watch lag and `410 Gone` relists.
+- [`lifecycle_test.go`](lifecycle_test.go)
+  (`TestUatuPermanentRetryDeleteAndEvents`): `Permanent` errors woken by
+  dynamic `Get` dependencies, `RetryAfter` + `LastError` propagation,
+  `kube.Delete` UID preconditions under concurrent recreate, and `Eventf`
+  series coalescing/drain under transient event store faults.
 
 ## Running
 

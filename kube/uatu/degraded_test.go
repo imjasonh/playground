@@ -34,11 +34,12 @@ import (
 func TestUatuDegradedAPIServer(t *testing.T) {
 	srv := newAPIServer()
 
-	// Optionally cut the first 4 streaming lists before the initial-events-end
-	// bookmark to exercise informer.go's maxListCuts fallback to paginated lists.
+	// Optionally cut the first 8 streaming lists before the initial-events-end
+	// bookmark so at least one of the 2 informers reliably hits maxListCuts (3)
+	// and falls back to paginated lists.
 	cutInitial := uatu.Chance(1, 3)
 	if cutInitial {
-		srv.SetCutStreamingLists(4)
+		srv.SetCutStreamingLists(8)
 	}
 
 	rec := &counterReconciler{
@@ -193,7 +194,6 @@ func TestUatuDegradedAPIServer(t *testing.T) {
 	srv.SetFault(nil)
 	srv.SetAmbiguousWrite(nil)
 	srv.SetLatency(0)
-	srv.SetCutStreamingLists(0)
 
 	healthyConverged := waitUntil(t, 20*time.Second, func() bool {
 		srv.RunGC()
