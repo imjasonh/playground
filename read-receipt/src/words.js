@@ -27,8 +27,8 @@ export function findWords(pieces) {
   // The word that the next piece continues if that piece starts with one.
   let open = null;
   pieces.forEach((piece, i) => {
-    if (piece.breakBefore) open = null;
-    if (!piece.text) return;
+    if (piece.breakBefore) { open = null; }
+    if (!piece.text) { return; }
     for (const match of piece.text.matchAll(/\S+/g)) {
       const slice = {
         piece: i,
@@ -42,7 +42,7 @@ export function findWords(pieces) {
         words.push(open);
       }
     }
-    if (/\s$/.test(piece.text)) open = null;
+    if (/\s$/.test(piece.text)) { open = null; }
   });
   return words;
 }
@@ -80,7 +80,7 @@ export function wrapWords(root) {
   let lastBlock = null;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node instanceof Element) {
-      if (BLOCKS.has(node.tagName)) pendingBreak = true;
+      if (BLOCKS.has(node.tagName)) { pendingBreak = true; }
       continue;
     }
     const text = /** @type {!Text} */ (node);
@@ -107,12 +107,12 @@ export function wrapWords(root) {
   const spans = words.map(() => []);
   nodes.forEach((node, i) => {
     const slices = slicesByNode[i];
-    if (!slices.length) return;
+    if (!slices.length) { return; }
     const text = node.data;
     const fragment = doc.createDocumentFragment();
     let at = 0;
     for (const {start, end, word} of slices) {
-      if (start > at) fragment.append(text.slice(at, start));
+      if (start > at) { fragment.append(text.slice(at, start)); }
       const span = doc.createElement('span');
       span.className = 'word';
       span.textContent = text.slice(start, end);
@@ -120,7 +120,7 @@ export function wrapWords(root) {
       spans[word].push(span);
       at = end;
     }
-    if (at < text.length) fragment.append(text.slice(at));
+    if (at < text.length) { fragment.append(text.slice(at)); }
     node.replaceWith(fragment);
   });
   return spans;

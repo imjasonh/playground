@@ -12,8 +12,8 @@ import { concatBytes, encodeUtf8, hexToBytes } from "../src/hex.js";
 
 test("parseCommit extracts tree, parents, identities, and message", () => {
   const body =
-    "tree " + "a".repeat(40) + "\n" +
-    "parent " + "b".repeat(40) + "\n" +
+    `tree ${"a".repeat(40)}\n` +
+    `parent ${"b".repeat(40)}\n` +
     "author Ann <ann@example.com> 1700000000 +0000\n" +
     "committer Bob <bob@example.com> 1700000005 -0500\n" +
     "\n" +
@@ -51,7 +51,7 @@ test("treeEntryType maps modes", () => {
 
 test("parseTag reads the tagged object and metadata", () => {
   const body =
-    "object " + "e".repeat(40) + "\n" +
+    `object ${"e".repeat(40)}\n` +
     "type commit\n" +
     "tag v1.0\n" +
     "tagger Ann <ann@example.com> 1700000000 +0000\n" +

@@ -36,7 +36,7 @@ js_no_useless_rename: schema.#Analyzer & {
 			where: [{op: "same_ident", args: ["@name", "@alias"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "import { x as x }"
 		}
 	}
@@ -54,7 +54,7 @@ js_no_useless_rename: schema.#Analyzer & {
 			where: [{op: "same_ident", args: ["@name", "@alias"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "export { x as x }"
 		}
 	}

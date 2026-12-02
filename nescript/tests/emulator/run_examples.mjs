@@ -300,8 +300,8 @@ async function main() {
         await writePng(path.join(actualDir, `${rom.name}.png`), rgba);
         await fs.writeFile(path.join(actualDir, `${rom.name}.wav`), wav());
         const missing = [];
-        if (!pngExists) missing.push("png");
-        if (!audioExists) missing.push("audio");
+        if (!pngExists) { missing.push("png"); }
+        if (!audioExists) { missing.push("audio"); }
         const reason = `missing golden(s): ${missing.join(", ")} — run with UPDATE_GOLDENS=1 to create`;
         results.push({ name: rom.name, status: "MISSING", reason });
         console.log(`MISS  ${rom.name.padEnd(28)} ${reason}`);
@@ -392,7 +392,7 @@ async function main() {
     }
   }
 
-  if (failures > 0) process.exit(1);
+  if (failures > 0) { process.exit(1); }
 }
 
 main().catch((err) => {

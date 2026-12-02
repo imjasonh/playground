@@ -42,10 +42,10 @@ export function createGrid(meta, data) {
   }
 
   function indexAt(lat, lon) {
-    if (!contains(lat, lon)) return -1;
+    if (!contains(lat, lon)) { return -1; }
     const col = Math.floor((lon - west) / cellDeg);
     const row = Math.floor((north - lat) / cellDeg);
-    if (col < 0 || col >= width || row < 0 || row >= height) return -1;
+    if (col < 0 || col >= width || row < 0 || row >= height) { return -1; }
     return row * width + col;
   }
 
@@ -82,7 +82,7 @@ export function createGrid(meta, data) {
  */
 export function pickGrid(grids, lat, lon, prefer = "finest") {
   const hits = grids.filter((g) => g.contains(lat, lon));
-  if (!hits.length) return null;
+  if (!hits.length) { return null; }
   if (prefer === "broadest") {
     return hits.reduce((a, b) => {
       const ea = (a.meta.east - a.meta.west) * (a.meta.north - a.meta.south);
@@ -110,8 +110,8 @@ export function gridsForRose(grids, lat, lon) {
 export function pickGridForTarget(grids, lat, lon, targetPeople) {
   const fine = pickGrid(grids, lat, lon, "finest");
   const broad = pickGrid(grids, lat, lon, "broadest");
-  if (!fine) return broad;
-  if (!broad) return fine;
+  if (!fine) { return broad; }
+  if (!broad) { return fine; }
   if (targetPeople <= 250_000 && fine.meta.cellDeg < broad.meta.cellDeg) {
     return fine;
   }

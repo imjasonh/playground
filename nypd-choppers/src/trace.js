@@ -22,19 +22,19 @@ const FLAG_NEW_LEG = 2;
  * @returns {Array} samples: {hex,r,flight,t,lat,lon,alt,gs,track,ground,leg}
  */
 export function parseTrace(trace) {
-  if (!trace || !Array.isArray(trace.trace)) return [];
+  if (!trace || !Array.isArray(trace.trace)) { return []; }
   const base = Number(trace.timestamp);
-  if (!Number.isFinite(base)) return [];
+  if (!Number.isFinite(base)) { return []; }
 
   const hex = String(trace.icao || trace.hex || "").toUpperCase();
   const reg = trace.r ? String(trace.r).trim() : null;
 
   const samples = [];
   for (const entry of trace.trace) {
-    if (!Array.isArray(entry) || entry.length < 3) continue;
+    if (!Array.isArray(entry) || entry.length < 3) { continue; }
     const lat = num(entry[1]);
     const lon = num(entry[2]);
-    if (lat == null || lon == null) continue;
+    if (lat == null || lon == null) { continue; }
 
     const altRaw = entry[3];
     const ground = altRaw === "ground";

@@ -76,9 +76,9 @@
   function buffersEqual(a, b) {
     const x = new Uint8Array(a);
     const y = new Uint8Array(b);
-    if (x.length !== y.length) return false;
+    if (x.length !== y.length) { return false; }
     for (let i = 0; i < x.length; i += 1) {
-      if (x[i] !== y[i]) return false;
+      if (x[i] !== y[i]) { return false; }
     }
     return true;
   }
@@ -115,7 +115,7 @@
   // https:// page (blocked as mixed content).
   function warnAboutBase() {
     const base = getApiBase();
-    if (!base) return;
+    if (!base) { return; }
     if (!/^https?:\/\//i.test(base)) {
       log("Worker URL should start with https:// (or http:// for localhost).", "warn");
       return;
@@ -167,7 +167,7 @@
       if (node) {
         setBadge(node.querySelector(".badge"), ok ? "yes" : "no", ok ? "ok" : "bad");
       }
-      allOk = allOk && ok;
+      allOk &&= ok;
     }
     return allOk;
   }
@@ -237,9 +237,9 @@
   /* -------------------------- subscription state ------------------------- */
 
   async function currentSubscription() {
-    if (!support.serviceWorker()) return null;
+    if (!support.serviceWorker()) { return null; }
     const reg = await navigator.serviceWorker.getRegistration();
-    if (!reg) return null;
+    if (!reg) { return null; }
     return reg.pushManager.getSubscription();
   }
 
@@ -394,9 +394,9 @@
       const request = { payload };
 
       const ttl = parseInt(el.notifyTtl.value, 10);
-      if (!Number.isNaN(ttl) && ttl >= 0) request.ttl = ttl;
-      if (el.notifyUrgency.value) request.urgency = el.notifyUrgency.value;
-      if (el.notifyTopic.value.trim()) request.topic = el.notifyTopic.value.trim();
+      if (!Number.isNaN(ttl) && ttl >= 0) { request.ttl = ttl; }
+      if (el.notifyUrgency.value) { request.urgency = el.notifyUrgency.value; }
+      if (el.notifyTopic.value.trim()) { request.topic = el.notifyTopic.value.trim(); }
 
       if (el.onlyThisDevice.checked) {
         const sub = await currentSubscription();
@@ -451,15 +451,15 @@
     }
     el.apiBase.value = (fromQuery || stored || "").trim();
     // Persist a URL passed via ?api= so it survives a reload without the param.
-    if (fromQuery) saveApiBase();
+    if (fromQuery) { saveApiBase(); }
 
     const ok = refreshSupport();
     refreshPermission();
 
-    if (!ok) {
-      log("Your browser can't run this demo. iOS Safari requires installing the page to the Home Screen first.", "warn");
-    } else {
+    if (ok) {
       log("Ready. Set your Worker URL, then Subscribe.");
+    } else {
+      log("Your browser can't run this demo. iOS Safari requires installing the page to the Home Screen first.", "warn");
     }
 
     el.checkBtn.addEventListener("click", () => {
@@ -487,7 +487,7 @@
       navigator.serviceWorker
         .getRegistration()
         .then((reg) => {
-          if (reg) activeRegistration = reg;
+          if (reg) { activeRegistration = reg; }
           return refreshSubscriptionState();
         })
         .catch(() => {});

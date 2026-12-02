@@ -24,11 +24,11 @@ export const LIMITS = {
 } as const;
 
 export function clampMaxTurns(value: number): number {
-  if (!Number.isFinite(value) || value < 1) return LIMITS.DEFAULT_MAX_TURNS;
+  if (!Number.isFinite(value) || value < 1) { return LIMITS.DEFAULT_MAX_TURNS; }
   return Math.min(Math.floor(value), LIMITS.MAX_MAX_TURNS);
 }
 
 export function clampLives(value: number): number {
-  if (!Number.isFinite(value) || value < 1) return LIMITS.DEFAULT_LIVES;
+  if (!Number.isFinite(value) || value < 1) { return LIMITS.DEFAULT_LIVES; }
   return Math.min(Math.floor(value), LIMITS.MAX_LIVES);
 }

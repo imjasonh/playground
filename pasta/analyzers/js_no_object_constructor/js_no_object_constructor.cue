@@ -39,7 +39,7 @@ js_no_object_constructor: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Object() / new Object() with no arguments"
 		}
 	}
@@ -60,7 +60,7 @@ js_no_object_constructor: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Object() call with no arguments"
 		}
 	}

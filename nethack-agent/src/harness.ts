@@ -60,7 +60,7 @@ export type RunOptions = {
 };
 
 export async function runSession(options: RunOptions): Promise<RunRecord> {
-  if (options.notebookDir) assertLearningGame(options.game);
+  if (options.notebookDir) { assertLearningGame(options.game); }
   const lives = clampLives(options.lives);
   const maxTurns = clampMaxTurns(options.maxTurns);
   const id = randomUUID();
@@ -228,7 +228,7 @@ async function playLife(input: {
             observation = await game.sendKeys(keys.keys);
             finalScreen = observation.screen;
           }
-          if (ack) pendingAcks.push(ack);
+          if (ack) { pendingAcks.push(ack); }
         }
 
         actions.push({
@@ -329,7 +329,7 @@ function keysToSend(
 ): { keys: string; error?: string } {
   if (action.run) {
     const procedure = lookupProcedure(memory, action.run);
-    if (!procedure) return { keys: "", error: `unknown sequence ${action.run}` };
+    if (!procedure) { return { keys: "", error: `unknown sequence ${action.run}` }; }
     return { keys: procedure.keys };
   }
   return { keys: action.keys };
@@ -438,14 +438,14 @@ function renderTranscript(run: RunRecord): string {
   for (const life of run.lives) {
     chunks.push(`=== life ${life.life} ${life.exitReason} turns ${life.turns} ===`);
     const lifeCost = formatLifeUsageCost(life);
-    if (lifeCost) chunks.push(lifeCost);
-    if (life.error) chunks.push(`error: ${life.error}`);
+    if (lifeCost) { chunks.push(lifeCost); }
+    if (life.error) { chunks.push(`error: ${life.error}`); }
     for (const turn of life.actions) {
       chunks.push(`--- turn ${turn.turn} ---`);
-      if (turn.sentKeys) chunks.push(`sent ${JSON.stringify(turn.sentKeys)}`);
-      if (turn.action?.note) chunks.push(`note ${turn.action.note}`);
-      if (turn.action?.run) chunks.push(`run ${turn.action.run}`);
-      if (turn.parseError) chunks.push(`parse ${turn.parseError}`);
+      if (turn.sentKeys) { chunks.push(`sent ${JSON.stringify(turn.sentKeys)}`); }
+      if (turn.action?.note) { chunks.push(`note ${turn.action.note}`); }
+      if (turn.action?.run) { chunks.push(`run ${turn.action.run}`); }
+      if (turn.parseError) { chunks.push(`parse ${turn.parseError}`); }
       chunks.push(turn.screenAfter, "");
     }
     if (life.debrief?.action?.note) {

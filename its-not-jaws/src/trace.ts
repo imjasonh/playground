@@ -55,14 +55,12 @@ export function joinStreamChunks(chunks: string[]): string {
  */
 export function stripMoveFences(text: string): string {
   let out = text.replace(/```(?:json)?\s*([\s\S]*?)```/gi, (full, body: string) => {
-    if (parseMove(full) || parseMove(body)) return "";
+    if (parseMove(full) || parseMove(body)) { return ""; }
     return full;
   });
 
   // Trailing bare JSON move (some models omit fences).
-  out = out.replace(/\s*(\{[\s\S]*\})\s*$/u, (full, body: string) => {
-    return parseMove(body) ? "" : full;
-  });
+  out = out.replace(/\s*(\{[\s\S]*\})\s*$/u, (full, body: string) => (parseMove(body) ? "" : full));
 
   return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }

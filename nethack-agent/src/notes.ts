@@ -11,7 +11,7 @@ const NOT_A_TRACE = new Set(["buy", "bun", "hub", "hum", "nun", "yum", "bub", "n
  */
 export function noteRefusal(text: string): string | undefined {
   const collapsed = text.replace(/\s+/g, " ").trim();
-  if (!collapsed) return "note is empty";
+  if (!collapsed) { return "note is empty"; }
   if (/^(?:n\d+|t\d+|life\s*\d+|life\d+)\b/i.test(collapsed)) {
     return "a turn log, not a claim that survives this screen";
   }
@@ -95,9 +95,9 @@ function unquoted(text: string): string {
 
 function hasKeyTrace(text: string): boolean {
   return text.split(/[^A-Za-z.]+/).some((token) => {
-    if (token.length < 3) return false;
+    if (token.length < 3) { return false; }
     const lower = token.toLowerCase();
-    if (NOT_A_TRACE.has(lower)) return false;
+    if (NOT_A_TRACE.has(lower)) { return false; }
     return [...lower].every((ch) => KEY_LETTERS.has(ch));
   });
 }
@@ -105,7 +105,7 @@ function hasKeyTrace(text: string): boolean {
 function hasMapFragment(text: string): boolean {
   return text.split(/\s+/).some((token) => {
     const core = token.replace(/^[^#.|+\-@]+|[^#.|+\-@]+$/g, "");
-    if (core.length < 4) return false;
+    if (core.length < 4) { return false; }
     const drawing = [...core].filter((ch) => "#.|+-@".includes(ch)).length;
     const letters = [...core].filter((ch) => /[A-Za-z]/.test(ch)).length;
     return drawing >= 3 && letters === 0;
@@ -114,32 +114,32 @@ function hasMapFragment(text: string): boolean {
 
 function screenLogScore(text: string): number {
   let score = 0;
-  if (/(?:^|\s)@\b/.test(text)) score += 1;
+  if (/(?:^|\s)@\b/.test(text)) { score += 1; }
   if (/\b(?:mid-room|this room|start room|start-room|east strip|west strip)\b/i.test(text)) {
     score += 2;
   }
-  if (/\bturns left\b/i.test(text)) score += 3;
-  if (/\b(?:probe|retreat)\b/i.test(text)) score += 2;
-  if (hasMapFragment(text)) score += 2;
+  if (/\bturns left\b/i.test(text)) { score += 3; }
+  if (/\b(?:probe|retreat)\b/i.test(text)) { score += 2; }
+  if (hasMapFragment(text)) { score += 2; }
   if (
     /\bthen\b/i.test(text) &&
     /\b(?:west|east|north|south|door|room|corridor|gap)\b/i.test(text)
   ) {
     score += 2;
   }
-  if (/\b\d+\s*->\s*\d+/.test(text)) score += 2;
+  if (/\b\d+\s*->\s*\d+/.test(text)) { score += 2; }
   if (/\b(?:go|push|flee|leave|walk)\s+(?:west|east|north|south|back)\b/i.test(text)) {
     score += 2;
   }
-  if (/\b(?:next|try)\s+(?:west|east|north|south)\b/i.test(text)) score += 2;
+  if (/\b(?:next|try)\s+(?:west|east|north|south)\b/i.test(text)) { score += 2; }
   return score;
 }
 
 function isPictureLine(line: string): boolean {
   const trimmed = line.trim();
-  if (!trimmed) return true;
+  if (!trimmed) { return true; }
   const chars = [...trimmed].filter((ch) => ch !== " ");
-  if (chars.length < 3) return true;
+  if (chars.length < 3) { return true; }
   const letters = chars.filter((ch) => /[A-Za-z]/.test(ch)).length;
   return letters / chars.length < 0.25;
 }

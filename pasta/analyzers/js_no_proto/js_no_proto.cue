@@ -35,7 +35,7 @@ js_no_proto: schema.#Analyzer & {
 			where: [{op: "eq", args: ["@prop", "__proto__"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "__proto__ property"
 		}
 	}

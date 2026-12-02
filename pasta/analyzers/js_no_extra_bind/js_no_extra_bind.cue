@@ -48,7 +48,7 @@ js_no_extra_bind: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  ".bind(this) on a function that does not use this"
 		}
 	}

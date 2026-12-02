@@ -34,10 +34,13 @@ js_no_useless_concat: schema.#Analyzer & {
 				operator: {capture: "op"}
 				right: {capture: "right", pattern: {node: "string"}}
 			}
-			where: [{op: "token_eq", args: ["@op", "+"]}]
+			where: [
+				{op: "token_eq", args: ["@op", "+"]},
+				{op: "not_matches", args: ["@_root", "\\n"]},
+			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "concatenation of two string literals"
 		}
 	}

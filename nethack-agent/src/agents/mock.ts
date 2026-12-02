@@ -25,7 +25,7 @@ export const createMockAgent: AgentFactory = async (options) => {
       };
     },
     async getBilledUsage() {
-      if (!script.billed) return { usage: emptyUsage() };
+      if (!script.billed) { return { usage: emptyUsage() }; }
       return {
         usage: script.billed.usage,
         rawCostCents: script.billed.rawCostCents,

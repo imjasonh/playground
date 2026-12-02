@@ -34,7 +34,7 @@ ruby_double_negation: schema.#Analyzer & {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "`!!` converts to boolean via a double negative; prefer an explicit predicate"
 		}
 	}

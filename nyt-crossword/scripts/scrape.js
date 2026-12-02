@@ -101,7 +101,7 @@ function createPacer(intervalMs) {
     const at = Math.max(now, next);
     next = at + intervalMs;
     const wait = at - now;
-    if (wait > 0) await sleep(wait);
+    if (wait > 0) { await sleep(wait); }
   };
 }
 
@@ -152,7 +152,7 @@ async function readCompleted(path) {
   try {
     return completedDates(JSON.parse(await readFile(path, "utf8")));
   } catch (err) {
-    if (err && err.code === "ENOENT") return new Set();
+    if (err && err.code === "ENOENT") { return new Set(); }
     throw err;
   }
 }
@@ -162,7 +162,7 @@ async function readPrevious(path) {
     const raw = await readFile(path, "utf8");
     return { doc: normalizeDoc(JSON.parse(raw)), raw };
   } catch (err) {
-    if (err && err.code === "ENOENT") return { doc: normalizeDoc(null), raw: "" };
+    if (err && err.code === "ENOENT") { return { doc: normalizeDoc(null), raw: "" }; }
     throw err;
   }
 }
@@ -176,7 +176,7 @@ async function main() {
   }
   const start = requireDate(process.env.NYT_START || DEFAULT_START, "NYT_START");
   const end = requireDate(process.env.NYT_END || todayInNewYork(), "NYT_END");
-  if (start > end) throw new Error(`NYT_START ${start} is after NYT_END ${end}`);
+  if (start > end) { throw new Error(`NYT_START ${start} is after NYT_END ${end}`); }
 
   const dataDir = resolve(process.argv[2] || process.env.NYT_DATA_DIR || join(APP_DIR, "data"));
   const outPath = join(dataDir, "stats.json");
@@ -223,14 +223,14 @@ async function main() {
     try {
       const body = await fetchJson(stateUrl(ids));
       const states = body && Array.isArray(body.states) ? body.states : null;
-      if (!states) throw new Error(`State response had no states array for ${ids.length} puzzles`);
+      if (!states) { throw new Error(`State response had no states array for ${ids.length} puzzles`); }
       for (const state of states) {
         const id = Number(state && state.puzzle_id);
         const puzzle = byId.get(id);
         const data = gameDataOf(state);
-        if (!puzzle || !data) continue;
+        if (!puzzle || !data) { continue; }
         Object.assign(puzzle, applyPlayTime(puzzle, data));
-        if (puzzle.seconds > 0) timedIds.add(puzzle.id);
+        if (puzzle.seconds > 0) { timedIds.add(puzzle.id); }
       }
     } catch (err) {
       failed += 1;

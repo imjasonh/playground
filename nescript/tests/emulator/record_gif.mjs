@@ -95,7 +95,7 @@ for (let i = 0; i < totalFrames; i += stride) {
   const rgba = emu.pixels();
   // gifenc wants a Uint8Array or Uint8ClampedArray of RGBA pixels.
   frames.push(new Uint8Array(rgba));
-  if (i % 20 === 0) process.stdout.write(".");
+  if (i % 20 === 0) { process.stdout.write("."); }
 }
 process.stdout.write("\n");
 

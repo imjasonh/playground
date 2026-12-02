@@ -44,7 +44,7 @@ js_no_useless_call: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@prop", "^(call|apply)$"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  ".call/.apply with null or undefined this"
 		}
 	}

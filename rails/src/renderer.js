@@ -11,7 +11,7 @@ export class BoardRenderer {
     this.sourcesByComm = new Map();
     for (const c of mapData.cities) {
       for (const comm of c.commodities) {
-        if (!this.sourcesByComm.has(comm)) this.sourcesByComm.set(comm, []);
+        if (!this.sourcesByComm.has(comm)) { this.sourcesByComm.set(comm, []); }
         this.sourcesByComm.get(comm).push(c);
       }
     }
@@ -159,7 +159,7 @@ export class BoardRenderer {
 
     // 7. Major City Red Hubs (filled translucent crimson polygon around hub mileposts)
     for (const city of this.map.cities) {
-      if (city.size !== "major") continue;
+      if (city.size !== "major") { continue; }
       const center = this.mpById.get(city.center_mp);
       ctx.beginPath();
       ctx.arc(center.x, center.y, 1.18, 0, Math.PI * 2);
@@ -191,7 +191,7 @@ export class BoardRenderer {
         } else if (eff.type === "strike") {
           for (const cid of eff.cities) {
             const c = this.cityById.get(cid);
-            if (!c) continue;
+            if (!c) { continue; }
             const mp = this.mpById.get(c.center_mp);
             ctx.beginPath();
             ctx.arc(mp.x, mp.y, eff.radius * 0.92, 0, Math.PI * 2);
@@ -209,7 +209,7 @@ export class BoardRenderer {
     if (view.reachableSet && view.reachableSet.size > 0) {
       for (const id of view.reachableSet) {
         const mp = this.mpById.get(id);
-        if (!mp) continue;
+        if (!mp) { continue; }
         ctx.beginPath();
         ctx.arc(mp.x, mp.y, 0.26, 0, Math.PI * 2);
         ctx.fillStyle = "rgba(56, 189, 248, 0.32)";
@@ -222,7 +222,7 @@ export class BoardRenderer {
       const byEdge = new Map();
       for (const t of view.state.tracks) {
         const k = t.a < t.b ? `${t.a}-${t.b}` : `${t.b}-${t.a}`;
-        if (!byEdge.has(k)) byEdge.set(k, []);
+        if (!byEdge.has(k)) { byEdge.set(k, []); }
         byEdge.get(k).push(t);
       }
 
@@ -378,13 +378,13 @@ export class BoardRenderer {
     if (view.state?.players) {
       const byPos = new Map();
       for (const p of view.state.players) {
-        if (p.train_pos == null) continue;
-        if (!byPos.has(p.train_pos)) byPos.set(p.train_pos, []);
+        if (p.train_pos == null) { continue; }
+        if (!byPos.has(p.train_pos)) { byPos.set(p.train_pos, []); }
         byPos.get(p.train_pos).push(p);
       }
       for (const [mpId, list] of byPos.entries()) {
         const mp = this.mpById.get(mpId);
-        if (!mp) continue;
+        if (!mp) { continue; }
         list.forEach((p, idx) => {
           const ox = (idx - (list.length - 1) / 2) * 0.42;
           const tx = mp.x + ox;
@@ -434,7 +434,7 @@ export class BoardRenderer {
       for (const [aId, bId] of edges) {
         const a = this.mpById.get(aId);
         const b = this.mpById.get(bId);
-        if (!a || !b) continue;
+        if (!a || !b) { continue; }
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
@@ -457,7 +457,7 @@ export class BoardRenderer {
   tracePoly(ctx, pts) {
     ctx.beginPath();
     pts.forEach(([x, y], i) => {
-      if (i === 0) ctx.moveTo(x, y);
+      if (i === 0) { ctx.moveTo(x, y); }
       else ctx.lineTo(x, y);
     });
     ctx.closePath();
@@ -466,7 +466,7 @@ export class BoardRenderer {
   traceLine(ctx, pts) {
     ctx.beginPath();
     pts.forEach(([x, y], i) => {
-      if (i === 0) ctx.moveTo(x, y);
+      if (i === 0) { ctx.moveTo(x, y); }
       else ctx.lineTo(x, y);
     });
   }

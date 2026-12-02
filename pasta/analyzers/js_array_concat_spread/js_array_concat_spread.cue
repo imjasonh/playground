@@ -55,7 +55,7 @@ js_array_concat_spread: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "[].concat(x) can often be written as [...x] when x is iterable"
-			severity: "hint"
+			severity: "warning"
 		}
 	}
 }

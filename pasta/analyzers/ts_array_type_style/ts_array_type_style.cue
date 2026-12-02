@@ -47,7 +47,7 @@ ts_array_type_style: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "Array<T> can be written as T[]"
-			severity: "hint"
+			severity: "warning"
 		}
 
 		rewrite: edits: [{

@@ -40,7 +40,7 @@ js_template_no_subst: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "template literal without interpolation; use a regular string"
-			severity: "hint"
+			severity: "warning"
 		}
 
 		// Strip the backticks (first and last char of the captured

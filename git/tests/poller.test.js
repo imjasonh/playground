@@ -41,12 +41,12 @@ function fakeDoc() {
   return {
     hidden: false,
     addEventListener(type, cb) {
-      if (!listeners.has(type)) listeners.set(type, new Set());
+      if (!listeners.has(type)) { listeners.set(type, new Set()); }
       listeners.get(type).add(cb);
     },
     removeEventListener(type, cb) {
       const set = listeners.get(type);
-      if (set) set.delete(cb);
+      if (set) { set.delete(cb); }
     },
     emit(type) {
       for (const cb of [...(listeners.get(type) || [])]) cb();

@@ -271,7 +271,6 @@ Omitted: rules that need a scope chain, CFG, or ESLint option object (`no-undef`
 | Path | What it does |
 |---|---|
 | [css_zero_unit](./analyzers/css_zero_unit/css_zero_unit.cue) ✏️ | Drop unit on length zero (`0px` → `0`; leaves `0%` alone) |
-| [css_important](./analyzers/css_important/css_important.cue) | Flag `!important` declarations |
 | [css_empty_block](./analyzers/css_empty_block/css_empty_block.cue) | Flag empty `{}` rule bodies |
 | [css_duplicate_property](./analyzers/css_duplicate_property/css_duplicate_property.cue) | Flag consecutive duplicate properties in a block |
 

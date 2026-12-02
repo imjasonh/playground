@@ -35,9 +35,9 @@ export class FakeTimer {
     for (;;) {
       let next = null;
       for (const [id, t] of this.tasks) {
-        if (t.at <= end && (!next || t.at < next[1].at)) next = [id, t];
+        if (t.at <= end && (!next || t.at < next[1].at)) { next = [id, t]; }
       }
-      if (!next) break;
+      if (!next) { break; }
       const [id, t] = next;
       this.now = t.at;
       if (t.every) {

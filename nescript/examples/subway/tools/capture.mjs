@@ -63,7 +63,7 @@ function rgba() {
 let video = null;
 function step() {
   nes.frame();
-  if (video) video.stdin.write(rgba());
+  if (video) { video.stdin.write(rgba()); }
 }
 
 for (const item of plan) {

@@ -49,7 +49,7 @@ python_isinstance_singleton: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "single-element tuple in isinstance(); pass the type directly"
-			severity: "hint"
+			severity: "warning"
 		}
 
 		// Replace the entire (T,) tuple with just T.

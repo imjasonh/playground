@@ -45,7 +45,7 @@ js_prefer_numeric_literals: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "parseInt of a string with radix 2/8/16"
 		}
 	}

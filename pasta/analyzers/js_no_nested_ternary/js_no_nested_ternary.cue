@@ -36,7 +36,7 @@ js_no_nested_ternary: schema.#Analyzer & {
 			where: [{op: "node_is", args: ["@alt", "ternary_expression"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "ternary nested in a ternary"
 		}
 	}

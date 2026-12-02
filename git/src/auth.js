@@ -25,9 +25,9 @@ export function hostOf(url) {
 
 /** Store (or clear, when token is falsy) a token for a host, session-only. */
 export function rememberToken(host, token) {
-  if (!host) return;
+  if (!host) { return; }
   try {
-    if (token) sessionStorage.setItem(key(host), token);
+    if (token) { sessionStorage.setItem(key(host), token); }
     else sessionStorage.removeItem(key(host));
   } catch {
     /* sessionStorage unavailable (private mode / disabled); auth just won't persist */
@@ -57,7 +57,7 @@ export function hasToken(host) {
 export function makeOnAuth() {
   return (url) => {
     const token = getToken(hostOf(url));
-    if (!token) return undefined;
+    if (!token) { return undefined; }
     return { username: token, password: '' };
   };
 }

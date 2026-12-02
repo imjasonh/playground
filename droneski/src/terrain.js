@@ -100,9 +100,9 @@ function createTrees(terrain) {
     origin.set(x, 500, z);
     raycaster.set(origin, down);
     const hits = raycaster.intersectObject(terrain);
-    if (hits.length === 0) continue;
+    if (hits.length === 0) { continue; }
     const y = hits[0].point.y;
-    if (y > 160) continue;
+    if (y > 160) { continue; }
     const scale = 0.7 + Math.random() * 0.8;
     const trunk = new THREE.Mesh(trunkGeo, trunkMat);
     trunk.position.set(x, y + 1.5 * scale, z);

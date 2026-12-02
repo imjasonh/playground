@@ -27,7 +27,7 @@ async function main() {
     throw new Error("paletteSwap was not registered");
   }
   if (api.lanes !== 4) {
-    throw new Error("expected 4 lanes on wasm, got " + api.lanes);
+    throw new Error(`expected 4 lanes on wasm, got ${api.lanes}`);
   }
   if (api.emulated) {
     throw new Error("wasm simd is emulated");
@@ -47,29 +47,29 @@ async function main() {
     throw new Error(loaded.error);
   }
   if (loaded.pixels !== width * height) {
-    throw new Error("pixel count " + loaded.pixels);
+    throw new Error(`pixel count ${loaded.pixels}`);
   }
 
   const list = api.list();
   const want = { grey: 16, nes: 54, perler: 103, floss: 456 };
   if (list.length !== 4) {
-    throw new Error("palette count " + list.length);
+    throw new Error(`palette count ${list.length}`);
   }
   for (const item of list) {
     if (item.count !== want[item.id]) {
-      throw new Error(item.id + " count " + item.count);
+      throw new Error(`${item.id} count ${item.count}`);
     }
     const outs = [];
     for (const which of ["scalar", "portable", "arch"]) {
       const indices = new Uint8Array(width * height * 2);
       const stat = api.run(item.id, which, indices);
       if (stat.error) {
-        throw new Error(which + " " + stat.error);
+        throw new Error(`${which} ${stat.error}`);
       }
       outs.push(indices);
     }
     if (!same(outs[0], outs[1]) || !same(outs[0], outs[2])) {
-      throw new Error("index mismatch on " + item.id);
+      throw new Error(`index mismatch on ${item.id}`);
     }
   }
 
@@ -90,12 +90,12 @@ async function main() {
     throw new Error("benchmark indexes differ from the scalar mapping");
   }
   console.log(
-    "smoke ok lanes=" + api.lanes + " floss portable " + bench.ms.toFixed(1) + " ms over " + bench.iters + " iters",
+    `smoke ok lanes=${api.lanes} floss portable ${bench.ms.toFixed(1)} ms over ${bench.iters} iters`,
   );
   process.exit(0);
 }
 
-main().catch(function (err) {
+main().catch((err) => {
   console.error(err);
   process.exit(1);
 });

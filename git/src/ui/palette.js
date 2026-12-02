@@ -31,13 +31,13 @@ export function createPalette(ctx) {
   scroller.addEventListener('scroll', schedulePaint, { passive: true });
 
   function schedulePaint() {
-    if (scheduled) return;
+    if (scheduled) { return; }
     scheduled = true;
     const run = () => {
       scheduled = false;
       paint();
     };
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+    if (typeof requestAnimationFrame === 'function') { requestAnimationFrame(run); }
     else setTimeout(run, 16);
   }
 
@@ -46,7 +46,7 @@ export function createPalette(ctx) {
   }
 
   function open() {
-    if (!state.source) return;
+    if (!state.source) { return; }
     // Remember the trigger so keyboard users land back where they started.
     returnFocus = document.activeElement;
     dom.palette.hidden = false;
@@ -74,7 +74,7 @@ export function createPalette(ctx) {
     const token = (renderSeq += 1);
     ctx.search.search(query, { limit: PALETTE_LIMIT }).then((results) => {
       // null = the corpus changed; stale token = a newer keystroke already ran.
-      if (results === null || token !== renderSeq) return;
+      if (results === null || token !== renderSeq) { return; }
       rows = results;
       activeIndex = 0;
       dom.paletteEmpty.hidden = rows.length > 0;
@@ -84,11 +84,11 @@ export function createPalette(ctx) {
   }
 
   function paint() {
-    if (!rowH) rowH = measureRowHeight(scroller, buildProbe);
+    if (!rowH) { rowH = measureRowHeight(scroller, buildProbe); }
     const total = rows.length;
     if (rowH > 0) {
       const maxScroll = Math.max(0, total * rowH - scroller.clientHeight);
-      if (scroller.scrollTop > maxScroll) scroller.scrollTop = maxScroll;
+      if (scroller.scrollTop > maxScroll) { scroller.scrollTop = maxScroll; }
     }
     const { start, end, padTop, padBottom } = computeWindow({
       scrollTop: scroller.scrollTop,
@@ -107,7 +107,7 @@ export function createPalette(ctx) {
   function buildRow(result, index) {
     const row = el('li', 'palette-row');
     row.dataset.path = result.item;
-    if (index === activeIndex) row.classList.add('active');
+    if (index === activeIndex) { row.classList.add('active'); }
     appendMatch(row, result, 'pr-name', 'pr-path');
     row.addEventListener('click', () => ctx.openFile(result.item));
     return row;
@@ -118,17 +118,17 @@ export function createPalette(ctx) {
   }
 
   function scrollActiveIntoView() {
-    if (rowH <= 0) return;
+    if (rowH <= 0) { return; }
     const top = activeIndex * rowH;
     const viewTop = scroller.scrollTop;
     const viewBottom = viewTop + scroller.clientHeight;
-    if (top < viewTop) scroller.scrollTop = top;
-    else if (top + rowH > viewBottom) scroller.scrollTop = top + rowH - scroller.clientHeight;
+    if (top < viewTop) { scroller.scrollTop = top; }
+    else if (top + rowH > viewBottom) { scroller.scrollTop = top + rowH - scroller.clientHeight; }
   }
 
   function move(delta) {
     const total = rows.length;
-    if (total === 0) return;
+    if (total === 0) { return; }
     activeIndex = (activeIndex + delta + total) % total;
     scrollActiveIntoView();
     paint();
@@ -144,7 +144,7 @@ export function createPalette(ctx) {
     } else if (event.key === 'Enter') {
       event.preventDefault();
       const row = rows[activeIndex];
-      if (row) ctx.openFile(row.item);
+      if (row) { ctx.openFile(row.item); }
     } else if (event.key === 'Escape') {
       event.preventDefault();
       close();

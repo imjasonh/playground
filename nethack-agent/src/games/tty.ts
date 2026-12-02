@@ -96,7 +96,7 @@ class TtyGame implements Game {
   }
 
   async sendKeys(keys: string): Promise<Observation> {
-    if (this.ended || this.closed) return this.observe();
+    if (this.ended || this.closed) { return this.observe(); }
     if (keys) {
       this.write({ type: "write", b64: Buffer.from(keys, "utf8").toString("base64") });
       await this.settle(Math.max(this.idleMs * 10, 1000));
@@ -105,7 +105,7 @@ class TtyGame implements Game {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed) { return; }
     this.closed = true;
     this.ended = true;
     this.write({ type: "close" });
@@ -145,12 +145,12 @@ class TtyGame implements Game {
 
   private push(msg: BridgeMsg): void {
     const waiter = this.waiters.shift();
-    if (waiter) waiter(msg);
+    if (waiter) { waiter(msg); }
     else this.inbox.push(msg);
   }
 
   private write(msg: { type: string; b64?: string }): void {
-    if (!this.child.stdin || this.child.stdin.destroyed) return;
+    if (!this.child.stdin || this.child.stdin.destroyed) { return; }
     this.child.stdin.write(`${JSON.stringify(msg)}\n`);
   }
 
@@ -187,11 +187,11 @@ class TtyGame implements Game {
 
   private nextMessage(timeoutMs: number): Promise<BridgeMsg | null> {
     const queued = this.inbox.shift();
-    if (queued) return Promise.resolve(queued);
+    if (queued) { return Promise.resolve(queued); }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         const index = this.waiters.indexOf(onMsg);
-        if (index >= 0) this.waiters.splice(index, 1);
+        if (index >= 0) { this.waiters.splice(index, 1); }
         resolve(null);
       }, Math.max(1, timeoutMs));
       const onMsg = (msg: BridgeMsg | null): void => {

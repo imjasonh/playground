@@ -99,7 +99,7 @@ export class UI {
     $("#help").addEventListener("click", () => ($("#help-modal").hidden = false));
     $("#help-close").addEventListener("click", () => ($("#help-modal").hidden = true));
     $("#help-modal").addEventListener("click", (e) => {
-      if (e.target.id === "help-modal") $("#help-modal").hidden = true;
+      if (e.target.id === "help-modal") { $("#help-modal").hidden = true; }
     });
 
     // Node grid: schedule selected pod, or run node actions.
@@ -111,7 +111,7 @@ export class UI {
     // Drag and drop.
     this.els.queuelist.addEventListener("dragstart", (e) => {
       const pod = e.target.closest(".pod");
-      if (!pod) return;
+      if (!pod) { return; }
       this.dragging = true;
       this.dragPodId = pod.dataset.podId;
       e.dataTransfer.effectAllowed = "move";
@@ -126,7 +126,7 @@ export class UI {
     this.els.nodegrid.addEventListener("dragover", (e) => this.onDragOver(e));
     this.els.nodegrid.addEventListener("dragleave", (e) => {
       const node = e.target.closest(".node");
-      if (node) node.classList.remove("drop-ok", "drop-bad");
+      if (node) { node.classList.remove("drop-ok", "drop-bad"); }
     });
     this.els.nodegrid.addEventListener("drop", (e) => this.onDrop(e));
 
@@ -150,19 +150,19 @@ export class UI {
     if (actionBtn) {
       const id = actionBtn.dataset.node;
       const act = actionBtn.dataset.action;
-      if (act === "cordon") this.game.cordon(id);
-      else if (act === "drain") this.game.drain(id);
-      else if (act === "delete") this.game.deleteNode(id);
+      if (act === "cordon") { this.game.cordon(id); }
+      else if (act === "drain") { this.game.drain(id); }
+      else if (act === "delete") { this.game.deleteNode(id); }
       else if (act === "upgrade") {
         const res = this.game.upgradeNode(id);
-        if (!res.ok) this.toast(`Can't upgrade: ${res.reason}`, "bad");
+        if (!res.ok) { this.toast(`Can't upgrade: ${res.reason}`, "bad"); }
       }
       this.markDirty();
       return;
     }
-    if (!this.selectedPodId) return;
+    if (!this.selectedPodId) { return; }
     const card = e.target.closest(".node");
-    if (!card) return;
+    if (!card) { return; }
     const res = this.game.schedulePod(this.selectedPodId, card.dataset.node);
     if (res.ok) {
       const node = this.game.nodeById(card.dataset.node);
@@ -184,14 +184,14 @@ export class UI {
       return;
     }
     const pod = e.target.closest(".pod");
-    if (!pod) return;
+    if (!pod) { return; }
     this.selectedPodId = this.selectedPodId === pod.dataset.podId ? null : pod.dataset.podId;
     this.markDirty();
   }
 
   onDragOver(e) {
     const card = e.target.closest(".node");
-    if (!card || !this.dragPodId) return;
+    if (!card || !this.dragPodId) { return; }
     e.preventDefault();
     const ok = this.canSchedule(this.dragPodId, card.dataset.node);
     card.classList.toggle("drop-ok", ok);
@@ -200,14 +200,14 @@ export class UI {
 
   onDrop(e) {
     const card = e.target.closest(".node");
-    if (!card) return;
+    if (!card) { return; }
     e.preventDefault();
     const podId = this.dragPodId || e.dataTransfer.getData("text/plain");
     const res = this.game.schedulePod(podId, card.dataset.node);
     if (res.ok) {
       const node = this.game.nodeById(card.dataset.node);
       this.game.log("info", `Bound pod to ${node?.name || card.dataset.node}.`);
-      if (this.selectedPodId === podId) this.selectedPodId = null;
+      if (this.selectedPodId === podId) { this.selectedPodId = null; }
     } else {
       this.toast(res.reasons[0], "bad");
     }
@@ -224,7 +224,7 @@ export class UI {
   canSchedule(podId, nodeId) {
     const pod = this.game.podById(podId);
     const node = this.game.nodeById(nodeId);
-    if (!pod || !node) return false;
+    if (!pod || !node) { return false; }
     return evaluateFit(pod, node, this.game.podsOnNode(node)).ok;
   }
 
@@ -238,7 +238,7 @@ export class UI {
 
   // --- rendering -----------------------------------------------------------
   render() {
-    if (this.dragging) return; // don't yank the DOM out from under a drag
+    if (this.dragging) { return; } // don't yank the DOM out from under a drag
     // Surface upgrade events even between dirty renders so they never get missed.
     const minor = this.game.state.clusterMinor;
     if (this._lastMinor != null && minor > this._lastMinor) {
@@ -246,7 +246,7 @@ export class UI {
       this.markDirty();
     }
     this._lastMinor = minor;
-    if (!this.dirty) return;
+    if (!this.dirty) { return; }
     this.dirty = false;
     this.renderKpis();
     this.renderControls();
@@ -279,15 +279,27 @@ export class UI {
     const lat = g.avgLatencySeconds();
     const outdated = g.outdatedNodeCount();
     const spot = s.spotPrice;
+    let utilCls = "";
+    if (util >= 0.5) { utilCls = "good"; }
+    else if (util < 0.3) { utilCls = "warn"; }
+    let latCls = "good";
+    if (lat > 6) { latCls = "bad"; }
+    else if (lat > 3) { latCls = "warn"; }
+    let pendingCls = "";
+    if (pending > 8) { pendingCls = "bad"; }
+    else if (pending > 3) { pendingCls = "warn"; }
+    let spotCls = "";
+    if (spot <= 0.5) { spotCls = "good"; }
+    else if (spot >= 0.75) { spotCls = "bad"; }
     const tiles = [
       { l: "Score", v: Math.round(s.score), cls: "score" },
-      { l: "Utilization", v: `${Math.round(util * 100)}%`, cls: util >= 0.5 ? "good" : util < 0.3 ? "warn" : "" },
-      { l: "Avg latency", v: `${lat.toFixed(1)}s`, cls: lat > 6 ? "bad" : lat > 3 ? "warn" : "good" },
-      { l: "Pending", v: pending, cls: pending > 8 ? "bad" : pending > 3 ? "warn" : "" },
+      { l: "Utilization", v: `${Math.round(util * 100)}%`, cls: utilCls },
+      { l: "Avg latency", v: `${lat.toFixed(1)}s`, cls: latCls },
+      { l: "Pending", v: pending, cls: pendingCls },
       { l: "Running", v: g.runningCount(), cls: "" },
       { l: "Nodes", v: `${ready}/${s.nodes.length}`, cls: "" },
       { l: "Cost", v: `$${g.hourlyCost().toFixed(2)}/hr`, cls: "" },
-      { l: "spot vs on-dmd", v: `${spot.toFixed(2)}×`, cls: spot <= 0.5 ? "good" : spot >= 0.75 ? "bad" : "" },
+      { l: "spot vs on-dmd", v: `${spot.toFixed(2)}×`, cls: spotCls },
       {
         l: s.upgradePending ? `upgrade: ${outdated} left` : "k8s version",
         v: `v1.${s.clusterMinor}`,
@@ -390,7 +402,7 @@ export class UI {
           )}">⚙ ${p.daemonOf}</span>`
       )
       .join("");
-    const podchips = workChips || daemonChips ? workChips + daemonChips : `<span class="podchip empty">empty</span>`;
+    const podchips = workChips || daemonChips ? workChips + daemonChips : '<span class="podchip empty">empty</span>';
 
     const booting = busy && node.status !== "Reclaiming"
       ? `<div class="muted">${node.status === "Upgrading" ? "upgrading" : "booting"}… ${
@@ -449,7 +461,7 @@ export class UI {
     const segs = pods
       .map((p) => {
         const w = cap ? (p[key] / cap) * 100 : 0;
-        if (w <= 0) return "";
+        if (w <= 0) { return ""; }
         return `<div class="seg" style="width:${w}%;background:${p.color}" title="${p.app}"></div>`;
       })
       .join("");
@@ -487,9 +499,9 @@ export class UI {
     for (const t of p.tolerations) {
       constraints.push(`<span class="pill">tol ${t.key}</span>`);
     }
-    if (p.gpu) constraints.push(`<span class="pill">🖥 ${p.gpu} GPU</span>`);
-    if (p.antiAffinity) constraints.push(`<span class="pill">⇄ anti-affinity</span>`);
-    else if (p.softAntiAffinity) constraints.push(`<span class="pill">⇄ spread</span>`);
+    if (p.gpu) { constraints.push(`<span class="pill">🖥 ${p.gpu} GPU</span>`); }
+    if (p.antiAffinity) { constraints.push('<span class="pill">⇄ anti-affinity</span>'); }
+    else if (p.softAntiAffinity) { constraints.push('<span class="pill">⇄ spread</span>'); }
     constraints.push(
       `<span class="pill ${p.kind === "job" ? "kind-job" : ""}">${p.kind}</span>`
     );
@@ -535,7 +547,7 @@ function replaceHtml(el, html) {
 
 function shortLabel(k) {
   // Trim long k8s label keys for display, keep the last path segment.
-  if (k.includes("/")) return k.split("/").pop();
-  if (k.startsWith("topology.kubernetes.io/")) return k.split("/").pop();
+  if (k.includes("/")) { return k.split("/").pop(); }
+  if (k.startsWith("topology.kubernetes.io/")) { return k.split("/").pop(); }
   return k;
 }

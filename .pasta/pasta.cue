@@ -26,20 +26,20 @@ skip: [
 // pstack scripts under .cursor/skills/ are upstream copies. Do not
 // rewrite them to satisfy playground JS rules.
 //
-// Google JS and TS style allow `== null` / `!= null` as the nullish
-// check. js_no_eq_null is the ESLint ban on that idiom.
-//
 // jest, Playwright, and other tool configs are required to default-export.
 //
 // protoc-gen-go and protoc-gen-go-grpc write *.pb.go. Those files are
 // regenerated with buf, so style rules on them are noise.
-disabled_rules: ["js_no_eq_null"]
 disabled_on: {
 	yaml_truthy: ["**/project.yml"]
 	inline_define: ["**/*.pb.go"]
 	go_context_param: ["**/*.pb.go"]
+	go_string_concat_empty: ["**/*.pb.go"]
 	js_preserve_caught_error: ["**/.cursor/skills/**"]
 	js_no_constant_condition_while: ["**/.cursor/skills/**"]
+	js_no_negated_condition: ["**/.cursor/skills/**"]
+	js_no_nested_ternary: ["**/.cursor/skills/**"]
+	js_curly: ["**/.cursor/skills/**"]
 	js_no_default_export: [
 		"**/*.config.js",
 		"**/*.config.mjs",

@@ -25,26 +25,26 @@ function makeFakeGit(model) {
       model.resolveCounts[ref] = (model.resolveCounts[ref] || 0) + 1;
       if (ref === 'HEAD') {
         const oid = model.localHeads[model.current];
-        if (oid) return oid;
+        if (oid) { return oid; }
         throw new Error('no HEAD');
       }
       let m = /^refs\/remotes\/origin\/(.+)$/.exec(ref);
       if (m) {
-        if (model.remoteHeads[m[1]]) return model.remoteHeads[m[1]];
+        if (model.remoteHeads[m[1]]) { return model.remoteHeads[m[1]]; }
         throw new Error(`no remote ref ${ref}`);
       }
       m = /^refs\/heads\/(.+)$/.exec(ref);
       if (m) {
-        if (model.localHeads[m[1]]) return model.localHeads[m[1]];
+        if (model.localHeads[m[1]]) { return model.localHeads[m[1]]; }
         throw new Error(`no local ref ${ref}`);
       }
       m = /^refs\/tags\/(.+)$/.exec(ref);
       if (m) {
-        if (model.tags && model.tags[m[1]]) return model.tags[m[1]];
+        if (model.tags && model.tags[m[1]]) { return model.tags[m[1]]; }
         throw new Error(`no tag ref ${ref}`);
       }
       // A bare name resolves to a local branch, like real isomorphic-git.
-      if (model.localHeads[ref]) return model.localHeads[ref];
+      if (model.localHeads[ref]) { return model.localHeads[ref]; }
       throw new Error(`cannot resolve ${ref}`);
     },
     async listTags() {
@@ -73,13 +73,13 @@ function makeFakeGit(model) {
           oid: async () => norm.oid || null,
         };
         const r = await map(norm.path, trees.map(() => entry));
-        if (r !== undefined) mapped.push(r);
+        if (r !== undefined) { mapped.push(r); }
       }
       return reduce ? reduce(undefined, mapped) : mapped;
     },
     async readBlob({ oid, filepath }) {
       const blob = model.blobs[oid] && model.blobs[oid][filepath];
-      if (!blob) throw new Error(`not found: ${filepath}`);
+      if (!blob) { throw new Error(`not found: ${filepath}`); }
       return { blob, oid };
     },
     async log({ ref, depth, filepath }) {
@@ -93,7 +93,7 @@ function makeFakeGit(model) {
     },
     async fetch(opts) {
       model.fetchCalls.push(opts);
-      if (model.onFetch) model.onFetch();
+      if (model.onFetch) { model.onFetch(); }
     },
     // ls-remote: the server's current refs. `serverHeads` models the *remote*
     // state (what a peek would see), distinct from `remoteHeads` which models
@@ -102,13 +102,13 @@ function makeFakeGit(model) {
     async listServerRefs({ prefix } = {}) {
       model.listServerRefsCalls = (model.listServerRefsCalls || 0) + 1;
       model.lastPrefix = prefix;
-      if (model.onListServerRefs) model.onListServerRefs();
+      if (model.onListServerRefs) { model.onListServerRefs(); }
       const heads = model.serverHeads || model.remoteHeads;
       let refs = Object.keys(heads).map((name) => ({
         ref: `refs/heads/${name}`,
         oid: heads[name],
       }));
-      if (prefix) refs = refs.filter((r) => r.ref.startsWith(prefix));
+      if (prefix) { refs = refs.filter((r) => r.ref.startsWith(prefix)); }
       return refs;
     },
   };

@@ -39,24 +39,28 @@ js_no_array_constructor: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "new Array with multiple arguments"
 		}
 	}
 	js_no_array_constructor_call: _base & {
 		name: "js_no_array_constructor_call"
-		doc:  "Array() call"
+		doc:  "Array() call with multiple arguments"
 		requires: []
 		provides: []
 		match: {
 			node: "call_expression"
 			fields: {
 				function: {capture: "fn", pattern: {node: "identifier"}}
+				arguments: {capture: "args", pattern: {node: "arguments"}}
 			}
-			where: [{op: "eq", args: ["@fn", "Array"]}]
+			where: [
+				{op: "eq", args: ["@fn", "Array"]},
+				{op: "matches", args: ["@args", ","]},
+			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Array() call"
 		}
 	}

@@ -23,15 +23,15 @@ function summarize(objects) {
  */
 export function diffPacks(aObjects, bObjects) {
   const aByOid = new Map();
-  for (const obj of aObjects) if (obj.oid) aByOid.set(obj.oid, obj);
+  for (const obj of aObjects) if (obj.oid) { aByOid.set(obj.oid, obj); }
   const bByOid = new Map();
-  for (const obj of bObjects) if (obj.oid) bByOid.set(obj.oid, obj);
+  for (const obj of bObjects) if (obj.oid) { bByOid.set(obj.oid, obj); }
 
   const added = [];
   const removed = [];
   let common = 0;
   for (const [oid, obj] of bByOid) {
-    if (aByOid.has(oid)) common += 1;
+    if (aByOid.has(oid)) { common += 1; }
     else added.push({ oid, typeName: obj.typeName, packedSize: obj.packedSize, size: obj.size });
   }
   for (const [oid, obj] of aByOid) {

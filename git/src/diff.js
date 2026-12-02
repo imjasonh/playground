@@ -22,7 +22,7 @@
 
 /** Split text into lines, dropping a single trailing newline's empty line. */
 export function splitLines(text) {
-  if (text === '') return [];
+  if (text === '') { return []; }
   const lines = String(text).split('\n');
   if (lines.length > 1 && lines[lines.length - 1] === '' && text.endsWith('\n')) {
     lines.pop();

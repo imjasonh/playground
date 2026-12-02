@@ -87,7 +87,7 @@ function showSwatches(rgb) {
   swatches.replaceChildren();
   for (let i = 0; i < rgb.length; i += 3) {
     const chip = document.createElement("span");
-    chip.style.background = "rgb(" + rgb[i] + ", " + rgb[i + 1] + ", " + rgb[i + 2] + ")";
+    chip.style.background = `rgb(${rgb[i]}, ${rgb[i + 1]}, ${rgb[i + 2]})`;
     swatches.appendChild(chip);
   }
 }
@@ -133,7 +133,7 @@ function renderTimes(rows) {
 }
 
 function sourceLink(which, text) {
-  const sourceAnchor = document.getElementById("src-" + which);
+  const sourceAnchor = document.getElementById(`src-${which}`);
   const link = document.createElement("a");
   link.href = sourceAnchor.href;
   link.target = "_blank";
@@ -144,7 +144,7 @@ function sourceLink(which, text) {
 
 function linkCaptions() {
   for (const method of methods) {
-    const caption = results.querySelector("[data-method='" + method.which + "'] figcaption");
+    const caption = results.querySelector(`[data-method='${method.which}'] figcaption`);
     caption.replaceChildren(sourceLink(method.which, method.label));
   }
 }
@@ -166,7 +166,7 @@ function markFastest(rows) {
   }
   for (const row of rows) {
     row.fastest = row.nsPerPixel === best;
-    const figure = results.querySelector("[data-method='" + row.which + "']");
+    const figure = results.querySelector(`[data-method='${row.which}']`);
     figure.classList.toggle("fastest", row.fastest);
   }
 }
@@ -211,20 +211,9 @@ function benchmark() {
   const matchText = match ? "The index buffers match." : "The index buffers differ.";
   const simdText = api.emulated
     ? "Portable SIMD is emulated in this process."
-    : "Portable SIMD is using " + api.lanes + " int32 lanes.";
+    : `Portable SIMD is using ${api.lanes} int32 lanes.`;
   setStatus(
-    "Each method ran for at least " +
-      budgetMs +
-      " ms after one warmup, on " +
-      image.width +
-      " by " +
-      image.height +
-      " pixels and " +
-      palette.count +
-      " colors. " +
-      matchText +
-      " " +
-      simdText,
+    `Each method ran for at least ${budgetMs} ms after one warmup, on ${image.width} by ${image.height} pixels and ${palette.count} colors. ${matchText} ${simdText}`,
   );
 }
 
@@ -235,7 +224,7 @@ function runSoon() {
   }
   setStatus("Benchmark is running.");
   setBusy(true);
-  setTimeout(function () {
+  setTimeout(() => {
     benchmark();
     setBusy(false);
   }, 0);
@@ -252,7 +241,7 @@ function loadPaletteList() {
       setStatus(wrote.error);
       return;
     }
-    palettes.set(item.id, { id: item.id, name: item.name, count: item.count, rgb: rgb });
+    palettes.set(item.id, { id: item.id, name: item.name, count: item.count, rgb });
     const option = document.createElement("option");
     option.value = item.id;
     option.textContent = item.name + " (" + item.count + ")";
@@ -265,7 +254,7 @@ function loadPaletteList() {
 function paintFile(file) {
   const url = URL.createObjectURL(file);
   const image = new Image();
-  image.onload = function () {
+  image.onload = () => {
     URL.revokeObjectURL(url);
     let width = image.naturalWidth;
     let height = image.naturalHeight;
@@ -280,7 +269,7 @@ function paintFile(file) {
     clearResults();
     runSoon();
   };
-  image.onerror = function () {
+  image.onerror = () => {
     URL.revokeObjectURL(url);
     setStatus("That file could not be read as an image.");
   };
@@ -297,7 +286,7 @@ async function boot() {
   try {
     compiled = await WebAssembly.instantiateStreaming(fetch("wasm/palette.wasm"), go.importObject);
   } catch (err) {
-    setStatus("Wasm did not start. " + err);
+    setStatus(`Wasm did not start. ${err}`);
     return;
   }
   go.run(compiled.instance);
@@ -311,17 +300,17 @@ async function boot() {
   setStatus("Upload an image.");
 }
 
-select.addEventListener("change", function () {
+select.addEventListener("change", () => {
   const palette = selectedPalette();
   if (palette) {
     showSwatches(palette.rgb);
   }
   runSoon();
 });
-benchButton.addEventListener("click", function () {
+benchButton.addEventListener("click", () => {
   runSoon();
 });
-fileInput.addEventListener("change", function () {
+fileInput.addEventListener("change", () => {
   const file = fileInput.files && fileInput.files[0];
   if (file) {
     paintFile(file);

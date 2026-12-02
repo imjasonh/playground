@@ -291,13 +291,13 @@ export function isSchedulable(node) {
 
 /** Format millicores as a friendly core string. */
 export function fmtCpu(m) {
-  if (m >= 1000) return `${(m / 1000).toFixed(m % 1000 === 0 ? 0 : 1)}`;
+  if (m >= 1000) { return `${(m / 1000).toFixed(m % 1000 === 0 ? 0 : 1)}`; }
   return `${(m / 1000).toFixed(2)}`;
 }
 
 /** Format MiB as Gi/Mi. */
 export function fmtMem(mib) {
-  if (mib >= 1024) return `${(mib / 1024).toFixed(mib % 1024 === 0 ? 0 : 1)}Gi`;
+  if (mib >= 1024) { return `${(mib / 1024).toFixed(mib % 1024 === 0 ? 0 : 1)}Gi`; }
   return `${mib}Mi`;
 }
 

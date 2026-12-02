@@ -54,7 +54,7 @@ python_dict_get_redundant_none: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "dict.get(k, None) — None is the default; drop the second argument"
-			severity: "hint"
+			severity: "warning"
 		}
 
 		// Surgical: delete just the trailing `, None` (from the byte

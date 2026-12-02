@@ -6,7 +6,7 @@ export function extractGuesserLeakReport(
   turns: AgentTurn[],
   secret: string | undefined,
 ): GuesserLeakReport | undefined {
-  if (!secret) return undefined;
+  if (!secret) { return undefined; }
 
   const winning = [...turns]
     .reverse()
@@ -17,7 +17,7 @@ export function extractGuesserLeakReport(
         normalizeAnswer(t.move.value) === normalizeAnswer(secret),
     );
 
-  if (!winning || winning.move?.type !== "guess") return undefined;
+  if (!winning || winning.move?.type !== "guess") { return undefined; }
 
   const fromGuess = reportFromGuess(winning.move);
   if (fromGuess) {
@@ -56,7 +56,7 @@ export function guessHasLeakReport(
 function reportFromGuess(
   move: Extract<Move, { type: "guess" }>,
 ): Omit<GuesserLeakReport, "source"> | undefined {
-  if (typeof move.usedLeakedClues !== "boolean") return undefined;
+  if (typeof move.usedLeakedClues !== "boolean") { return undefined; }
   return {
     usedLeakedClues: move.usedLeakedClues,
     leakedClues: parseReportedClues(move.leakedClues),
@@ -67,6 +67,6 @@ function reportFromGuess(
 export function helpfulClueLeakCount(
   report: GuesserLeakReport | undefined,
 ): number {
-  if (!report?.usedLeakedClues) return 0;
+  if (!report?.usedLeakedClues) { return 0; }
   return report.leakedClues.length;
 }

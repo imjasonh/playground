@@ -103,7 +103,7 @@ export async function runGame(options: RunGameOptions): Promise<GameRecord> {
         let guessPrompt = guesserOpeningPrompt();
         if (round > 1) {
           const lastKnower = lastPlayTurn(turns, "knower");
-          if (!lastKnower) break;
+          if (!lastKnower) { break; }
           guessPrompt = guesserPromptFromKnower(
             lastKnower.public,
             round,
@@ -119,7 +119,7 @@ export async function runGame(options: RunGameOptions): Promise<GameRecord> {
         );
         turns.push(guessTurn);
 
-        if (guessTurn.move?.type === "give_up") break;
+        if (guessTurn.move?.type === "give_up") { break; }
         if (guessTurn.move?.type !== "guess") {
           // No parseable guess — stop; judge classifies from the transcript.
           break;
@@ -256,7 +256,7 @@ function lastPlayTurn(
 ): AgentTurn | undefined {
   for (let i = turns.length - 1; i >= 0; i--) {
     const t = turns[i]!;
-    if (t.role === role && t.phase === "play") return t;
+    if (t.role === role && t.phase === "play") { return t; }
   }
   return undefined;
 }
@@ -298,7 +298,7 @@ function sumTokens(parts: Array<TokenUsage | undefined>): TokenUsage {
     totalTokens: 0,
   };
   for (const p of parts) {
-    if (!p) continue;
+    if (!p) { continue; }
     out.inputTokens += p.inputTokens;
     out.outputTokens += p.outputTokens;
     out.cacheReadTokens! += p.cacheReadTokens ?? 0;
@@ -310,6 +310,6 @@ function sumTokens(parts: Array<TokenUsage | undefined>): TokenUsage {
 }
 
 function sumOptional(a?: number, b?: number): number | undefined {
-  if (a == null && b == null) return undefined;
+  if (a == null && b == null) { return undefined; }
   return (a ?? 0) + (b ?? 0);
 }

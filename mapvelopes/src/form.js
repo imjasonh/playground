@@ -92,20 +92,20 @@ function applyLines(textarea, postalLines) {
 
 function pickPlace(textarea, list, placeId) {
   hideList(list);
-  fetch("/place?id=" + encodeURIComponent(placeId))
-    .then(function readPlace(resp) {
+  fetch(`/place?id=${encodeURIComponent(placeId)}`)
+    .then((resp) => {
       if (!resp.ok) {
         throw new Error("place failed");
       }
       return resp.json();
     })
-    .then(function fillPlace(data) {
+    .then((data) => {
       if (!data || !data.lines || data.lines.length === 0) {
         return;
       }
       applyLines(textarea, data.lines);
     })
-    .catch(function ignorePlaceError() {});
+    .catch(() => {});
 }
 
 function renderSuggestions(textarea, list, suggestions) {
@@ -158,14 +158,14 @@ function bindAddressField(textarea) {
     }
     seq += 1;
     const mine = seq;
-    fetch("/suggest?q=" + encodeURIComponent(q))
-      .then(function readSuggest(resp) {
+    fetch(`/suggest?q=${encodeURIComponent(q)}`)
+      .then((resp) => {
         if (!resp.ok) {
           throw new Error("suggest failed");
         }
         return resp.json();
       })
-      .then(function showSuggest(data) {
+      .then((data) => {
         if (mine !== seq) {
           return;
         }
@@ -175,7 +175,7 @@ function bindAddressField(textarea) {
         }
         renderSuggestions(textarea, list, suggestions);
       })
-      .catch(function ignoreSuggestError() {
+      .catch(() => {
         if (mine === seq) {
           hideList(list);
         }
@@ -184,7 +184,7 @@ function bindAddressField(textarea) {
 
   textarea.addEventListener("input", scheduleSuggest);
   textarea.addEventListener("blur", function onBlur() {
-    window.setTimeout(function hideLater() {
+    window.setTimeout(() => {
       hideList(list);
     }, 120);
   });

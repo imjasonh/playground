@@ -39,7 +39,7 @@ js_prefer_regex_literals: schema.#Analyzer & {
 			where: [{op: "eq", args: ["@ctor", "RegExp"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "RegExp constructor with a string literal"
 		}
 	}
@@ -60,7 +60,7 @@ js_prefer_regex_literals: schema.#Analyzer & {
 			where: [{op: "eq", args: ["@fn", "RegExp"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "RegExp() call with a string literal"
 		}
 	}

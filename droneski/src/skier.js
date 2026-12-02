@@ -22,8 +22,10 @@ function computeCurvature(curve) {
     const p0 = curve.getPointAt(t0);
     const p1 = curve.getPointAt(t1);
     const pm = curve.getPointAt(t);
-    const ax = pm.x - p0.x, az = pm.z - p0.z;
-    const bx = p1.x - pm.x, bz = p1.z - pm.z;
+    const ax = pm.x - p0.x;
+    const az = pm.z - p0.z;
+    const bx = p1.x - pm.x;
+    const bz = p1.z - pm.z;
     const cross = ax * bz - az * bx;
     const lenA = Math.sqrt(ax * ax + az * az) || 1e-8;
     const lenB = Math.sqrt(bx * bx + bz * bz) || 1e-8;
@@ -35,7 +37,8 @@ function racingLineOffsets(curvature) {
   const n = curvature.length;
   const offsets = new Array(n);
   for (let i = 0; i < n; i++) {
-    let sum = 0, wSum = 0;
+    let sum = 0;
+    let wSum = 0;
     for (let j = 0; j < LOOKAHEAD && i + j < n; j++) {
       const w = LOOKAHEAD - j;
       sum += curvature[i + j] * w;
@@ -58,7 +61,7 @@ function addTurnError(offsets, curvature) {
       inTurn = false;
       error = 0;
     }
-    if (inTurn) offsets[i] += error;
+    if (inTurn) { offsets[i] += error; }
   }
 }
 function clampAndSmooth(offsets) {
@@ -75,7 +78,8 @@ function clampAndSmooth(offsets) {
   for (let pass = 0; pass < SMOOTH_PASSES; pass++) {
     const copy = offsets.slice();
     for (let i = 0; i < n; i++) {
-      let sum = 0, count = 0;
+      let sum = 0;
+      let count = 0;
       const lo = Math.max(0, i - SMOOTH_RADIUS);
       const hi = Math.min(n - 1, i + SMOOTH_RADIUS);
       for (let j = lo; j <= hi; j++) {
@@ -160,7 +164,7 @@ class Skier {
     return pos;
   }
   update(dt) {
-    if (this.finished) return;
+    if (this.finished) { return; }
     this.elapsed += dt;
     const warmup = Math.min(this.elapsed / this.WARMUP_DURATION, 1);
     const warmupFactor = 0.3 + 0.7 * warmup * warmup;
@@ -191,8 +195,8 @@ class Skier {
         const worldSpeed = this.prevPosition.distanceTo(this.mesh.position) / dt;
         const heading = Math.atan2(moveDir.x, moveDir.z);
         let dHeading = heading - this.prevHeading;
-        if (dHeading > Math.PI) dHeading -= 2 * Math.PI;
-        if (dHeading < -Math.PI) dHeading += 2 * Math.PI;
+        if (dHeading > Math.PI) { dHeading -= 2 * Math.PI; }
+        if (dHeading < -Math.PI) { dHeading += 2 * Math.PI; }
         this.prevHeading = heading;
         const centripetalAccel = worldSpeed * dHeading / dt;
         targetLean = Math.atan2(centripetalAccel, GRAVITY);

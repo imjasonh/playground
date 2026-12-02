@@ -48,12 +48,12 @@ function makeFakeBrowser(initialHref = "https://example.github.io/app/") {
       stack[cursor] = { url: new URL(url, stack[cursor].url), state };
     },
     back() {
-      if (cursor === 0) throw new Error("left the app!");
+      if (cursor === 0) { throw new Error("left the app!"); }
       cursor -= 1;
       popListener?.(stack[cursor].state);
     },
     forward() {
-      if (cursor >= stack.length - 1) return;
+      if (cursor >= stack.length - 1) { return; }
       cursor += 1;
       popListener?.(stack[cursor].state);
     },
@@ -82,7 +82,7 @@ function makeFakeBrowser(initialHref = "https://example.github.io/app/") {
 
 test("readUrlState reads pack query and object hash", () => {
   const loc = {
-    href: "https://example.github.io/playground/packfile-explorer/?pack=https%3A%2F%2Fgithub.com%2Fa%2Fb.git#" + OID,
+    href: `https://example.github.io/playground/packfile-explorer/?pack=https%3A%2F%2Fgithub.com%2Fa%2Fb.git#${OID}`,
     pathname: "/playground/packfile-explorer/",
     search: "?pack=https%3A%2F%2Fgithub.com%2Fa%2Fb.git",
     hash: `#${OID}`,

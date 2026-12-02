@@ -30,14 +30,14 @@ self.onmessage = async (event) => {
   }
   try {
     const parsed = parsePack(pack, inflate);
-    if (id != null) self.postMessage({ id, phase: "parsed", count: parsed.count });
+    if (id != null) { self.postMessage({ id, phase: "parsed", count: parsed.count }); }
     let lastPost = 0;
     const resolved = await resolveObjects(parsed, computeOid, {
       onProgress: ({ done, total }) => {
         const now = Date.now();
-        if (done !== total && now - lastPost < 150) return;
+        if (done !== total && now - lastPost < 150) { return; }
         lastPost = now;
-        if (id != null) self.postMessage({ id, phase: "resolve", done, total });
+        if (id != null) { self.postMessage({ id, phase: "resolve", done, total }); }
       },
     });
     self.postMessage({
@@ -63,7 +63,7 @@ async function handleIndex(file, id) {
       inflate: streamInflate,
       computeOid,
       onProgress: ({ done, count }) => {
-        if (id != null) self.postMessage({ id, phase: "index", done, count });
+        if (id != null) { self.postMessage({ id, phase: "index", done, count }); }
       },
     });
     self.postMessage({

@@ -95,7 +95,7 @@ function showEndScreen(state, crashReason) {
   ];
   const nodes = [];
   lines.forEach((line, i) => {
-    if (i > 0) nodes.push(document.createElement("br"));
+    if (i > 0) { nodes.push(document.createElement("br")); }
     nodes.push(document.createTextNode(line));
   });
   breakdown.replaceChildren(...nodes);

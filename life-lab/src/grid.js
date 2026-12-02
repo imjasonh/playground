@@ -36,6 +36,6 @@ export function liveCount(cells) {
 export function pointToCell(px, py, canvasW, canvasH, gridW, gridH) {
   const x = Math.floor((px / canvasW) * gridW);
   const y = Math.floor((py / canvasH) * gridH);
-  if (x < 0 || y < 0 || x >= gridW || y >= gridH) return null;
+  if (x < 0 || y < 0 || x >= gridW || y >= gridH) { return null; }
   return { x, y };
 }

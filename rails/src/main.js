@@ -109,9 +109,9 @@ function showToast(msg, isError = false) {
 }
 
 function canControlCurrentPlayer() {
-  if (!app.state || app.state.phase === "finished") return false;
+  if (!app.state || app.state.phase === "finished") { return false; }
   const cur = app.state.players[app.state.current_player];
-  if (!cur || cur.is_bot) return false;
+  if (!cur || cur.is_bot) { return false; }
   if (app.sessionType === "online") {
     return app.mySlot === cur.id;
   }
@@ -119,7 +119,7 @@ function canControlCurrentPlayer() {
 }
 
 function activeViewPlayerId() {
-  if (!app.state) return 0;
+  if (!app.state) { return 0; }
   if (app.sessionType === "online" && app.mySlot !== null) {
     return app.mySlot;
   }
@@ -127,7 +127,7 @@ function activeViewPlayerId() {
 }
 
 function draw() {
-  if (!app.renderer) return;
+  if (!app.renderer) { return; }
   app.renderer.render({
     state: app.state,
     reachableSet: canControlCurrentPlayer() && app.state?.phase === "operate" ? app.reachableSet : null,
@@ -192,7 +192,7 @@ function updateGameState(newState, { playSounds = true } = {}) {
 
 function scheduleLocalAiIfNeeded() {
   clearTimeout(app.aiTimer);
-  if (app.sessionType !== "local" || !app.state || app.state.phase === "finished") return;
+  if (app.sessionType !== "local" || !app.state || app.state.phase === "finished") { return; }
   const cur = app.state.players[app.state.current_player];
   if (cur?.is_bot) {
     app.aiTimer = setTimeout(() => {
@@ -207,14 +207,14 @@ function scheduleLocalAiIfNeeded() {
 }
 
 function sendAction(action) {
-  if (!canControlCurrentPlayer()) return;
+  if (!canControlCurrentPlayer()) { return; }
   const pid = app.state.current_player;
   if (app.sessionType === "online") {
     app.roomClient.send({ type: "game_action", action });
   } else {
     try {
       const nextJson = app.engine.apply_local_action(pid, JSON.stringify(action));
-      if (action.type === "build_track") playBuildClick();
+      if (action.type === "build_track") { playBuildClick(); }
       updateGameState(JSON.parse(nextJson));
     } catch (err) {
       showToast(String(err), true);
@@ -224,7 +224,7 @@ function sendAction(action) {
 
 function renderHud() {
   const s = app.state;
-  if (!s) return;
+  if (!s) { return; }
 
   const cur = s.players[s.current_player];
   const mine = canControlCurrentPlayer();
@@ -235,14 +235,14 @@ function renderHud() {
   // Top turn banner
   els.turnDot.style.background = cur.color;
   const phaseText = (() => {
-    if (s.phase === "finished") return `${s.players[s.winner]?.name ?? "Someone"} Wins!`;
+    if (s.phase === "finished") { return `${s.players[s.winner]?.name ?? "Someone"} Wins!`; }
     if (s.phase === "initial_build") {
       const rem = 20 - s.turn_tracker.build_spent;
       return `Initial Build ${s.initial_round}/${s.config.mode === "fast" ? 3 : 2} — $${rem}M left`;
     }
-    if (s.phase === "trim_hand") return `Trim Hand (discard ${cur.hand.length - 3} to keep 3)`;
+    if (s.phase === "trim_hand") { return `Trim Hand (discard ${cur.hand.length - 3} to keep 3)`; }
     if (s.phase === "operate") {
-      if (cur.train_pos == null) return "Place Locomotive at any City";
+      if (cur.train_pos == null) { return "Place Locomotive at any City"; }
       const maxSpd = trainSpeed(cur.train_tier, s.config.mode);
       return `Operate (${s.turn_tracker.moves_used}/${maxSpd} moves)`;
     }
@@ -320,6 +320,9 @@ function renderHud() {
   els.moveCounter.textContent = `${tierLabel(vp.train_tier)} · ${maxSpd} mp/turn`;
 
   const curCity = vp.train_pos != null ? app.renderer.cityById.get(app.renderer.mpById.get(vp.train_pos)?.city_id) : null;
+  let trainLoc = "Not placed";
+  if (curCity) { trainLoc = `At ${curCity.name}`; }
+  else if (vp.train_pos != null) { trainLoc = `Milepost #${vp.train_pos}`; }
   const trainNodes = [
     h(
       "div",
@@ -328,7 +331,7 @@ function renderHud() {
       h(
         "span",
         { style: { color: "var(--muted)", fontSize: "12px" } },
-        curCity ? `At ${curCity.name}` : vp.train_pos != null ? `Milepost #${vp.train_pos}` : "Not placed"
+        trainLoc
       )
     ),
   ];
@@ -472,7 +475,7 @@ function renderHud() {
 
   els.cardsList.replaceChildren();
   vp.hand.forEach((card, ci) => {
-    if (card.kind !== "demand") return;
+    if (card.kind !== "demand") { return; }
     const cardEl = h(
       "div",
       {
@@ -481,8 +484,8 @@ function renderHud() {
         onClick:
           s.phase === "trim_hand" && isVpTurn
             ? () => {
-                if (app.trimSelected.has(ci)) app.trimSelected.delete(ci);
-                else if (app.trimSelected.size < vp.hand.length - 3) app.trimSelected.add(ci);
+                if (app.trimSelected.has(ci)) { app.trimSelected.delete(ci); }
+                else if (app.trimSelected.size < vp.hand.length - 3) { app.trimSelected.add(ci); }
                 renderHud();
               }
             : null,
@@ -545,7 +548,7 @@ function renderHud() {
 
 function showVictoryModal() {
   const s = app.state;
-  if (!s || s.winner == null) return;
+  if (!s || s.winner == null) { return; }
   const w = s.players[s.winner];
   els.victoryTitle.textContent = `🏆 ${w.name} Wins!`;
   els.victorySubtitle.textContent = `Connected ${app.majorProgress[w.id]?.length ?? 5} Major Cities with $${w.cash}M in ${s.turn_number} turns.`;
@@ -575,7 +578,7 @@ function setupCanvasInteraction() {
   let lastY = 0;
 
   els.canvas.addEventListener("mousedown", (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0) { return; }
     dragging = true;
     moved = false;
     lastX = e.clientX;
@@ -596,7 +599,7 @@ function setupCanvasInteraction() {
     if (dragging) {
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
-      if (Math.hypot(dx, dy) > 3) moved = true;
+      if (Math.hypot(dx, dy) > 3) { moved = true; }
       lastX = e.clientX;
       lastY = e.clientY;
       app.renderer.panBy(dx, dy);
@@ -701,10 +704,10 @@ function setupCanvasInteraction() {
   });
 
   els.canvas.addEventListener("click", (e) => {
-    if (moved || !canControlCurrentPlayer() || !app.state) return;
+    if (moved || !canControlCurrentPlayer() || !app.state) { return; }
     const rect = els.canvas.getBoundingClientRect();
     const mp = app.renderer.hitTestMilepost(e.clientX - rect.left, e.clientY - rect.top);
-    if (!mp) return;
+    if (!mp) { return; }
 
     const pid = app.state.current_player;
     const phase = app.state.phase;
@@ -806,13 +809,16 @@ function renderOnlineLobby(lobby) {
   els.onlineMode.value = lobby.config.mode;
   els.onlineEvents.value = lobby.config.events_enabled ? "on" : "off";
   els.onlineSeats.replaceChildren(
-    ...lobby.seats.map((s) =>
-      h(
+    ...lobby.seats.map((s) => {
+      let badge = "Offline";
+      if (s.is_bot) { badge = "RailBot"; }
+      else if (s.connected) { badge = "Online"; }
+      return h(
         "div",
         { className: "seat-item" },
         h("span", { className: "color-dot", style: { background: s.color } }),
         h("span", { style: { flex: "1" } }, h("b", null, s.name), s.slot === app.mySlot ? " (You)" : ""),
-        h("span", { className: "badge" }, s.is_bot ? "RailBot" : s.connected ? "Online" : "Offline"),
+        h("span", { className: "badge" }, badge),
         s.is_bot
           ? h(
               "button",
@@ -824,8 +830,8 @@ function renderOnlineLobby(lobby) {
               "×"
             )
           : null
-      )
-    )
+      );
+    })
   );
   els.roomBadge.textContent = `ROOM ${lobby.code} 📋`;
   els.roomBadge.style.display = "";
@@ -882,7 +888,7 @@ function setupControls() {
 
   els.ebmFileInput.addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file) { return; }
     try {
       const text = await file.text();
       const mapJson = app.engine.load_ebm_map(text);
@@ -898,13 +904,13 @@ function setupControls() {
   });
 
   els.btnAddHuman.addEventListener("click", () => {
-    if (app.localSeatDraft.length >= 6) return;
+    if (app.localSeatDraft.length >= 6) { return; }
     const i = app.localSeatDraft.length;
     app.localSeatDraft.push({ name: `Player ${i + 1}`, color: COLORS[i % COLORS.length], is_bot: false });
     renderLocalSeats();
   });
   els.btnAddBot.addEventListener("click", () => {
-    if (app.localSeatDraft.length >= 6) return;
+    if (app.localSeatDraft.length >= 6) { return; }
     const i = app.localSeatDraft.length;
     app.localSeatDraft.push({ name: `RailBot ${i}`, color: COLORS[i % COLORS.length], is_bot: true });
     renderLocalSeats();
@@ -1012,7 +1018,7 @@ function setupControls() {
   els.btnUndo.addEventListener("click", () => sendAction({ type: "undo" }));
   els.btnPitch.addEventListener("click", () => sendAction({ type: "pitch_hand" }));
   els.btnPrimary.addEventListener("click", () => {
-    if (!app.state) return;
+    if (!app.state) { return; }
     if (app.state.phase === "operate") {
       sendAction({ type: "end_operate_phase" });
     } else if (app.state.phase === "trim_hand") {
@@ -1053,7 +1059,7 @@ function setupControls() {
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") { return; }
     if ((e.key === "z" || e.key === "Z") && !els.btnUndo.disabled) {
       els.btnUndo.click();
     } else if (e.key === "Enter" && !els.btnPrimary.disabled) {
@@ -1064,7 +1070,7 @@ function setupControls() {
 
 function trainSpeed(tier, mode) {
   const fast = mode === "fast";
-  if (tier === "fast_freight" || tier === "superfreight") return fast ? 16 : 12;
+  if (tier === "fast_freight" || tier === "superfreight") { return fast ? 16 : 12; }
   return fast ? 12 : 9;
 }
 
@@ -1088,8 +1094,8 @@ function shortTier(tier) {
 }
 
 function nextUpgrades(tier) {
-  if (tier === "freight") return ["fast_freight", "heavy_freight"];
-  if (tier === "fast_freight" || tier === "heavy_freight") return ["superfreight"];
+  if (tier === "freight") { return ["fast_freight", "heavy_freight"]; }
+  if (tier === "fast_freight" || tier === "heavy_freight") { return ["superfreight"]; }
   return [];
 }
 
@@ -1097,7 +1103,7 @@ function h(tag, attrs = null, ...children) {
   const el = document.createElement(tag);
   if (attrs) {
     for (const [key, val] of Object.entries(attrs)) {
-      if (val == null || val === false) continue;
+      if (val == null || val === false) { continue; }
       if (key === "className") {
         el.className = val;
       } else if (key === "style" && typeof val === "object") {
@@ -1116,7 +1122,7 @@ function h(tag, attrs = null, ...children) {
     }
   }
   for (const child of children.flat()) {
-    if (child == null || child === false) continue;
+    if (child == null || child === false) { continue; }
     el.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return el;

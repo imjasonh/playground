@@ -57,10 +57,10 @@ export function parseListing(entries) {
  * @param {unknown} roms
  */
 export function selectPlayable(roms) {
-  if (!Array.isArray(roms)) return [];
+  if (!Array.isArray(roms)) { return []; }
   const sizes = new Map();
   for (const rom of roms) {
-    if (rom && typeof rom.name === "string") sizes.set(rom.name, Number(rom.size) || 0);
+    if (rom && typeof rom.name === "string") { sizes.set(rom.name, Number(rom.size) || 0); }
   }
   return PLAYABLE.filter((game) => sizes.has(game.name)).map((game) => ({
     name: game.name,
@@ -75,7 +75,7 @@ export function selectPlayable(roms) {
  */
 export function filterRoms(roms, query) {
   const q = query.trim().toLowerCase().replace(/[\s_-]+/g, " ");
-  if (!q) return roms;
+  if (!q) { return roms; }
   return roms.filter((r) =>
     `${r.title} ${r.name}`.toLowerCase().replace(/[\s_-]+/g, " ").includes(q),
   );

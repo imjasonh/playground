@@ -41,7 +41,7 @@ _boolAssert: {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "compare with `assert!(x)` / `assert!(!x)` instead of asserting equality to a bool literal"
 		}
 	}

@@ -151,9 +151,9 @@ export function adjustImage(img, options = {}) {
     }
 
     if (applyGamma) {
-      r = 255 * Math.pow(r / 255, invGamma);
-      g = 255 * Math.pow(g / 255, invGamma);
-      b = 255 * Math.pow(b / 255, invGamma);
+      r = 255 * (r / 255) ** invGamma;
+      g = 255 * (g / 255) ** invGamma;
+      b = 255 * (b / 255) ** invGamma;
     }
 
     if (brightness !== 1) {
@@ -210,15 +210,15 @@ function quantizeChannel(value, levels) {
 // Clamp an error-diffusion accumulator to the representable range while keeping
 // its fractional part (so dithering stays smooth).
 function clampWork(value) {
-  if (value < 0) return 0;
-  if (value > 255) return 255;
+  if (value < 0) { return 0; }
+  if (value > 255) { return 255; }
   return value;
 }
 
 // Returns the number of distinct colors a palette can render (for UI display).
 export function paletteColorCount(palette) {
-  if (palette.kind === "list") return palette.colors.length;
-  if (palette.grayscale) return palette.levels;
+  if (palette.kind === "list") { return palette.colors.length; }
+  if (palette.grayscale) { return palette.levels; }
   return palette.levels * palette.levels * palette.levels;
 }
 
@@ -258,9 +258,12 @@ function makeMapper(palette, colorMetric = "redmean", linearLight = false) {
       return (r, g, b, outSrgb, outWork) => {
         const idx = match(r, g, b);
         const c = colors[idx];
-        outSrgb[0] = outWork[0] = c[0];
-        outSrgb[1] = outWork[1] = c[1];
-        outSrgb[2] = outWork[2] = c[2];
+        outSrgb[0] = c[0];
+        outWork[0] = c[0];
+        outSrgb[1] = c[1];
+        outWork[1] = c[1];
+        outSrgb[2] = c[2];
+        outWork[2] = c[2];
       };
     }
     const linColors = colors.map((c) => [
@@ -289,15 +292,24 @@ function makeMapper(palette, colorMetric = "redmean", linearLight = false) {
     if (palette.grayscale) {
       return (r, g, b, outSrgb, outWork) => {
         const q = quantizeChannel(luma(r, g, b), levels);
-        outSrgb[0] = outWork[0] = q;
-        outSrgb[1] = outWork[1] = q;
-        outSrgb[2] = outWork[2] = q;
+        outSrgb[0] = q;
+        outWork[0] = q;
+        outSrgb[1] = q;
+        outWork[1] = q;
+        outSrgb[2] = q;
+        outWork[2] = q;
       };
     }
     return (r, g, b, outSrgb, outWork) => {
-      outSrgb[0] = outWork[0] = quantizeChannel(r, levels);
-      outSrgb[1] = outWork[1] = quantizeChannel(g, levels);
-      outSrgb[2] = outWork[2] = quantizeChannel(b, levels);
+      const qr = quantizeChannel(r, levels);
+      const qg = quantizeChannel(g, levels);
+      const qb = quantizeChannel(b, levels);
+      outSrgb[0] = qr;
+      outWork[0] = qr;
+      outSrgb[1] = qg;
+      outWork[1] = qg;
+      outSrgb[2] = qb;
+      outWork[2] = qb;
     };
   }
 
@@ -507,7 +519,7 @@ function orderedQuantizeChannel(val, srgbLevels, linLevels, linearLight, t01) {
   let lo = 0;
   while (lo + 1 < n && linLevels[lo + 1] <= lv) lo++;
   const hi = Math.min(n - 1, lo + 1);
-  if (hi === lo) return srgbLevels[lo];
+  if (hi === lo) { return srgbLevels[lo]; }
   const frac = (lv - linLevels[lo]) / (linLevels[hi] - linLevels[lo]);
   return frac > t01 ? srgbLevels[hi] : srgbLevels[lo];
 }
@@ -643,7 +655,7 @@ function runRiemersma(img, working, dst, map) {
     hilbertD2XY(n, d, coord);
     const x = coord[0];
     const y = coord[1];
-    if (x >= width || y >= height) continue;
+    if (x >= width || y >= height) { continue; }
 
     let ar = 0;
     let ag = 0;
@@ -698,7 +710,9 @@ function runBlueNoise(img, working, dst, palette, map, linearLight) {
             linearLight,
             t01,
           );
-          chosenSrgb[0] = chosenSrgb[1] = chosenSrgb[2] = q;
+          chosenSrgb[0] = q;
+          chosenSrgb[1] = q;
+          chosenSrgb[2] = q;
         } else {
           chosenSrgb[0] = orderedQuantizeChannel(
             working[p],
@@ -773,7 +787,9 @@ function runYliluoma(img, working, dst, palette, colorMetric, linearLight) {
             linearLight,
             t01,
           );
-          chosenSrgb[0] = chosenSrgb[1] = chosenSrgb[2] = q;
+          chosenSrgb[0] = q;
+          chosenSrgb[1] = q;
+          chosenSrgb[2] = q;
         } else {
           chosenSrgb[0] = orderedQuantizeChannel(
             working[p],
@@ -882,7 +898,8 @@ export function quantizeImage(img, palette, options = {}) {
   // diffusion produces neutral gray dithering.
   const working = new Float32Array(width * height * 3);
   const grayscale = !!palette.grayscale;
-  for (let p = 0, s = 0; s < src.length; p += 3, s += 4) {
+  let p = 0;
+  for (let s = 0; s < src.length; s += 4) {
     if (grayscale) {
       const g = toGray(src[s], src[s + 1], src[s + 2], grayMode);
       const v = linearLight ? srgbToLinear(g) * 255 : g;
@@ -898,6 +915,7 @@ export function quantizeImage(img, palette, options = {}) {
       working[p + 1] = src[s + 1];
       working[p + 2] = src[s + 2];
     }
+    p += 3;
   }
 
   const out = createImage(width, height);
@@ -995,7 +1013,7 @@ export function quantizeImage(img, palette, options = {}) {
         // Mirror the horizontal offset when scanning right-to-left.
         const nx = x + (leftToRight ? dx : -dx);
         const ny = y + dy;
-        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) { continue; }
         const np = (ny * width + nx) * 3;
         const f = w / divisor;
         working[np] += er * f;
@@ -1032,7 +1050,7 @@ function writePixel(dst, srcImg, x, y, rgb) {
 //   }
 
 export function applyPanelResponse(img, response) {
-  if (!response) return cloneImage(img);
+  if (!response) { return cloneImage(img); }
   const white = response.white ?? [255, 255, 255];
   const black = response.black ?? [0, 0, 0];
   const sat = response.saturation ?? 1;

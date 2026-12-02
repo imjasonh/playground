@@ -35,9 +35,13 @@ js_curly: schema.#Analyzer & {
 			where: [{op: "node_is_not", args: ["@cons", "statement_block"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "if-statement consequence is not a block"
 		}
+		rewrite: edits: [
+			{position: "before", anchor: "cons", text: "{ "},
+			{position: "after", anchor: "cons", text: " }"},
+		]
 	}
 	}
 }
