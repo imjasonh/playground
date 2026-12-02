@@ -882,7 +882,8 @@ export function quantizeImage(img, palette, options = {}) {
   // diffusion produces neutral gray dithering.
   const working = new Float32Array(width * height * 3);
   const grayscale = !!palette.grayscale;
-  for (let p = 0, s = 0; s < src.length; p += 3, s += 4) {
+  let p = 0;
+  for (let s = 0; s < src.length; s += 4) {
     if (grayscale) {
       const g = toGray(src[s], src[s + 1], src[s + 2], grayMode);
       const v = linearLight ? srgbToLinear(g) * 255 : g;
@@ -898,6 +899,7 @@ export function quantizeImage(img, palette, options = {}) {
       working[p + 1] = src[s + 1];
       working[p + 2] = src[s + 2];
     }
+    p += 3;
   }
 
   const out = createImage(width, height);
