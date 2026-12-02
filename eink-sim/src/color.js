@@ -73,7 +73,7 @@ const SRGB_TO_LINEAR_LUT = new Float32Array(256);
 for (let i = 0; i < 256; i++) {
   const s = i / 255;
   SRGB_TO_LINEAR_LUT[i] =
-    s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
 }
 
 // Convert sRGB channel in [0, 255] to linear light in [0, 1].
@@ -92,7 +92,7 @@ export function linearToSrgb(lin) {
   if (lin <= 0) return 0;
   if (lin >= 1) return 255;
   const s =
-    lin <= 0.0031308 ? 12.92 * lin : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+    lin <= 0.0031308 ? 12.92 * lin : 1.055 * lin ** (1 / 2.4) - 0.055;
   return s * 255;
 }
 

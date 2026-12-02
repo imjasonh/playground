@@ -151,9 +151,9 @@ export function adjustImage(img, options = {}) {
     }
 
     if (applyGamma) {
-      r = 255 * Math.pow(r / 255, invGamma);
-      g = 255 * Math.pow(g / 255, invGamma);
-      b = 255 * Math.pow(b / 255, invGamma);
+      r = 255 * (r / 255) ** invGamma;
+      g = 255 * (g / 255) ** invGamma;
+      b = 255 * (b / 255) ** invGamma;
     }
 
     if (brightness !== 1) {
