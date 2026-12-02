@@ -21,7 +21,7 @@ export const MAX_CAPTION_LENGTH = 240;
 // `lang` is the BCP-47 language the speaker was recognized in (e.g. "en-US"),
 // which lets the receiver translate it; it's optional for backward
 // compatibility with senders that don't tag their language.
-export function createCaptionMessage(text, final = false, lang) {
+export function createCaptionMessage(text, final = false, lang = "") {
   if (typeof text !== "string") {
     throw new TypeError("createCaptionMessage expects a string");
   }

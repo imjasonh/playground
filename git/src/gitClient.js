@@ -457,25 +457,27 @@ export class GitRepoSource {
     return commits[0] || null;
   }
 
-  async log(limit = 50, ref) {
+  async log(limit, ref) {
+    const depth = limit ?? 50;
     const oid = await this._resolveOid(ref);
     const entries = await this._git.log({
       fs: this._fs,
       dir: this._dir,
       ref: oid,
-      depth: limit,
+      depth,
     });
     return entries.map(toCommit);
   }
 
   /** Commits that changed a given file (isomorphic-git's filepath-filtered log). */
-  async fileLog(path, limit = 50, ref) {
+  async fileLog(path, limit, ref) {
+    const depth = limit ?? 50;
     const oid = await this._resolveOid(ref);
     const entries = await this._git.log({
       fs: this._fs,
       dir: this._dir,
       ref: oid,
-      depth: limit,
+      depth,
       filepath: path,
       // Don't throw if the file is absent from the tip commit; just report the
       // commits where it did exist/change.

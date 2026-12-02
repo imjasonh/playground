@@ -328,9 +328,10 @@ export class InMemoryRepoSource {
     return this._normalizeCommits([commits[0]], commits)[0];
   }
 
-  async log(limit = 50, ref) {
+  async log(limit, ref) {
+    const max = limit ?? 50;
     const commits = this._snapshot(ref).commits || [];
-    return this._normalizeCommits(commits.slice(0, limit), commits);
+    return this._normalizeCommits(commits.slice(0, max), commits);
   }
 
   /**
@@ -338,13 +339,14 @@ export class InMemoryRepoSource {
    * `changed` path list this filters precisely; otherwise (no change data at
    * all) it falls back to the full history so callers still get something.
    */
-  async fileLog(path, limit = 50, ref) {
+  async fileLog(path, limit, ref) {
+    const max = limit ?? 50;
     const commits = this._snapshot(ref).commits || [];
     const annotated = commits.some((c) => Array.isArray(c.changed));
     const filtered = annotated
       ? commits.filter((c) => Array.isArray(c.changed) && c.changed.includes(path))
       : commits;
-    return this._normalizeCommits(filtered.slice(0, limit), commits);
+    return this._normalizeCommits(filtered.slice(0, max), commits);
   }
 
   /**
