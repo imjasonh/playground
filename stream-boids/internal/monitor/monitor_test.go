@@ -1,7 +1,6 @@
 package monitor
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -70,10 +69,10 @@ func TestReport(t *testing.T) {
 		Client:   api.Client(),
 		Now:      func() time.Time { return fixed },
 	}
-	if err := rep.Report(context.Background(), true); err != nil {
+	if err := rep.Report(t.Context(), true); err != nil {
 		t.Fatalf("Report(true): %v", err)
 	}
-	if err := rep.Report(context.Background(), false); err != nil {
+	if err := rep.Report(t.Context(), false); err != nil {
 		t.Fatalf("Report(false): %v", err)
 	}
 	if len(gotValues) != 2 || gotValues[0] != "1" || gotValues[1] != "0" {
