@@ -59,7 +59,7 @@ function focusEntry() {
 }
 
 function renderClues(container, dir) {
-  if (!state) return;
+  if (!state) { return; }
   const list = state.puzzle[dir];
   container.replaceChildren();
   list.forEach((span, index) => {
@@ -71,7 +71,7 @@ function renderClues(container, dir) {
     }
     const indices = spanIndices(span);
     const filled = indices.every((i) => state.guesses[i]);
-    if (filled) btn.classList.add("is-filled");
+    if (filled) { btn.classList.add("is-filled"); }
 
     const rangeEl = document.createElement("span");
     rangeEl.className = "clue-range";
@@ -106,7 +106,7 @@ function scalePath(path, vb) {
 }
 
 function selectCell(index, { toggleDir = false } = {}) {
-  if (!state) return;
+  if (!state) { return; }
   const prefer = toggleDir
     ? state.activeDir === "inward"
       ? "outward"
@@ -123,14 +123,14 @@ function selectCell(index, { toggleDir = false } = {}) {
     }
   }
 
-  if (chosen) state = selectClue(state, chosen.dir, chosen.index);
+  if (chosen) { state = selectClue(state, chosen.dir, chosen.index); }
   // Keep the tapped cell even if selectClue jumped to an empty one.
   state = { ...state, selected: index };
 }
 
 function syncEntryDock() {
   const dock = els.activeClue;
-  if (!dock || dock.hidden) return;
+  if (!dock || dock.hidden) { return; }
   const vv = window.visualViewport;
   const keyboard = vv
     ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop)
@@ -159,9 +159,9 @@ function renderActiveClue() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "active-slot";
-    if (state.selected === cellIndex) btn.classList.add("is-selected");
+    if (state.selected === cellIndex) { btn.classList.add("is-selected"); }
     const letter = letterAt(state, cellIndex);
-    if (letter) btn.classList.add("is-filled");
+    if (letter) { btn.classList.add("is-filled"); }
     btn.setAttribute("aria-label", `Cell ${cellIndex + 1}`);
     const numEl = document.createElement("span");
     numEl.className = "active-slot-num";
@@ -184,7 +184,7 @@ function renderActiveClue() {
 }
 
 function renderSpiral() {
-  if (!state) return;
+  if (!state) { return; }
   const { size } = state.puzzle;
   const layout = spiralLayout(size);
   const font = cellFontScale(size, layout.trackWidth);
@@ -202,8 +202,8 @@ function renderSpiral() {
     const selected = state.selected === i;
     const inClue = hot.has(i);
     const classes = ["cell", `is-${status}`];
-    if (selected) classes.push("is-selected");
-    if (inClue) classes.push("is-clue");
+    if (selected) { classes.push("is-selected"); }
+    if (inClue) { classes.push("is-clue"); }
 
     parts.push(`<g class="${classes.join(" ")}" data-index="${i}">`);
     parts.push(`<path d="${scalePath(cell.path, vb)}" />`);
@@ -245,21 +245,21 @@ function renderStatus() {
   const filled = filledCount(state);
   const { size, seed } = state.puzzle;
   let message = `${filled}/${size} filled · seed ${seed}`;
-  if (state.revealed) message = `Answer shown · seed ${seed}`;
-  else if (isSolved(state)) message = `Solved · seed ${seed}`;
-  else if (state.checked) message = `Checked · ${message}`;
+  if (state.revealed) { message = `Answer shown · seed ${seed}`; }
+  else if (isSolved(state)) { message = `Solved · seed ${seed}`; }
+  else if (state.checked) { message = `Checked · ${message}`; }
   els.status.textContent = message;
   els.seed.textContent = String(seed);
 }
 
 function maybeCelebrate() {
-  if (!state) return;
+  if (!state) { return; }
   // Reveal fills the grid but is not a solve; only celebrate typed finishes.
   if (state.revealed || !isSolved(state)) {
     celebratedSolve = false;
     return;
   }
-  if (celebratedSolve) return;
+  if (celebratedSolve) { return; }
   celebratedSolve = true;
   celebrate(els.spiral);
 }
@@ -279,7 +279,7 @@ function render() {
 }
 
 function advanceSelection(delta) {
-  if (!state) return;
+  if (!state) { return; }
   const span = activeSpan(state);
   if (!span) {
     state = {
@@ -301,22 +301,22 @@ function advanceSelection(delta) {
 }
 
 function typeLetter(ch) {
-  if (!state || state.revealed) return;
+  if (!state || state.revealed) { return; }
   state = setLetter(state, state.selected, ch);
   advanceSelection(1);
   paint();
 }
 
 function deleteLetter({ goBack }) {
-  if (!state || state.revealed) return;
-  if (goBack && !state.guesses[state.selected]) advanceSelection(-1);
+  if (!state || state.revealed) { return; }
+  if (goBack && !state.guesses[state.selected]) { advanceSelection(-1); }
   state = setLetter(state, state.selected, "");
   paint();
 }
 
 function onKeyDown(event) {
-  if (!state) return;
-  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (!state) { return; }
+  if (event.metaKey || event.ctrlKey || event.altKey) { return; }
 
   const key = event.key;
   if (key === "ArrowRight" || key === "ArrowDown" || key === "Tab") {
@@ -357,13 +357,13 @@ function onEntryInput() {
   const raw = els.entry.value;
   els.entry.value = "";
   const letters = raw.replace(/[^a-zA-Z]/g, "");
-  if (!letters) return;
+  if (!letters) { return; }
   // Mobile keyboards sometimes dump a whole word; take the last letter typed.
   typeLetter(letters.slice(-1));
 }
 
 function flipDirection() {
-  if (!state) return;
+  if (!state) { return; }
   selectCell(state.selected, { toggleDir: true });
   paint();
 }
@@ -416,23 +416,23 @@ function init() {
     const opt = document.createElement("option");
     opt.value = String(size);
     opt.textContent = `${size} cells`;
-    if (size === (query.size ?? 48)) opt.selected = true;
+    if (size === (query.size ?? 48)) { opt.selected = true; }
     els.size.appendChild(opt);
   }
 
   els.generate.addEventListener("click", () => newPuzzle());
   els.check.addEventListener("click", () => {
-    if (!state) return;
+    if (!state) { return; }
     state = checkGuesses(state);
     paint();
   });
   els.reveal.addEventListener("click", () => {
-    if (!state) return;
+    if (!state) { return; }
     state = revealAll(state);
     render();
   });
   els.clear.addEventListener("click", () => {
-    if (!state) return;
+    if (!state) { return; }
     state = clearGuesses(state);
     celebratedSolve = false;
     clearCelebration();
@@ -441,14 +441,14 @@ function init() {
 
   els.flipDir.addEventListener("click", flipDirection);
   els.activeClue.addEventListener("click", (event) => {
-    if (event.target === els.flipDir) return;
+    if (event.target === els.flipDir) { return; }
     focusEntry();
   });
 
   els.entry.addEventListener("keydown", onKeyDown);
   els.entry.addEventListener("input", onEntryInput);
   document.addEventListener("keydown", (event) => {
-    if (event.target === els.entry) return;
+    if (event.target === els.entry) { return; }
     if (
       event.target instanceof HTMLInputElement ||
       event.target instanceof HTMLTextAreaElement ||
@@ -461,7 +461,7 @@ function init() {
   });
 
   els.spiral.addEventListener("pointerdown", (event) => {
-    if (event.target.closest(".cell")) return;
+    if (event.target.closest(".cell")) { return; }
     event.preventDefault();
     focusEntry();
   });

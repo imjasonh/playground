@@ -96,7 +96,7 @@ class DroneAudio {
     }
     const diff = targetRpm - this.rpm;
     this.rpm += diff * spoolRate * dt;
-    if (Math.abs(this.rpm - targetRpm) < 1e-3) this.rpm = targetRpm;
+    if (Math.abs(this.rpm - targetRpm) < 1e-3) { this.rpm = targetRpm; }
     const freq = 200 + this.rpm * 700;
     const ramp = 0.04;
     this.osc1.frequency.linearRampToValueAtTime(freq, now + ramp);
@@ -110,7 +110,7 @@ class DroneAudio {
     this.windGain.gain.linearRampToValueAtTime(windTarget, now + 0.15);
   }
   fadeIn() {
-    if (this.muted) return;
+    if (this.muted) { return; }
     this.rpm = 0;
     const t = this.ctx.currentTime;
     this.master.gain.linearRampToValueAtTime(1, t + 0.1);

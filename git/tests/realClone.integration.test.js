@@ -71,10 +71,10 @@ describeMaybe('GitStorage real clone/fetch over local git http-backend', () => {
   }, 60000);
 
   afterAll(async () => {
-    if (server) await server.close();
-    if (repo) repo.cleanup();
-    if (cloneRoot) rmSync(cloneRoot, { recursive: true, force: true });
-    if (hadLocalStorage) globalThis.localStorage = prevLocalStorage;
+    if (server) { await server.close(); }
+    if (repo) { repo.cleanup(); }
+    if (cloneRoot) { rmSync(cloneRoot, { recursive: true, force: true }); }
+    if (hadLocalStorage) { globalThis.localStorage = prevLocalStorage; }
     else delete globalThis.localStorage;
   });
 

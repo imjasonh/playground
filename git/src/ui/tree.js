@@ -44,18 +44,18 @@ export function createTree(ctx) {
   dom.fileTree.addEventListener('keydown', onTreeKey);
 
   function schedulePaint() {
-    if (scheduled) return;
+    if (scheduled) { return; }
     scheduled = true;
     const run = () => {
       scheduled = false;
       paint();
     };
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+    if (typeof requestAnimationFrame === 'function') { requestAnimationFrame(run); }
     else setTimeout(run, 16);
   }
 
   function paint() {
-    if (mode === 'flat') paintFlat();
+    if (mode === 'flat') { paintFlat(); }
     else paintTree();
   }
 
@@ -71,11 +71,11 @@ export function createTree(ctx) {
       ctx.search.search(query, { limit: FILTER_LIMIT }).then((results) => {
         // null = corpus changed; stale token = a newer render (incl. clearing
         // the filter back to the tree) has superseded this search.
-        if (results === null || token !== renderSeq) return;
+        if (results === null || token !== renderSeq) { return; }
         flatRows = results;
         dom.treeEmpty.hidden = flatRows.length > 0;
-        if (!flatRows.length) dom.treeEmpty.textContent = `No files match \u201C${query}\u201D.`;
-        if (fresh) scroller.scrollTop = 0; // a new search starts at the top
+        if (!flatRows.length) { dom.treeEmpty.textContent = `No files match \u201C${query}\u201D.`; }
+        if (fresh) { scroller.scrollTop = 0; } // a new search starts at the top
         paintFlat();
       });
     } else {
@@ -86,30 +86,30 @@ export function createTree(ctx) {
       treeRows = flattenVisible(state.tree, state.expanded);
       dom.treeEmpty.hidden = treeRows.length > 0;
       // No query, no rows → the repository itself is empty (not a filter miss).
-      if (!treeRows.length) dom.treeEmpty.textContent = 'This repository has no files.';
-      if (leftSearch) scroller.scrollTop = 0;
+      if (!treeRows.length) { dom.treeEmpty.textContent = 'This repository has no files.'; }
+      if (leftSearch) { scroller.scrollTop = 0; }
       paintTree();
     }
     lastQuery = query;
   }
 
   function paintTree() {
-    if (!treeRowH) treeRowH = measureRowHeight(dom.fileTree, buildTreeProbe);
-    if (focusIndex > treeRows.length - 1) focusIndex = Math.max(0, treeRows.length - 1);
+    if (!treeRowH) { treeRowH = measureRowHeight(dom.fileTree, buildTreeProbe); }
+    if (focusIndex > treeRows.length - 1) { focusIndex = Math.max(0, treeRows.length - 1); }
     windowInto(dom.fileTree, treeRows, treeRowH, buildTreeRow);
     ensureTabbable();
   }
 
   /** Keep one row in the tab order even when focusIndex is scrolled offscreen. */
   function ensureTabbable() {
-    if (mode !== 'tree') return;
-    if (dom.fileTree.querySelector('.tree-row[tabindex="0"]')) return;
+    if (mode !== 'tree') { return; }
+    if (dom.fileTree.querySelector('.tree-row[tabindex="0"]')) { return; }
     const first = dom.fileTree.querySelector('.tree-row');
-    if (first) first.tabIndex = 0;
+    if (first) { first.tabIndex = 0; }
   }
 
   function paintFlat() {
-    if (!flatRowH) flatRowH = measureRowHeight(dom.flatResults, buildFlatProbe);
+    if (!flatRowH) { flatRowH = measureRowHeight(dom.flatResults, buildFlatProbe); }
     windowInto(dom.flatResults, flatRows, flatRowH, buildFlatRow);
   }
 
@@ -120,7 +120,7 @@ export function createTree(ctx) {
     // so we never strand the viewport past the end showing a blank window.
     if (rowHeight > 0) {
       const maxScroll = Math.max(0, total * rowHeight - scroller.clientHeight);
-      if (scroller.scrollTop > maxScroll) scroller.scrollTop = maxScroll;
+      if (scroller.scrollTop > maxScroll) { scroller.scrollTop = maxScroll; }
     }
     const { start, end, padTop, padBottom } = computeWindow({
       scrollTop: scroller.scrollTop,
@@ -158,7 +158,7 @@ export function createTree(ctx) {
     if (node.type === 'dir') {
       twisty.textContent = '\u203A'; // ›
       const open = state.expanded.has(node.path);
-      if (open) row.classList.add('open');
+      if (open) { row.classList.add('open'); }
       row.setAttribute('aria-expanded', String(open));
     } else {
       twisty.textContent = '';
@@ -176,7 +176,7 @@ export function createTree(ctx) {
     }
 
     row.addEventListener('click', () => {
-      if (index >= 0) focusIndex = index; // keep keyboard cursor in sync
+      if (index >= 0) { focusIndex = index; } // keep keyboard cursor in sync
       if (node.type === 'dir') {
         toggleDir(node.path);
       } else {
@@ -195,7 +195,7 @@ export function createTree(ctx) {
 
   function toggleDir(path) {
     store.update((s) => {
-      if (s.expanded.has(path)) s.expanded.delete(path);
+      if (s.expanded.has(path)) { s.expanded.delete(path); }
       else s.expanded.add(path);
     });
     treeRows = flattenVisible(state.tree, state.expanded);
@@ -207,13 +207,13 @@ export function createTree(ctx) {
   /* ---------------------------------------------------------------- */
 
   function onTreeKey(event) {
-    if (mode !== 'tree' || treeRows.length === 0) return;
+    if (mode !== 'tree' || treeRows.length === 0) { return; }
     // Trust the actually-focused row (handles Tab / click / programmatic focus).
     const active = document.activeElement;
     const activeIdx = active && active.dataset ? Number(active.dataset.index) : NaN;
-    if (Number.isInteger(activeIdx) && activeIdx >= 0) focusIndex = activeIdx;
+    if (Number.isInteger(activeIdx) && activeIdx >= 0) { focusIndex = activeIdx; }
     const current = treeRows[focusIndex];
-    if (!current) return;
+    if (!current) { return; }
     const { node, depth } = current;
     const expanded = node.type === 'dir' && state.expanded.has(node.path);
 
@@ -236,18 +236,18 @@ export function createTree(ctx) {
         break;
       case 'ArrowRight':
         event.preventDefault();
-        if (node.type === 'dir' && !expanded) toggleFocusedDir(node.path);
-        else if (expanded) moveFocus(focusIndex + 1); // descend to first child
+        if (node.type === 'dir' && !expanded) { toggleFocusedDir(node.path); }
+        else if (expanded) { moveFocus(focusIndex + 1); } // descend to first child
         break;
       case 'ArrowLeft':
         event.preventDefault();
-        if (expanded) toggleFocusedDir(node.path);
+        if (expanded) { toggleFocusedDir(node.path); }
         else moveFocus(parentIndex(focusIndex, depth));
         break;
       case 'Enter':
       case ' ':
         event.preventDefault();
-        if (node.type === 'dir') toggleFocusedDir(node.path);
+        if (node.type === 'dir') { toggleFocusedDir(node.path); }
         else ctx.openFile(node.path);
         break;
       default:
@@ -272,15 +272,15 @@ export function createTree(ctx) {
   function focusRow(index) {
     const node = dom.fileTree.querySelector(`.tree-row[data-index="${index}"]`);
     // We've already scrolled it into view; preventScroll avoids a double jump.
-    if (node) node.focus({ preventScroll: true });
+    if (node) { node.focus({ preventScroll: true }); }
   }
 
   /** Scroll so row `index` is within the viewport before it's painted/focused. */
   function ensureVisible(index) {
-    if (!treeRowH) return;
+    if (!treeRowH) { return; }
     const top = index * treeRowH;
     const bottom = top + treeRowH;
-    if (top < scroller.scrollTop) scroller.scrollTop = top;
+    if (top < scroller.scrollTop) { scroller.scrollTop = top; }
     else if (bottom > scroller.scrollTop + scroller.clientHeight) {
       scroller.scrollTop = bottom - scroller.clientHeight;
     }
@@ -292,7 +292,7 @@ export function createTree(ctx) {
    */
   function parentIndex(index, depth) {
     for (let i = index - 1; i >= 0; i -= 1) {
-      if (treeRows[i].depth === depth - 1) return i;
+      if (treeRows[i].depth === depth - 1) { return i; }
     }
     return index; // already at top level: stay put
   }

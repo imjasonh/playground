@@ -210,15 +210,15 @@ function quantizeChannel(value, levels) {
 // Clamp an error-diffusion accumulator to the representable range while keeping
 // its fractional part (so dithering stays smooth).
 function clampWork(value) {
-  if (value < 0) return 0;
-  if (value > 255) return 255;
+  if (value < 0) { return 0; }
+  if (value > 255) { return 255; }
   return value;
 }
 
 // Returns the number of distinct colors a palette can render (for UI display).
 export function paletteColorCount(palette) {
-  if (palette.kind === "list") return palette.colors.length;
-  if (palette.grayscale) return palette.levels;
+  if (palette.kind === "list") { return palette.colors.length; }
+  if (palette.grayscale) { return palette.levels; }
   return palette.levels * palette.levels * palette.levels;
 }
 
@@ -519,7 +519,7 @@ function orderedQuantizeChannel(val, srgbLevels, linLevels, linearLight, t01) {
   let lo = 0;
   while (lo + 1 < n && linLevels[lo + 1] <= lv) lo++;
   const hi = Math.min(n - 1, lo + 1);
-  if (hi === lo) return srgbLevels[lo];
+  if (hi === lo) { return srgbLevels[lo]; }
   const frac = (lv - linLevels[lo]) / (linLevels[hi] - linLevels[lo]);
   return frac > t01 ? srgbLevels[hi] : srgbLevels[lo];
 }
@@ -655,7 +655,7 @@ function runRiemersma(img, working, dst, map) {
     hilbertD2XY(n, d, coord);
     const x = coord[0];
     const y = coord[1];
-    if (x >= width || y >= height) continue;
+    if (x >= width || y >= height) { continue; }
 
     let ar = 0;
     let ag = 0;
@@ -1013,7 +1013,7 @@ export function quantizeImage(img, palette, options = {}) {
         // Mirror the horizontal offset when scanning right-to-left.
         const nx = x + (leftToRight ? dx : -dx);
         const ny = y + dy;
-        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) { continue; }
         const np = (ny * width + nx) * 3;
         const f = w / divisor;
         working[np] += er * f;
@@ -1050,7 +1050,7 @@ function writePixel(dst, srcImg, x, y, rgb) {
 //   }
 
 export function applyPanelResponse(img, response) {
-  if (!response) return cloneImage(img);
+  if (!response) { return cloneImage(img); }
   const white = response.white ?? [255, 255, 255];
   const black = response.black ?? [0, 0, 0];
   const sat = response.saturation ?? 1;

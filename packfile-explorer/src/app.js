@@ -124,20 +124,20 @@ let nextJobId = 1;
 const pendingJobs = new Map();
 
 function getWorker() {
-  if (workerBroken) return null;
-  if (worker) return worker;
+  if (workerBroken) { return null; }
+  if (worker) { return worker; }
   try {
     worker = new Worker(new URL("./parseWorker.js", import.meta.url), { type: "module" });
     worker.onmessage = (event) => {
       const data = event.data;
       const job = pendingJobs.get(data.id);
-      if (!job) return;
+      if (!job) { return; }
       if (data.phase) {
         job.onPhase?.(data);
         return;
       }
       pendingJobs.delete(data.id);
-      if (data.ok) job.resolve(data);
+      if (data.ok) { job.resolve(data); }
       else job.reject(new Error(data.error));
     };
     worker.onerror = () => {
@@ -181,7 +181,7 @@ async function parseAndResolve(pack, onPhase) {
   const resolved = await resolveObjects(parsed, computeOid, {
     onProgress: (p) => {
       const now = performance.now();
-      if (p.done !== p.total && now - lastNote < 150) return;
+      if (p.done !== p.total && now - lastNote < 150) { return; }
       lastNote = now;
       onPhase?.({ phase: "resolve", done: p.done, total: p.total });
     },
@@ -238,23 +238,23 @@ function startTransfer(scope) {
 }
 
 function noteServer(text) {
-  if (!transfer) return;
+  if (!transfer) { return; }
   transfer.server = transfer.progress.push(text);
   scheduleTransferPaint();
 }
 
 function noteBytes({ received, total }) {
-  if (!transfer) return;
+  if (!transfer) { return; }
   transfer.bytes = received;
   transfer.totalBytes = total;
   scheduleTransferPaint();
 }
 
 function scheduleTransferPaint() {
-  if (!transfer || transfer.queued) return;
+  if (!transfer || transfer.queued) { return; }
   transfer.queued = true;
   requestAnimationFrame(() => {
-    if (!transfer) return;
+    if (!transfer) { return; }
     transfer.queued = false;
     const view = describeTransfer({
       server: transfer.server,
@@ -292,7 +292,7 @@ els.form.addEventListener("submit", async (event) => {
     els.refpicker.hidden = nothing;
     updateTray();
     showIdle(branchChoiceStatus(choice), { error: nothing });
-    if (!nothing) (choice.defaultWants.length ? els.pickerDefault : els.pickerBranches).focus();
+    if (!nothing) { (choice.defaultWants.length ? els.pickerDefault : els.pickerBranches).focus(); }
   } catch (err) {
     reportError(err);
   } finally {
@@ -303,9 +303,9 @@ els.form.addEventListener("submit", async (event) => {
 function branchChoiceStatus(choice) {
   const n = choice.branchCount;
   const branches = `${n.toLocaleString()} branch${n === 1 ? "" : "es"}`;
-  if (choice.defaultWants.length === 0) return "This repository has no branches to fetch.";
-  if (choice.defaultName) return `${branches}. Default is ${choice.defaultName}.`;
-  if (n === 0) return "No branches advertised. HEAD can still be fetched.";
+  if (choice.defaultWants.length === 0) { return "This repository has no branches to fetch."; }
+  if (choice.defaultName) { return `${branches}. Default is ${choice.defaultName}.`; }
+  if (n === 0) { return "No branches advertised. HEAD can still be fetched."; }
   return `${branches}. No named default branch.`;
 }
 
@@ -317,12 +317,12 @@ els.pickerDefault.addEventListener("click", () => fetchChoice("default"));
 els.pickerBranches.addEventListener("click", () => fetchChoice("branches"));
 
 function fetchDepth() {
-  if (els.pickerMax.checked) return null;
+  if (els.pickerMax.checked) { return null; }
   return Math.max(1, Math.min(50, Number(els.pickerDepth.value) || 1));
 }
 
 async function fetchChoice(which) {
-  if (!pendingRefs) return;
+  if (!pendingRefs) { return; }
   const { choice } = pendingRefs;
   const wants = which === "branches" ? choice.allWants : choice.defaultWants;
   if (wants.length === 0) {
@@ -382,7 +382,7 @@ async function fetchChoice(which) {
 els.packFile.addEventListener("change", async (event) => {
   const file = event.target.files && event.target.files[0];
   event.target.value = "";
-  if (!file) return;
+  if (!file) { return; }
   try {
     els.refpicker.hidden = true;
     updateTray();
@@ -436,7 +436,7 @@ async function openPack(
   transfer = null;
   showBusy(`Parsing pack, ${formatBytes(record.pack.length)}.`, { indeterminate: true });
   const { parsed, resolved } = await parseAndResolve(record.pack, onParsePhase);
-  if (activeSeq !== navSeq) return;
+  if (activeSeq !== navSeq) { return; }
 
   const roots = defaultRoots({ head: record.head, refs: record.refs });
   const reachable =
@@ -522,11 +522,11 @@ async function openLargePack(file) {
       );
     }
   });
-  if (activeSeq !== navSeq) return;
+  if (activeSeq !== navSeq) { return; }
 
   const byOid = new Map();
   for (const obj of index.objects) {
-    if (obj.oid) byOid.set(obj.oid, obj);
+    if (obj.oid) { byOid.set(obj.oid, obj); }
   }
 
   cachedSession = null;
@@ -561,7 +561,7 @@ async function openLargePack(file) {
 // Name objects by their path in the HEAD tree (or the first commit's tree).
 function indexPaths(s) {
   let source = s.head && s.byOid.has(s.head) ? s.head : null;
-  if (!source) source = s.objects.find((o) => o.typeName === "commit")?.oid || null;
+  if (!source) { source = s.objects.find((o) => o.typeName === "commit")?.oid || null; }
   s.pathRoot = source ? rootTreeOf(source, s.byOid, s.contentByOid) : null;
   s.pathByOid = pathIndex(s.pathRoot, s.contentByOid);
   s.pathEntries = null;
@@ -608,8 +608,8 @@ async function showPack({
 }
 
 function closePack({ cache = false } = {}) {
-  if (cache && session) cachedSession = session;
-  else if (!cache) cachedSession = null;
+  if (cache && session) { cachedSession = session; }
+  else if (!cache) { cachedSession = null; }
   session = null;
   els.workspace.hidden = true;
   els.landing.hidden = false;
@@ -624,7 +624,7 @@ async function prefetchView(obj) {
   const target = session.objects[obj.index];
   if (obj.oid && target && target.declaredSize <= LARGE_CONTENT_CAP) {
     const data = await session.lazy.contentByOid(obj.oid);
-    if (data) content.set(obj.oid, data);
+    if (data) { content.set(obj.oid, data); }
   }
 
   const baseOid = obj.baseOid || (raw && raw.baseOid) || null;
@@ -632,7 +632,7 @@ async function prefetchView(obj) {
     const baseEntry = session.byOid.get(baseOid);
     if (baseEntry && baseEntry.declaredSize <= LARGE_CONTENT_CAP) {
       const baseData = await session.lazy.contentByOid(baseOid);
-      if (baseData) content.set(baseOid, baseData);
+      if (baseData) { content.set(baseOid, baseData); }
     }
   }
 
@@ -648,14 +648,14 @@ async function prefetchView(obj) {
 // --- Object list ----------------------------------------------------------
 
 function refreshList() {
-  if (!session) return;
+  if (!session) { return; }
   const author = els.filterAuthor.value;
   const needle = els.filterSearch.value.trim().toLowerCase();
   let objects = session.objects;
   if (needle) {
     objects = objects.filter((obj) => {
-      if (!obj.oid) return false;
-      if (obj.oid.startsWith(needle)) return true;
+      if (!obj.oid) { return false; }
+      if (obj.oid.startsWith(needle)) { return true; }
       const path = session.pathByOid.get(obj.oid);
       return path != null && path.toLowerCase().includes(needle);
     });
@@ -671,9 +671,9 @@ function refreshList() {
   renderObjectRows(els.objectList, rows, session, { selectedOid: session.selectedOid, limit: LIST_LIMIT });
   const total = session.objects.length;
   let count;
-  if (rows.length === total) count = `${total.toLocaleString()} objects`;
+  if (rows.length === total) { count = `${total.toLocaleString()} objects`; }
   else count = `${rows.length.toLocaleString()} of ${total.toLocaleString()} objects match`;
-  if (rows.length > LIST_LIMIT) count += `. Showing the first ${LIST_LIMIT}.`;
+  if (rows.length > LIST_LIMIT) { count += `. Showing the first ${LIST_LIMIT}.`; }
   els.objectCount.textContent = count;
 }
 
@@ -693,7 +693,7 @@ function setNavTab(tab) {
 }
 
 function renderNavPanel() {
-  if (!session) return;
+  if (!session) { return; }
   if (navTab === "refs") {
     renderRefs(els.refsList, session);
     const n = session.refs.length;
@@ -718,7 +718,7 @@ function renderPathList() {
 }
 
 els.pathSearch.addEventListener("input", () => {
-  if (session) renderPathList();
+  if (session) { renderPathList(); }
 });
 
 // --- Main views: Overview and Object -------------------------------------
@@ -731,7 +731,7 @@ function setView(next) {
 }
 
 function renderOverviewView() {
-  if (!session) return;
+  if (!session) { return; }
   renderOverview(els.overview, session, { ...overviewState, savedCount });
 }
 
@@ -747,18 +747,18 @@ function selectTab(list, attr, value) {
 function wireTablist(list, attr, onSelect) {
   list.addEventListener("click", (event) => {
     const tab = event.target.closest('[role="tab"]');
-    if (tab) onSelect(tab.dataset[attr]);
+    if (tab) { onSelect(tab.dataset[attr]); }
   });
   list.addEventListener("keydown", (event) => {
     const tabs = [...list.querySelectorAll('[role="tab"]')];
     const at = tabs.indexOf(document.activeElement);
-    if (at === -1) return;
+    if (at === -1) { return; }
     let next = null;
-    if (event.key === "ArrowRight") next = (at + 1) % tabs.length;
-    else if (event.key === "ArrowLeft") next = (at - 1 + tabs.length) % tabs.length;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = tabs.length - 1;
-    if (next == null) return;
+    if (event.key === "ArrowRight") { next = (at + 1) % tabs.length; }
+    else if (event.key === "ArrowLeft") { next = (at - 1 + tabs.length) % tabs.length; }
+    else if (event.key === "Home") { next = 0; }
+    else if (event.key === "End") { next = tabs.length - 1; }
+    if (next == null) { return; }
     event.preventDefault();
     tabs[next].focus();
     onSelect(tabs[next].dataset[attr]);
@@ -784,8 +784,8 @@ wireTablist(document.querySelector(".view-tabs"), "view", (next) => {
 // --- Navigation (browser history + URL) ----------------------------------
 
 function commitNav(target, historyMode) {
-  if (historyMode === "push") nav.push(target);
-  else if (historyMode === "replace") nav.replace(target);
+  if (historyMode === "push") { nav.push(target); }
+  else if (historyMode === "replace") { nav.replace(target); }
   updateNavButtons();
 }
 
@@ -793,15 +793,15 @@ async function goLanding({ historyMode = "push" } = {}) {
   const seq = ++navSeq;
   els.refpicker.hidden = true;
   updateTray();
-  if (session) closePack({ cache: true });
+  if (session) { closePack({ cache: true }); }
   showIdle("");
   commitNav({ packId: null, view: "landing" }, historyMode);
   await refreshSaved();
-  if (seq !== navSeq) return;
+  if (seq !== navSeq) { return; }
 }
 
 async function go(oid, { historyMode = "push", seq = null } = {}) {
-  if (!session) return;
+  if (!session) { return; }
   const obj = session.byOid.get(oid);
   if (!obj) {
     showIdle(`Object ${oid.slice(0, 8)} is not in this pack.`, { error: true });
@@ -811,7 +811,7 @@ async function go(oid, { historyMode = "push", seq = null } = {}) {
 }
 
 async function showObject(obj, { historyMode = "push", seq = null } = {}) {
-  if (!session) return;
+  if (!session) { return; }
   const activeSeq = seq ?? ++navSeq;
   const activeSession = session;
   activeSession.selectedOid = obj?.oid || null;
@@ -820,10 +820,10 @@ async function showObject(obj, { historyMode = "push", seq = null } = {}) {
   if (activeSession.large && obj) {
     try {
       const prefetched = await prefetchView(obj);
-      if (activeSeq !== navSeq || session !== activeSession) return;
+      if (activeSeq !== navSeq || session !== activeSession) { return; }
       activeSession.view = prefetched;
     } catch (err) {
-      if (activeSeq !== navSeq || session !== activeSession) return;
+      if (activeSeq !== navSeq || session !== activeSession) { return; }
       console.error(err);
     }
   }
@@ -882,7 +882,7 @@ els.jumpForm.addEventListener("submit", (event) => {
 });
 
 els.copyLink.addEventListener("click", () => {
-  if (!session) return;
+  if (!session) { return; }
   const objectId = view === "object" ? session.selectedOid : null;
   copyText(packShareUrl(session.packId, objectId), "Link copied.");
 });
@@ -902,7 +902,7 @@ els.app.addEventListener("click", (event) => {
   const target = event.target.closest(
     "[data-copy-start], [data-oid], [data-index], [data-action], [data-author], [data-compare], [data-open], [data-delete]",
   );
-  if (!target) return;
+  if (!target) { return; }
   const { dataset } = target;
   if (dataset.copyStart != null) {
     void showCopySource(target);
@@ -911,7 +911,7 @@ els.app.addEventListener("click", (event) => {
     go(dataset.oid);
   } else if (dataset.index != null) {
     const obj = session?.objects[Number(dataset.index)];
-    if (obj) showObject(obj);
+    if (obj) { showObject(obj); }
   } else if (dataset.author != null) {
     filterObjects({ author: dataset.author, type: "blob", sort: "packed" });
   } else if (dataset.compare) {
@@ -938,7 +938,7 @@ async function showCopySource(chip) {
   const firstRow = rows[Math.floor(start / 16)];
   if (!firstRow) {
     const baseOid = chip.dataset.baseOid;
-    if (baseOid && session?.byOid.has(baseOid)) go(baseOid);
+    if (baseOid && session?.byOid.has(baseOid)) { go(baseOid); }
     return;
   }
   const jump = ++copyJump;
@@ -963,13 +963,13 @@ async function showCopySource(chip) {
   body.scrollTop = rowTop - (body.clientHeight - firstRow.offsetHeight) / 2;
   const behavior = matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
   await body.scrollIntoView({ block: "nearest", behavior });
-  if (jump !== copyJump) return;
+  if (jump !== copyJump) { return; }
   body.focus({ preventScroll: true });
 }
 
 els.app.addEventListener("change", (event) => {
   const select = event.target.closest("select[data-metric]");
-  if (!select) return;
+  if (!select) { return; }
   overviewState[select.dataset.metric] = select.value;
   renderOverviewView();
   els.overview.querySelector(`select[data-metric="${select.dataset.metric}"]`)?.focus();
@@ -1009,7 +1009,7 @@ function filterObjects({ type = "", author = "", reach = "", sort = "offset" }) 
   els.filterAuthor.value = author;
   els.filterReach.value = reach;
   els.filterSort.value = sort;
-  if (author || reach) els.filterAuthor.closest("details").open = true;
+  if (author || reach) { els.filterAuthor.closest("details").open = true; }
   setNavTab("objects");
   refreshList();
   els.objectList.scrollTop = 0;
@@ -1019,10 +1019,10 @@ function filterObjects({ type = "", author = "", reach = "", sort = "offset" }) 
 // --- Download a loose object ---------------------------------------------
 
 function downloadObject(oid) {
-  if (!session) return;
+  if (!session) { return; }
   const obj = session.byOid.get(oid);
   const content = session.contentByOid.get(oid) || session.view?.content?.get(oid);
-  if (!obj || !content) return;
+  if (!obj || !content) { return; }
   const bytes = looseObjectBytes(obj.typeName, content, (b) => pako.deflate(b));
   const blob = new Blob([bytes], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
@@ -1052,7 +1052,7 @@ async function compareWith(key) {
   try {
     showBusy("Loading pack to compare.", { indeterminate: true });
     const record = await loadRepo(key);
-    if (!record) throw new Error("saved pack not found");
+    if (!record) { throw new Error("saved pack not found"); }
     showBusy(`Parsing pack, ${formatBytes(record.pack.length)}.`, { indeterminate: true });
     const { resolved } = await parseAndResolve(record.pack, onParsePhase);
     overviewState.compare = {
@@ -1096,23 +1096,23 @@ async function openSaved(key) {
     }
     showBusy("Loading saved pack.", { indeterminate: true });
     await openSavedPack(key, { historyMode: "push", seq });
-    if (seq !== navSeq || !session) return;
+    if (seq !== navSeq || !session) { return; }
     showIdle(`Opened ${session.base}.`);
   } catch (err) {
-    if (seq !== navSeq) return;
+    if (seq !== navSeq) { return; }
     reportError(err);
   }
 }
 
 async function deleteSaved(key) {
   await deleteRepo(key);
-  if (cachedSession?.packId === key) cachedSession = null;
+  if (cachedSession?.packId === key) { cachedSession = null; }
   const { packId } = readUrlState();
   if (packId === key) {
     nav.replace({ packId: null, view: "landing" });
     updateNavButtons();
   }
-  if (session?.packId === key) closePack({ cache: false });
+  if (session?.packId === key) { closePack({ cache: false }); }
   await refreshSaved();
 }
 
@@ -1122,11 +1122,11 @@ async function openSavedPack(
 ) {
   const activeSeq = seq ?? ++navSeq;
   const record = await loadRepo(packId);
-  if (activeSeq !== navSeq) return;
-  if (!record) throw new Error(`No saved pack "${packId}" in this browser.`);
-  if (!record.base.startsWith("file://")) els.repo.value = record.base;
+  if (activeSeq !== navSeq) { return; }
+  if (!record) { throw new Error(`No saved pack "${packId}" in this browser.`); }
+  if (!record.base.startsWith("file://")) { els.repo.value = record.base; }
   await refreshSavedCount();
-  if (activeSeq !== navSeq) return;
+  if (activeSeq !== navSeq) { return; }
   await openPack(record, { objectId, objectIndex, view: targetView, historyMode, seq: activeSeq });
 }
 
@@ -1139,7 +1139,7 @@ async function restoreTarget(target, { historyMode = "none" } = {}) {
   if (!packId) {
     els.refpicker.hidden = true;
     updateTray();
-    if (session) closePack({ cache: true });
+    if (session) { closePack({ cache: true }); }
     showIdle("");
     commitNav({ packId: null, view: "landing" }, historyMode);
     await refreshSaved();
@@ -1186,11 +1186,11 @@ async function restoreTarget(target, { historyMode = "none" } = {}) {
   try {
     showBusy("Restoring pack from link.", { indeterminate: true });
     await openSavedPack(packId, { objectId, objectIndex, view: targetView, historyMode, seq });
-    if (seq !== navSeq || !session) return;
+    if (seq !== navSeq || !session) { return; }
     showIdle(`Restored ${session.objects.length.toLocaleString()} objects from ${session.base}.`);
   } catch (err) {
-    if (seq !== navSeq) return;
-    if (session) closePack({ cache: true });
+    if (seq !== navSeq) { return; }
+    if (session) { closePack({ cache: true }); }
     reportError(err);
     await refreshSaved();
   }

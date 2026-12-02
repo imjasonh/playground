@@ -65,7 +65,7 @@ emit-matchups options:
 
 function argValue(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
-  if (idx < 0) return undefined;
+  if (idx < 0) { return undefined; }
   return args[idx + 1];
 }
 
@@ -272,7 +272,7 @@ async function emitMatchups(args: string[]): Promise<void> {
   const payload = JSON.stringify(matchups);
   if (hasFlag(args, "--github-output")) {
     const out = process.env.GITHUB_OUTPUT;
-    if (!out) throw new Error("GITHUB_OUTPUT is not set");
+    if (!out) { throw new Error("GITHUB_OUTPUT is not set"); }
     // Heredoc so the JSON (commas, quotes) is a valid Actions output value.
     const chunk = [
       `matchups<<EOF_MATCHUPS`,
@@ -297,9 +297,9 @@ async function collectRows(dir: string): Promise<SuiteGameRow[]> {
   const seen = new Set<string>();
 
   for (const file of files) {
-    if (!file.endsWith(".json")) continue;
+    if (!file.endsWith(".json")) { continue; }
     const base = path.basename(file);
-    if (base === "suite-summary.json" || base === "ci-summary.json") continue;
+    if (base === "suite-summary.json" || base === "ci-summary.json") { continue; }
 
     let parsed: unknown;
     try {
@@ -357,7 +357,7 @@ async function walkFiles(dir: string): Promise<string[]> {
 }
 
 function isGameRecord(value: unknown): value is GameRecord {
-  if (!value || typeof value !== "object") return false;
+  if (!value || typeof value !== "object") { return false; }
   const v = value as Record<string, unknown>;
   return (
     typeof v.id === "string" &&
@@ -371,13 +371,13 @@ function isGameRecord(value: unknown): value is GameRecord {
 function isMatchupSummary(
   value: unknown,
 ): value is { rows: SuiteGameRow[] } {
-  if (!value || typeof value !== "object") return false;
+  if (!value || typeof value !== "object") { return false; }
   const v = value as { rows?: unknown };
   return Array.isArray(v.rows) && v.rows.every(isSuiteGameRow);
 }
 
 function isSuiteGameRow(value: unknown): value is SuiteGameRow {
-  if (!value || typeof value !== "object") return false;
+  if (!value || typeof value !== "object") { return false; }
   const v = value as Record<string, unknown>;
   return (
     typeof v.id === "string" &&

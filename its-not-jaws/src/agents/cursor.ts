@@ -64,7 +64,7 @@ export const createCursorAgent: AgentFactory = async (options) => {
           }
           if (event.type === "thinking") {
             const text = String(event.text ?? "");
-            if (text) messages.push({ type: "thinking", text });
+            if (text) { messages.push({ type: "thinking", text }); }
           } else if (event.type === "assistant") {
             appendAssistantMessages(messages, event);
           } else if (event.type === "tool_call") {
@@ -145,7 +145,7 @@ function appendAssistantMessages(
   },
 ): void {
   const content = event.message?.content;
-  if (!Array.isArray(content)) return;
+  if (!Array.isArray(content)) { return; }
   for (const block of content) {
     if (block?.type === "text" && typeof block.text === "string" && block.text) {
       messages.push({ type: "assistant", text: block.text });
@@ -161,12 +161,12 @@ function appendAssistantMessages(
 }
 
 function normalizeUsage(usage: unknown): TokenUsage | undefined {
-  if (!usage || typeof usage !== "object") return undefined;
+  if (!usage || typeof usage !== "object") { return undefined; }
   const u = usage as Record<string, number | undefined>;
   const inputTokens = Number(u.inputTokens ?? 0);
   const outputTokens = Number(u.outputTokens ?? 0);
   const totalTokens = Number(u.totalTokens ?? inputTokens + outputTokens);
-  if (!totalTokens && !inputTokens && !outputTokens) return undefined;
+  if (!totalTokens && !inputTokens && !outputTokens) { return undefined; }
   return {
     inputTokens,
     outputTokens,
@@ -196,6 +196,6 @@ async function withTurnTimeout<T>(
     });
     return await Promise.race([run.wait(), timeout]);
   } finally {
-    if (timer) clearTimeout(timer);
+    if (timer) { clearTimeout(timer); }
   }
 }

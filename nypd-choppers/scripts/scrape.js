@@ -56,8 +56,8 @@ async function fetchJsonMaybeGzip(url) {
     headers: { "User-Agent": UA, Accept: "application/json" },
     signal: AbortSignal.timeout(30000),
   });
-  if (res.status === 404) return { notFound: true };
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (res.status === 404) { return { notFound: true }; }
+  if (!res.ok) { throw new Error(`HTTP ${res.status}`); }
   const buf = Buffer.from(await res.arrayBuffer());
   // fetch() transparently decodes Content-Encoding: gzip; but some hosts serve
   // the pre-gzipped file as an opaque body, so gunzip on parse failure.
@@ -80,10 +80,10 @@ async function collectTraces() {
       try {
         const { data, notFound } = await fetchJsonMaybeGzip(url);
         hostReachable = true;
-        if (notFound) continue; // aircraft simply hasn't flown recently
+        if (notFound) { continue; } // aircraft simply hasn't flown recently
         const parsed = parseTrace(data);
         samples.push(...parsed);
-        if (parsed.length) ok += 1;
+        if (parsed.length) { ok += 1; }
       } catch (err) {
         console.warn(`Trace fetch failed for ${ac.tail} at ${host}: ${err.message}`);
       }
@@ -105,7 +105,7 @@ async function fetchSnapshot() {
         headers: { "User-Agent": UA },
         signal: AbortSignal.timeout(30000),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) { throw new Error(`HTTP ${res.status}`); }
       const body = await res.json();
       console.log(`Snapshot fallback: ${body?.ac?.length ?? 0} aircraft from ${url}`);
       return buildSnapshot(body).samples;
@@ -118,7 +118,7 @@ async function fetchSnapshot() {
 }
 
 async function readJson(path) {
-  if (!existsSync(path)) return null;
+  if (!existsSync(path)) { return null; }
   try {
     return JSON.parse(await readFile(path, "utf8"));
   } catch (err) {

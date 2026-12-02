@@ -37,19 +37,19 @@ function encodeValue(value) {
 
 /** Parse a "10" or "10-20" line spec into a normalized range, or null. */
 export function parseLines(spec) {
-  if (!spec) return null;
+  if (!spec) { return null; }
   const match = /^(\d+)(?:-(\d+))?$/.exec(String(spec).trim());
-  if (!match) return null;
+  if (!match) { return null; }
   const start = parseInt(match[1], 10);
-  if (!start) return null; // line numbers are 1-based; 0 is meaningless
+  if (!start) { return null; } // line numbers are 1-based; 0 is meaningless
   const end = match[2] ? parseInt(match[2], 10) : start;
-  if (!end) return null;
+  if (!end) { return null; }
   return start <= end ? { start, end } : { start: end, end: start };
 }
 
 /** Format a line range back into "10" or "10-20". */
 export function formatLines(range) {
-  if (!range || !range.start) return '';
+  if (!range || !range.start) { return ''; }
   return range.end && range.end !== range.start
     ? `${range.start}-${range.end}`
     : `${range.start}`;
@@ -64,22 +64,22 @@ export function formatLines(range) {
  */
 export function parseHash(hash) {
   let raw = String(hash || '');
-  if (raw.startsWith('#')) raw = raw.slice(1);
-  if (!raw) return null;
+  if (raw.startsWith('#')) { raw = raw.slice(1); }
+  if (!raw) { return null; }
   // Legacy bare "#demo".
-  if (raw === 'demo') return { repo: 'demo' };
+  if (raw === 'demo') { return { repo: 'demo' }; }
 
   const params = new URLSearchParams(raw);
   const repo = params.get('repo');
-  if (!repo) return null;
+  if (!repo) { return null; }
 
   const state = { repo };
   const ref = params.get('ref');
-  if (ref) state.ref = ref;
+  if (ref) { state.ref = ref; }
   const file = params.get('file');
-  if (file) state.file = file;
+  if (file) { state.file = file; }
   const lines = parseLines(params.get('lines'));
-  if (lines) state.lines = lines;
+  if (lines) { state.lines = lines; }
   return state;
 }
 
@@ -92,15 +92,15 @@ export function parseHash(hash) {
  * @returns {string}
  */
 export function encodeHashState(state) {
-  if (!state || !state.repo) return '';
-  if (state.repo === 'demo' && !state.ref && !state.file) return 'demo';
+  if (!state || !state.repo) { return ''; }
+  if (state.repo === 'demo' && !state.ref && !state.file) { return 'demo'; }
 
   const parts = [`repo=${encodeValue(state.repo)}`];
-  if (state.ref) parts.push(`ref=${encodeValue(state.ref)}`);
-  if (state.file) parts.push(`file=${encodeValue(state.file)}`);
+  if (state.ref) { parts.push(`ref=${encodeValue(state.ref)}`); }
+  if (state.file) { parts.push(`file=${encodeValue(state.file)}`); }
   if (state.lines) {
     const lines = formatLines(state.lines);
-    if (lines) parts.push(`lines=${lines}`);
+    if (lines) { parts.push(`lines=${lines}`); }
   }
   return parts.join('&');
 }

@@ -36,7 +36,7 @@ export function byteRoles(length, regions) {
 }
 
 function regionStyle(region) {
-  if (!region) return { className: "hx-default", title: "" };
+  if (!region) { return { className: "hx-default", title: "" }; }
   const title = region.label || region.role || "";
   switch (region.role) {
     case "header":
@@ -48,7 +48,7 @@ function regionStyle(region) {
     case "zlib":
       return { className: "hx-zlib", title };
     case "opcode":
-      if (region.op === "insert") return { className: "hx-opcode-insert", title };
+      if (region.op === "insert") { return { className: "hx-opcode-insert", title }; }
       return {
         className: `hx-opcode-copy hx-copy-${region.copyIndex % COPY_PALETTE.length}`,
         title,
@@ -69,7 +69,7 @@ function regionStyle(region) {
 }
 
 function asciiChar(byte) {
-  if (byte >= 0x20 && byte < 0x7f) return String.fromCharCode(byte);
+  if (byte >= 0x20 && byte < 0x7f) { return String.fromCharCode(byte); }
   return ".";
 }
 
@@ -124,18 +124,18 @@ function renderLegend(regions) {
   let hasHeader = false;
   let hasZlib = false;
   for (const r of regions) {
-    if (r.role === "header" || r.role === "pack-header") hasHeader = true;
-    if (r.role === "base-oid" || r.role === "base-offset") hasPointer = true;
-    if (r.role === "zlib") hasZlib = true;
-    if (r.op === "insert" || r.role === "insert-data") hasInsert = true;
+    if (r.role === "header" || r.role === "pack-header") { hasHeader = true; }
+    if (r.role === "base-oid" || r.role === "base-offset") { hasPointer = true; }
+    if (r.role === "zlib") { hasZlib = true; }
+    if (r.op === "insert" || r.role === "insert-data") { hasInsert = true; }
     if (r.copyIndex != null && !copies.has(r.copyIndex)) {
       copies.set(r.copyIndex, r);
     }
   }
   const chips = [];
-  if (hasHeader) chips.push('<span class="hex-legend-chip hx-header">header</span>');
-  if (hasPointer) chips.push('<span class="hex-legend-chip hx-pointer">base pointer</span>');
-  if (hasZlib) chips.push('<span class="hex-legend-chip hx-zlib">zlib</span>');
+  if (hasHeader) { chips.push('<span class="hex-legend-chip hx-header">header</span>'); }
+  if (hasPointer) { chips.push('<span class="hex-legend-chip hx-pointer">base pointer</span>'); }
+  if (hasZlib) { chips.push('<span class="hex-legend-chip hx-zlib">zlib</span>'); }
   for (const [idx] of [...copies.entries()].sort((a, b) => a[0] - b[0])) {
     const color = COPY_PALETTE[idx % COPY_PALETTE.length];
     chips.push(
@@ -145,7 +145,7 @@ function renderLegend(regions) {
   if (hasInsert) {
     chips.push('<span class="hex-legend-chip hx-insert">insert (literal)</span>');
   }
-  if (chips.length === 0) return "";
+  if (chips.length === 0) { return ""; }
   return `<div class="hex-legend">${chips.join("")}</div>`;
 }
 
@@ -154,9 +154,9 @@ export function renderSegmentedText(bytes, segments, { maxBytes = 200_000 } = {}
   const limit = Math.min(bytes.length, maxBytes);
   const parts = [];
   for (const seg of segments) {
-    if (seg.start >= limit) break;
+    if (seg.start >= limit) { break; }
     const end = Math.min(seg.end, limit);
-    if (end <= seg.start) continue;
+    if (end <= seg.start) { continue; }
     const chunk = bytes.subarray(seg.start, end);
     if (seg.kind === "insert") {
       parts.push(
@@ -184,7 +184,7 @@ export function renderSegmentedHex(bytes, segments, { maxBytes = 65536 } = {}) {
   const limit = Math.min(bytes.length, maxBytes);
   const regions = [];
   for (const seg of segments) {
-    if (seg.start >= limit) break;
+    if (seg.start >= limit) { break; }
     const end = Math.min(seg.end, limit);
     if (seg.kind === "insert") {
       regions.push({
@@ -215,8 +215,8 @@ function renderSegmentLegend(segments) {
   const copies = new Map();
   let hasInsert = false;
   for (const seg of segments) {
-    if (seg.kind === "insert") hasInsert = true;
-    else if (!copies.has(seg.copyIndex)) copies.set(seg.copyIndex, seg);
+    if (seg.kind === "insert") { hasInsert = true; }
+    else if (!copies.has(seg.copyIndex)) { copies.set(seg.copyIndex, seg); }
   }
   const chips = [];
   for (const [idx, seg] of [...copies.entries()].sort((a, b) => a[0] - b[0])) {
@@ -232,6 +232,6 @@ function renderSegmentLegend(segments) {
         '</button>',
     );
   }
-  if (hasInsert) chips.push('<span class="hex-legend-chip hx-insert">insert (white)</span>');
+  if (hasInsert) { chips.push('<span class="hex-legend-chip hx-insert">insert (white)</span>'); }
   return chips.join("");
 }

@@ -47,7 +47,7 @@ export function createSearchClient(options = {}) {
   }
 
   function startWorker() {
-    if (options.useWorker === false) return;
+    if (options.useWorker === false) { return; }
     // An injected factory wins outright (used by tests); otherwise only spawn a
     // worker where the platform actually provides one.
     const make =
@@ -55,7 +55,7 @@ export function createSearchClient(options = {}) {
       (typeof Worker !== 'undefined'
         ? () => new Worker(WORKER_URL, { type: 'module' })
         : null);
-    if (!make) return;
+    if (!make) { return; }
     try {
       worker = make();
       worker.onmessage = onMessage;
@@ -79,16 +79,16 @@ export function createSearchClient(options = {}) {
 
   function onMessage(event) {
     const msg = event.data || {};
-    if (msg.type !== 'result') return;
+    if (msg.type !== 'result') { return; }
     const entry = pending.get(msg.id);
-    if (!entry) return;
+    if (!entry) { return; }
     pending.delete(msg.id);
     // Drop a reply computed against a corpus we've since replaced.
     entry.resolve(msg.epoch === epoch ? msg.results : null);
   }
 
   function onWorkerFailure() {
-    if (!worker) return;
+    if (!worker) { return; }
     try {
       worker.terminate();
     } catch {
@@ -111,7 +111,7 @@ export function createSearchClient(options = {}) {
     files = Array.isArray(next) ? next : [];
     epoch += 1;
     syncIndex = null;
-    if (worker) worker.postMessage({ type: 'setFiles', epoch, files });
+    if (worker) { worker.postMessage({ type: 'setFiles', epoch, files }); }
   }
 
   /**

@@ -10,6 +10,6 @@ export function assertLearningGame(game: string): void {
 }
 
 export function defaultNethackCommand(): string {
-  if (existsSync("/usr/games/nethack")) return "/usr/games/nethack";
+  if (existsSync("/usr/games/nethack")) { return "/usr/games/nethack"; }
   return "nethack";
 }

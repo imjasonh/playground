@@ -391,7 +391,7 @@ export function getResponse(display) {
 export function displayCategories() {
   const seen = [];
   for (const d of DISPLAYS) {
-    if (!seen.includes(d.category)) seen.push(d.category);
+    if (!seen.includes(d.category)) { seen.push(d.category); }
   }
   return seen;
 }

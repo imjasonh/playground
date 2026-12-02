@@ -52,7 +52,7 @@ class Drone {
       this.keys[e.code] = false;
     });
     document.addEventListener("mousemove", (e) => {
-      if (!this.pointerLocked) return;
+      if (!this.pointerLocked) { return; }
       this.mouseAccumX += e.movementX;
       this.mouseAccumY += e.movementY;
     });
@@ -89,12 +89,12 @@ class Drone {
     this.pendingPitch = 0;
   }
   triggerCrash(reason) {
-    if (this.crashed) return;
+    if (this.crashed) { return; }
     this.crashed = true;
     this.crashReason = reason;
   }
   update(dt, treePositions) {
-    if (this.crashed) return;
+    if (this.crashed) { return; }
     this.pendingYaw += this.mouseAccumX * MOUSE_SENSITIVITY;
     this.pendingPitch += this.mouseAccumY * MOUSE_SENSITIVITY;
     this.mouseAccumX = 0;
@@ -104,8 +104,8 @@ class Drone {
     this.angVelPitch -= this.pendingPitch * blend;
     this.pendingYaw *= 1 - blend;
     this.pendingPitch *= 1 - blend;
-    if (this.keys.KeyA) this.angVelRoll += ROLL_TORQUE * dt;
-    if (this.keys.KeyD) this.angVelRoll -= ROLL_TORQUE * dt;
+    if (this.keys.KeyA) { this.angVelRoll += ROLL_TORQUE * dt; }
+    if (this.keys.KeyD) { this.angVelRoll -= ROLL_TORQUE * dt; }
     this.angVelRoll -= this.roll * ROLL_RETURN * dt;
     const angDrag = Math.max(0, 1 - ANGULAR_DRAG * dt);
     this.angVelPitch *= angDrag;
@@ -170,8 +170,8 @@ class Drone {
   }
   getAudioState() {
     let throttle = "idle";
-    if (this.keys.KeyW) throttle = "full";
-    else if (this.keys.KeyS) throttle = "cut";
+    if (this.keys.KeyW) { throttle = "full"; }
+    else if (this.keys.KeyS) { throttle = "cut"; }
     const speed = this.velocity.length();
     return { throttle, speed, rollAngVel: this.angVelRoll };
   }

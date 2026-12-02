@@ -17,12 +17,12 @@ const LEADING_PENALTY = 2; // per char before the first match (capped)
 const MAX_LEADING_PENALTY = 12;
 
 function isBoundary(target, index) {
-  if (index === 0) return true;
+  if (index === 0) { return true; }
   const prev = target[index - 1];
-  if (SEPARATORS.has(prev)) return true;
+  if (SEPARATORS.has(prev)) { return true; }
   const cur = target[index];
   // camelCase hump: lower/digit followed by upper
-  if (cur >= 'A' && cur <= 'Z' && !(prev >= 'A' && prev <= 'Z')) return true;
+  if (cur >= 'A' && cur <= 'Z' && !(prev >= 'A' && prev <= 'Z')) { return true; }
   return false;
 }
 
@@ -52,8 +52,8 @@ function scorePrepared(ql, target, tl) {
       if (tl[ti] === qc) {
         positions.push(ti);
         score += BASE;
-        if (isBoundary(target, ti)) score += BOUNDARY_BONUS;
-        if (ti === prevMatchIndex + 1) score += CONTIGUOUS_BONUS;
+        if (isBoundary(target, ti)) { score += BOUNDARY_BONUS; }
+        if (ti === prevMatchIndex + 1) { score += CONTIGUOUS_BONUS; }
         prevMatchIndex = ti;
         ti += 1;
         found = true;
@@ -61,7 +61,7 @@ function scorePrepared(ql, target, tl) {
       }
       ti += 1;
     }
-    if (!found) return { matched: false, score: 0, positions: [] };
+    if (!found) { return { matched: false, score: 0, positions: [] }; }
   }
 
   score -= Math.min(positions[0] * LEADING_PENALTY, MAX_LEADING_PENALTY);
@@ -75,8 +75,8 @@ function scorePrepared(ql, target, tl) {
  */
 export function fuzzyMatch(query, target) {
   const q = (query || '').trim();
-  if (q === '') return { matched: true, score: 0, positions: [] };
-  if (!target) return { matched: false, score: 0, positions: [] };
+  if (q === '') { return { matched: true, score: 0, positions: [] }; }
+  if (!target) { return { matched: false, score: 0, positions: [] }; }
   return scorePrepared(q.toLowerCase(), target, target.toLowerCase());
 }
 
@@ -105,10 +105,10 @@ export function buildIndex(items, key = (x) => x) {
 
 /** Stable ranking: score desc, then shorter target, then lexicographic. */
 function compareResults(a, b) {
-  if (b.score !== a.score) return b.score - a.score;
-  if (a.target.length !== b.target.length) return a.target.length - b.target.length;
-  if (a.target < b.target) return -1;
-  if (a.target > b.target) return 1;
+  if (b.score !== a.score) { return b.score - a.score; }
+  if (a.target.length !== b.target.length) { return a.target.length - b.target.length; }
+  if (a.target < b.target) { return -1; }
+  if (a.target > b.target) { return 1; }
   return 0;
 }
 
@@ -137,9 +137,9 @@ export function fuzzyFilterIndex(query, index, opts = {}) {
     const ql = q.toLowerCase();
     for (let i = 0; i < items.length; i += 1) {
       const target = targets[i];
-      if (!target) continue;
+      if (!target) { continue; }
       const { matched, score, positions } = scorePrepared(ql, target, lowers[i]);
-      if (matched) results.push({ item: items[i], score, positions, target });
+      if (matched) { results.push({ item: items[i], score, positions, target }); }
     }
     results.sort(compareResults);
   }
@@ -186,6 +186,6 @@ export function highlightSegments(target, positions) {
     bufferMatch = match;
     buffer += target[i];
   }
-  if (buffer) segments.push({ text: buffer, match: bufferMatch });
+  if (buffer) { segments.push({ text: buffer, match: bufferMatch }); }
   return segments;
 }

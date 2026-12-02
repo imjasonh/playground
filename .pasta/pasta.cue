@@ -39,6 +39,7 @@ disabled_on: {
 	js_no_constant_condition_while: ["**/.cursor/skills/**"]
 	js_no_negated_condition: ["**/.cursor/skills/**"]
 	js_no_nested_ternary: ["**/.cursor/skills/**"]
+	js_curly: ["**/.cursor/skills/**"]
 	js_no_default_export: [
 		"**/*.config.js",
 		"**/*.config.mjs",

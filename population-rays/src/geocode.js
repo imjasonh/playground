@@ -45,8 +45,8 @@ export function zoomForNominatimType(type) {
   if (t === "road" || t === "highway" || t === "neighbourhood" || t === "suburb") {
     return 13;
   }
-  if (t === "city" || t === "town" || t === "municipality") return 10;
-  if (t === "county" || t === "state") return 7;
+  if (t === "city" || t === "town" || t === "municipality") { return 10; }
+  if (t === "county" || t === "state") { return 7; }
   return 11;
 }
 
@@ -57,15 +57,15 @@ export function zoomForNominatimType(type) {
  * @returns {GeocodeHit[]}
  */
 export function parseNominatimResults(payload, bounds = CONUS_BOUNDS) {
-  if (!Array.isArray(payload)) return [];
+  if (!Array.isArray(payload)) { return []; }
   const hits = [];
   for (const row of payload) {
     const lat = Number(row?.lat);
     const lon = Number(row?.lon);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-    if (!inConusBounds(lat, lon, bounds)) continue;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) { continue; }
+    if (!inConusBounds(lat, lon, bounds)) { continue; }
     const label = String(row?.display_name || "").trim();
-    if (!label) continue;
+    if (!label) { continue; }
     hits.push({
       label,
       lat,
@@ -89,7 +89,7 @@ export function parseNominatimResults(payload, bounds = CONUS_BOUNDS) {
  */
 export async function searchUsPlaces(query, opts = {}) {
   const q = String(query || "").trim();
-  if (q.length < 2) return [];
+  if (q.length < 2) { return []; }
 
   const {
     fetchImpl = globalThis.fetch,

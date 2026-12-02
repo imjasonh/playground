@@ -47,7 +47,7 @@ function cellCenter(grid, idx) {
 /** Smallest signed degree difference in (-180, 180]. */
 export function deltaBearingDeg(a, b) {
   let d = ((((a - b) % 360) + 360) % 360);
-  if (d > 180) d -= 360;
+  if (d > 180) { d -= 360; }
   return d;
 }
 
@@ -95,10 +95,10 @@ function sectorBBox(origin, bearingDeg, sliceDeg, lengthM) {
   let east = origin.lon;
   for (const b of bearings) {
     const p = destination(origin.lat, origin.lon, b, lengthM);
-    if (p.lat < south) south = p.lat;
-    if (p.lat > north) north = p.lat;
-    if (p.lon < west) west = p.lon;
-    if (p.lon > east) east = p.lon;
+    if (p.lat < south) { south = p.lat; }
+    if (p.lat > north) { north = p.lat; }
+    if (p.lon < west) { west = p.lon; }
+    if (p.lon > east) { east = p.lon; }
   }
   // Pad by ~one cell so edge cells aren’t clipped by geodesic vs bbox.
   const pad = 0.05;
@@ -118,7 +118,7 @@ function sectorBBox(origin, bearingDeg, sliceDeg, lengthM) {
  * @returns {{idx:number, pop:number, along:number}[]}
  */
 export function cellsInSector(grid, origin, bearingDeg, sliceDeg, lengthM) {
-  if (!(lengthM > 0) || !(sliceDeg > 0)) return [];
+  if (!(lengthM > 0) || !(sliceDeg > 0)) { return []; }
 
   const half = sliceDeg / 2;
   const bbox = sectorBBox(origin, bearingDeg, sliceDeg, lengthM);
@@ -130,7 +130,7 @@ export function cellsInSector(grid, origin, bearingDeg, sliceDeg, lengthM) {
   const col1 = Math.min(width - 1, Math.floor((bbox.east - west) / cellDeg) + 1);
   const row0 = Math.max(0, Math.floor((north - bbox.north) / cellDeg) - 1);
   const row1 = Math.min(height - 1, Math.floor((north - bbox.south) / cellDeg) + 1);
-  if (col0 > col1 || row0 > row1) return [];
+  if (col0 > col1 || row0 > row1) { return []; }
 
   // Also include every cell that contains the origin (bearing is unstable).
   const originCol = Math.floor((origin.lon - west) / cellDeg);
@@ -140,28 +140,28 @@ export function cellsInSector(grid, origin, bearingDeg, sliceDeg, lengthM) {
   const seen = new Map();
 
   function consider(row, col) {
-    if (row < 0 || row >= height || col < 0 || col >= width) return;
+    if (row < 0 || row >= height || col < 0 || col >= width) { return; }
     const idx = row * width + col;
-    if (seen.has(idx)) return;
+    if (seen.has(idx)) { return; }
     const pop = grid.data[idx];
-    if (!(pop > 0)) return;
+    if (!(pop > 0)) { return; }
     const lat = north - (row + 0.5) * cellDeg;
     const lon = west + (col + 0.5) * cellDeg;
     const along = distanceM(origin, lat, lon);
     // Allow the origin cell even when the pin sits near a corner (along ≈ cellR).
     const isOriginCell = row === originRow && col === originCol;
-    if (!isOriginCell && along > lengthM + cellRM) return;
+    if (!isOriginCell && along > lengthM + cellRM) { return; }
     if (isOriginCell) {
       seen.set(idx, { idx, pop, along: 0 });
       return;
     }
-    if (along > lengthM) return;
+    if (along > lengthM) { return; }
     const br = bearingBetween(origin, lat, lon);
     // Inflate the half-angle by the cell’s angular radius so coarse cells that
     // straddle the wedge still count.
     const inflateDeg =
       (Math.atan2(cellRM, Math.max(along, cellRM * 0.25)) * 180) / Math.PI;
-    if (Math.abs(deltaBearingDeg(br, bearingDeg)) > half + inflateDeg) return;
+    if (Math.abs(deltaBearingDeg(br, bearingDeg)) > half + inflateDeg) { return; }
     seen.set(idx, { idx, pop, along });
   }
 
@@ -200,7 +200,7 @@ function sectorHitsOnGrids(
     for (const h of hits) {
       if (finer.length) {
         const { lat, lon } = cellCenter(grid, h.idx);
-        if (finer.some((f) => f.contains(lat, lon))) continue;
+        if (finer.some((f) => f.contains(lat, lon))) { continue; }
       }
       merged.push({ along: h.along, pop: h.pop });
     }
@@ -246,11 +246,11 @@ export function peopleInCorridor(
  * @returns {{row:number, col:number, idx:number}|null}
  */
 function cellIndexAt(grid, lat, lon) {
-  if (!grid.contains(lat, lon)) return null;
+  if (!grid.contains(lat, lon)) { return null; }
   const { west, north, cellDeg, width, height } = grid.meta;
   const col = Math.floor((lon - west) / cellDeg);
   const row = Math.floor((north - lat) / cellDeg);
-  if (col < 0 || col >= width || row < 0 || row >= height) return null;
+  if (col < 0 || col >= width || row < 0 || row >= height) { return null; }
   return { row, col, idx: row * width + col };
 }
 
@@ -286,14 +286,14 @@ function probeRayRadial(
    */
   function credit(gi, idx, pop, along) {
     const key = `${gi}:${idx}`;
-    if (seen.has(key)) return null;
+    if (seen.has(key)) { return null; }
     const grid = grids[gi];
     const { lat, lon } = cellCenter(grid, idx);
     for (let fj = 0; fj < gi; fj++) {
-      if (grids[fj].contains(lat, lon)) return null;
+      if (grids[fj].contains(lat, lon)) { return null; }
     }
     seen.add(key);
-    if (!(pop > 0)) return null;
+    if (!(pop > 0)) { return null; }
     return { along, pop };
   }
 
@@ -349,10 +349,10 @@ function probeRayRadial(
       for (let gi = 0; gi < grids.length; gi++) {
         const grid = grids[gi];
         const at = cellIndexAt(grid, p.lat, p.lon);
-        if (!at) continue;
+        if (!at) { continue; }
         const { lat, lon } = cellCenter(grid, at.idx);
         const along = distanceM(origin, lat, lon);
-        if (along <= nearM || along > maxLengthM + cellRM) continue;
+        if (along <= nearM || along > maxLengthM + cellRM) { continue; }
         const br = bearingBetween(origin, lat, lon);
         const inflate =
           (Math.atan2(cellRM, Math.max(along, cellRM * 0.25)) * 180) / Math.PI;
@@ -360,7 +360,7 @@ function probeRayRadial(
           continue;
         }
         const hit = credit(gi, at.idx, grid.data[at.idx], along);
-        if (hit) batch.push(hit);
+        if (hit) { batch.push(hit); }
       }
     }
     batch.sort((a, b) => a.along - b.along);
@@ -376,7 +376,7 @@ function probeRayRadial(
         };
       }
     }
-    if (rUse >= maxLengthM) break;
+    if (rUse >= maxLengthM) { break; }
   }
 
   return {
@@ -547,7 +547,7 @@ export function rosePolygon(origin, rays, lengthForRay) {
     const tip = destination(origin.lat, origin.lon, ray.bearingDeg, len);
     ring.push([tip.lat, tip.lon]);
   }
-  if (ring.length) ring.push(ring[0]);
+  if (ring.length) { ring.push(ring[0]); }
   return ring;
 }
 
@@ -586,7 +586,7 @@ export function centerlineCellWeights(colF, rowF, width, height) {
   for (const r of rows) {
     for (const c of cols) {
       const weight = r.weight * c.weight;
-      if (!(weight > 0)) continue;
+      if (!(weight > 0)) { continue; }
       if (r.index < 0 || r.index >= height || c.index < 0 || c.index >= width) {
         continue;
       }

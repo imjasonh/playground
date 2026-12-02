@@ -14,7 +14,7 @@ function readDeltaSize(bytes, start) {
     at += 1;
     size |= (byte & 0x7f) << shift;
     shift += 7;
-    if ((byte & 0x80) === 0) break;
+    if ((byte & 0x80) === 0) { break; }
   }
   return { size: size >>> 0, at };
 }
@@ -66,17 +66,17 @@ export function parseDelta(delta) {
       let offset = 0;
       let size = 0;
       const offsetStart = at;
-      if (opcode & 0x01) offset |= delta[at++];
-      if (opcode & 0x02) offset |= delta[at++] << 8;
-      if (opcode & 0x04) offset |= delta[at++] << 16;
-      if (opcode & 0x08) offset |= delta[at++] << 24;
+      if (opcode & 0x01) { offset |= delta[at++]; }
+      if (opcode & 0x02) { offset |= delta[at++] << 8; }
+      if (opcode & 0x04) { offset |= delta[at++] << 16; }
+      if (opcode & 0x08) { offset |= delta[at++] << 24; }
       const offsetEnd = at;
       const sizeStart = at;
-      if (opcode & 0x10) size |= delta[at++];
-      if (opcode & 0x20) size |= delta[at++] << 8;
-      if (opcode & 0x40) size |= delta[at++] << 16;
+      if (opcode & 0x10) { size |= delta[at++]; }
+      if (opcode & 0x20) { size |= delta[at++] << 8; }
+      if (opcode & 0x40) { size |= delta[at++] << 16; }
       const sizeEnd = at;
-      if (size === 0) size = 0x10000;
+      if (size === 0) { size = 0x10000; }
       offset = offset >>> 0;
 
       regions.push({
@@ -194,7 +194,7 @@ export function buildResolvedSegments(deltaParsed, baseOid) {
 export function buildBaseSegments(deltaParsed) {
   const segments = [];
   for (const op of deltaParsed.ops) {
-    if (op.type !== "copy") continue;
+    if (op.type !== "copy") { continue; }
     segments.push({
       start: op.offset,
       end: op.offset + op.size,

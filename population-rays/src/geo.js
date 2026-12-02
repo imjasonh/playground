@@ -56,7 +56,7 @@ export function cellAreaM2(lat, cellDeg) {
 }
 
 export function formatPeople(n) {
-  if (!Number.isFinite(n)) return "—";
+  if (!Number.isFinite(n)) { return "—"; }
   const abs = Math.abs(n);
   if (abs >= 1e6) {
     const s = (n / 1e6).toFixed(2);
@@ -70,17 +70,17 @@ export function formatPeople(n) {
 }
 
 export function formatDistance(m) {
-  if (!Number.isFinite(m)) return "—";
+  if (!Number.isFinite(m)) { return "—"; }
   const miles = metersToMiles(m);
-  if (miles >= 100) return `${miles.toFixed(0)} mi`;
-  if (miles >= 10) return `${miles.toFixed(1)} mi`;
-  if (miles >= 1) return `${miles.toFixed(2)} mi`;
+  if (miles >= 100) { return `${miles.toFixed(0)} mi`; }
+  if (miles >= 10) { return `${miles.toFixed(1)} mi`; }
+  if (miles >= 1) { return `${miles.toFixed(2)} mi`; }
   return `${Math.round(metersToFeet(m))} ft`;
 }
 
 /** Format a corridor width given in feet. */
 export function formatWidth(ft) {
-  if (!Number.isFinite(ft)) return "—";
+  if (!Number.isFinite(ft)) { return "—"; }
   if (ft >= 5280) {
     const mi = ft / 5280;
     const rounded = Math.round(mi * 10) / 10;

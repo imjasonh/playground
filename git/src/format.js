@@ -3,8 +3,8 @@
 /** Human-readable byte size, e.g. 1536 -> "1.5 KB". */
 export function formatBytes(bytes) {
   const n = Number(bytes);
-  if (!Number.isFinite(n) || n < 0) return '';
-  if (n < 1024) return `${n} B`;
+  if (!Number.isFinite(n) || n < 0) { return ''; }
+  if (n < 1024) { return `${n} B`; }
   const units = ['KB', 'MB', 'GB', 'TB'];
   let value = n / 1024;
   let unit = 0;
@@ -18,13 +18,13 @@ export function formatBytes(bytes) {
 
 /** Abbreviated commit id. */
 export function shortOid(oid, length = 7) {
-  if (!oid) return '';
+  if (!oid) { return ''; }
   return String(oid).slice(0, length);
 }
 
 /** First line of a commit message. */
 export function commitSummary(message) {
-  if (!message) return '';
+  if (!message) { return ''; }
   const line = String(message).split('\n', 1)[0].trim();
   return line;
 }
@@ -42,7 +42,7 @@ export function countNewCommits(commits, sinceOid) {
   const list = Array.isArray(commits) ? commits : [];
   let count = 0;
   for (const c of list) {
-    if (c && c.oid === sinceOid) return { count, exact: true };
+    if (c && c.oid === sinceOid) { return { count, exact: true }; }
     count += 1;
   }
   return { count, exact: false };
@@ -50,7 +50,7 @@ export function countNewCommits(commits, sinceOid) {
 
 /** "3 new commits" / "1 new commit" / "100+ new commits" — '' when count is 0. */
 export function newCommitsPhrase({ count, exact } = {}) {
-  if (!count) return '';
+  if (!count) { return ''; }
   const noun = count === 1 ? 'commit' : 'commits';
   return `${exact ? count : `${count}+`} new ${noun}`;
 }
@@ -68,19 +68,19 @@ const YEAR = 365 * DAY;
  * @param {number} [nowMs] current time in ms (injectable for tests)
  */
 export function relativeTime(timestampSeconds, nowMs = Date.now()) {
-  if (!Number.isFinite(timestampSeconds)) return '';
+  if (!Number.isFinite(timestampSeconds)) { return ''; }
   const deltaSeconds = Math.round(nowMs / 1000 - timestampSeconds);
-  if (deltaSeconds < 0) return 'in the future';
-  if (deltaSeconds < 45) return 'just now';
+  if (deltaSeconds < 0) { return 'in the future'; }
+  if (deltaSeconds < 45) { return 'just now'; }
 
   const pick = (value, unit) => {
     const rounded = Math.round(value);
     return `${rounded} ${unit}${rounded === 1 ? '' : 's'} ago`;
   };
 
-  if (deltaSeconds < HOUR) return pick(deltaSeconds / MINUTE, 'minute');
-  if (deltaSeconds < DAY) return pick(deltaSeconds / HOUR, 'hour');
-  if (deltaSeconds < MONTH) return pick(deltaSeconds / DAY, 'day');
-  if (deltaSeconds < YEAR) return pick(deltaSeconds / MONTH, 'month');
+  if (deltaSeconds < HOUR) { return pick(deltaSeconds / MINUTE, 'minute'); }
+  if (deltaSeconds < DAY) { return pick(deltaSeconds / HOUR, 'hour'); }
+  if (deltaSeconds < MONTH) { return pick(deltaSeconds / DAY, 'day'); }
+  if (deltaSeconds < YEAR) { return pick(deltaSeconds / MONTH, 'month'); }
   return pick(deltaSeconds / YEAR, 'year');
 }

@@ -38,7 +38,7 @@ export function parseInfoRefs(bytes) {
   let headName = null;
 
   for (const line of lines) {
-    if (line.kind !== "data") continue;
+    if (line.kind !== "data") { continue; }
     const text = decodeUtf8(line.data).replace(/\n$/, "");
     if (text.startsWith("# service=")) {
       sawService = true;
@@ -52,10 +52,10 @@ export function parseInfoRefs(bytes) {
       capabilities = text.slice(nul + 1).split(" ").filter(Boolean);
     }
     const sp = refPart.indexOf(" ");
-    if (sp === -1) continue;
+    if (sp === -1) { continue; }
     const oid = refPart.slice(0, sp);
     const name = refPart.slice(sp + 1);
-    if (!OID_RE.test(oid)) continue;
+    if (!OID_RE.test(oid)) { continue; }
     refs.push({ oid, name });
   }
 
@@ -63,12 +63,12 @@ export function parseInfoRefs(bytes) {
     if (cap.startsWith("symref=HEAD:")) {
       headName = cap.slice("symref=HEAD:".length);
       const match = refs.find((r) => r.name === headName);
-      if (match) head = match.oid;
+      if (match) { head = match.oid; }
     }
   }
   if (!head) {
     const headRef = refs.find((r) => r.name === "HEAD");
-    if (headRef) head = headRef.oid;
+    if (headRef) { head = headRef.oid; }
   }
 
   return { refs, capabilities, head, headName, sawService };
@@ -94,7 +94,7 @@ export function branchFetchChoice(refs, { head = null, headName = null } = {}) {
     allWants.push(defaultOid);
   }
   for (const branch of branches) {
-    if (seen.has(branch.oid)) continue;
+    if (seen.has(branch.oid)) { continue; }
     seen.add(branch.oid);
     allWants.push(branch.oid);
   }

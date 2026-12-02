@@ -25,7 +25,7 @@ function gitExecPath() {
 /** Whether `git` and `git http-backend` are available on this machine. */
 export function hasGitHttpBackend() {
   const execPath = gitExecPath();
-  if (!execPath) return false;
+  if (!execPath) { return false; }
   return (
     existsSync(join(execPath, 'git-http-backend')) ||
     existsSync(join(execPath, 'git-http-backend.exe'))
@@ -163,7 +163,7 @@ function pipeCgi(stdout, res) {
       idx = header.indexOf('\n\n');
       sep = 2;
     }
-    if (idx === -1) return; // headers not complete yet
+    if (idx === -1) { return; } // headers not complete yet
     const head = header.slice(0, idx).toString('utf8');
     const rest = header.slice(idx + sep);
     parsing = false;
@@ -171,12 +171,12 @@ function pipeCgi(stdout, res) {
     let status = 200;
     for (const line of head.split(/\r?\n/)) {
       const m = /^([^:]+):\s*(.*)$/.exec(line);
-      if (!m) continue;
-      if (m[1].toLowerCase() === 'status') status = parseInt(m[2], 10) || 200;
+      if (!m) { continue; }
+      if (m[1].toLowerCase() === 'status') { status = parseInt(m[2], 10) || 200; }
       else res.setHeader(m[1], m[2]);
     }
     res.statusCode = status;
-    if (rest.length) res.write(rest);
+    if (rest.length) { res.write(rest); }
   });
   stdout.on('end', () => res.end());
 }
@@ -201,13 +201,13 @@ export async function startGitHttpServer({ projectRoot }) {
       CONTENT_TYPE: req.headers['content-type'] || '',
       REMOTE_ADDR: req.socket.remoteAddress || '127.0.0.1',
     };
-    if (req.headers['content-length']) env.CONTENT_LENGTH = req.headers['content-length'];
+    if (req.headers['content-length']) { env.CONTENT_LENGTH = req.headers['content-length']; }
     // Pass through protocol negotiation (e.g. v2) when the client asks for it.
-    if (req.headers['git-protocol']) env.GIT_PROTOCOL = req.headers['git-protocol'];
+    if (req.headers['git-protocol']) { env.GIT_PROTOCOL = req.headers['git-protocol']; }
 
     const backend = spawn('git', ['http-backend'], { env });
     backend.on('error', (e) => {
-      if (!res.headersSent) res.writeHead(500);
+      if (!res.headersSent) { res.writeHead(500); }
       res.end(`git http-backend failed: ${e.message}`);
     });
     backend.stderr.resume(); // drain so the child never blocks on a full pipe

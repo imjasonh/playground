@@ -2,7 +2,7 @@
 
 /** Format a byte count as a short human string (e.g. 1.4 KiB). */
 export function formatBytes(n) {
-  if (n < 1024) return `${n} B`;
+  if (n < 1024) { return `${n} B`; }
   const units = ["KiB", "MiB", "GiB", "TiB"];
   let value = n / 1024;
   let i = 0;

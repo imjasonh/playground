@@ -27,10 +27,10 @@ function normalize(tag) {
  */
 function score(voice, lang) {
   let s = 0;
-  if (normalize(voice.lang) === normalize(lang)) s += 4;
-  if (/natural|neural|premium|enhanced/i.test(voice.name)) s += 3;
-  if (/google|online/i.test(voice.name)) s += 1;
-  if (voice.default) s += 0.5;
+  if (normalize(voice.lang) === normalize(lang)) { s += 4; }
+  if (/natural|neural|premium|enhanced/i.test(voice.name)) { s += 3; }
+  if (/google|online/i.test(voice.name)) { s += 1; }
+  if (voice.default) { s += 0.5; }
   return s;
 }
 

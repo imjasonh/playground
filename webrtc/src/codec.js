@@ -42,7 +42,7 @@ async function pipeThrough(bytes, stream) {
   const reader = stream.readable.getReader();
   for (;;) {
     const { value, done } = await reader.read();
-    if (done) break;
+    if (done) { break; }
     chunks.push(value);
   }
   let total = 0;

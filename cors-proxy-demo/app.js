@@ -51,7 +51,7 @@
   function saveProxyBase() {
     const value = getProxyBase();
     try {
-      if (value) localStorage.setItem(STORAGE_KEY, value);
+      if (value) { localStorage.setItem(STORAGE_KEY, value); }
       else localStorage.removeItem(STORAGE_KEY);
     } catch (_e) {
       /* storage may be blocked; the in-memory value still works */
@@ -61,7 +61,7 @@
   function buildProxiedUrl() {
     const base = getProxyBase();
     const target = (el.targetUrl.value || "").trim();
-    if (!base || !target) return "";
+    if (!base || !target) { return ""; }
     if (el.style.value === "path") {
       return `${base}/${target}`;
     }
@@ -80,7 +80,7 @@
     const out = [];
     for (const raw of (text || "").split("\n")) {
       const line = raw.trim();
-      if (!line) continue;
+      if (!line) { continue; }
       const idx = line.indexOf(":");
       if (idx <= 0) {
         log(`Ignoring malformed header line: ${line}`, "warn");
@@ -153,8 +153,8 @@
       const text = await res.text();
 
       let state = "warn";
-      if (res.ok) state = "ok";
-      else if (res.status >= 500) state = "bad";
+      if (res.ok) { state = "ok"; }
+      else if (res.status >= 500) { state = "bad"; }
       setBadge(el.respStatus, `${res.status} ${res.statusText}`.trim(), state);
       el.respTime.textContent = `${elapsed} ms`;
       el.respHeaders.textContent = formatResponseHeaders(res.headers);
@@ -257,7 +257,7 @@
     }
     // Only auto-connect to a proxy the user chose themselves (from storage),
     // never one that arrived in the URL.
-    if (getProxyBase() && !linkSuppliedProxy) checkProxy();
+    if (getProxyBase() && !linkSuppliedProxy) { checkProxy(); }
   }
 
   if (document.readyState === "loading") {

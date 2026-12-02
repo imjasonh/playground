@@ -90,12 +90,12 @@ export class Reader {
    * @return {boolean} Whether the reader moved.
    */
   advance() {
-    if (this.done) return false;
+    if (this.done) { return false; }
     const now = this.now_();
     const earned =
       this.steppedAt_ === null ? 0 : (now - this.steppedAt_) * WORDS_PER_MS;
     const allowance = Math.min(BURST, this.allowance_ + earned);
-    if (allowance < 1) return false;
+    if (allowance < 1) { return false; }
     this.allowance_ = allowance - 1;
     this.steppedAt_ = now;
     this.startedAt_ ??= now;
@@ -113,7 +113,7 @@ export class Reader {
 
   /** @return {number} Whole seconds from the first step to the latest. */
   get seconds() {
-    if (this.startedAt_ === null || this.steppedAt_ === null) return 0;
+    if (this.startedAt_ === null || this.steppedAt_ === null) { return 0; }
     return Math.round((this.steppedAt_ - this.startedAt_) / 1000);
   }
 }
@@ -128,7 +128,7 @@ export function formatDuration(seconds) {
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   const s = seconds % 60;
-  if (h) return `${h}h ${m}m ${s}s`;
-  if (m) return `${m}m ${s}s`;
+  if (h) { return `${h}h ${m}m ${s}s`; }
+  if (m) { return `${m}m ${s}s`; }
   return `${s}s`;
 }

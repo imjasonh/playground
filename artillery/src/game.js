@@ -363,8 +363,8 @@ export function chooseComputerAim({
 
   const accuracyRoll = sample();
   let spread = 1.35;
-  if (accuracyRoll < 0.1) spread = 0.5;
-  else if (accuracyRoll > 0.75) spread = 2;
+  if (accuracyRoll < 0.1) { spread = 0.5; }
+  else if (accuracyRoll > 0.75) { spread = 2; }
   const angleError = (sample() * 2 - 1) * 6 * spread;
   const powerError = ((sample() * 2 - 1) * 10 - 2.5) * spread;
   const aim = normalizeAim(best.angle + angleError, best.power + powerError);

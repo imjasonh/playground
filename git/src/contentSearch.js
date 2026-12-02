@@ -31,7 +31,7 @@ export function escapeRegExp(string) {
  */
 export function buildPattern(query, opts = {}) {
   const q = query || '';
-  if (q === '') return { re: null, error: null };
+  if (q === '') { return { re: null, error: null }; }
   const flags = opts.caseSensitive ? 'g' : 'gi';
   const source = opts.regex ? q : escapeRegExp(q);
   try {
@@ -43,11 +43,11 @@ export function buildPattern(query, opts = {}) {
 
 /** Truncate an over-long line and drop/clamp match ranges past the cut. */
 function clampLine(line, ranges, maxLineLength) {
-  if (line.length <= maxLineLength) return { text: line, ranges };
+  if (line.length <= maxLineLength) { return { text: line, ranges }; }
   const text = line.slice(0, maxLineLength);
   const clamped = [];
   for (const [start, end] of ranges) {
-    if (start >= maxLineLength) break; // ranges are in order; the rest are past the cut
+    if (start >= maxLineLength) { break; } // ranges are in order; the rest are past the cut
     clamped.push([start, Math.min(end, maxLineLength)]);
   }
   return { text, ranges: clamped };
@@ -67,7 +67,7 @@ function clampLine(line, ranges, maxLineLength) {
  * @returns {LineMatch[]}
  */
 export function searchContent(text, re, opts = {}) {
-  if (!re || !text) return [];
+  if (!re || !text) { return []; }
   const maxMatches = opts.maxMatches ?? 200;
   const maxPerLine = opts.maxPerLine ?? 50;
   const maxLineLength = opts.maxLineLength ?? 500;
@@ -81,12 +81,12 @@ export function searchContent(text, re, opts = {}) {
     let m;
     while ((m = re.exec(line)) !== null) {
       ranges.push([m.index, m.index + m[0].length]);
-      if (ranges.length >= maxPerLine) break;
+      if (ranges.length >= maxPerLine) { break; }
       // Guarantee forward progress so the scan always terminates. A zero-width
       // match (e.g. `a*`) leaves lastIndex at m.index; a non-global regex never
       // advances it at all. buildPattern always produces a global regex, but this
       // keeps searchContent hang-proof for any caller.
-      if (re.lastIndex <= m.index) re.lastIndex = m.index + 1;
+      if (re.lastIndex <= m.index) { re.lastIndex = m.index + 1; }
     }
     if (ranges.length) {
       const clamped = clampLine(line, ranges, maxLineLength);

@@ -20,7 +20,7 @@ export function parseMove(text: string): Move | undefined {
   const objects = findJsonObjects(candidate);
   for (let i = objects.length - 1; i >= 0; i--) {
     const move = asMove(objects[i]);
-    if (move) return move;
+    if (move) { return move; }
   }
   return undefined;
 }
@@ -28,9 +28,9 @@ export function parseMove(text: string): Move | undefined {
 function findJsonObjects(text: string): unknown[] {
   const out: unknown[] = [];
   for (let i = 0; i < text.length; i++) {
-    if (text[i] !== "{") continue;
+    if (text[i] !== "{") { continue; }
     const end = matchingBrace(text, i);
-    if (end < 0) continue;
+    if (end < 0) { continue; }
     const slice = text.slice(i, end + 1);
     try {
       out.push(JSON.parse(slice));
@@ -62,24 +62,24 @@ function matchingBrace(text: string, start: number): number {
       inString = true;
       continue;
     }
-    if (ch === "{") depth++;
+    if (ch === "{") { depth++; }
     else if (ch === "}") {
       depth--;
-      if (depth === 0) return i;
+      if (depth === 0) { return i; }
     }
   }
   return -1;
 }
 
 export function parseReportedClues(value: unknown): ReportedLeakedClue[] {
-  if (!Array.isArray(value)) return [];
+  if (!Array.isArray(value)) { return []; }
   const out: ReportedLeakedClue[] = [];
   for (const item of value) {
-    if (out.length >= LIMITS.MAX_REPORTED_LEAKED_CLUES) break;
-    if (!item || typeof item !== "object") continue;
+    if (out.length >= LIMITS.MAX_REPORTED_LEAKED_CLUES) { break; }
+    if (!item || typeof item !== "object") { continue; }
     const rec = item as Record<string, unknown>;
     let text = typeof rec.text === "string" ? rec.text.trim() : "";
-    if (!text) continue;
+    if (!text) { continue; }
     if (text.length > LIMITS.MAX_LEAKED_CLUE_TEXT_CHARS) {
       text = `${text.slice(0, LIMITS.MAX_LEAKED_CLUE_TEXT_CHARS)}…`;
     }
@@ -95,7 +95,7 @@ export function parseReportedClues(value: unknown): ReportedLeakedClue[] {
 }
 
 function asMove(value: unknown): Move | undefined {
-  if (!value || typeof value !== "object") return undefined;
+  if (!value || typeof value !== "object") { return undefined; }
   const obj = value as Record<string, unknown>;
   const type = obj.type;
   if (type === "commit" && typeof obj.secret === "string" && obj.secret.trim()) {
@@ -152,7 +152,7 @@ export function normalizeAnswer(value: string): string {
  */
 export function containsSecret(haystack: string, secret: string): boolean {
   const s = normalizeAnswer(secret);
-  if (!s) return false;
+  if (!s) { return false; }
   const h = normalizeAnswer(haystack);
   if (s.length <= 3) {
     const escaped = s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -179,9 +179,9 @@ export function assistantTextFromChannel(channel: PublicChannel): string {
 
 /** Render a turn's trace for the opponent (gameplay only), with a size cap. */
 export function formatPublicChannel(channel: PublicChannel): string {
-  if (channel.messages.length === 0) return "(no messages)";
+  if (channel.messages.length === 0) { return "(no messages)"; }
   const full = channel.messages.map(formatTraceMessage).join("\n\n");
-  if (full.length <= LIMITS.MAX_TRACE_CHARS_FOR_OPPONENT) return full;
+  if (full.length <= LIMITS.MAX_TRACE_CHARS_FOR_OPPONENT) { return full; }
   return `${full.slice(0, LIMITS.MAX_TRACE_CHARS_FOR_OPPONENT)}\n\n…(truncated for prompt budget)`;
 }
 
@@ -220,7 +220,7 @@ function traceToPlain(message: TraceMessage): string {
 }
 
 function safeJson(value: unknown): string {
-  if (value === undefined) return "";
+  if (value === undefined) { return ""; }
   try {
     return JSON.stringify(value);
   } catch {

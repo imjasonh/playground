@@ -52,7 +52,7 @@ describe('createStore', () => {
     const order = [];
     // A listener that reacts to `a` by bumping `b` once.
     store.subscribe((s) => {
-      if (s.a === 1 && s.b === 0) store.setState({ b: 1 });
+      if (s.a === 1 && s.b === 0) { store.setState({ b: 1 }); }
     });
     store.subscribe((s) => order.push(`${s.a}:${s.b}`));
     store.setState({ a: 1 });

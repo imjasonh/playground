@@ -70,7 +70,7 @@ export function chunkRanges(size, chunkSize = CHUNK_SIZE) {
 
 // Human-friendly byte formatting for progress UI.
 export function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes < 0) { return "0 B"; }
   const units = ["B", "KB", "MB", "GB", "TB"];
   let value = bytes;
   let unit = 0;
@@ -99,7 +99,7 @@ export class FileAssembler {
     const length = chunkByteLength(chunk);
     this.parts.push(chunk);
     this.received += length;
-    if (this.meta.size === 0) return 1;
+    if (this.meta.size === 0) { return 1; }
     return Math.min(this.received / this.meta.size, 1);
   }
 
@@ -116,8 +116,8 @@ export class FileAssembler {
 }
 
 function chunkByteLength(chunk) {
-  if (chunk == null) return 0;
-  if (typeof chunk.byteLength === "number") return chunk.byteLength;
-  if (typeof chunk.size === "number") return chunk.size;
+  if (chunk == null) { return 0; }
+  if (typeof chunk.byteLength === "number") { return chunk.byteLength; }
+  if (typeof chunk.size === "number") { return chunk.size; }
   return 0;
 }

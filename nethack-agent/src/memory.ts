@@ -13,9 +13,9 @@ export async function loadMemory(dir: string): Promise<Memory> {
   const notes = await readJson<Note[]>(path.join(dir, "notes.json"));
   const procedures = await readJson<Procedure[]>(path.join(dir, "procedures.json"));
   const endings = await readJson<Ending[]>(path.join(dir, "endings.json"));
-  if (notes) memory.notes = notes;
-  if (procedures) memory.procedures = procedures;
-  if (endings) memory.endings = endings;
+  if (notes) { memory.notes = notes; }
+  if (procedures) { memory.procedures = procedures; }
+  if (endings) { memory.endings = endings; }
   const ids = memory.notes
     .map((note) => Number(note.id.replace(/^n/, "")))
     .filter((n) => Number.isFinite(n));
@@ -135,7 +135,7 @@ export function lookupProcedure(memory: Memory, name: string): Procedure | undef
 export function recordEnding(memory: Memory, ending: Ending): void {
   memory.endings.push({ ...ending, screen: excerptScreen(ending.screen) });
   const extra = memory.endings.length - LIMITS.MAX_ENDINGS_STORED;
-  if (extra > 0) memory.endings.splice(0, extra);
+  if (extra > 0) { memory.endings.splice(0, extra); }
 }
 
 /** Render the agent's own records. Omit commentary about what to do with them. */

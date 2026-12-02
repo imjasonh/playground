@@ -24,7 +24,7 @@ export function computeStats(objects) {
     deltaCounts[obj.deltaType] = (deltaCounts[obj.deltaType] || 0) + 1;
     const depth = Math.max(0, obj.depth);
     depthHistogram.set(depth, (depthHistogram.get(depth) || 0) + 1);
-    if (obj.depth > maxDepth) maxDepth = obj.depth;
+    if (obj.depth > maxDepth) { maxDepth = obj.depth; }
   }
 
   return {
@@ -68,20 +68,20 @@ export function queryObjects(objects, opts = {}) {
   } = opts;
   const needle = search.trim().toLowerCase();
   let rows = objects.filter((obj) => {
-    if (type && obj.typeName !== type) return false;
-    if (deltaType && obj.deltaType !== deltaType) return false;
-    if (needle && !(obj.oid || "").startsWith(needle)) return false;
-    if (oids && !(obj.oid && oids.has(obj.oid))) return false;
+    if (type && obj.typeName !== type) { return false; }
+    if (deltaType && obj.deltaType !== deltaType) { return false; }
+    if (needle && !(obj.oid || "").startsWith(needle)) { return false; }
+    if (oids && !(obj.oid && oids.has(obj.oid))) { return false; }
     if (reachability && reachable) {
       const isReachable = obj.oid ? reachable.has(obj.oid) : false;
-      if (reachability === "reachable" && !isReachable) return false;
-      if (reachability === "unreachable" && isReachable) return false;
+      if (reachability === "reachable" && !isReachable) { return false; }
+      if (reachability === "unreachable" && isReachable) { return false; }
     }
     return true;
   });
   const cmp = SORTS[sort] || SORTS.offset;
   rows = rows.slice().sort(cmp);
-  if (limit != null) rows = rows.slice(0, limit);
+  if (limit != null) { rows = rows.slice(0, limit); }
   return rows;
 }
 

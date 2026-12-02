@@ -30,7 +30,7 @@ function weightedPick(rng, weights) {
   let r = rng() * total;
   for (const [k, w] of entries) {
     r -= w;
-    if (r <= 0) return k;
+    if (r <= 0) { return k; }
   }
   return entries[entries.length - 1][0];
 }
@@ -170,12 +170,12 @@ export function spawnForTick(scenario, rng, tick, aliveByApp = {}) {
   // Zero out apps that have hit their replica cap.
   for (const app of Object.keys(weights)) {
     const cap = APP_TEMPLATES[app]?.maxReplicas ?? Infinity;
-    if ((aliveByApp[app] || 0) >= cap) weights[app] = 0;
+    if ((aliveByApp[app] || 0) >= cap) { weights[app] = 0; }
   }
-  if (Object.values(weights).every((w) => w <= 0)) return [];
+  if (Object.values(weights).every((w) => w <= 0)) { return []; }
 
   let count = Math.floor(rate);
-  if (rng() < rate - count) count += 1; // fractional remainder -> probabilistic
+  if (rng() < rate - count) { count += 1; } // fractional remainder -> probabilistic
   const pods = [];
   for (let i = 0; i < count; i++) {
     pods.push(createPod(weightedPick(rng, weights), rng, tick));

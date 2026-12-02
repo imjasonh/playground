@@ -28,8 +28,8 @@ const decoder = new TextDecoder('utf-8', { fatal: false });
 
 /** Coerce content (raw bytes or a string) to text for line diffing. */
 function toText(content) {
-  if (content == null) return '';
-  if (typeof content === 'string') return content;
+  if (content == null) { return ''; }
+  if (typeof content === 'string') { return content; }
   if (content instanceof Uint8Array || ArrayBuffer.isView(content)) {
     return decoder.decode(content);
   }
@@ -47,11 +47,11 @@ function toText(content) {
  */
 export function blameLines(versions) {
   const list = (Array.isArray(versions) ? versions : []).filter((v) => v && v.commit);
-  if (!list.length) return [];
+  if (!list.length) { return []; }
 
   const lines = splitLines(toText(list[0].content));
   const n = lines.length;
-  if (!n) return [];
+  if (!n) { return []; }
 
   // blame[i] = commit for newest-version line i (null until attributed).
   const blame = new Array(n).fill(null);
@@ -72,7 +72,7 @@ export function blameLines(versions) {
       // multi-thousand-line files, not just pathological ones.) For a deeper
       // pair, keep what we've attributed so far and let the tail account for the
       // still-tracked remainder.
-      if (v === 0) return [];
+      if (v === 0) { return []; }
       break;
     }
 
@@ -82,7 +82,7 @@ export function blameLines(versions) {
         // In the newer version, absent from the older one → newer changed it.
         // First writer wins (we go newest→oldest), so don't overwrite.
         const orig = origin[row.newLine - 1];
-        if (orig != null && blame[orig] == null) blame[orig] = newerCommit;
+        if (orig != null && blame[orig] == null) { blame[orig] = newerCommit; }
       } else if (row.type === 'context') {
         // Survives into the older version; keep tracking it at its old position.
         nextOrigin[row.oldLine - 1] = origin[row.newLine - 1];
@@ -97,7 +97,7 @@ export function blameLines(versions) {
   // that oldest commit.
   const oldest = list[list.length - 1].commit;
   for (let i = 0; i < n; i += 1) {
-    if (blame[i] == null) blame[i] = oldest;
+    if (blame[i] == null) { blame[i] = oldest; }
   }
 
   return lines.map((line, i) => ({ line, commit: blame[i] }));

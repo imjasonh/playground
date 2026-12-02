@@ -11,10 +11,10 @@ import { sumRequests } from "./types.js";
  * (or toleration has no effect).
  */
 export function tolerationMatches(toleration, taint) {
-  if (toleration.key && toleration.key !== taint.key) return false;
-  if (toleration.effect && toleration.effect !== taint.effect) return false;
-  if (toleration.operator === "Exists") return true;
-  if (toleration.value === undefined) return true; // treat missing value as wildcard
+  if (toleration.key && toleration.key !== taint.key) { return false; }
+  if (toleration.effect && toleration.effect !== taint.effect) { return false; }
+  if (toleration.operator === "Exists") { return true; }
+  if (toleration.value === undefined) { return true; } // treat missing value as wildcard
   return toleration.value === taint.value;
 }
 
@@ -25,7 +25,7 @@ export function tolerates(tolerations, taint) {
 /** Every key/value in selector must be present in labels. */
 export function selectorMatches(selector, labels) {
   for (const [k, v] of Object.entries(selector || {})) {
-    if (labels[k] !== v) return false;
+    if (labels[k] !== v) { return false; }
   }
   return true;
 }
@@ -59,9 +59,9 @@ export function evaluateFit(pod, node, nodePods, opts = {}) {
   const reasons = [];
 
   if (!opts.ignoreState && node.status !== "Ready") {
-    if (node.status === "Provisioning") reasons.push("node is still provisioning");
-    else if (node.status === "Cordoned") reasons.push("node is cordoned (unschedulable)");
-    else if (node.status === "Draining") reasons.push("node is draining");
+    if (node.status === "Provisioning") { reasons.push("node is still provisioning"); }
+    else if (node.status === "Cordoned") { reasons.push("node is cordoned (unschedulable)"); }
+    else if (node.status === "Draining") { reasons.push("node is draining"); }
     else reasons.push(`node is ${node.status.toLowerCase()}`);
   }
 
@@ -120,7 +120,7 @@ export function scoreNode(pod, node, nodePods) {
   // Gently prefer cheaper nodes when packing is otherwise equal.
   score -= node.cost * 2;
   // GPU nodes are scarce: avoid burning them on non-GPU pods.
-  if (pod.gpu === 0 && node.gpu > 0) score -= 25;
+  if (pod.gpu === 0 && node.gpu > 0) { score -= 25; }
   return score;
 }
 
@@ -136,9 +136,9 @@ export function bestNodeFor(pod, nodes, podsByNode) {
   for (const node of nodes) {
     const nodePods = podsByNode(node.id);
     const fit = evaluateFit(pod, node, nodePods);
-    if (!fit.ok) continue;
+    if (!fit.ok) { continue; }
     const score = scoreNode(pod, node, nodePods);
-    if (!best || score > best.score) best = { node, score };
+    if (!best || score > best.score) { best = { node, score }; }
   }
   return best;
 }
@@ -148,7 +148,7 @@ export function bestNodeFor(pod, nodes, podsByNode) {
  * so the UI/event log can explain why a pod is stuck Pending.
  */
 export function summarizePendingReason(pod, nodes, podsByNode) {
-  if (nodes.length === 0) return "no nodes in cluster";
+  if (nodes.length === 0) { return "no nodes in cluster"; }
   const counts = new Map();
   for (const node of nodes) {
     const fit = evaluateFit(pod, node, podsByNode(node.id));
@@ -160,7 +160,7 @@ export function summarizePendingReason(pod, nodes, podsByNode) {
   }
   let top = null;
   for (const [k, c] of counts) {
-    if (!top || c > top.c) top = { k, c };
+    if (!top || c > top.c) { top = { k, c }; }
   }
   return top ? top.k : "unschedulable";
 }

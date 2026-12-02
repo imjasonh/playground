@@ -73,7 +73,7 @@ function loadSettings() {
   try {
     const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
     const merged = {...defaults, ...saved};
-    if (!SPEEDS.includes(merged.rate)) merged.rate = 1;
+    if (!SPEEDS.includes(merged.rate)) { merged.rate = 1; }
     return merged;
   } catch {
     return defaults;
@@ -96,7 +96,7 @@ function showStatus(message, ms = 5000) {
   clearTimeout(statusTimer);
   els.status.textContent = message;
   els.status.classList.toggle('visible', Boolean(message));
-  if (message && ms) statusTimer = setTimeout(() => showStatus(''), ms);
+  if (message && ms) { statusTimer = setTimeout(() => showStatus(''), ms); }
 }
 
 /**
@@ -134,7 +134,7 @@ function loadDeck(markdown, source) {
   const ratio = box?.width && box?.height ? box.width / box.height : 16 / 9;
   els.stage.style.setProperty('--ratio', String(ratio));
   for (const link of shadow.querySelectorAll('a[href]')) {
-    if (link.getAttribute('href').startsWith('#')) continue;
+    if (link.getAttribute('href').startsWith('#')) { continue; }
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
   }
@@ -173,11 +173,11 @@ async function loadBuiltIn(id, {keepHash = false} = {}) {
   els.deck.value = entry.id;
   const url = new URL(location.href);
   url.searchParams.set('deck', entry.id);
-  if (!keepHash) url.hash = '';
+  if (!keepHash) { url.hash = ''; }
   history.replaceState(null, '', url);
   try {
     const res = await fetch(deckPath(entry.id));
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) { throw new Error(`HTTP ${res.status}`); }
     loadDeck(await res.text(), {href: deckSourceUrl(entry.id)});
   } catch (e) {
     showStatus(`Couldn't load ${entry.title}: ${e.message}`, 0);
@@ -202,7 +202,7 @@ async function loadFile(file) {
     URL.revokeObjectURL(href);
     return;
   }
-  if (upload) URL.revokeObjectURL(upload.href);
+  if (upload) { URL.revokeObjectURL(upload.href); }
   upload = {name: file.name, markdown, href};
   buildDeckPicker();
   els.deck.value = UPLOAD;
@@ -225,7 +225,7 @@ function showSource({href, download}) {
 
 function buildDeckPicker() {
   const options = DECKS.map((d) => new Option(d.title, d.id));
-  if (upload) options.push(new Option(upload.name, UPLOAD));
+  if (upload) { options.push(new Option(upload.name, UPLOAD)); }
   els.deck.replaceChildren(...options);
 }
 
@@ -255,7 +255,7 @@ function showSlide(index) {
     }
   });
   const hash = `#${index + 1}`;
-  if (location.hash !== hash) history.replaceState(null, '', hash);
+  if (location.hash !== hash) { history.replaceState(null, '', hash); }
   showCaption('');
   buildCues(deck.slides[index].cues);
 }
@@ -284,7 +284,7 @@ function showCue(index, text) {
   showCaption(text);
   Array.from(els.cues.children).forEach((li, i) => {
     li.classList.toggle('active', i === index);
-    if (i !== index) return;
+    if (i !== index) { return; }
     const list = els.cues;
     const top = li.offsetTop - list.offsetTop;
     const bottom = top + li.offsetHeight;
@@ -333,7 +333,7 @@ function showPlaying(playing) {
 }
 
 async function requestWakeLock() {
-  if (wakeLock || !navigator.wakeLock) return;
+  if (wakeLock || !navigator.wakeLock) { return; }
   try {
     wakeLock = await navigator.wakeLock.request('screen');
     wakeLock.addEventListener('release', () => (wakeLock = null));
@@ -343,7 +343,7 @@ async function requestWakeLock() {
 }
 
 function updateMeta() {
-  if (!deck) return;
+  if (!deck) { return; }
   const ms = deckDurationMs(deck, settings.rate);
   const minutes = Math.max(1, Math.round(ms / 60000));
   const count = deck.slides.length;
@@ -353,7 +353,7 @@ function updateMeta() {
 }
 
 function updateVoices() {
-  if (!deck) return;
+  if (!deck) { return; }
   if (!synth) {
     els.voice.replaceChildren(new Option('No speech in this browser', ''));
     els.voice.disabled = true;
@@ -372,8 +372,8 @@ function updateVoices() {
     ...list.map((v) => new Option(`${v.name} (${v.lang})`, v.voiceURI)),
   );
   els.voice.disabled = false;
-  if (chosen) els.voice.value = chosen.voiceURI;
-  if (narrator.voice?.voiceURI !== chosen?.voiceURI) narrator.setVoice(chosen);
+  if (chosen) { els.voice.value = chosen.voiceURI; }
+  if (narrator.voice?.voiceURI !== chosen?.voiceURI) { narrator.setVoice(chosen); }
 }
 
 /** @param {number} rate */
@@ -382,7 +382,7 @@ function setRate(rate) {
   saveSettings();
   els.speed.value = String(rate);
   player?.setRate(rate);
-  if (!player) narrator.rate = rate;
+  if (!player) { narrator.rate = rate; }
   updateMeta();
 }
 
@@ -404,7 +404,7 @@ function toggleCaptions() {
 }
 
 function toggleMute() {
-  if (!synth) return;
+  if (!synth) { return; }
   settings.muted = !settings.muted;
   saveSettings();
   showMuted();
@@ -433,16 +433,16 @@ function pokeIdle() {
   els.stage.classList.remove('idle');
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
-    if (player?.playing) els.stage.classList.add('idle');
+    if (player?.playing) { els.stage.classList.add('idle'); }
   }, IDLE_MS);
 }
 
 /** @param {!KeyboardEvent} e */
 function onKey(e) {
-  if (!player || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (!player || e.altKey || e.ctrlKey || e.metaKey) { return; }
   const target = /** @type {!Element} */ (e.target);
-  if (target.closest('select, input, textarea')) return;
-  if (target.closest('button') && (e.key === ' ' || e.key === 'Enter')) return;
+  if (target.closest('select, input, textarea')) { return; }
+  if (target.closest('button') && (e.key === ' ' || e.key === 'Enter')) { return; }
   const actions = {
     ' ': () => player.toggle(),
     k: () => player.toggle(),
@@ -460,7 +460,7 @@ function onKey(e) {
   };
   const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key] ??
     actions[e.key];
-  if (!action) return;
+  if (!action) { return; }
   e.preventDefault();
   action();
   pokeIdle();
@@ -482,7 +482,7 @@ function wire() {
   els.open.addEventListener('click', () => els.file.click());
   els.file.addEventListener('change', () => {
     const [file] = els.file.files;
-    if (file) loadFile(file);
+    if (file) { loadFile(file); }
     els.file.value = '';
   });
   els.prev.addEventListener('click', () => player?.prev());
@@ -519,12 +519,12 @@ function wire() {
   });
   window.addEventListener('hashchange', () => {
     const index = slideFromHash();
-    if (player && index !== player.index) player.goTo(index);
+    if (player && index !== player.index) { player.goTo(index); }
   });
 
   const reported = new Set();
   narrator.addEventListener('speecherror', (e) => {
-    if (reported.has(e.detail.error)) return;
+    if (reported.has(e.detail.error)) { return; }
     reported.add(e.detail.error);
     showStatus(
       `Speech failed (${e.detail.error}). Subtitles advance on a timer.`,
@@ -534,13 +534,13 @@ function wire() {
 
   let dragDepth = 0;
   document.addEventListener('dragenter', (e) => {
-    if (!e.dataTransfer?.types.includes('Files')) return;
+    if (!e.dataTransfer?.types.includes('Files')) { return; }
     dragDepth++;
     els.drop.hidden = false;
   });
   document.addEventListener('dragleave', () => {
     dragDepth = Math.max(0, dragDepth - 1);
-    if (!dragDepth) els.drop.hidden = true;
+    if (!dragDepth) { els.drop.hidden = true; }
   });
   document.addEventListener('dragover', (e) => e.preventDefault());
   document.addEventListener('drop', (e) => {
@@ -548,7 +548,7 @@ function wire() {
     dragDepth = 0;
     els.drop.hidden = true;
     const file = e.dataTransfer?.files?.[0];
-    if (file) loadFile(file);
+    if (file) { loadFile(file); }
   });
   window.addEventListener('pagehide', () => narrator.stop());
 }

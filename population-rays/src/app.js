@@ -70,17 +70,17 @@ let hoverLine;
 function setStatus(text, kind = "") {
   el.status.textContent = text;
   el.status.dataset.kind = kind;
-  if (!el.mapStatus) return;
+  if (!el.mapStatus) { return; }
   // Keep the on-map chip for progress/errors (sidebar status is easy to miss
   // on phones). Idle "Ready" stays in the sidebar; the map shows the legend.
-  if (kind === "ok") return;
+  if (kind === "ok") { return; }
   el.mapStatus.textContent = text;
   el.mapStatus.dataset.kind = kind;
   el.mapStatus.hidden = !text;
 }
 
 function setMapHint(text) {
-  if (!el.mapStatus) return;
+  if (!el.mapStatus) { return; }
   el.mapStatus.textContent = text;
   el.mapStatus.dataset.kind = "";
   el.mapStatus.hidden = !text;
@@ -104,9 +104,9 @@ function syncSliderReadouts() {
 
 function shortestRay() {
   const reached = state.rays.filter((r) => r.reached);
-  if (!reached.length) return null;
+  if (!reached.length) { return null; }
   let nearest = reached[0];
-  for (const r of reached) if (r.lengthM < nearest.lengthM) nearest = r;
+  for (const r of reached) if (r.lengthM < nearest.lengthM) { nearest = r; }
   return nearest;
 }
 
@@ -129,7 +129,7 @@ function nearestRay(bearing) {
   let bestDiff = 180;
   for (const r of state.rays) {
     let d = Math.abs(r.bearingDeg - bearing);
-    if (d > 180) d = 360 - d;
+    if (d > 180) { d = 360 - d; }
     if (d < bestDiff) {
       bestDiff = d;
       best = r;
@@ -188,10 +188,10 @@ function atBearing(bearingDeg, lengthM) {
  */
 function unreachedRuns(rays) {
   const n = rays.length;
-  if (!n) return [];
+  if (!n) { return []; }
   const open = rays.map((r) => !r.reached);
-  if (!open.some(Boolean)) return [];
-  if (open.every(Boolean)) return [[0, n - 1]];
+  if (!open.some(Boolean)) { return []; }
+  if (open.every(Boolean)) { return [[0, n - 1]]; }
 
   /** @type {[number, number][]} */
   const runs = [];
@@ -304,7 +304,7 @@ function drawOpenSlices(group, rays) {
           ? 1
           : Math.max(0, 1 - (tMid - FADE_START) / (1 - FADE_START));
       const fillOpacity = BASE_FILL * fade * fade;
-      if (fillOpacity < 0.008) continue;
+      if (fillOpacity < 0.008) { continue; }
 
       L.polygon(sectorRing(left, right, r0, r1), {
         stroke: b === 0,
@@ -322,7 +322,7 @@ function drawOpenSlices(group, rays) {
 function drawReachedSlices(group, rays) {
   const half = SLICE_DEG / 2;
   for (const ray of rays) {
-    if (!ray.reached || !(ray.lengthM > 0)) continue;
+    if (!ray.reached || !(ray.lengthM > 0)) { continue; }
     const left = ray.bearingDeg - half;
     const right = ray.bearingDeg + half;
     L.polygon(sectorRing(left, right, 0, ray.lengthM), {
@@ -337,11 +337,11 @@ function drawReachedSlices(group, rays) {
 }
 
 function drawRose() {
-  if (roseLayer) map.removeLayer(roseLayer);
-  if (openLayer) map.removeLayer(openLayer);
+  if (roseLayer) { map.removeLayer(roseLayer); }
+  if (openLayer) { map.removeLayer(openLayer); }
   roseLayer = null;
   openLayer = null;
-  if (!state.rays.length) return;
+  if (!state.rays.length) { return; }
 
   const reachedRays = state.rays.filter((r) => r.reached);
   const hasOpen = reachedRays.length < state.rays.length;
@@ -379,12 +379,12 @@ function fitToRose() {
 }
 
 function invalidateMap() {
-  if (!map) return;
+  if (!map) { return; }
   map.invalidateSize({ animate: false });
 }
 
 async function recompute({ fit = false } = {}) {
-  if (!state.grids.length) return;
+  if (!state.grids.length) { return; }
   const opts = readControls();
   const grids = gridsForRose(
     state.grids,
@@ -406,15 +406,15 @@ async function recompute({ fit = false } = {}) {
   setStatus("Computing petals…");
   try {
     const rays = await computeRoseAsync(grids, state.origin, opts, (done, total) => {
-      if (gen !== state.computeGen) return;
+      if (gen !== state.computeGen) { return; }
       setStatus(`Computing… ${done}/${total}`);
     });
-    if (gen !== state.computeGen) return;
+    if (gen !== state.computeGen) { return; }
     state.rays = rays;
     drawRose();
     updateShortestReadout();
     updateHero();
-    if (fit) fitToRose();
+    if (fit) { fitToRose(); }
     const n = formatPeople(opts.targetPeople);
     setStatus("Ready", "ok");
     const anyOpen = state.rays.some((r) => !r.reached);
@@ -424,11 +424,11 @@ async function recompute({ fit = false } = {}) {
         : `Petals hit ${n}`,
     );
   } catch (err) {
-    if (gen !== state.computeGen) return;
+    if (gen !== state.computeGen) { return; }
     console.error(err);
     setStatus(String(err.message || err), "warn");
   } finally {
-    if (gen === state.computeGen) state.busy = false;
+    if (gen === state.computeGen) { state.busy = false; }
   }
 }
 
@@ -470,7 +470,7 @@ function setOrigin(lat, lon, { fit = false } = {}) {
 
 function goToPlace(key) {
   const place = PLACES[key];
-  if (!place) return;
+  if (!place) { return; }
   clearPlaceResults();
   el.placeSearch.value = place.label;
   map.setView([place.lat, place.lon], place.zoom);
@@ -521,14 +521,14 @@ async function runPlaceSearch(query, { autoSelectSingle = false } = {}) {
     clearPlaceResults();
     return;
   }
-  if (searchAbort) searchAbort.abort();
+  if (searchAbort) { searchAbort.abort(); }
   searchAbort = new AbortController();
   const { signal } = searchAbort;
   el.searchGo.disabled = true;
   setStatus("Searching…");
   try {
     const hits = await searchUsPlaces(q, { signal, limit: 5 });
-    if (signal.aborted) return;
+    if (signal.aborted) { return; }
     if (autoSelectSingle && hits.length === 1) {
       goToSearchHit(hits[0]);
       setStatus("Ready", "ok");
@@ -539,7 +539,7 @@ async function runPlaceSearch(query, { autoSelectSingle = false } = {}) {
     });
     setStatus(hits.length ? "Ready" : "No places found.", hits.length ? "ok" : "warn");
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError") { return; }
     console.error(err);
     showPlaceResults([], { emptyMessage: "Search failed. Try again." });
     setStatus("Search failed.", "warn");
@@ -564,7 +564,7 @@ function bindPlaceSearch() {
     searchTimer = setTimeout(() => runPlaceSearch(q), 350);
   });
   el.placeSearch.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") clearPlaceResults();
+    if (e.key === "Escape") { clearPlaceResults(); }
   });
 }
 
@@ -627,7 +627,7 @@ function initMap() {
   map.on("click", (e) => setOrigin(e.latlng.lat, e.latlng.lng, { fit: true }));
 
   map.on("mousemove", (e) => {
-    if (!state.rays.length) return;
+    if (!state.rays.length) { return; }
     const dLat = e.latlng.lat - state.origin.lat;
     const dLon = e.latlng.lng - state.origin.lon;
     const φ = (state.origin.lat * Math.PI) / 180;
@@ -640,12 +640,12 @@ function initMap() {
 
     const step = 360 / state.rays.length;
     const { ray, diff } = nearestRay(bearing);
-    if (hoverLine) map.removeLayer(hoverLine);
-    if (diff > step * 1.5) return;
+    if (hoverLine) { map.removeLayer(hoverLine); }
+    if (diff > step * 1.5) { return; }
     const hoverLen = ray.reached
       ? ray.lengthM
       : milesToMeters(MAX_SEARCH_MI);
-    if (!(hoverLen > 0)) return;
+    if (!(hoverLen > 0)) { return; }
     // Sample the highlight along the geodesic so it bows like the petals.
     const edgeN = Math.max(2, Math.ceil(hoverLen / 75_000));
     /** @type {[number, number][]} */
@@ -704,7 +704,7 @@ async function loadDatasets() {
     );
     const grid = await loadOneDataset(keys[i]);
     const idx = state.grids.findIndex((g) => g.meta.key === grid.meta.key);
-    if (idx >= 0) state.grids[idx] = grid;
+    if (idx >= 0) { state.grids[idx] = grid; }
     else state.grids.push(grid);
 
     if (

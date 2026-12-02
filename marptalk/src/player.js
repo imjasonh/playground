@@ -68,7 +68,7 @@ export class Player extends EventTarget {
   }
 
   play() {
-    if (this.playing || !this.count) return;
+    if (this.playing || !this.count) { return; }
     this.setPlaying(true);
     if (this.done) {
       this.goTo(this.index >= this.count - 1 ? 0 : this.index + 1);
@@ -80,7 +80,7 @@ export class Player extends EventTarget {
   }
 
   pause() {
-    if (!this.playing) return;
+    if (!this.playing) { return; }
     this.setPlaying(false);
     this.cancelWait();
     this.narrator.pause();
@@ -106,7 +106,7 @@ export class Player extends EventTarget {
     this.done = false;
     this.index = next;
     this.dispatchEvent(new CustomEvent('slide', {detail: {index: next}}));
-    if (this.playing) this.narrate(0);
+    if (this.playing) { this.narrate(0); }
   }
 
   next() {
@@ -150,7 +150,7 @@ export class Player extends EventTarget {
 
   slideEnded() {
     this.done = true;
-    if (!this.playing) return;
+    if (!this.playing) { return; }
     if (this.index >= this.count - 1) {
       this.setPlaying(false);
       this.dispatchEvent(new Event('finished'));
@@ -171,7 +171,7 @@ export class Player extends EventTarget {
 
   /** @param {boolean} playing */
   setPlaying(playing) {
-    if (this.playing === playing) return;
+    if (this.playing === playing) { return; }
     this.playing = playing;
     this.dispatchEvent(new CustomEvent('state', {detail: {playing}}));
   }

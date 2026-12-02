@@ -31,7 +31,7 @@ export function buildDeltaChain(obj, { byOid, byOffset }) {
     } else if (current.deltaType === "ref" && current.baseOid) {
       base = byOid.get(current.baseOid);
     }
-    if (!base || seen.has(base.offset)) break;
+    if (!base || seen.has(base.offset)) { break; }
     seen.add(base.offset);
     chain.unshift(base);
     current = base;

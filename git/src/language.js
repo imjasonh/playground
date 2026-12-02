@@ -147,7 +147,7 @@ export function isBinaryExtension(path) {
 /** Best-effort human-readable language label for a path. */
 export function languageForPath(path) {
   const name = basename(path).toLowerCase();
-  if (FILENAME_LANGUAGES[name]) return FILENAME_LANGUAGES[name];
+  if (FILENAME_LANGUAGES[name]) { return FILENAME_LANGUAGES[name]; }
   const ext = extname(path);
   return EXTENSION_LANGUAGES[ext] || 'Plain Text';
 }
@@ -159,14 +159,14 @@ export function languageForPath(path) {
  * @param {Uint8Array} bytes
  */
 export function looksBinary(bytes) {
-  if (!bytes || bytes.length === 0) return false;
+  if (!bytes || bytes.length === 0) { return false; }
   const sample = Math.min(bytes.length, 8000);
   let suspicious = 0;
   for (let i = 0; i < sample; i += 1) {
     const byte = bytes[i];
-    if (byte === 0) return true;
+    if (byte === 0) { return true; }
     // allow tab(9), LF(10), CR(13), FF(12), BS(8); flag other C0 controls
-    if (byte < 9 || (byte > 13 && byte < 32)) suspicious += 1;
+    if (byte < 9 || (byte > 13 && byte < 32)) { suspicious += 1; }
   }
   return suspicious / sample > 0.3;
 }

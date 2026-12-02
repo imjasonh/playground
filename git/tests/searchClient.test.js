@@ -24,12 +24,12 @@ class FakeWorker {
 
   /** Simulate a `result` message coming back from the worker. */
   reply(msg) {
-    if (this.onmessage) this.onmessage({ data: msg });
+    if (this.onmessage) { this.onmessage({ data: msg }); }
   }
 
   /** Simulate the worker throwing / failing to load. */
   fail() {
-    if (this.onerror) this.onerror(new Error('boom'));
+    if (this.onerror) { this.onerror(new Error('boom')); }
   }
 
   queries() {

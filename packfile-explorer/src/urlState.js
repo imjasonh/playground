@@ -44,7 +44,7 @@ export function navTargetFromUrl(locationLike = location) {
 
 /** True when two normalized navigation targets represent the same screen. */
 export function sameNavTarget(a, b) {
-  if (!a || !b) return false;
+  if (!a || !b) { return false; }
   return (
     (a.packId || null) === (b.packId || null) &&
     (a.view || "landing") === (b.view || "landing") &&
@@ -56,7 +56,7 @@ export function sameNavTarget(a, b) {
 /** Build the relative pathname + search + hash for a pack and optional object oid. */
 export function formatUrlState({ packId, objectId }, locationLike = location) {
   const url = new URL(locationLike.href);
-  if (packId) url.searchParams.set(PACK_PARAM, packId);
+  if (packId) { url.searchParams.set(PACK_PARAM, packId); }
   else url.searchParams.delete(PACK_PARAM);
   const hash = packId && objectId ? `#${objectId}` : "";
   return `${url.pathname}${url.search}${hash}`;
@@ -167,7 +167,7 @@ export function createNavHistory({
   /** Push a new history entry unless the target matches the current screen. */
   function push(target) {
     const normalized = normalizeNavTarget(target);
-    if (sameNavTarget(current, normalized)) return false;
+    if (sameNavTarget(current, normalized)) { return false; }
     pos += 1;
     max = pos;
     current = normalized;
@@ -196,7 +196,7 @@ export function createNavHistory({
     if (isOwnState(eventState)) {
       if (eventState.session === session) {
         pos = eventState.pos;
-        if (pos > max) max = pos;
+        if (pos > max) { max = pos; }
       } else {
         session = eventState.session;
         pos = eventState.pos;
@@ -219,13 +219,13 @@ export function createNavHistory({
   }
 
   function back() {
-    if (!canBack()) return false;
+    if (!canBack()) { return false; }
     historyLike.back();
     return true;
   }
 
   function forward() {
-    if (!canForward()) return false;
+    if (!canForward()) { return false; }
     historyLike.forward();
     return true;
   }

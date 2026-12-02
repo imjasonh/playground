@@ -41,7 +41,7 @@ export function toSpokenText(note) {
  * @return {!Array<string>}
  */
 export function splitSentences(text, lang = 'en') {
-  if (!text) return [];
+  if (!text) { return []; }
   let parts;
   if (typeof Intl !== 'undefined' && Intl.Segmenter) {
     let segmenter;
@@ -89,7 +89,7 @@ function nearestCut(text, re, min) {
   let best = null;
   for (const m of text.matchAll(re)) {
     const cut = m.index + m[0].length;
-    if (m.index < min || text.length - cut < min) continue;
+    if (m.index < min || text.length - cut < min) { continue; }
     if (best === null || Math.abs(cut - mid) < Math.abs(best - mid)) {
       best = cut;
     }
@@ -106,11 +106,11 @@ function nearestCut(text, re, min) {
  * @return {!Array<string>}
  */
 function splitLong(sentence, max) {
-  if (sentence.length <= max) return [sentence];
+  if (sentence.length <= max) { return [sentence]; }
   const best =
     nearestCut(sentence, /[,;:\u2013\u2014]\s+/g, MIN_PIECE) ??
     nearestCut(sentence, /\s+/g, 1);
-  if (best === null) return [sentence];
+  if (best === null) { return [sentence]; }
   return [
     ...splitLong(sentence.slice(0, best).trim(), max),
     ...splitLong(sentence.slice(best).trim(), max),
@@ -154,7 +154,7 @@ export function countWords(text) {
  */
 export function estimateMs(text, rate = 1) {
   const words = countWords(text);
-  if (!words) return 0;
+  if (!words) { return 0; }
   const pauses = (text.match(/[,;:.!?]/g) || []).length * 120;
   return ((words / WORDS_PER_MINUTE) * 60000 + pauses + 250) / rate;
 }

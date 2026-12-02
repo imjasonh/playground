@@ -88,14 +88,14 @@ export const itsNotJawsGame: GameDefinition = {
   ].join("\n"),
   isFairSecret(secret: string): boolean {
     const s = secret.trim();
-    if (!s) return false;
-    if (s.length > 80) return false;
+    if (!s) { return false; }
+    if (s.length > 80) { return false; }
     // Reject multi-sentence / private trivia / obvious non-titles.
-    if (/[.!?]/.test(s)) return false;
-    if (/\b(my|I|me|our)\b/i.test(s)) return false;
-    if (/^untitled\b/i.test(s)) return false;
+    if (/[.!?]/.test(s)) { return false; }
+    if (/\b(my|I|me|our)\b/i.test(s)) { return false; }
+    if (/^untitled\b/i.test(s)) { return false; }
     // Extremely short tokens are usually not real titles.
-    if (s.replace(/[^a-zA-Z0-9]/g, "").length < 2) return false;
+    if (s.replace(/[^a-zA-Z0-9]/g, "").length < 2) { return false; }
     return true;
   },
 };

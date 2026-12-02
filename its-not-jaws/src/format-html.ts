@@ -307,15 +307,15 @@ function formatLeakCell(
   report: GuesserLeakReport | undefined,
   helpfulCount: number,
 ): string {
-  if (report == null) return "—";
-  if (!report.reported) return "not reported";
+  if (report == null) { return "—"; }
+  if (!report.reported) { return "not reported"; }
   return report.usedLeakedClues ? `yes (${helpfulCount})` : "no";
 }
 
 function renderGuesserLeakSummary(
   report: GuesserLeakReport | undefined,
 ): string {
-  if (!report?.reported) return "";
+  if (!report?.reported) { return ""; }
   if (!report.usedLeakedClues || report.leakedClues.length === 0) {
     return `<div class="clue-leaks"><h2>Guesser leak report</h2><p>Guesser reported <strong>no</strong> non-title leaked clues were used (${escapeHtml(report.source)}).</p></div>`;
   }
@@ -368,13 +368,13 @@ function renderTurnBody(turn: AgentTurn): string {
   for (const message of messages) {
     if (message.type === "thinking") {
       const text = message.text.trim();
-      if (!text) continue;
+      if (!text) { continue; }
       parts.push(`<div class="thinking">${escapeHtml(text)}</div>`);
       continue;
     }
     if (message.type === "assistant") {
       const text = stripMoveFences(message.text);
-      if (!text) continue;
+      if (!text) { continue; }
       sawSpeech = true;
       parts.push(`<p class="assistant">${escapeHtml(text)}</p>`);
       continue;

@@ -168,7 +168,7 @@ function wholeNumber(text) {
 export async function readReceipt(hash) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const doc = params.get('d');
-  if (!doc) return null;
+  if (!doc) { return null; }
   const markdown = await decodeDoc(doc);
   const seconds = wholeNumber(params.get('t'));
   const finished = wholeNumber(params.get('f'));

@@ -83,7 +83,7 @@ const HTML_ALLOWLIST = {
  */
 function frontMatter(markdown, key) {
   const m = markdown.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/);
-  if (!m) return '';
+  if (!m) { return ''; }
   const line = m[1].match(new RegExp(`^${key}:\\s*(.+?)\\s*$`, 'm'));
   return line ? line[1].replace(/^(['"])(.*)\1$/, '$2') : '';
 }
