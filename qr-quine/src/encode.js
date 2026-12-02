@@ -8,7 +8,8 @@ const N = 177;
 export function Q(h) {
   const E = [];
   const L = [];
-  for (let x = 1, i = 0; i ^ 255; i++) {
+  let x = 1;
+  for (let i = 0; i ^ 255; i++) {
     E[i] = x;
     L[x] = i;
     x = x * 2 ^ (x >> 7) * 285;

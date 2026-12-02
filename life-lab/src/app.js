@@ -142,7 +142,9 @@ function renderModel(result) {
     const m = new THREE.Matrix4();
     const color = new THREE.Color();
     for (let i = 0; i < count; i++) {
-      const x = voxels[i * 3], y = voxels[i * 3 + 1], z = voxels[i * 3 + 2];
+      const x = voxels[i * 3];
+      const y = voxels[i * 3 + 1];
+      const z = voxels[i * 3 + 2];
       m.setPosition(x + 0.5, y + 0.5, z + 0.5);
       mesh.setMatrixAt(i, m);
       // Height gradient: deep blue → cyan → warm amber near the top.

@@ -563,7 +563,9 @@ function hill(ctx, w, baseY, amp, bumps) {
 }
 
 function hslToRgb(h, s, l) {
-  let r, g, b;
+  let r;
+  let g;
+  let b;
   if (s === 0) {
     r = g = b = l;
   } else {

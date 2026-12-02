@@ -35,7 +35,9 @@ test('pattern_cells returns catalogued seeds', () => {
 });
 
 test('simulate: glider stays interesting and one piece', () => {
-  const w = 16, h = 16, depth = 24;
+  const w = 16;
+  const h = 16;
+  const depth = 24;
   const result = simulate(gliderCells(w, h), w, h, depth);
 
   assert.ok(result.interesting, 'glider never settles inside the stack');
@@ -60,7 +62,9 @@ test('simulate: glider stays interesting and one piece', () => {
 });
 
 test('simulate: block is boring (settles immediately)', () => {
-  const w = 12, h = 12, depth = 16;
+  const w = 12;
+  const h = 12;
+  const depth = 16;
   const cells = new Uint8Array(w * h);
   for (const [x, y] of [[5, 5], [6, 5], [5, 6], [6, 6]]) cells[y * w + x] = 1;
   const result = simulate(cells, w, h, depth);
@@ -70,7 +74,9 @@ test('simulate: block is boring (settles immediately)', () => {
 });
 
 test('export_stl produces a valid binary STL', () => {
-  const w = 16, h = 16, depth = 20;
+  const w = 16;
+  const h = 16;
+  const depth = 20;
   const bytes = export_stl(gliderCells(w, h), w, h, depth, 4.0);
   assert.ok(bytes.length > 84);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -80,7 +86,9 @@ test('export_stl produces a valid binary STL', () => {
 });
 
 test('export_3mf produces a Bambu project zip', () => {
-  const w = 16, h = 16, depth = 20;
+  const w = 16;
+  const h = 16;
+  const depth = 20;
   const bytes = export_3mf(gliderCells(w, h), w, h, depth, 4.0, 'test-glider');
   // ZIP local-file-header magic.
   assert.deepEqual([...bytes.slice(0, 4)], [0x50, 0x4b, 0x03, 0x04]);

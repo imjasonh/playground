@@ -32,7 +32,7 @@ js_one_var: schema.#Analyzer & {
 			children: [{node: "variable_declarator"}, {node: "variable_declarator"}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "multiple declarators in one declaration"
 		}
 	}

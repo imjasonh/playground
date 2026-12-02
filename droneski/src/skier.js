@@ -22,8 +22,10 @@ function computeCurvature(curve) {
     const p0 = curve.getPointAt(t0);
     const p1 = curve.getPointAt(t1);
     const pm = curve.getPointAt(t);
-    const ax = pm.x - p0.x, az = pm.z - p0.z;
-    const bx = p1.x - pm.x, bz = p1.z - pm.z;
+    const ax = pm.x - p0.x;
+    const az = pm.z - p0.z;
+    const bx = p1.x - pm.x;
+    const bz = p1.z - pm.z;
     const cross = ax * bz - az * bx;
     const lenA = Math.sqrt(ax * ax + az * az) || 1e-8;
     const lenB = Math.sqrt(bx * bx + bz * bz) || 1e-8;
@@ -35,7 +37,8 @@ function racingLineOffsets(curvature) {
   const n = curvature.length;
   const offsets = new Array(n);
   for (let i = 0; i < n; i++) {
-    let sum = 0, wSum = 0;
+    let sum = 0;
+    let wSum = 0;
     for (let j = 0; j < LOOKAHEAD && i + j < n; j++) {
       const w = LOOKAHEAD - j;
       sum += curvature[i + j] * w;
@@ -75,7 +78,8 @@ function clampAndSmooth(offsets) {
   for (let pass = 0; pass < SMOOTH_PASSES; pass++) {
     const copy = offsets.slice();
     for (let i = 0; i < n; i++) {
-      let sum = 0, count = 0;
+      let sum = 0;
+      let count = 0;
       const lo = Math.max(0, i - SMOOTH_RADIUS);
       const hi = Math.min(n - 1, i + SMOOTH_RADIUS);
       for (let j = lo; j <= hi; j++) {
