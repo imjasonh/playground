@@ -8,7 +8,7 @@ go 1.27.0
 replace github.com/values-conflict/go-sqlite-fdw => github.com/values-conflict/go-sqlite-fdw v0.0.0-20260630071241-65cea68abcec
 
 require (
-	github.com/go-git/go-git/v5 v5.19.3
+	github.com/go-git/go-git/v5 v5.19.4
 	github.com/imjasonh/playground/wehadababyitsaboy/go v0.0.0
 	github.com/spf13/cobra v1.10.2
 	github.com/values-conflict/go-sqlite-fdw v0.0.0
@@ -33,7 +33,7 @@ require (
 	github.com/kevinburke/ssh_config v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.2.0 // indirect
-	github.com/pjbgf/sha1cd v0.7.0 // indirect
+	github.com/pjbgf/sha1cd v0.8.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/sergi/go-diff v1.4.5 // indirect
 	github.com/sethvargo/go-envconfig v1.4.3 // indirect
