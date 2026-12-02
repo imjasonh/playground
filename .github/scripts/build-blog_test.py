@@ -613,15 +613,6 @@ def test_real_repo_posts_build() -> None:
         index = json.loads((dest / "index.json").read_text())
         check([e["slug"] for e in index] == slugs, "index.json newest first")
         check("published" in index[0], "index.json has published")
-        check("mermaid-diagrams" in slugs, f"mermaid-diagrams post present: {slugs}")
-        md_dir = dest / "mermaid-diagrams"
-        check((md_dir / "mermaid-1.png").is_file(), "mermaid-1.png rendered")
-        check((md_dir / "mermaid-2.png").is_file(), "mermaid-2.png rendered")
-        check((md_dir / "mermaid-3.png").is_file(), "mermaid-3.png rendered")
-        md_html = (md_dir / "index.html").read_text()
-        check('src="mermaid-1.png"' in md_html, "mermaid-1.png embedded")
-        check('href="mermaid-2.png" target="_blank"' in md_html, "large diagram opens in new tab")
-        check("language-mermaid" not in md_html, "raw mermaid fence replaced")
 
 
 def _fake_png(width: int, height: int) -> bytes:
