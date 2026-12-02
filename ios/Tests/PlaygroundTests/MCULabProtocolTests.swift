@@ -916,6 +916,59 @@ final class MCULabProtocolTests: XCTestCase {
         _ = try JSONSerialization.jsonObject(with: Data(traceJSON.utf8))
     }
 
+    func testSiliconTempProfileAndOTLPEmission() throws {
+        let rawJSON = """
+        {"v":1,"wake":5,"seq":5,"board":"xiao-esp32c3","chip":"esp32c3","app":"xiao-esp32c3-base","free_heap":200000,"min_heap":190000,"stack_hw":4096,"cycles":1000,"temp_mc":42350,"spans":[],"pcs":[]}
+        """
+        let profile = try XCTUnwrap(MCULabProtocol.decodeWakeProfile(Data(rawJSON.utf8)))
+        XCTAssertEqual(profile.siliconTempMc, 42_350)
+        XCTAssertEqual(profile.siliconTempCelsius ?? 0, 42.35, accuracy: 0.001)
+
+        let metrics = MCULabMetrics(
+            seq: 5,
+            flags: MCULabProtocol.flagDeepSleepWake | (MCULabBoard.xiaoESP32C3.boardID << 4),
+            wakeCount: 5,
+            sensorUs: 100,
+            computeUs: 200,
+            epdRefreshUs: 0,
+            radioUs: 400,
+            batteryMv: 3850
+        )
+        let metricsJSON = MCULabProtocol.formatOTLPJSON(
+            deviceId: "xiao-01",
+            metrics: metrics,
+            rssi: -52,
+            timeUnixNano: 1_700_000_000_000_000_000,
+            profile: profile
+        )
+        XCTAssertTrue(metricsJSON.contains(#""name":"mcu.silicon_temp_mc""#))
+        XCTAssertTrue(metricsJSON.contains(#""asInt":"42350""#))
+        _ = try JSONSerialization.jsonObject(with: Data(metricsJSON.utf8))
+
+        let traceJSON = MCULabProtocol.formatOTLPTraceJSON(
+            traceId: String(repeating: "c", count: 32),
+            rootSpanId: String(repeating: "d", count: 16),
+            deviceId: "xiao-01",
+            metrics: metrics,
+            rssi: -52,
+            timeUnixNano: 1_700_000_000_000_000_000,
+            profile: profile
+        )
+        XCTAssertTrue(traceJSON.contains(#""key":"mcu.silicon_temp_mc","value":{"intValue":"42350"}"#))
+        _ = try JSONSerialization.jsonObject(with: Data(traceJSON.utf8))
+
+        var noTempProfile = profile
+        noTempProfile.siliconTempMc = nil
+        let metricsNoTemp = MCULabProtocol.formatOTLPJSON(
+            deviceId: "epd-01",
+            metrics: metrics,
+            rssi: -52,
+            timeUnixNano: 1_700_000_000_000_000_000,
+            profile: noTempProfile
+        )
+        XCTAssertFalse(metricsNoTemp.contains("mcu.silicon_temp_mc"))
+    }
+
     @MainActor
     func testDeclarativeAppCommandsDecodeEncodeAndArm() throws {
         let rawJSON = """

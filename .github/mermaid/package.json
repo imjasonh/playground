@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Pins @mermaid-js/mermaid-cli used by build-blog.py to render fenced Mermaid diagrams in blog posts to PNG.",
+  "devDependencies": {
+    "@mermaid-js/mermaid-cli": "12.2.0"
+  }
+}

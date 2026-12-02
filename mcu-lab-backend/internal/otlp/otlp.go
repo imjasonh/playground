@@ -99,6 +99,7 @@ var allowedMetrics = map[string]string{
 	"mcu.heap.min_free_bytes":    "custom.googleapis.com/mcu_lab/mcu/heap/min_free_bytes",
 	"mcu.stack.high_water_bytes": "custom.googleapis.com/mcu_lab/mcu/stack/high_water_bytes",
 	"mcu.cpu.cycles":             "custom.googleapis.com/mcu_lab/mcu/cpu/cycles",
+	"mcu.silicon_temp_mc":        "custom.googleapis.com/mcu_lab/mcu/silicon_temp_mc",
 	"mcu.ota.duration_ms":        "custom.googleapis.com/mcu_lab/mcu/ota/duration_ms",
 	"mcu.ota.throughput_bps":     "custom.googleapis.com/mcu_lab/mcu/ota/throughput_bps",
 	"mcu.ota.bytes":              "custom.googleapis.com/mcu_lab/mcu/ota/bytes",

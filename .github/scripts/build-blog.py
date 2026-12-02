@@ -19,10 +19,14 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import format_datetime
@@ -32,6 +36,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PAGES_DIR = SCRIPT_DIR.parent / "pages"
+MERMAID_DIR = SCRIPT_DIR.parent / "mermaid"
 INDEX_TEMPLATE_PATH = PAGES_DIR / "blog-index.html.tmpl"
 POST_TEMPLATE_PATH = PAGES_DIR / "blog-post.html.tmpl"
 SHARED_CSS_PATH = PAGES_DIR / "blog-shared.css"
@@ -39,6 +44,9 @@ SOURCE_ROOT = SCRIPT_DIR.parents[1]
 WHBIAB_JS = SOURCE_ROOT / "wehadababyitsaboy" / "web" / "whbiab.js"
 
 POSTS_DIR = "posts"
+MERMAID_SCALE = 2
+MERMAID_LARGE_WIDTH = 600
+MERMAID_LARGE_HEIGHT = 600
 
 ALERT_TYPES = {
     "NOTE": "Note",
@@ -63,6 +71,7 @@ class Post:
     body_md: str
     published: datetime | None
     updated: datetime | None
+    body_html: str | None = None
 
     @property
     def title_text(self) -> str:
@@ -71,6 +80,18 @@ class Post:
     @property
     def title_html(self) -> str:
         return render_inline(self.title_md)
+
+
+@dataclass
+class MermaidDiagram:
+    filename: str
+    alt: str
+    width: int
+    height: int
+
+    @property
+    def is_large(self) -> bool:
+        return self.width > MERMAID_LARGE_WIDTH or self.height > MERMAID_LARGE_HEIGHT
 
 
 def find_post_paths(root: Path) -> list[Path]:
@@ -300,6 +321,146 @@ def copy_local_assets(markdown: str, post_dir: Path, dest_dir: Path) -> None:
         shutil.copy2(src, dest)
 
 
+# --- Mermaid ---------------------------------------------------------------
+
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+_MERMAID_ALT_PREFIXES: list[tuple[str, str]] = [
+    ("flowchart", "Mermaid flowchart"),
+    ("graph", "Mermaid flowchart"),
+    ("sequencediagram", "Mermaid sequence diagram"),
+    ("statediagram", "Mermaid state diagram"),
+    ("classdiagram", "Mermaid class diagram"),
+    ("erdiagram", "Mermaid entity-relationship diagram"),
+    ("gantt", "Mermaid Gantt chart"),
+    ("pie", "Mermaid pie chart"),
+    ("gitgraph", "Mermaid git graph"),
+    ("timeline", "Mermaid timeline"),
+    ("mindmap", "Mermaid mindmap"),
+    ("journey", "Mermaid user journey diagram"),
+    ("quadrantchart", "Mermaid quadrant chart"),
+    ("sankey", "Mermaid Sankey diagram"),
+    ("xychart", "Mermaid chart"),
+    ("block", "Mermaid block diagram"),
+    ("architecture", "Mermaid architecture diagram"),
+]
+
+
+def read_png_dimensions(path: Path) -> tuple[int, int]:
+    """Read ``(width, height)`` in pixels from a PNG file's IHDR chunk."""
+    data = path.read_bytes()
+    if len(data) < 24 or data[:8] != _PNG_SIG or data[12:16] != b"IHDR":
+        raise BuildError(f"invalid PNG output from Mermaid renderer: {path}")
+    width, height = struct.unpack(">II", data[16:24])
+    return width, height
+
+
+def mermaid_alt_text(source: str) -> str:
+    """Derive descriptive alt text from the Mermaid diagram declaration."""
+    for raw in source.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("%%"):
+            continue
+        token = line.split()[0].lower()
+        for prefix, label in _MERMAID_ALT_PREFIXES:
+            if token == prefix or token.startswith(prefix + "-"):
+                return label
+        break
+    return "Mermaid diagram"
+
+
+def find_mmdc() -> Path:
+    """Locate the Mermaid CLI binary (local ``.github/mermaid`` first, then PATH)."""
+    local = MERMAID_DIR / "node_modules" / ".bin" / "mmdc"
+    if local.is_file():
+        return local
+    on_path = shutil.which("mmdc")
+    if on_path:
+        return Path(on_path)
+    raise BuildError(
+        "mmdc not found; install with: "
+        "PUPPETEER_SKIP_DOWNLOAD=true npm --prefix .github/mermaid ci"
+    )
+
+
+def find_chrome() -> str | None:
+    """Locate a Chrome/Chromium binary for headless Puppeteer rendering."""
+    for env_var in ("PUPPETEER_EXECUTABLE_PATH", "CHROME_PATH"):
+        candidate = os.environ.get(env_var)
+        if candidate and Path(candidate).is_file():
+            return candidate
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if mac_chrome.is_file():
+        return str(mac_chrome)
+    return None
+
+
+def render_mermaid_png(source: str, out_path: Path, scale: int = MERMAID_SCALE) -> None:
+    """Render a Mermaid diagram definition to a PNG file using ``mmdc``."""
+    mmdc = find_mmdc()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        input_mmd = tmp_dir / "diagram.mmd"
+        input_mmd.write_text(source, encoding="utf-8")
+        puppeteer_cfg: dict[str, object] = {
+            "args": ["--no-sandbox", "--disable-setuid-sandbox"],
+        }
+        chrome = find_chrome()
+        if chrome:
+            puppeteer_cfg["executablePath"] = chrome
+        cfg_path = tmp_dir / "puppeteer-config.json"
+        cfg_path.write_text(json.dumps(puppeteer_cfg), encoding="utf-8")
+        result = subprocess.run(
+            [
+                str(mmdc),
+                "-i",
+                str(input_mmd),
+                "-o",
+                str(out_path),
+                "-p",
+                str(cfg_path),
+                "-s",
+                str(scale),
+                "-b",
+                "white",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    if result.returncode != 0 or not out_path.is_file():
+        detail = (result.stderr or result.stdout).strip()
+        raise BuildError(f"failed to render Mermaid diagram: {detail or 'mmdc exited non-zero'}")
+
+
+def render_mermaid_figure(diagram: MermaidDiagram) -> str:
+    """Render a Mermaid diagram ``<figure>``, linking large diagrams to open in a new tab."""
+    src = html.escape(diagram.filename, quote=True)
+    alt = html.escape(diagram.alt, quote=True)
+    size_attrs = (
+        f' width="{diagram.width}" height="{diagram.height}"'
+        if diagram.width > 0 and diagram.height > 0
+        else ""
+    )
+    img_tag = f'<img src="{src}" alt="{alt}"{size_attrs}>'
+    if diagram.is_large:
+        return (
+            '<figure class="mermaid-diagram mermaid-diagram-large">\n'
+            f'  <a href="{src}" target="_blank" rel="noopener noreferrer" '
+            'title="Open full-size diagram in a new tab">\n'
+            f"    {img_tag}\n"
+            "  </a>\n"
+            "  <figcaption>Click diagram to open full size in a new tab</figcaption>\n"
+            "</figure>"
+        )
+    return f'<figure class="mermaid-diagram">\n  {img_tag}\n</figure>'
+
+
 # --- Markdown --------------------------------------------------------------
 
 _HEADING_RE = re.compile(r"^(#{1,6}) (.+)$")
@@ -309,7 +470,10 @@ _HR_RE = re.compile(r"^(\*{3,}|-{3,})\s*$")
 _ALERT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$", re.I)
 
 
-def markdown_to_html(text: str) -> str:
+def markdown_to_html(
+    text: str,
+    mermaid_handler: Callable[[str], str] | None = None,
+) -> str:
     """Render a small Markdown dialect used by playground posts."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
@@ -330,6 +494,10 @@ def markdown_to_html(text: str) -> str:
                 i += 1
             if i < n:
                 i += 1
+            lang = info.split()[0].lower() if info else ""
+            if lang == "mermaid" and mermaid_handler is not None:
+                blocks.append(mermaid_handler("\n".join(fence)))
+                continue
             klass = f' class="language-{html.escape(info)}"' if info else ""
             code = html.escape("\n".join(fence), quote=False)
             blocks.append(f"<pre><code{klass}>{code}\n</code></pre>")
@@ -352,7 +520,7 @@ def markdown_to_html(text: str) -> str:
                     raw = raw[1:]
                 quote_lines.append(raw)
                 i += 1
-            blocks.append(_render_blockquote(quote_lines))
+            blocks.append(_render_blockquote(quote_lines, mermaid_handler=mermaid_handler))
             continue
         if _UL_RE.match(line) or _OL_RE.match(line):
             html_list, i = _render_list(lines, i)
@@ -377,21 +545,24 @@ def _starts_block(line: str) -> bool:
     return False
 
 
-def _render_blockquote(quote_lines: list[str]) -> str:
+def _render_blockquote(
+    quote_lines: list[str],
+    mermaid_handler: Callable[[str], str] | None = None,
+) -> str:
     if quote_lines:
         alert = _ALERT_RE.match(quote_lines[0].strip())
         if alert:
             kind = alert.group(1).upper()
             label = ALERT_TYPES[kind]
             css = kind.lower()
-            inner = markdown_to_html("\n".join(quote_lines[1:]))
+            inner = markdown_to_html("\n".join(quote_lines[1:]), mermaid_handler=mermaid_handler)
             return (
                 f'<aside class="alert alert-{css}" role="note">\n'
                 f'<p class="alert-label">{html.escape(label)}</p>\n'
                 f"{inner}\n"
                 "</aside>"
             )
-    inner = markdown_to_html("\n".join(quote_lines))
+    inner = markdown_to_html("\n".join(quote_lines), mermaid_handler=mermaid_handler)
     return f"<blockquote>\n{inner}\n</blockquote>"
 
 
@@ -630,7 +801,7 @@ def apply_shared_css(template: str) -> str:
 
 
 def render_post(post: Post, template: str) -> str:
-    body = markdown_to_html(post.body_md)
+    body = post.body_html if post.body_html is not None else markdown_to_html(post.body_md)
     page_title = f"{post.title_text} · Posts"
     template = apply_shared_css(template)
     return (
@@ -753,7 +924,8 @@ def render_rss(posts: list[Post], base_url: str) -> str:
     items: list[str] = []
     for post in posts:
         page = post_page_url(base, post.slug)
-        body = absolutize_html(markdown_to_html(post.body_md), page)
+        raw_body = post.body_html if post.body_html is not None else markdown_to_html(post.body_md)
+        body = absolutize_html(raw_body, page)
         pub = post.published or post.updated
         guid_attr = ' isPermaLink="true"' if base else ' isPermaLink="false"'
         guid = page if base else post.slug
@@ -793,6 +965,8 @@ def build(
     index_template: str | None = None,
     post_template: str | None = None,
     base_url: str = "",
+    mermaid_renderer: Callable[[str, Path], None] | None = None,
+    mermaid_scale: int = MERMAID_SCALE,
 ) -> list[Post]:
     """Write the catalog into ``dest``. Raises ``BuildError`` on missing images."""
     source = source.resolve()
@@ -807,6 +981,7 @@ def build(
     dest.mkdir(parents=True)
     shutil.copyfile(WHBIAB_JS, dest / "whbiab.js")
 
+    renderer = mermaid_renderer if mermaid_renderer is not None else render_mermaid_png
     paths = find_post_paths(source)
     slugs = assign_slugs(paths)
     posts: list[Post] = []
@@ -816,6 +991,28 @@ def build(
         post_dir = dest / post.slug
         post_dir.mkdir(parents=True, exist_ok=True)
         copy_local_assets(path.read_text(encoding="utf-8"), path.parent, post_dir)
+        diagram_index = 0
+
+        def render_mermaid_block(mermaid_src: str) -> str:
+            nonlocal diagram_index
+            diagram_index += 1
+            while (post_dir / f"mermaid-{diagram_index}.png").exists():
+                diagram_index += 1
+            filename = f"mermaid-{diagram_index}.png"
+            out_path = post_dir / filename
+            renderer(mermaid_src, out_path)
+            png_w, png_h = read_png_dimensions(out_path)
+            logical_w = max(1, round(png_w / mermaid_scale))
+            logical_h = max(1, round(png_h / mermaid_scale))
+            diagram = MermaidDiagram(
+                filename=filename,
+                alt=mermaid_alt_text(mermaid_src),
+                width=logical_w,
+                height=logical_h,
+            )
+            return render_mermaid_figure(diagram)
+
+        post.body_html = markdown_to_html(post.body_md, mermaid_handler=render_mermaid_block)
         (post_dir / "index.html").write_text(render_post(post, post_tmpl), encoding="utf-8")
         posts.append(post)
 

@@ -4,6 +4,7 @@ use anyhow::Result;
 use esp_idf_svc::hal::gpio::{Output, PinDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 
+use crate::boards::silicon_temp::SiliconTempSensor;
 use crate::boards::{Board, HasLogicProbe};
 use crate::platform::RunMode;
 use crate::profiler::now_us;
@@ -12,6 +13,7 @@ use crate::protocol::{BoardSpec, BOARD_XIAO_ESP32C3, CHIP_ID_ESP32C3, DEVICE_NAM
 /// Seeed Studio XIAO ESP32-C3 (RISC-V single-core 160 MHz, GPIO2 logic marker, battery powered).
 pub struct XiaoEsp32C3 {
     probe: PinDriver<'static, Output>,
+    temp_sensor: Option<SiliconTempSensor>,
 }
 
 impl Board for XiaoEsp32C3 {
@@ -35,7 +37,8 @@ impl Board for XiaoEsp32C3 {
     fn init(peripherals: Peripherals) -> Result<Self> {
         let mut probe = PinDriver::output(peripherals.pins.gpio2)?;
         probe.set_low()?;
-        Ok(Self { probe })
+        let temp_sensor = SiliconTempSensor::try_init();
+        Ok(Self { probe, temp_sensor })
     }
 
     fn self_test(&mut self) -> Result<()> {
@@ -46,6 +49,12 @@ impl Board for XiaoEsp32C3 {
 
     fn read_battery_mv(&mut self) -> u16 {
         3850
+    }
+
+    fn read_silicon_temp_mc(&mut self) -> Option<i32> {
+        self.temp_sensor
+            .as_mut()
+            .and_then(SiliconTempSensor::read_mc)
     }
 }
 

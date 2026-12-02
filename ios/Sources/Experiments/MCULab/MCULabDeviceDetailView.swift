@@ -312,6 +312,14 @@ struct MCULabDeviceDetailView: View {
                 LabeledContent("Battery", value: "\(m.batteryMv) mV")
                     .accessibilityIdentifier("mcuLabBatteryMv")
 
+                if let tempC = device.latestProfile?.siliconTempCelsius {
+                    LabeledContent("Silicon temperature") {
+                        Label(String(format: "%.1f °C", tempC), systemImage: "thermometer.medium")
+                            .monospacedDigit()
+                    }
+                    .accessibilityIdentifier("mcuLabSiliconTemp")
+                }
+
                 if showEpd {
                     LabeledContent("E-paper refresh", value: m.epdRefreshModeLabel)
                         .accessibilityIdentifier("mcuLabEpdMode")
