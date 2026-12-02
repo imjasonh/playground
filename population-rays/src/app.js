@@ -339,7 +339,8 @@ function drawReachedSlices(group, rays) {
 function drawRose() {
   if (roseLayer) map.removeLayer(roseLayer);
   if (openLayer) map.removeLayer(openLayer);
-  roseLayer = openLayer = null;
+  roseLayer = null;
+  openLayer = null;
   if (!state.rays.length) return;
 
   const reachedRays = state.rays.filter((r) => r.reached);

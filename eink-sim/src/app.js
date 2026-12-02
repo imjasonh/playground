@@ -567,7 +567,9 @@ function hslToRgb(h, s, l) {
   let g;
   let b;
   if (s === 0) {
-    r = g = b = l;
+    r = l;
+    g = l;
+    b = l;
   } else {
     const hue2rgb = (p, q, t) => {
       if (t < 0) t += 1;

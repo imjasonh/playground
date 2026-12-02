@@ -99,7 +99,8 @@ export function Q(h) {
       acc = (acc << 1) | ((v >> i) & 1);
       if (++nb === 8) {
         bytes.push(acc);
-        acc = nb = 0;
+        acc = 0;
+        nb = 0;
       }
     }
   };
@@ -171,7 +172,8 @@ export function Q(h) {
 export function D(h) {
   const c = document.createElement("canvas");
   const g = c.getContext("2d");
-  c.width = c.height = 740;
+  c.width = 740;
+  c.height = 740;
   g.fillStyle = "white";
   g.fillRect(0, 0, 740, 740);
   g.fillStyle = "black";

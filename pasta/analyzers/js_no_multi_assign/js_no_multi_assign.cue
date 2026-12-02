@@ -34,7 +34,7 @@ js_no_multi_assign: schema.#Analyzer & {
 			}
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "chained assignment"
 		}
 	}

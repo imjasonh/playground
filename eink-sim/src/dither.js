@@ -258,9 +258,12 @@ function makeMapper(palette, colorMetric = "redmean", linearLight = false) {
       return (r, g, b, outSrgb, outWork) => {
         const idx = match(r, g, b);
         const c = colors[idx];
-        outSrgb[0] = outWork[0] = c[0];
-        outSrgb[1] = outWork[1] = c[1];
-        outSrgb[2] = outWork[2] = c[2];
+        outSrgb[0] = c[0];
+        outWork[0] = c[0];
+        outSrgb[1] = c[1];
+        outWork[1] = c[1];
+        outSrgb[2] = c[2];
+        outWork[2] = c[2];
       };
     }
     const linColors = colors.map((c) => [
@@ -289,15 +292,24 @@ function makeMapper(palette, colorMetric = "redmean", linearLight = false) {
     if (palette.grayscale) {
       return (r, g, b, outSrgb, outWork) => {
         const q = quantizeChannel(luma(r, g, b), levels);
-        outSrgb[0] = outWork[0] = q;
-        outSrgb[1] = outWork[1] = q;
-        outSrgb[2] = outWork[2] = q;
+        outSrgb[0] = q;
+        outWork[0] = q;
+        outSrgb[1] = q;
+        outWork[1] = q;
+        outSrgb[2] = q;
+        outWork[2] = q;
       };
     }
     return (r, g, b, outSrgb, outWork) => {
-      outSrgb[0] = outWork[0] = quantizeChannel(r, levels);
-      outSrgb[1] = outWork[1] = quantizeChannel(g, levels);
-      outSrgb[2] = outWork[2] = quantizeChannel(b, levels);
+      const qr = quantizeChannel(r, levels);
+      const qg = quantizeChannel(g, levels);
+      const qb = quantizeChannel(b, levels);
+      outSrgb[0] = qr;
+      outWork[0] = qr;
+      outSrgb[1] = qg;
+      outWork[1] = qg;
+      outSrgb[2] = qb;
+      outWork[2] = qb;
     };
   }
 
@@ -698,7 +710,9 @@ function runBlueNoise(img, working, dst, palette, map, linearLight) {
             linearLight,
             t01,
           );
-          chosenSrgb[0] = chosenSrgb[1] = chosenSrgb[2] = q;
+          chosenSrgb[0] = q;
+          chosenSrgb[1] = q;
+          chosenSrgb[2] = q;
         } else {
           chosenSrgb[0] = orderedQuantizeChannel(
             working[p],
@@ -773,7 +787,9 @@ function runYliluoma(img, working, dst, palette, colorMetric, linearLight) {
             linearLight,
             t01,
           );
-          chosenSrgb[0] = chosenSrgb[1] = chosenSrgb[2] = q;
+          chosenSrgb[0] = q;
+          chosenSrgb[1] = q;
+          chosenSrgb[2] = q;
         } else {
           chosenSrgb[0] = orderedQuantizeChannel(
             working[p],
