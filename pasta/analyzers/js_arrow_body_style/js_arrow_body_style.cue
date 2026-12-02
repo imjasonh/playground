@@ -44,7 +44,7 @@ js_arrow_body_style: schema.#Analyzer & {
 			where: [{op: "named_child_count", args: ["@body", "1"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "arrow function block that only returns"
 		}
 	}
