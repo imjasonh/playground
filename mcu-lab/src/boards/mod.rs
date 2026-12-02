@@ -12,6 +12,9 @@ use crate::epd_display::Panel;
 use crate::platform::RunMode;
 use crate::protocol::BoardSpec;
 
+#[cfg(any(mcu_esp32c3, mcu_esp32s3))]
+pub mod silicon_temp;
+
 #[cfg(mcu_esp32c3)]
 pub mod xiao_esp32c3;
 
@@ -39,6 +42,13 @@ pub trait Board: Sized {
 
     /// Read or report the current supply / battery rail voltage in millivolts.
     fn read_battery_mv(&mut self) -> u16;
+
+    /// Read the SoC's internal silicon die temperature in millidegrees Celsius
+    /// (e.g. `42_350` = 42.35 °C), or `None` if this board/SoC has no calibrated
+    /// internal temperature sensor.
+    fn read_silicon_temp_mc(&mut self) -> Option<i32> {
+        None
+    }
 
     /// Optional extra low-nibble advertisement flags describing attached hardware
     /// (e.g., `FLAG_EPD_ATTACHED`).

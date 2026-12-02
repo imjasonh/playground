@@ -99,3 +99,41 @@ func TestParseAppMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSiliconTempMetric(t *testing.T) {
+	raw := []byte(`{
+		"resourceMetrics": [{
+			"resource": {
+				"attributes": [
+					{"key": "service.name", "value": {"stringValue": "xiao-esp32s3-sense-recorder"}},
+					{"key": "device.id", "value": {"stringValue": "sense-01"}}
+				]
+			},
+			"scopeMetrics": [{
+				"metrics": [
+					{"name": "mcu.silicon_temp_mc", "gauge": {"dataPoints": [
+						{"asInt": "42350", "timeUnixNano": "1700000035000000000"},
+						{"asInt": "-3500", "timeUnixNano": "1700000040000000000"}
+					]}}
+				]
+			}]
+		}]
+	}`)
+
+	points, err := Parse(raw, time.Unix(1700000035, 0))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if len(points) != 2 {
+		t.Fatalf("got %d points, want 2", len(points))
+	}
+	if want := "custom.googleapis.com/mcu_lab/mcu/silicon_temp_mc"; points[0].MetricType != want {
+		t.Errorf("MetricType = %q, want %q", points[0].MetricType, want)
+	}
+	if points[0].Int64Value != 42350 {
+		t.Errorf("points[0].Int64Value = %d, want 42350", points[0].Int64Value)
+	}
+	if points[1].Int64Value != -3500 {
+		t.Errorf("points[1].Int64Value = %d, want -3500", points[1].Int64Value)
+	}
+}
