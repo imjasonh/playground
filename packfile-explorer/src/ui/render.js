@@ -341,12 +341,10 @@ function largestCard(session, metric) {
     );
   });
   const select =
-    '<label class="metric">Rank by <select data-metric="metric">' +
-    metricOption("packed", "packed size", metric) +
+    `<label class="metric">Rank by <select data-metric="metric">${metricOption("packed", "packed size", metric)}` +
     metricOption("inflated", "inflated size", metric) +
     metricOption("savings", "delta savings", metric) +
-    metricOption("depth", "delta depth", metric) +
-    '</select></label>';
+    `${metricOption("depth", "delta depth", metric)}</select></label>`;
   return card(
     "Largest objects",
     `<table class="data"><caption class="sr-only">Top objects by ${escapeHtml(metric)}</caption>` +
@@ -361,11 +359,9 @@ function authorCard(attribution, metric) {
     return card("Blobs by author", '<p class="empty">No blobs in this pack.</p>');
   }
   const select =
-    '<label class="metric">Rank by <select data-metric="authorMetric">' +
-    metricOption("packed", "packed size", metric) +
+    `<label class="metric">Rank by <select data-metric="authorMetric">${metricOption("packed", "packed size", metric)}` +
     metricOption("inflated", "inflated size", metric) +
-    metricOption("blobs", "blob count", metric) +
-    '</select></label>';
+    `${metricOption("blobs", "blob count", metric)}</select></label>`;
 
   const { top, other, special, total } = rankAuthors(attribution, { metric, limit: 10 });
   const slices = top.map(({ row, value }, i) => ({ row, value, color: AUTHOR_COLORS[i] }));
@@ -417,8 +413,7 @@ function authorCard(attribution, metric) {
 
   return card(
     "Blobs by author",
-    '<div class="author-layout">' +
-      `<div class="author-pie" aria-hidden="true" style="background: conic-gradient(${stops.join(", ")})"></div>` +
+    `<div class="author-layout"><div class="author-pie" aria-hidden="true" style="background: conic-gradient(${stops.join(", ")})"></div>` +
       `<table class="data author-table"><caption class="sr-only">Blob ${escapeHtml(metricLabel(metric))} by commit author</caption>` +
       `<thead><tr><th scope="col" class="start">Author</th><th scope="col">${escapeHtml(metricLabel(metric))}</th>` +
       `<th scope="col">Share</th></tr></thead><tbody>${rows.join("")}</tbody></table>` +
@@ -470,12 +465,10 @@ function packCard(session, state) {
     checksum += ' <span class="badge">not verified</span>';
   }
   const facts =
-    '<dl class="facts">' +
-    fact("Version", String(session.parsed.version)) +
+    `<dl class="facts">${fact("Version", String(session.parsed.version))}` +
     fact("Header count", session.parsed.count.toLocaleString()) +
     fact("Checksum", checksum) +
-    fact("Source", escapeHtml(session.base)) +
-    '</dl>';
+    `${fact("Source", escapeHtml(session.base))}</dl>`;
   const compare =
     state.savedCount > 1 && !session.large
       ? '<p><button type="button" data-action="compare">Compare with another saved pack</button></p>'
@@ -499,15 +492,13 @@ function compareCard(compare) {
   }
   const { diff, meta } = compare;
   const facts =
-    '<dl class="facts">' +
-    fact("Objects", `${diff.a.count} → ${diff.b.count} (${signed(diff.countDelta)})`) +
+    `<dl class="facts">${fact("Objects", `${diff.a.count} → ${diff.b.count} (${signed(diff.countDelta)})`)}` +
     fact("Packed", `${formatBytes(diff.a.packed)} → ${formatBytes(diff.b.packed)} (${signedBytes(diff.packedDelta)})`) +
     fact(
       "Inflated",
       `${formatBytes(diff.a.inflated)} → ${formatBytes(diff.b.inflated)} (${signedBytes(diff.inflatedDelta)})`,
     ) +
-    fact("In both", diff.common.toLocaleString()) +
-    '</dl>';
+    `${fact("In both", diff.common.toLocaleString())}</dl>`;
   return card(
     `${shortName(meta.aName)} → ${shortName(meta.bName)}`,
     facts + `<div class="diff-cols">${diffList("Added", diff.added)}${diffList("Removed", diff.removed)}</div>`,
@@ -547,14 +538,12 @@ export function renderDetail(el, obj, session) {
   const parts = ['<div class="view-inner">'];
 
   parts.push(
-    '<header class="obj-head">' +
-      `<div class="obj-title-row">${typePill(obj.typeName)}` +
+    `<header class="obj-head"><div class="obj-title-row">${typePill(obj.typeName)}` +
       `<h2 class="obj-title">${escapeHtml(label || shortOid(obj.oid) || `entry @${obj.offset}`)}</h2></div>` +
       `<div class="obj-id-row"><code class="oid">${escapeHtml(obj.oid || "no oid: unresolved delta")}</code>` +
       (obj.oid ? `<button type="button" class="small" data-action="copy-oid" data-value="${escapeHtml(obj.oid)}">Copy oid</button>` : "") +
       (content && obj.oid ? `<button type="button" class="small" data-action="download" data-value="${escapeHtml(obj.oid)}">Download loose object</button>` : "") +
-      '</div>' +
-      '</header>',
+      '</div></header>',
   );
 
   parts.push('<dl class="facts obj-facts">');
@@ -771,11 +760,9 @@ function deltaSection(obj, session, { raw, deltaParsed, deltaBaseOid, deltaError
     }
   }
   parts.push(
-    '<dl class="facts">' +
-      fact("Copied from base", `${escapeHtml(formatBytes(copied))} <span class="muted">in ${copies.toLocaleString()} copies</span>`) +
+    `<dl class="facts">${fact("Copied from base", `${escapeHtml(formatBytes(copied))} <span class="muted">in ${copies.toLocaleString()} copies</span>`)}` +
       fact("Inserted", `${escapeHtml(formatBytes(inserted))} <span class="muted">in ${inserts.toLocaleString()} inserts</span>`) +
-      fact("Delta size", sizeText(raw.data.length)) +
-      '</dl>',
+      `${fact("Delta size", sizeText(raw.data.length))}</dl>`,
   );
 
   const baseLink = deltaBaseOid ? oidLink(deltaBaseOid) : "base";
@@ -804,9 +791,7 @@ function deltaSection(obj, session, { raw, deltaParsed, deltaBaseOid, deltaError
   );
 
   parts.push(
-    '<details class="disclosure"><summary>Delta stream bytes <span class="muted">(inflated)</span></summary>' +
-      renderHexEditor(raw.data, deltaParsed.regions) +
-      '</details>',
+    `<details class="disclosure"><summary>Delta stream bytes <span class="muted">(inflated)</span></summary>${renderHexEditor(raw.data, deltaParsed.regions)}</details>`,
   );
 
   const baseContent = contentFor(session, deltaBaseOid);

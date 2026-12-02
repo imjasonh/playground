@@ -97,11 +97,9 @@ export function renderHexEditor(bytes, regions, { baseOffset = 0, maxBytes = 655
     }
     const pad = (rowEnd - row) * 3;
     rows.push(
-      '<div class="hex-row">' +
-        `<span class="hex-offset">${offsetLabel}</span>` +
+      `<div class="hex-row"><span class="hex-offset">${offsetLabel}</span>` +
         `<span class="hex-bytes">${hexCells}<span class="hex-pad" aria-hidden="true">${"   ".repeat(16 - (rowEnd - row))}</span></span>` +
-        `<span class="hex-ascii">${asciiCells}</span>` +
-        '</div>',
+        `<span class="hex-ascii">${asciiCells}</span></div>`,
     );
   }
   const truncated =
@@ -109,11 +107,9 @@ export function renderHexEditor(bytes, regions, { baseOffset = 0, maxBytes = 655
       ? `<p class="hex-truncated">Showing first ${limit.toLocaleString()} of ${bytes.length.toLocaleString()} bytes.</p>`
       : "";
   return (
-    '<div class="hex-editor">' +
-    renderLegend(regions) +
+    `<div class="hex-editor">${renderLegend(regions)}` +
     `<div class="hex-body" tabindex="0" role="group" aria-label="hex dump (arrow keys scroll)">${rows.join("")}</div>` +
-    truncated +
-    '</div>'
+    `${truncated}</div>`
   );
 }
 

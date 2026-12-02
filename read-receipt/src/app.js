@@ -143,10 +143,7 @@ async function startReading(text) {
   if (length > MAX_LINK_LENGTH) {
     show('compose');
     showComposeError(
-      'This doc is too long for a receipt link. Its link would be about ' +
-        `${length.toLocaleString()} characters, and the limit is ` +
-        `${MAX_LINK_LENGTH.toLocaleString()}. Ask your agent to make it ` +
-        'shorter?',
+      `This doc is too long for a receipt link. Its link would be about ${length.toLocaleString()} characters, and the limit is ${MAX_LINK_LENGTH.toLocaleString()}. Ask your agent to make it shorter?`,
     );
     return;
   }
@@ -240,10 +237,7 @@ function judgeReceipt(total, reading) {
   if (!withinSpeedLimit(total, reading.seconds)) {
     return {
       ok: false,
-      message: 'This receipt is too fast to be real: ' +
-        `${total.toLocaleString()} words in ` +
-        `${formatDuration(reading.seconds)} is over the limit of ` +
-        `${MAX_WPM} words a minute.`,
+      message: `This receipt is too fast to be real: ${total.toLocaleString()} words in ${formatDuration(reading.seconds)} is over the limit of ${MAX_WPM} words a minute.`,
     };
   }
   return {
