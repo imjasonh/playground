@@ -35,16 +35,17 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::camera::{
     camera_config_t, camera_config_t__bindgen_ty_1, camera_config_t__bindgen_ty_2,
     camera_fb_location_t_CAMERA_FB_IN_PSRAM, camera_fb_t, camera_grab_mode_t_CAMERA_GRAB_LATEST,
-    esp_camera_deinit, esp_camera_fb_get, esp_camera_fb_return, esp_camera_init, fmt2rgb888,
-    framesize_t_FRAMESIZE_VGA, ledc_channel_t_LEDC_CHANNEL_0, ledc_timer_t_LEDC_TIMER_0,
-    pixformat_t_PIXFORMAT_JPEG,
+    esp_camera_deinit, esp_camera_fb_get, esp_camera_fb_return, esp_camera_init,
+    esp_camera_sensor_get, fmt2rgb888, framesize_t_FRAMESIZE_VGA, ledc_channel_t_LEDC_CHANNEL_0,
+    ledc_timer_t_LEDC_TIMER_0, pixformat_t_PIXFORMAT_JPEG,
 };
 use esp_idf_svc::sys::sense_tflite::{
     sense_tflite_create, sense_tflite_destroy, sense_tflite_info_t, sense_tflite_invoke_f32,
     sense_tflite_invoke_u8_rgb, sense_tflite_runner_t,
 };
 use esp_idf_svc::sys::{
-    esp_vfs_fat_info, soc_periph_temperature_sensor_clk_src_t_TEMPERATURE_SENSOR_CLK_SRC_DEFAULT,
+    esp_vfs_fat_info, esp_wifi_set_max_tx_power,
+    soc_periph_temperature_sensor_clk_src_t_TEMPERATURE_SENSOR_CLK_SRC_DEFAULT,
     temperature_sensor_config_t, temperature_sensor_disable, temperature_sensor_enable,
     temperature_sensor_get_celsius, temperature_sensor_handle_t, temperature_sensor_install,
     temperature_sensor_uninstall, ESP_OK,
@@ -62,6 +63,9 @@ use crate::sense_clip::{DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_SOFTAP_IP, DEFAULT_SO
 
 /// Nominal USB rail voltage reported in `battery_mv` (5.0 V USB-C powered board).
 const USB_RAIL_MV: u16 = 5000;
+
+/// Cap Wi-Fi max TX power to 11 dBm (44 × 0.25 dBm) instead of 20 dBm to cut board heat.
+const WIFI_MAX_TX_POWER_QDBM: i8 = 44;
 
 /// Mount point for the onboard microSD card FAT32 filesystem.
 pub const SD_MOUNT_POINT: &str = "/sdcard";
@@ -86,7 +90,7 @@ pub struct SenseHardware {
     pub mic_data: AnyIOPin<'static>,
 }
 
-/// Seeed Studio XIAO ESP32-S3 Sense (Xtensa LX7 dual-core 240 MHz, 8 MB Flash, 8 MB Octal PSRAM).
+/// Seeed Studio XIAO ESP32-S3 Sense (Xtensa LX7 dual-core 160 MHz, 8 MB Flash, 8 MB Octal PSRAM).
 pub struct XiaoEsp32S3Sense {
     hardware: Option<SenseHardware>,
 }
@@ -98,7 +102,7 @@ impl Board for XiaoEsp32S3Sense {
         chip: "esp32s3",
         gap_name: "XIAO-S3",
         chip_id: CHIP_ID_ESP32S3,
-        cpu_mhz: 240,
+        cpu_mhz: 160,
         min_ota_battery_mv: 0,
     };
 
@@ -203,6 +207,7 @@ impl SenseWifi {
                 && wifi.connect().is_ok()
                 && wifi.wait_netif_up().is_ok()
             {
+                cap_wifi_tx_power();
                 let ip = wifi
                     .wifi()
                     .sta_netif()
@@ -234,6 +239,7 @@ impl SenseWifi {
         });
         wifi.set_configuration(&ap_cfg)?;
         wifi.start()?;
+        cap_wifi_tx_power();
         wifi.wait_netif_up()?;
         let ip = wifi
             .wifi()
@@ -250,6 +256,19 @@ impl SenseWifi {
                 ip,
             },
         })
+    }
+}
+
+fn cap_wifi_tx_power() {
+    // SAFETY: called after `wifi.start()` with a valid quarter-dBm limit (8..=84).
+    let err = unsafe { esp_wifi_set_max_tx_power(WIFI_MAX_TX_POWER_QDBM) };
+    if err == ESP_OK {
+        info!(
+            "sense-wifi: max TX power capped to {:.1} dBm",
+            f32::from(WIFI_MAX_TX_POWER_QDBM) / 4.0
+        );
+    } else {
+        warn!("sense-wifi: esp_wifi_set_max_tx_power failed: err={err:#x}");
     }
 }
 
@@ -338,7 +357,7 @@ impl Drop for CameraFrame {
 
 /// DVP camera driver for the XIAO ESP32-S3 Sense expansion board (OV2640 / OV3660 / OV5640).
 pub struct SenseCamera {
-    _private: (),
+    standby: bool,
 }
 
 impl SenseCamera {
@@ -378,10 +397,50 @@ impl SenseCamera {
             return Err(anyhow!("esp_camera_init failed: err={err:#x}"));
         }
         info!("sense-cam: initialized DVP JPEG camera (VGA, PSRAM)");
-        Ok(Self { _private: () })
+        Ok(Self { standby: false })
+    }
+
+    /// Put OV5640 / OV3660 into software standby (`0x3008` bit 6) when idle to cut sensor heat.
+    pub fn set_standby(&mut self, standby: bool) {
+        if self.standby == standby {
+            return;
+        }
+        // SAFETY: `esp_camera_init` succeeded; sensor pointer stays valid until `Drop`.
+        unsafe {
+            let sensor = esp_camera_sensor_get();
+            if sensor.is_null() {
+                return;
+            }
+            let pid = (*sensor).id.PID;
+            if pid != 0x5640 && pid != 0x3660 {
+                return;
+            }
+            if let Some(set_reg) = (*sensor).set_reg {
+                let val = if standby { 0x40 } else { 0x00 };
+                if set_reg(sensor, 0x3008, 0x40, val) == 0 {
+                    self.standby = standby;
+                    info!(
+                        "sense-cam: sensor 0x{pid:04x} {}",
+                        if standby { "standby" } else { "active" }
+                    );
+                }
+            }
+        }
+        if !standby {
+            // Allow sensor PLL/AEC to settle and flush any pre-standby frame buffer.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _ = self.capture();
+        }
+    }
+
+    pub fn is_standby(&self) -> bool {
+        self.standby
     }
 
     pub fn capture(&mut self) -> Option<CameraFrame> {
+        if self.standby {
+            self.set_standby(false);
+        }
         // SAFETY: `esp_camera_init` succeeded; returns null on timeout/error.
         let fb = unsafe { esp_camera_fb_get() };
         if fb.is_null() {

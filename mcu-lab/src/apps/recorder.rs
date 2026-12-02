@@ -236,6 +236,11 @@ impl<B: Board + HasSenseAV> App<B> for RecorderApp {
         let camera_ready = camera.is_some();
         let mic_ready = mic.is_some();
         let can_record = sd_mounted && (camera_ready || mic_ready);
+        if !can_record {
+            if let Some(ref mut cam) = camera {
+                cam.set_standby(true);
+            }
+        }
         let shared = Arc::new(RecorderShared {
             recording: AtomicBool::new(can_record),
             rotate_requested: AtomicBool::new(false),
@@ -614,8 +619,14 @@ fn recorder_worker(shared: Arc<RecorderShared>, mut models: LoadedTfliteModels) 
 
     loop {
         if !shared.recording.load(Ordering::Acquire) {
+            if let Some(ref mut cam) = *shared.camera.lock().unwrap_or_else(|e| e.into_inner()) {
+                cam.set_standby(true);
+            }
             thread::sleep(Duration::from_millis(250));
             continue;
+        }
+        if let Some(ref mut cam) = *shared.camera.lock().unwrap_or_else(|e| e.into_inner()) {
+            cam.set_standby(false);
         }
 
         evict_oldest_clips_if_needed(&shared);
@@ -939,9 +950,14 @@ fn start_http_server(shared: Arc<RecorderShared>) -> Result<EspHttpServer<'stati
         server.fn_handler("/api/snapshot.jpg", Method::Get, move |req| -> Result<()> {
             let jpeg = {
                 let mut cam_guard = shared.camera.lock().unwrap_or_else(|e| e.into_inner());
-                cam_guard
-                    .as_mut()
-                    .and_then(|cam| cam.capture().map(|f| f.bytes().to_vec()))
+                cam_guard.as_mut().and_then(|cam| {
+                    let was_standby = cam.is_standby();
+                    let frame = cam.capture().map(|f| f.bytes().to_vec());
+                    if was_standby && !shared.recording.load(Ordering::Acquire) {
+                        cam.set_standby(true);
+                    }
+                    frame
+                })
             };
             let Some(bytes) = jpeg else {
                 let mut resp = req.into_response(
