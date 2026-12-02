@@ -16,6 +16,7 @@ emit() {
 is_blog_path() {
   case "$1" in
     posts/*) return 0 ;;
+    .github/mermaid/*) return 0 ;;
     .github/scripts/build-blog.py|.github/scripts/build-blog_test.py) return 0 ;;
     .github/scripts/test-blog.sh|.github/scripts/discover-blog.sh|.github/scripts/discover-blog_test.sh) return 0 ;;
     .github/pages/blog-index.html.tmpl|.github/pages/blog-post.html.tmpl|.github/pages/blog-shared.css) return 0 ;;

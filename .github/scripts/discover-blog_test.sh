@@ -44,6 +44,11 @@ assert_eq \
   "blog template"
 
 assert_eq \
+  "$(from_changes '.github/mermaid/package.json')" \
+  "true" \
+  "mermaid config"
+
+assert_eq \
   "$(from_changes 'pasta/blog-post.md' 'README.md' 'kanoodle/index.html')" \
   "false" \
   "non-posts files do not select the blog leg"

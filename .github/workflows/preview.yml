@@ -64,6 +64,17 @@ jobs:
           persist-credentials: false
           fetch-depth: 0   # git history for post published / updated dates
 
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: .github/mermaid/package-lock.json
+
+      - name: Install Mermaid CLI
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: npm --prefix .github/mermaid ci
+
       - name: Build preview
         env:
           PR: ${{ github.event.pull_request.number }}
