@@ -43,7 +43,12 @@ use esp_idf_svc::sys::sense_tflite::{
     sense_tflite_create, sense_tflite_destroy, sense_tflite_info_t, sense_tflite_invoke_f32,
     sense_tflite_invoke_u8_rgb, sense_tflite_runner_t,
 };
-use esp_idf_svc::sys::{esp_vfs_fat_info, ESP_OK};
+use esp_idf_svc::sys::{
+    esp_vfs_fat_info, soc_periph_temperature_sensor_clk_src_t_TEMPERATURE_SENSOR_CLK_SRC_DEFAULT,
+    temperature_sensor_config_t, temperature_sensor_disable, temperature_sensor_enable,
+    temperature_sensor_get_celsius, temperature_sensor_handle_t, temperature_sensor_install,
+    temperature_sensor_uninstall, ESP_OK,
+};
 use esp_idf_svc::wifi::{
     AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration,
     EspWifi, WifiDriver,
@@ -425,6 +430,66 @@ impl SenseMic {
     /// Read available 16-bit LE PCM samples into `buf` with a short timeout (ms).
     pub fn read_pcm(&mut self, buf: &mut [u8], timeout_ticks: u32) -> usize {
         self.driver.read(buf, timeout_ticks).unwrap_or(0)
+    }
+}
+
+/// On-die ESP32-S3 temperature sensor (20–100 °C range, ±2 °C accuracy).
+pub struct SenseTempSensor {
+    handle: temperature_sensor_handle_t,
+}
+
+// SAFETY: `temperature_sensor_handle_t` is owned exclusively by `SenseTempSensor`
+// and all accesses are serialized via `&mut self` (behind a `Mutex` when shared).
+unsafe impl Send for SenseTempSensor {}
+
+impl SenseTempSensor {
+    pub fn init() -> Result<Self> {
+        let cfg = temperature_sensor_config_t {
+            range_min: 20,
+            range_max: 100,
+            clk_src: soc_periph_temperature_sensor_clk_src_t_TEMPERATURE_SENSOR_CLK_SRC_DEFAULT,
+            ..Default::default()
+        };
+        let mut handle: temperature_sensor_handle_t = core::ptr::null_mut();
+        // SAFETY: `cfg` is initialized and `handle` receives the installed driver handle.
+        let err = unsafe { temperature_sensor_install(&cfg, &mut handle) };
+        if err != ESP_OK || handle.is_null() {
+            return Err(anyhow!("temperature_sensor_install failed: err={err:#x}"));
+        }
+        // SAFETY: `handle` was successfully installed above.
+        let err = unsafe { temperature_sensor_enable(handle) };
+        if err != ESP_OK {
+            // SAFETY: clean up installed handle on enable failure.
+            unsafe {
+                let _ = temperature_sensor_uninstall(handle);
+            }
+            return Err(anyhow!("temperature_sensor_enable failed: err={err:#x}"));
+        }
+        Ok(Self { handle })
+    }
+
+    /// Read the current die temperature in degrees Celsius.
+    pub fn read_celsius(&mut self) -> Option<f32> {
+        let mut celsius: f32 = 0.0;
+        // SAFETY: `self.handle` is an enabled temperature sensor handle.
+        let err = unsafe { temperature_sensor_get_celsius(self.handle, &mut celsius) };
+        if err == ESP_OK && celsius.is_finite() {
+            Some(celsius)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for SenseTempSensor {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: matches `temperature_sensor_install` + `temperature_sensor_enable` in `init`.
+            unsafe {
+                let _ = temperature_sensor_disable(self.handle);
+                let _ = temperature_sensor_uninstall(self.handle);
+            }
+        }
     }
 }
 

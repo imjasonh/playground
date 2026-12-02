@@ -138,7 +138,7 @@ make monitor
 
 ### HTTP API
 - `GET /` — HTML status page with live camera snapshot and 1-second mic preview (works without an SD card)
-- `GET /api/status` — Wi-Fi info, SD free/total space, recording state, loaded `models`, `active_tags`
+- `GET /api/status` — Wi-Fi info, SD free/total space, recording state, on-die `temp_c` (°C), loaded `models`, `active_tags`
 - `GET /api/snapshot.jpg` — live VGA JPEG frame from the DVP camera
 - `GET /api/mic.wav` — live 1-second 16 kHz 16-bit mono PCM WAV sample from the PDM microphone
 - `GET /api/tags` — distinct tags with clip counts across all saved clips

@@ -761,7 +761,7 @@ pub fn build_moov_atom(
 }
 
 /// Snapshot of the recorder's runtime state for `GET /api/status`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RecorderStatus {
     pub recording: bool,
     pub clip_duration_s: u32,
@@ -775,6 +775,7 @@ pub struct RecorderStatus {
     pub ip: String,
     pub camera_ready: bool,
     pub mic_ready: bool,
+    pub temp_c: Option<f32>,
     pub models: Vec<String>,
     pub active_tags: Vec<String>,
 }
@@ -815,13 +816,17 @@ pub fn format_status_json(st: &RecorderStatus) -> String {
         Some(name) => format!(r#""{}""#, escape_json(name)),
         None => "null".to_string(),
     };
+    let temp_json = match st.temp_c.filter(|t| t.is_finite()) {
+        Some(t) => format!("{t:.1}"),
+        None => "null".to_string(),
+    };
     format!(
         concat!(
             r#"{{"board":"xiao-esp32s3-sense","app":"recorder","firmware_id":"{}","#,
             r#""recording":{},"clip_duration_s":{},"clip_count":{},"active_clip":{},"#,
             r#""sd_mounted":{},"sd_total_bytes":{},"sd_free_bytes":{},"#,
             r#""wifi_mode":"{}","ssid":"{}","ip":"{}","camera_ready":{},"mic_ready":{},"#,
-            r#""models":{},"active_tags":{}}}"#
+            r#""temp_c":{},"models":{},"active_tags":{}}}"#
         ),
         escape_json(RECORDER_FIRMWARE_ID),
         st.recording,
@@ -836,6 +841,7 @@ pub fn format_status_json(st: &RecorderStatus) -> String {
         escape_json(&st.ip),
         st.camera_ready,
         st.mic_ready,
+        temp_json,
         format_string_array_json(&st.models),
         format_string_array_json(&st.active_tags),
     )
@@ -1156,6 +1162,7 @@ mod tests {
             ip: "192.168.4.1".to_string(),
             camera_ready: true,
             mic_ready: true,
+            temp_c: Some(54.2),
             models: vec!["dog".to_string()],
             active_tags: vec!["bark".to_string(), "dog".to_string()],
         };
@@ -1163,8 +1170,13 @@ mod tests {
         assert!(status_json.contains(r#""board":"xiao-esp32s3-sense""#));
         assert!(status_json.contains(r#""recording":true"#));
         assert!(status_json.contains(r#""active_clip":"clip_000003.tmp""#));
+        assert!(status_json.contains(r#""temp_c":54.2"#));
         assert!(status_json.contains(r#""models":["dog"]"#));
         assert!(status_json.contains(r#""active_tags":["bark","dog"]"#));
+
+        let mut no_temp = status;
+        no_temp.temp_c = None;
+        assert!(format_status_json(&no_temp).contains(r#""temp_c":null"#));
 
         let clips = vec![
             ClipEntry {

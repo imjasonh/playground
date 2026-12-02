@@ -18,8 +18,8 @@ use esp_idf_svc::io::Write as EspWrite;
 use log::{info, warn};
 
 use crate::boards::xiao_esp32s3_sense::{
-    decode_jpeg_to_image_grid, sd_space_info, SenseCamera, SenseMic, SenseSdCard, SenseWifi,
-    SenseWifiInfo, TfliteRunner, CLIPS_DIR, MODELS_DIR,
+    decode_jpeg_to_image_grid, sd_space_info, SenseCamera, SenseMic, SenseSdCard, SenseTempSensor,
+    SenseWifi, SenseWifiInfo, TfliteRunner, CLIPS_DIR, MODELS_DIR,
 };
 use crate::boards::{Board, HasSenseAV};
 use crate::platform::{App, RunMode, StepContext, StepOutput};
@@ -80,11 +80,16 @@ struct RecorderShared {
     state: Mutex<SharedState>,
     camera: Mutex<Option<SenseCamera>>,
     mic: Mutex<Option<SenseMic>>,
+    temp_sensor: Mutex<Option<SenseTempSensor>>,
 }
 
 impl RecorderShared {
     fn status_snapshot(&self) -> RecorderStatus {
         let recording = self.recording.load(Ordering::Relaxed);
+        let temp_c = {
+            let mut sensor = self.temp_sensor.lock().unwrap_or_else(|e| e.into_inner());
+            sensor.as_mut().and_then(SenseTempSensor::read_celsius)
+        };
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         RecorderStatus {
             recording,
@@ -99,6 +104,7 @@ impl RecorderShared {
             ip: st.wifi_info.ip.clone(),
             camera_ready: st.camera_ready,
             mic_ready: st.mic_ready,
+            temp_c,
             models: st.models.clone(),
             active_tags: st.active_tags.clone(),
         }
@@ -214,6 +220,19 @@ impl<B: Board + HasSenseAV> App<B> for RecorderApp {
             );
         }
 
+        let mut temp_sensor = match SenseTempSensor::init() {
+            Ok(ts) => Some(ts),
+            Err(err) => {
+                warn!("recorder: on-die temp sensor init failed: {err:#}");
+                None
+            }
+        };
+        if let Some(ref mut ts) = temp_sensor {
+            if let Some(c) = ts.read_celsius() {
+                info!("recorder: on-die temperature {c:.1} C");
+            }
+        }
+
         let camera_ready = camera.is_some();
         let mic_ready = mic.is_some();
         let can_record = sd_mounted && (camera_ready || mic_ready);
@@ -234,6 +253,7 @@ impl<B: Board + HasSenseAV> App<B> for RecorderApp {
             }),
             camera: Mutex::new(camera),
             mic: Mutex::new(mic),
+            temp_sensor: Mutex::new(temp_sensor),
         });
 
         let http = start_http_server(Arc::clone(&shared))?;
@@ -285,6 +305,10 @@ impl<B: Board + HasSenseAV> App<B> for RecorderApp {
         }
         let free_mb = st.sd_free_bytes / (1024 * 1024);
         ctx.record_attr("sense.sd_free_mb", &free_mb.to_string());
+        if let Some(temp_c) = st.temp_c {
+            ctx.record_attr("sense.temp_c", &format!("{temp_c:.1}"));
+            ctx.record_metric("sense.temp_c", temp_c.round() as i64, "Cel", &[]);
+        }
         ctx.record_metric("sense.clips", st.clip_count as i64, "1", &[]);
         ctx.record_metric("sense.sd_free_mb", free_mb as i64, "MiB", &[]);
 
@@ -870,13 +894,17 @@ fn start_http_server(shared: Arc<RecorderShared>) -> Result<EspHttpServer<'stati
         let shared = Arc::clone(&shared);
         server.fn_handler("/", Method::Get, move |req| -> Result<()> {
             let st = shared.status_snapshot();
+            let temp_str = match st.temp_c {
+                Some(c) => format!("{c:.1} °C"),
+                None => "n/a".to_string(),
+            };
             let body = format!(
                 concat!(
                     "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>",
                     "<title>XIAO ESP32-S3 Sense</title></head>",
                     "<body style='font-family:system-ui,sans-serif;max-width:680px;margin:1rem auto;padding:0 1rem'>",
                     "<h1>XIAO ESP32-S3 Sense Recorder</h1>",
-                    "<p>Camera: {} | Mic: {} | SD Mounted: {} | Recording: {} | Clips: {} | SD Free: {} MiB</p>",
+                    "<p>Temp: {} | Camera: {} | Mic: {} | SD Mounted: {} | Recording: {} | Clips: {} | SD Free: {} MiB</p>",
                     "<p><a href='/api/status'>/api/status</a> | <a href='/api/snapshot.jpg'>/api/snapshot.jpg</a> | ",
                     "<a href='/api/mic.wav'>/api/mic.wav</a> | <a href='/api/clips'>/api/clips</a> | <a href='/api/tags'>/api/tags</a></p>",
                     "<h2>Live Camera Preview</h2>",
@@ -887,6 +915,7 @@ fn start_http_server(shared: Arc<RecorderShared>) -> Result<EspHttpServer<'stati
                     "<audio id='mic' controls preload='none' src='/api/mic.wav'></audio>",
                     "</body></html>"
                 ),
+                temp_str,
                 st.camera_ready,
                 st.mic_ready,
                 st.sd_mounted,
