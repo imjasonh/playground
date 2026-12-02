@@ -27,10 +27,10 @@ use crate::protocol::AppCommandSpec;
 use crate::sense_clip::{
     clip_meta_name_for, extract_query_param, format_clip_meta_name, format_clip_name,
     format_clips_filtered_json, format_status_json, format_tags_summary_json,
-    format_temp_clip_name, is_temp_clip_name, is_valid_clip_name, next_clip_seq, parse_byte_range,
-    parse_clip_seq, plan_evictions, required_free_bytes, ClipEntry, MovMuxer, RecorderStatus,
-    CLIP_DURATION_SECS, DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_WIDTH,
-    RECORDER_FIRMWARE_ID,
+    format_temp_clip_name, format_wav_header, is_temp_clip_name, is_valid_clip_name, next_clip_seq,
+    parse_byte_range, parse_clip_seq, plan_evictions, required_free_bytes, ClipEntry, MovMuxer,
+    RecorderStatus, CLIP_DURATION_SECS, DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_VIDEO_HEIGHT,
+    DEFAULT_VIDEO_WIDTH, RECORDER_FIRMWARE_ID,
 };
 use crate::sense_detect::{
     extract_top_tags, format_clip_sidecar_json, infer_audio_input_kind, infer_vision_input_shape,
@@ -55,6 +55,12 @@ const AUDIO_TENSOR_ARENA_BYTES: usize = 1400 * 1024;
 /// Maximum number of top tags recorded per single TFLite inference.
 const MAX_TAGS_PER_INFERENCE: usize = 3;
 
+/// Duration of live mic preview WAV served by `GET /api/mic.wav`.
+const LIVE_MIC_PREVIEW_SECS: usize = 1;
+/// Total PCM bytes for `LIVE_MIC_PREVIEW_SECS` at 16 kHz 16-bit mono.
+const LIVE_MIC_PREVIEW_BYTES: usize =
+    DEFAULT_AUDIO_SAMPLE_RATE as usize * 2 * LIVE_MIC_PREVIEW_SECS;
+
 struct SharedState {
     wifi_info: SenseWifiInfo,
     sd_mounted: bool,
@@ -72,6 +78,8 @@ struct RecorderShared {
     recording: AtomicBool,
     rotate_requested: AtomicBool,
     state: Mutex<SharedState>,
+    camera: Mutex<Option<SenseCamera>>,
+    mic: Mutex<Option<SenseMic>>,
 }
 
 impl RecorderShared {
@@ -157,23 +165,58 @@ impl<B: Board + HasSenseAV> App<B> for RecorderApp {
             };
         let model_names = tflite_models.model_names();
 
-        let camera = match SenseCamera::init() {
+        let mut camera = match SenseCamera::init() {
             Ok(cam) => Some(cam),
             Err(err) => {
                 warn!("recorder: camera init failed: {err:#}");
                 None
             }
         };
+        if let Some(ref mut cam) = camera {
+            match cam.capture() {
+                Some(frame) => {
+                    let bytes = frame.bytes();
+                    let soi = (
+                        bytes.first().copied().unwrap_or(0),
+                        bytes.get(1).copied().unwrap_or(0),
+                    );
+                    info!(
+                        "recorder: camera self-test ok ({}x{}, {} B JPEG, soi={:02x}{:02x})",
+                        frame.width(),
+                        frame.height(),
+                        bytes.len(),
+                        soi.0,
+                        soi.1
+                    );
+                }
+                None => warn!("recorder: camera self-test capture returned no frame"),
+            }
+        }
 
-        let mic = match SenseMic::init(hw.i2s0, hw.mic_clk, hw.mic_data) {
+        let mut mic = match SenseMic::init(hw.i2s0, hw.mic_clk, hw.mic_data) {
             Ok(m) => Some(m),
             Err(err) => {
                 warn!("recorder: PDM mic init failed: {err:#}");
                 None
             }
         };
+        if let Some(ref mut m) = mic {
+            let mut probe = [0u8; AUDIO_READ_BUF_BYTES];
+            let n = m.read_pcm(&mut probe, 200);
+            let peak = probe[..n]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            info!(
+                "recorder: mic self-test ok ({} samples, peak={peak})",
+                n / 2
+            );
+        }
 
-        let can_record = sd_mounted && (camera.is_some() || mic.is_some());
+        let camera_ready = camera.is_some();
+        let mic_ready = mic.is_some();
+        let can_record = sd_mounted && (camera_ready || mic_ready);
         let shared = Arc::new(RecorderShared {
             recording: AtomicBool::new(can_record),
             rotate_requested: AtomicBool::new(false),
@@ -182,13 +225,15 @@ impl<B: Board + HasSenseAV> App<B> for RecorderApp {
                 sd_mounted,
                 sd_total_bytes,
                 sd_free_bytes,
-                camera_ready: camera.is_some(),
-                mic_ready: mic.is_some(),
+                camera_ready,
+                mic_ready,
                 active_clip: None,
                 active_tags: Vec::new(),
                 models: model_names.clone(),
                 clips: initial_clips,
             }),
+            camera: Mutex::new(camera),
+            mic: Mutex::new(mic),
         });
 
         let http = start_http_server(Arc::clone(&shared))?;
@@ -197,8 +242,8 @@ impl<B: Board + HasSenseAV> App<B> for RecorderApp {
             wifi_info.ip,
             wifi_info.ssid,
             sd_mounted,
-            camera.is_some(),
-            mic.is_some(),
+            camera_ready,
+            mic_ready,
             model_names
         );
 
@@ -207,9 +252,9 @@ impl<B: Board + HasSenseAV> App<B> for RecorderApp {
             thread::Builder::new()
                 .name("sense-rec".to_string())
                 .stack_size(24 * 1024)
-                .spawn(move || recorder_worker(worker_shared, camera, mic, tflite_models))?;
+                .spawn(move || recorder_worker(worker_shared, tflite_models))?;
         } else {
-            warn!("recorder: no microSD mounted; recorder worker not started");
+            warn!("recorder: no microSD mounted; recorder worker not started (live preview endpoints active)");
         }
 
         Ok(Self {
@@ -534,14 +579,14 @@ fn evict_oldest_clips_if_needed(shared: &RecorderShared) {
     st.clips = updated_clips;
 }
 
-fn recorder_worker(
-    shared: Arc<RecorderShared>,
-    mut camera: Option<SenseCamera>,
-    mut mic: Option<SenseMic>,
-    mut models: LoadedTfliteModels,
-) {
+fn recorder_worker(shared: Arc<RecorderShared>, mut models: LoadedTfliteModels) {
     let mut audio_buf = vec![0u8; AUDIO_READ_BUF_BYTES];
     let mut scratch_rgb = Vec::<u8>::new();
+    let has_mic = shared
+        .mic
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
 
     loop {
         if !shared.recording.load(Ordering::Acquire) {
@@ -583,7 +628,7 @@ fn recorder_worker(
             writer,
             DEFAULT_VIDEO_WIDTH,
             DEFAULT_VIDEO_HEIGHT,
-            if mic.is_some() {
+            if has_mic {
                 DEFAULT_AUDIO_SAMPLE_RATE
             } else {
                 0
@@ -623,60 +668,59 @@ fn recorder_worker(
             let elapsed_s = clip_start.elapsed().as_secs() as u32;
             let mut tags_updated = false;
 
-            if let Some(ref mut cam) = camera {
-                if let Some(frame) = cam.capture() {
-                    if muxer.video_frame_count() == 0 {
-                        muxer.set_dimensions(frame.width(), frame.height());
-                    }
-                    let bytes = frame.bytes();
-                    let now = Instant::now();
-                    let delta_ms = now
-                        .saturating_duration_since(last_frame_at)
-                        .as_millis()
-                        .clamp(1, u128::from(u32::MAX)) as u32;
-                    last_frame_at = now;
-                    if let Err(err) = muxer.write_video_frame(bytes, delta_ms) {
-                        warn!("recorder-worker: video write failed: {err}");
-                        write_failed = true;
-                        break;
-                    }
+            let captured_frame = {
+                let mut cam_guard = shared.camera.lock().unwrap_or_else(|e| e.into_inner());
+                cam_guard.as_mut().and_then(|cam| {
+                    cam.capture()
+                        .map(|f| (f.width(), f.height(), f.bytes().to_vec()))
+                })
+            };
+            if let Some((width, height, bytes)) = captured_frame {
+                if muxer.video_frame_count() == 0 {
+                    muxer.set_dimensions(width, height);
+                }
+                let now = Instant::now();
+                let delta_ms = now
+                    .saturating_duration_since(last_frame_at)
+                    .as_millis()
+                    .clamp(1, u128::from(u32::MAX)) as u32;
+                last_frame_at = now;
+                if let Err(err) = muxer.write_video_frame(&bytes, delta_ms) {
+                    warn!("recorder-worker: video write failed: {err}");
+                    write_failed = true;
+                    break;
+                }
 
-                    // Run on-device TFLite Micro vision inference (~1 Hz) when vision.tflite is loaded.
-                    if frame_index % VISION_SAMPLE_STRIDE == 0 {
-                        if let Some(ref mut vmodel) = models.vision {
-                            if decode_jpeg_to_image_grid(
-                                bytes,
-                                usize::from(frame.width()),
-                                usize::from(frame.height()),
-                                &mut scratch_rgb,
-                                vmodel.shape.width,
-                                vmodel.shape.height,
-                                vmodel.shape.channels,
-                                &mut vmodel.input_buf,
-                            ) {
-                                match vmodel
-                                    .runner
-                                    .invoke_u8_rgb(&vmodel.input_buf, &mut vmodel.scores)
-                                {
-                                    Ok(n) => {
-                                        for (label, conf) in extract_top_tags(
-                                            &vmodel.scores[..n],
-                                            &vmodel.labels,
-                                            DEFAULT_VISION_MIN_CONFIDENCE,
-                                            MAX_TAGS_PER_INFERENCE,
-                                        ) {
-                                            tag_acc.record(
-                                                &label,
-                                                TagSource::Vision,
-                                                conf,
-                                                elapsed_s,
-                                            );
-                                            tags_updated = true;
-                                        }
+                // Run on-device TFLite Micro vision inference (~1 Hz) when vision.tflite is loaded.
+                if frame_index % VISION_SAMPLE_STRIDE == 0 {
+                    if let Some(ref mut vmodel) = models.vision {
+                        if decode_jpeg_to_image_grid(
+                            &bytes,
+                            usize::from(width),
+                            usize::from(height),
+                            &mut scratch_rgb,
+                            vmodel.shape.width,
+                            vmodel.shape.height,
+                            vmodel.shape.channels,
+                            &mut vmodel.input_buf,
+                        ) {
+                            match vmodel
+                                .runner
+                                .invoke_u8_rgb(&vmodel.input_buf, &mut vmodel.scores)
+                            {
+                                Ok(n) => {
+                                    for (label, conf) in extract_top_tags(
+                                        &vmodel.scores[..n],
+                                        &vmodel.labels,
+                                        DEFAULT_VISION_MIN_CONFIDENCE,
+                                        MAX_TAGS_PER_INFERENCE,
+                                    ) {
+                                        tag_acc.record(&label, TagSource::Vision, conf, elapsed_s);
+                                        tags_updated = true;
                                     }
-                                    Err(err) => {
-                                        warn!("recorder-worker: vision TFLite invoke failed: {err}")
-                                    }
+                                }
+                                Err(err) => {
+                                    warn!("recorder-worker: vision TFLite invoke failed: {err}")
                                 }
                             }
                         }
@@ -684,51 +728,57 @@ fn recorder_worker(
                 }
             }
 
-            if let Some(ref mut m) = mic {
-                let n = m.read_pcm(&mut audio_buf, 20);
-                if n >= 2 {
-                    let pcm = &audio_buf[..n];
-                    if let Err(err) = muxer.write_audio_pcm(pcm) {
-                        warn!("recorder-worker: audio write failed: {err}");
-                        write_failed = true;
-                        break;
-                    }
-                    // Run on-device TFLite Micro audio inference when audio.tflite is loaded.
-                    if let Some(ref mut amodel) = models.audio {
-                        let ready_input = match amodel.frontend {
-                            LoadedAudioFrontend::Mel(ref mut mel) => mel.push_pcm_le16(pcm),
-                            LoadedAudioFrontend::Waveform {
-                                samples,
-                                ref mut buf,
-                            } => {
-                                for &chunk in pcm.as_chunks::<2>().0 {
-                                    let s = i16::from_le_bytes(chunk) as f32 / 32768.0;
-                                    buf.push(s);
-                                }
-                                if buf.len() >= samples {
-                                    let out: Vec<f32> = buf.drain(..samples).collect();
-                                    Some(out)
-                                } else {
-                                    None
+            let mic_bytes = if has_mic {
+                let mut mic_guard = shared.mic.lock().unwrap_or_else(|e| e.into_inner());
+                mic_guard
+                    .as_mut()
+                    .map(|m| m.read_pcm(&mut audio_buf, 20))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if mic_bytes >= 2 {
+                let pcm = &audio_buf[..mic_bytes];
+                if let Err(err) = muxer.write_audio_pcm(pcm) {
+                    warn!("recorder-worker: audio write failed: {err}");
+                    write_failed = true;
+                    break;
+                }
+                // Run on-device TFLite Micro audio inference when audio.tflite is loaded.
+                if let Some(ref mut amodel) = models.audio {
+                    let ready_input = match amodel.frontend {
+                        LoadedAudioFrontend::Mel(ref mut mel) => mel.push_pcm_le16(pcm),
+                        LoadedAudioFrontend::Waveform {
+                            samples,
+                            ref mut buf,
+                        } => {
+                            for &chunk in pcm.as_chunks::<2>().0 {
+                                let s = i16::from_le_bytes(chunk) as f32 / 32768.0;
+                                buf.push(s);
+                            }
+                            if buf.len() >= samples {
+                                let out: Vec<f32> = buf.drain(..samples).collect();
+                                Some(out)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(input_f32) = ready_input {
+                        match amodel.runner.invoke_f32(&input_f32, &mut amodel.scores) {
+                            Ok(n_out) => {
+                                for (label, conf) in extract_top_tags(
+                                    &amodel.scores[..n_out],
+                                    &amodel.labels,
+                                    DEFAULT_AUDIO_MIN_CONFIDENCE,
+                                    MAX_TAGS_PER_INFERENCE,
+                                ) {
+                                    tag_acc.record(&label, TagSource::Audio, conf, elapsed_s);
+                                    tags_updated = true;
                                 }
                             }
-                        };
-                        if let Some(input_f32) = ready_input {
-                            match amodel.runner.invoke_f32(&input_f32, &mut amodel.scores) {
-                                Ok(n_out) => {
-                                    for (label, conf) in extract_top_tags(
-                                        &amodel.scores[..n_out],
-                                        &amodel.labels,
-                                        DEFAULT_AUDIO_MIN_CONFIDENCE,
-                                        MAX_TAGS_PER_INFERENCE,
-                                    ) {
-                                        tag_acc.record(&label, TagSource::Audio, conf, elapsed_s);
-                                        tags_updated = true;
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!("recorder-worker: audio TFLite invoke failed: {err}")
-                                }
+                            Err(err) => {
+                                warn!("recorder-worker: audio TFLite invoke failed: {err}")
                             }
                         }
                     }
@@ -815,19 +865,31 @@ fn start_http_server(shared: Arc<RecorderShared>) -> Result<EspHttpServer<'stati
     };
     let mut server = EspHttpServer::new(&config)?;
 
-    // GET / — simple HTML status page for browser debugging.
+    // GET / — simple HTML status + live camera/mic preview page for browser debugging.
     {
         let shared = Arc::clone(&shared);
         server.fn_handler("/", Method::Get, move |req| -> Result<()> {
             let st = shared.status_snapshot();
             let body = format!(
                 concat!(
-                    "<!doctype html><html><head><meta charset='utf-8'><title>XIAO ESP32-S3 Sense</title></head>",
-                    "<body><h1>XIAO ESP32-S3 Sense Recorder</h1>",
-                    "<p>Recording: {} | Clips: {} | SD Free: {} MiB</p>",
-                    "<p><a href='/api/status'>/api/status</a> | <a href='/api/clips'>/api/clips</a> | <a href='/api/tags'>/api/tags</a></p>",
+                    "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>",
+                    "<title>XIAO ESP32-S3 Sense</title></head>",
+                    "<body style='font-family:system-ui,sans-serif;max-width:680px;margin:1rem auto;padding:0 1rem'>",
+                    "<h1>XIAO ESP32-S3 Sense Recorder</h1>",
+                    "<p>Camera: {} | Mic: {} | SD Mounted: {} | Recording: {} | Clips: {} | SD Free: {} MiB</p>",
+                    "<p><a href='/api/status'>/api/status</a> | <a href='/api/snapshot.jpg'>/api/snapshot.jpg</a> | ",
+                    "<a href='/api/mic.wav'>/api/mic.wav</a> | <a href='/api/clips'>/api/clips</a> | <a href='/api/tags'>/api/tags</a></p>",
+                    "<h2>Live Camera Preview</h2>",
+                    "<p><button onclick=\"document.getElementById('snap').src='/api/snapshot.jpg?t='+Date.now()\">Refresh Snapshot</button></p>",
+                    "<img id='snap' src='/api/snapshot.jpg' alt='Camera snapshot' style='max-width:100%;border:1px solid #ccc'/>",
+                    "<h2>Live Mic Sample (1s WAV)</h2>",
+                    "<p><button onclick=\"var a=document.getElementById('mic');a.src='/api/mic.wav?t='+Date.now();a.play()\">Record &amp; Play 1s Sample</button></p>",
+                    "<audio id='mic' controls preload='none' src='/api/mic.wav'></audio>",
                     "</body></html>"
                 ),
+                st.camera_ready,
+                st.mic_ready,
+                st.sd_mounted,
                 st.recording,
                 st.clip_count,
                 st.sd_free_bytes / (1024 * 1024),
@@ -838,6 +900,87 @@ fn start_http_server(shared: Arc<RecorderShared>) -> Result<EspHttpServer<'stati
                 &[("Content-Type", "text/html; charset=utf-8")],
             )?;
             resp.write_all(body.as_bytes())?;
+            Ok(())
+        })?;
+    }
+
+    // GET /api/snapshot.jpg — live VGA JPEG frame from the DVP camera (works with or without microSD).
+    {
+        let shared = Arc::clone(&shared);
+        server.fn_handler("/api/snapshot.jpg", Method::Get, move |req| -> Result<()> {
+            let jpeg = {
+                let mut cam_guard = shared.camera.lock().unwrap_or_else(|e| e.into_inner());
+                cam_guard
+                    .as_mut()
+                    .and_then(|cam| cam.capture().map(|f| f.bytes().to_vec()))
+            };
+            let Some(bytes) = jpeg else {
+                let mut resp = req.into_response(
+                    503,
+                    Some("Service Unavailable"),
+                    &[("Content-Type", "text/plain")],
+                )?;
+                resp.write_all(b"camera unavailable or frame capture failed")?;
+                return Ok(());
+            };
+            let len_str = bytes.len().to_string();
+            let mut resp = req.into_response(
+                200,
+                Some("OK"),
+                &[
+                    ("Content-Type", "image/jpeg"),
+                    ("Content-Length", len_str.as_str()),
+                    ("Cache-Control", "no-store"),
+                ],
+            )?;
+            resp.write_all(&bytes)?;
+            Ok(())
+        })?;
+    }
+
+    // GET /api/mic.wav — live 1-second 16 kHz 16-bit mono PCM WAV sample from the PDM mic.
+    {
+        let shared = Arc::clone(&shared);
+        server.fn_handler("/api/mic.wav", Method::Get, move |req| -> Result<()> {
+            let mut pcm = Vec::with_capacity(LIVE_MIC_PREVIEW_BYTES);
+            let mut chunk = [0u8; AUDIO_READ_BUF_BYTES];
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            {
+                let mut mic_guard = shared.mic.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut mic) = *mic_guard {
+                    while pcm.len() < LIVE_MIC_PREVIEW_BYTES && Instant::now() < deadline {
+                        let want = (LIVE_MIC_PREVIEW_BYTES - pcm.len()).min(chunk.len());
+                        let n = mic.read_pcm(&mut chunk[..want], 200);
+                        if n == 0 {
+                            break;
+                        }
+                        // Keep 16-bit sample alignment.
+                        pcm.extend_from_slice(&chunk[..(n & !1)]);
+                    }
+                }
+            }
+            if pcm.is_empty() {
+                let mut resp = req.into_response(
+                    503,
+                    Some("Service Unavailable"),
+                    &[("Content-Type", "text/plain")],
+                )?;
+                resp.write_all(b"microphone unavailable or no audio captured")?;
+                return Ok(());
+            }
+            let header = format_wav_header(DEFAULT_AUDIO_SAMPLE_RATE, 1, 16, pcm.len() as u32);
+            let total_len = (header.len() + pcm.len()).to_string();
+            let mut resp = req.into_response(
+                200,
+                Some("OK"),
+                &[
+                    ("Content-Type", "audio/wav"),
+                    ("Content-Length", total_len.as_str()),
+                    ("Cache-Control", "no-store"),
+                ],
+            )?;
+            resp.write_all(&header)?;
+            resp.write_all(&pcm)?;
             Ok(())
         })?;
     }

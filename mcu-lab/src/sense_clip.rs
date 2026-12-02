@@ -938,6 +938,33 @@ pub fn format_tags_summary_json(clips: &[ClipEntry]) -> String {
     out
 }
 
+/// Build a standard 44-byte RIFF/WAVE header for uncompressed little-endian PCM audio.
+pub fn format_wav_header(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    pcm_bytes: u32,
+) -> [u8; 44] {
+    let block_align = channels.saturating_mul(bits_per_sample / 8);
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
+    let riff_size = 36u32.saturating_add(pcm_bytes);
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // AudioFormat = 1 (PCM)
+    hdr[22..24].copy_from_slice(&channels.to_le_bytes());
+    hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&pcm_bytes.to_le_bytes());
+    hdr
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,5 +1219,22 @@ mod tests {
             Some("dog")
         );
         assert_eq!(extract_query_param("/api/clips", "tag"), None);
+    }
+
+    #[test]
+    fn wav_header_encodes_16khz_mono_pcm() {
+        let hdr = format_wav_header(16_000, 1, 16, 32_000);
+        assert_eq!(&hdr[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 32_036);
+        assert_eq!(&hdr[8..12], b"WAVE");
+        assert_eq!(&hdr[12..16], b"fmt ");
+        assert_eq!(u16::from_le_bytes(hdr[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(hdr[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(hdr[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(hdr[28..32].try_into().unwrap()), 32_000);
+        assert_eq!(u16::from_le_bytes(hdr[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(hdr[34..36].try_into().unwrap()), 16);
+        assert_eq!(&hdr[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(hdr[40..44].try_into().unwrap()), 32_000);
     }
 }
