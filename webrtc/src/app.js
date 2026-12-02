@@ -1073,7 +1073,7 @@ function stopScanner() {
     state.scanStop();
     state.scanStop = null;
   }
-  el["scanner"].classList.add("hidden");
+  el.scanner.classList.add("hidden");
 }
 
 async function startScanner(onResult) {
@@ -1090,7 +1090,7 @@ async function startScanner(onResult) {
   const video = el["scan-video"];
   video.srcObject = stream;
   await video.play().catch(() => {});
-  el["scanner"].classList.remove("hidden");
+  el.scanner.classList.remove("hidden");
 
   let stopped = false;
   state.scanStop = () => {
@@ -1195,7 +1195,7 @@ function bindEvents() {
     el["toggle-mic"].textContent = on ? "Mic on" : "Mic off";
     el["toggle-mic"].classList.toggle("off", !on);
   });
-  el["hangup"].addEventListener("click", hangup);
+  el.hangup.addEventListener("click", hangup);
 
   // Extras: screen share, captions, and location sharing.
   el["share-screen"].addEventListener("click", toggleScreenShare);

@@ -35,7 +35,7 @@ js_dot_notation: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@idx", "^['\"][A-Za-z_$][A-Za-z0-9_$]*['\"]$"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "use dot notation for a simple string key"
 		}
 	}

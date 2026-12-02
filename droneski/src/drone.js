@@ -104,8 +104,8 @@ class Drone {
     this.angVelPitch -= this.pendingPitch * blend;
     this.pendingYaw *= 1 - blend;
     this.pendingPitch *= 1 - blend;
-    if (this.keys["KeyA"]) this.angVelRoll += ROLL_TORQUE * dt;
-    if (this.keys["KeyD"]) this.angVelRoll -= ROLL_TORQUE * dt;
+    if (this.keys.KeyA) this.angVelRoll += ROLL_TORQUE * dt;
+    if (this.keys.KeyD) this.angVelRoll -= ROLL_TORQUE * dt;
     this.angVelRoll -= this.roll * ROLL_RETURN * dt;
     const angDrag = Math.max(0, 1 - ANGULAR_DRAG * dt);
     this.angVelPitch *= angDrag;
@@ -117,7 +117,7 @@ class Drone {
     this.pitch = clamp(this.pitch, -Math.PI / 2 + 0.1, Math.PI / 2 - 0.1);
     const euler = new THREE.Euler(this.pitch, this.yaw, this.roll, "YXZ");
     this.camera.quaternion.setFromEuler(euler);
-    if (this.keys["KeyW"]) {
+    if (this.keys.KeyW) {
       const thrustDir = new THREE.Vector3(
         0,
         Math.cos(THRUST_TILT),
@@ -126,7 +126,7 @@ class Drone {
       this.velocity.x += thrustDir.x * MAX_THRUST * dt;
       this.velocity.y += thrustDir.y * MAX_THRUST * dt;
       this.velocity.z += thrustDir.z * MAX_THRUST * dt;
-    } else if (!this.keys["KeyS"]) {
+    } else if (!this.keys.KeyS) {
       this.velocity.y += GRAVITY * IDLE_THRUST_RATIO * dt;
     }
     this.velocity.y -= GRAVITY * dt;
@@ -169,7 +169,7 @@ class Drone {
     return this.camera.position.clone();
   }
   getAudioState() {
-    const throttle = this.keys["KeyW"] ? "full" : this.keys["KeyS"] ? "cut" : "idle";
+    const throttle = this.keys.KeyW ? "full" : this.keys.KeyS ? "cut" : "idle";
     const speed = this.velocity.length();
     return { throttle, speed, rollAngVel: this.angVelRoll };
   }
