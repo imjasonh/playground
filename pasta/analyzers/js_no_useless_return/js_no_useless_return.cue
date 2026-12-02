@@ -28,18 +28,23 @@ js_no_useless_return: schema.#Analyzer & {
 		requires: []
 		provides: []
 		match: {
-			node: "statement_block"
-			adjacent: [
-				{node: ["expression_statement", "if_statement", "lexical_declaration"]},
-				{
-					capture: "ret"
-					pattern: {node: "return_statement"}
-				},
-			]
+			node: ["function_declaration", "function_expression", "arrow_function", "method_definition"]
+			fields: {
+				body: {
+					node: "statement_block"
+					adjacent: [
+						{node: ["expression_statement", "if_statement", "lexical_declaration"]},
+						{
+							capture: "ret"
+							pattern: {node: "return_statement"}
+						},
+					]
+				}
+			}
 			where: [{op: "named_child_count", args: ["@ret", "0"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "empty return as the last statement after another statement"
 		}
 	}
