@@ -6,11 +6,9 @@ package js_default_case
 import (
 	"github.com/imjasonh/pasta/schema"
 	jslang "github.com/imjasonh/pasta/lang/javascript"
-	tslang "github.com/imjasonh/pasta/lang/typescript"
-	tsxlang "github.com/imjasonh/pasta/lang/tsx"
 )
 
-_langs: [jslang.Name, tslang.Name, tsxlang.Name]
+_langs: [jslang.Name]
 
 _base: {
 	languages: _langs
@@ -32,7 +30,7 @@ js_default_case: schema.#Analyzer & {
 			where: [{op: "subtree_lacks", args: ["@_root", "switch_default"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "switch without a default clause"
 		}
 	}
