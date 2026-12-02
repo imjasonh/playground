@@ -38,6 +38,7 @@ disabled_on: {
 	yaml_truthy: ["**/project.yml"]
 	inline_define: ["**/*.pb.go"]
 	go_context_param: ["**/*.pb.go"]
+	go_string_concat_empty: ["**/*.pb.go"]
 	js_preserve_caught_error: ["**/.cursor/skills/**"]
 	js_no_constant_condition_while: ["**/.cursor/skills/**"]
 	js_no_default_export: [
