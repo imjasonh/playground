@@ -111,7 +111,11 @@ export async function changedFiles(workTree: string, index: Buffer): Promise<Cha
       check(changes.length, bytes);
     }
   }
-  return changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return changes.sort((a, b) => {
+    if (a.path < b.path) { return -1; }
+    if (a.path > b.path) { return 1; }
+    return 0;
+  });
 }
 
 /**

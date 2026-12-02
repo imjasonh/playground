@@ -12,17 +12,17 @@ import { splitPath } from './pathUtils.js';
 function compareNames(a, b) {
   const an = a.name.toLowerCase();
   const bn = b.name.toLowerCase();
-  if (an < bn) return -1;
-  if (an > bn) return 1;
-  if (a.name < b.name) return -1;
-  if (a.name > b.name) return 1;
+  if (an < bn) { return -1; }
+  if (an > bn) { return 1; }
+  if (a.name < b.name) { return -1; }
+  if (a.name > b.name) { return 1; }
   return 0;
 }
 
 /** Sort a node list: directories first, then files, each alphabetical. */
 export function sortNodes(nodes) {
   return [...nodes].sort((a, b) => {
-    if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
+    if (a.type !== b.type) { return a.type === 'dir' ? -1 : 1; }
     return compareNames(a, b);
   });
 }
@@ -39,7 +39,7 @@ export function buildFileTree(paths) {
 
   for (const rawPath of paths || []) {
     const segments = splitPath(rawPath);
-    if (segments.length === 0) continue;
+    if (segments.length === 0) { continue; }
 
     let node = root;
     let prefix = '';
@@ -49,7 +49,12 @@ export function buildFileTree(paths) {
       const isFile = i === segments.length - 1;
 
       let child = node._index.get(segment);
-      if (!child) {
+      if (child) {
+        if (!isFile && child.type === 'file') {
+          // A file and a directory shared a name segment; prefer directory.
+          child.type = 'dir';
+        }
+      } else {
         child = {
           name: segment,
           path: prefix,
@@ -59,9 +64,6 @@ export function buildFileTree(paths) {
         };
         node._index.set(segment, child);
         node.children.push(child);
-      } else if (!isFile && child.type === 'file') {
-        // A file and a directory shared a name segment; prefer directory.
-        child.type = 'dir';
       }
       node = child;
     }
@@ -78,8 +80,8 @@ function finalize(node) {
 
 /** Total number of file (leaf) nodes under a subtree. */
 export function countFiles(node) {
-  if (!node) return 0;
-  if (node.type === 'file') return 1;
+  if (!node) { return 0; }
+  if (node.type === 'file') { return 1; }
   return node.children.reduce((sum, child) => sum + countFiles(child), 0);
 }
 

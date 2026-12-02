@@ -147,13 +147,13 @@ function resumeGrantedLocation() {
   }
   navigator.permissions
     .query({ name: "geolocation" })
-    .then(function onPermission(status) {
+    .then((status) => {
       if (status.state === "granted") {
         locateBtn.hidden = true;
         requestPosition();
       }
     })
-    .catch(function onPermissionQueryError() {});
+    .catch(() => {});
 }
 
 function onLocateClick() {

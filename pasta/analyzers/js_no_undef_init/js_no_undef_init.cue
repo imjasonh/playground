@@ -34,7 +34,7 @@ js_no_undef_init: schema.#Analyzer & {
 			}
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "initialized to undefined"
 		}
 	}

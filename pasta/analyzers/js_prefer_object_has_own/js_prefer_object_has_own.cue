@@ -35,7 +35,7 @@ js_prefer_object_has_own: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@fn", "Object\\.prototype\\.hasOwnProperty\\.call"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Object.prototype.hasOwnProperty.call instead of Object.hasOwn"
 		}
 	}

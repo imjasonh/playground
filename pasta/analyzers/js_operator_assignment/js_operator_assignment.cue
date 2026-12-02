@@ -46,7 +46,7 @@ js_operator_assignment: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "x = x + y can be x += y"
 		}
 	}

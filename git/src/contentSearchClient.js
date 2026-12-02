@@ -95,13 +95,13 @@ export function createContentSearchClient(options = {}) {
   const builds = new Map(); // dedupe concurrent builds: key -> Promise
 
   function startWorker() {
-    if (options.useWorker === false) return;
-    const make = options.createWorker
-      ? options.createWorker
-      : typeof Worker !== 'undefined'
+    if (options.useWorker === false) { return; }
+    const make =
+      options.createWorker ||
+      (typeof Worker !== 'undefined'
         ? () => new Worker(WORKER_URL, { type: 'module' })
-        : null;
-    if (!make) return;
+        : null);
+    if (!make) { return; }
     try {
       worker = make();
       worker.onmessage = onMessage;
@@ -122,15 +122,15 @@ export function createContentSearchClient(options = {}) {
 
   function onMessage(event) {
     const msg = event.data || {};
-    if (msg.type !== 'matches') return;
+    if (msg.type !== 'matches') { return; }
     const resolve = pending.get(msg.reqId);
-    if (!resolve) return;
+    if (!resolve) { return; }
     pending.delete(msg.reqId);
     resolve(msg.matches);
   }
 
   function onWorkerFailure() {
-    if (!worker) return;
+    if (!worker) { return; }
     try {
       worker.terminate();
     } catch {
@@ -171,14 +171,14 @@ export function createContentSearchClient(options = {}) {
    * unreadable). Shared by the full build and the incremental update.
    */
   async function readIndexableText(path, readFile) {
-    if (isBinaryExtension(path)) return null;
+    if (isBinaryExtension(path)) { return null; }
     let bytes;
     try {
       bytes = await readFile(path);
     } catch {
       return null; // unreadable — treat as absent
     }
-    if (!bytes || bytes.length > cfg.maxFileBytes || looksBinary(bytes)) return null;
+    if (!bytes || bytes.length > cfg.maxFileBytes || looksBinary(bytes)) { return null; }
     return decoder.decode(bytes);
   }
 
@@ -197,19 +197,19 @@ export function createContentSearchClient(options = {}) {
     async function lane() {
       while (!disposed) {
         const i = cursor;
-        if (i >= list.length) return;
+        if (i >= list.length) { return; }
         cursor += 1;
         const path = list[i];
         const text = await readIndexableText(path, readFile);
-        if (text != null) entries[i] = { path, text };
+        if (text != null) { entries[i] = { path, text }; }
         processed += 1;
-        if (onStatus) onStatus({ phase: 'building', processed, total: list.length });
+        if (onStatus) { onStatus({ phase: 'building', processed, total: list.length }); }
       }
     }
 
     const laneCount = Math.max(1, Math.min(cfg.concurrency, list.length || 1));
     await Promise.all(Array.from({ length: laneCount }, lane));
-    if (disposed) return null;
+    if (disposed) { return null; }
     return buildTrigramIndex(entries.filter(Boolean));
   }
 
@@ -233,7 +233,7 @@ export function createContentSearchClient(options = {}) {
     }
 
     const dedupeKey = persistKey || files;
-    if (dedupeKey && builds.has(dedupeKey)) return builds.get(dedupeKey);
+    if (dedupeKey && builds.has(dedupeKey)) { return builds.get(dedupeKey); }
 
     const work = (async () => {
       // Reuse a persisted index when its oid still matches the repo's state.
@@ -246,9 +246,9 @@ export function createContentSearchClient(options = {}) {
         }
       }
 
-      if (onStatus) onStatus({ phase: 'building', processed: 0, total: (files || []).length });
+      if (onStatus) { onStatus({ phase: 'building', processed: 0, total: (files || []).length }); }
       const index = await buildIndex(files, readFile, onStatus);
-      if (!index) return null; // disposed mid-build
+      if (!index) { return null; } // disposed mid-build
 
       if (persistKey) {
         cacheIndex(persistKey, index);
@@ -299,7 +299,7 @@ export function createContentSearchClient(options = {}) {
    * @returns {Promise<boolean>} whether an index was updated
    */
   async function updateIndex({ repoId, prevOid, oid, changes, readFile }) {
-    if (!repoId || prevOid === oid) return false;
+    if (!repoId || prevOid === oid) { return false; }
     const prevKey = cacheKey(repoId, prevOid);
 
     // Find the base index (at prevOid): memory first, then persistence.
@@ -308,10 +308,10 @@ export function createContentSearchClient(options = {}) {
       const raw = await store.load(repoId, prevOid).catch(() => null);
       index = raw ? deserializeIndex(raw) : null;
     }
-    if (!index) return false; // nothing to advance — leave the lazy rebuild path
+    if (!index) { return false; } // nothing to advance — leave the lazy rebuild path
 
     for (const change of changes || []) {
-      if (!change || typeof change.path !== 'string') continue;
+      if (!change || typeof change.path !== 'string') { continue; }
       if (change.status === 'removed') {
         removeFile(index, change.path);
         continue;
@@ -319,7 +319,7 @@ export function createContentSearchClient(options = {}) {
       // added / modified: re-read the new content and (re)index it, or drop it if
       // it's no longer indexable text (deleted, became binary, or grew too big).
       const text = await readIndexableText(change.path, readFile);
-      if (text == null) removeFile(index, change.path);
+      if (text == null) { removeFile(index, change.path); }
       else indexFile(index, change.path, text);
     }
 
@@ -338,10 +338,10 @@ export function createContentSearchClient(options = {}) {
    * @param {string} repoId
    */
   async function removeIndex(repoId) {
-    if (!repoId) return;
+    if (!repoId) { return; }
     const prefix = `${repoId}\u0000`;
     for (const key of [...indexCache.keys()]) {
-      if (key.startsWith(prefix)) indexCache.delete(key);
+      if (key.startsWith(prefix)) { indexCache.delete(key); }
     }
     await store.remove(repoId).catch(() => {});
   }
@@ -372,8 +372,8 @@ export function createContentSearchClient(options = {}) {
     const { re, error } = buildPattern(query, queryOpts);
     const empty = { files: 0, matches: 0, scanned: 0, truncated: false, cancelled: false };
     // Validate the pattern before touching any file, so a bad regex reads nothing.
-    if (error) return { ...empty, error };
-    if (!re) return empty;
+    if (error) { return { ...empty, error }; }
+    if (!re) { return empty; }
 
     const searchId = (searchSeq += 1);
     const superseded = () => searchId !== searchSeq;
@@ -386,18 +386,20 @@ export function createContentSearchClient(options = {}) {
     // Build once, reuse forever: the index is what turns per-keystroke full scans
     // into a candidate lookup.
     const index = await ensureIndex({ files, readFile, repoId, oid, onStatus });
-    if (aborted()) return { ...empty, cancelled: true };
+    if (aborted()) { return { ...empty, cancelled: true }; }
 
     // Pick the files to scan. A trigram-narrowable literal query hits only its
     // candidates; regex / too-short queries (and a missing index) fall back to
     // scanning the whole (text) corpus.
     let list;
-    if (!index) list = (files || []).filter((path) => !isBinaryExtension(path));
-    else if (queryOpts.regex) list = indexedPaths(index);
-    else list = candidatePaths(index, query);
+    if (index) {
+      list = queryOpts.regex ? indexedPaths(index) : candidatePaths(index, query);
+    } else {
+      list = (files || []).filter((path) => !isBinaryExtension(path));
+    }
 
     const limits = { maxMatches: cfg.maxMatchesPerFile };
-    if (worker) worker.postMessage({ type: 'begin', id: searchId, query, options: queryOpts });
+    if (worker) { worker.postMessage({ type: 'begin', id: searchId, query, options: queryOpts }); }
 
     let fileHits = 0;
     let totalHits = 0;
@@ -410,13 +412,13 @@ export function createContentSearchClient(options = {}) {
     async function lane() {
       while (!scanAborted()) {
         const i = cursor;
-        if (i >= list.length) return;
+        if (i >= list.length) { return; }
         cursor += 1;
         const path = list[i];
         // `finally` guarantees every file (matched, scanned, or skipped) advances
         // progress, so the status can always reach total/total.
         try {
-          if (isBinaryExtension(path)) continue; // cheap guard for the fallback path
+          if (isBinaryExtension(path)) { continue; } // cheap guard for the fallback path
 
           let bytes;
           try {
@@ -424,28 +426,28 @@ export function createContentSearchClient(options = {}) {
           } catch {
             continue; // unreadable file — skip, keep going
           }
-          if (scanAborted()) return;
-          if (!bytes || bytes.length > cfg.maxFileBytes || looksBinary(bytes)) continue;
+          if (scanAborted()) { return; }
+          if (!bytes || bytes.length > cfg.maxFileBytes || looksBinary(bytes)) { continue; }
 
           let matches;
           if (worker) {
             matches = await matchInWorker(searchId, path, bytes, limits);
-            if (matches === WORKER_FAILED) matches = searchContent(decoder.decode(bytes), re, limits);
+            if (matches === WORKER_FAILED) { matches = searchContent(decoder.decode(bytes), re, limits); }
           } else {
             matches = searchContent(decoder.decode(bytes), re, limits);
           }
-          if (scanAborted()) return;
+          if (scanAborted()) { return; }
 
           scanned += 1;
           if (matches && matches.length) {
             fileHits += 1;
             totalHits += matches.length;
-            if (onResult) onResult({ path, matches });
-            if (totalHits >= cfg.maxTotalMatches) stopped = true;
+            if (onResult) { onResult({ path, matches }); }
+            if (totalHits >= cfg.maxTotalMatches) { stopped = true; }
           }
         } finally {
           processed += 1;
-          if (onProgress) onProgress(processed, list.length);
+          if (onProgress) { onProgress(processed, list.length); }
         }
       }
     }

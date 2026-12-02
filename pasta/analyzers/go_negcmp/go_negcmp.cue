@@ -54,7 +54,7 @@ _negcmpRule: {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "negated comparison can be simplified to `\(_to)`"
 		}
 

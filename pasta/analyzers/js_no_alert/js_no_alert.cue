@@ -35,7 +35,7 @@ js_no_alert: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@fn", "^(alert|confirm|prompt)$"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "alert / confirm / prompt"
 		}
 	}

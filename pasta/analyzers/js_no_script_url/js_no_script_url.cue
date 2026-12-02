@@ -32,7 +32,7 @@ js_no_script_url: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@_root", "^['\"]javascript:"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "javascript: URL"
 		}
 	}

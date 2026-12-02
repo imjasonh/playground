@@ -36,10 +36,10 @@ function updateScoreState(state, frame) {
   state.total += frame.frameTotal * 10;
 }
 function getRatingColor(frameTotal) {
-  if (frameTotal > 0.85) return "#ffdd00";
-  if (frameTotal > 0.7) return "#44ff44";
-  if (frameTotal > 0.5) return "#88ccff";
-  if (frameTotal > 0.3) return "#ffaa44";
+  if (frameTotal > 0.85) { return "#ffdd00"; }
+  if (frameTotal > 0.7) { return "#44ff44"; }
+  if (frameTotal > 0.5) { return "#88ccff"; }
+  if (frameTotal > 0.3) { return "#ffaa44"; }
   return "#ff4444";
 }
 export {

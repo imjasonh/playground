@@ -12,7 +12,7 @@ export function parseOptionLine(line) {
   }
   const label = trimmed.slice(0, colon).trim();
   const description = trimmed.slice(colon + 1).trim();
-  return { label, description: description ? description : null };
+  return { label, description: description || null };
 }
 
 export function linesOf(text) {
@@ -144,15 +144,12 @@ export function pyJsonDumps(value) {
     return value ? "true" : "false";
   }
   if (Array.isArray(value)) {
-    return "[" + value.map(pyJsonDumps).join(", ") + "]";
+    return `[${value.map(pyJsonDumps).join(", ")}]`;
   }
-  return (
-    "{" +
-    Object.entries(value)
-      .map(([key, item]) => `${JSON.stringify(key)}: ${pyJsonDumps(item)}`)
-      .join(", ") +
-    "}"
-  );
+  const entries = Object.entries(value)
+    .map(([key, item]) => `${JSON.stringify(key)}: ${pyJsonDumps(item)}`)
+    .join(", ");
+  return `{${entries}}`;
 }
 
 export function serializeState(state) {

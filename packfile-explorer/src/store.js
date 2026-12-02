@@ -94,7 +94,7 @@ export async function loadRepo(key) {
     req.onerror = () => reject(req.error);
   });
   db.close();
-  if (!value) return null;
+  if (!value) { return null; }
   return { ...value, pack: new Uint8Array(value.pack) };
 }
 

@@ -3,10 +3,10 @@ let audioCtx = null;
 let enabled = true;
 
 function ctx() {
-  if (!enabled) return null;
+  if (!enabled) { return null; }
   if (!audioCtx && typeof window !== "undefined") {
     const Ctor = window.AudioContext || window.webkitAudioContext;
-    if (Ctor) audioCtx = new Ctor();
+    if (Ctor) { audioCtx = new Ctor(); }
   }
   if (audioCtx && audioCtx.state === "suspended") {
     audioCtx.resume().catch(() => {});
@@ -24,7 +24,7 @@ export function isSoundEnabled() {
 
 function tone(freq, duration, type = "sine", gainVal = 0.08, delay = 0) {
   const c = ctx();
-  if (!c) return;
+  if (!c) { return; }
   const now = c.currentTime + delay;
   const osc = c.createOscillator();
   const g = c.createGain();

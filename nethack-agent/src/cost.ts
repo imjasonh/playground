@@ -53,7 +53,7 @@ export function emptyTokens(): TokenTotals {
 }
 
 export function addTokens(left: TokenTotals, right: TokenUsage | TokenTotals | undefined): TokenTotals {
-  if (!right) return left;
+  if (!right) { return left; }
   const inputTokens = left.inputTokens + finite(right.inputTokens);
   const outputTokens = left.outputTokens + finite(right.outputTokens);
   const cacheReadTokens = left.cacheReadTokens + finite(right.cacheReadTokens);
@@ -93,7 +93,7 @@ export async function readReportedCost(
   let latest: UsageRead | undefined;
   let lastError: unknown;
   for (let attempt = 0; attempt < attempts; attempt++) {
-    if (attempt > 0) await sleep(delayMs);
+    if (attempt > 0) { await sleep(delayMs); }
     try {
       latest = await read();
       lastError = undefined;
@@ -101,10 +101,10 @@ export async function readReportedCost(
       lastError = err;
       continue;
     }
-    if (hasReportedCost(latest) || usageReadyWithoutTokens(latest)) break;
+    if (hasReportedCost(latest) || usageReadyWithoutTokens(latest)) { break; }
   }
   if (!latest) {
-    if (lastError) throw lastError;
+    if (lastError) { throw lastError; }
     return { usage: emptyUsage() };
   }
   return toReportedUsage(latest);
@@ -119,7 +119,7 @@ export function foldUsageCost(lives: BilledLife[]): UsageCost {
   let missing = false;
   for (const life of lives) {
     tokens = addTokens(tokens, life.tokens);
-    if (life.costReported === undefined) continue;
+    if (life.costReported === undefined) { continue; }
     asked = true;
     if (!life.costReported) {
       missing = true;
@@ -142,7 +142,7 @@ export function foldUsageCost(lives: BilledLife[]): UsageCost {
 
 export function formatLifeUsageCost(life: BilledLife): string | undefined {
   const total = finite(life.tokens?.totalTokens);
-  if (total <= 0 && !life.costReported) return undefined;
+  if (total <= 0 && !life.costReported) { return undefined; }
   const tokens = formatCount(total);
   if (life.costReported) {
     return `life token cost ${formatDollars(life.billedCostCents ?? 0)} (${tokens} tokens)`;
@@ -171,18 +171,18 @@ export function formatUsageCost(model: string, usage: UsageCost): string {
 }
 
 export function formatDollars(cents: number): string {
-  if (!Number.isFinite(cents)) return "$0.00";
+  if (!Number.isFinite(cents)) { return "$0.00"; }
   const dollars = Math.round(cents * 10000) / 10000 / 100;
   const text = dollars.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
-  if (!text.includes(".")) return `$${text}.00`;
+  if (!text.includes(".")) { return `$${text}.00`; }
   const [whole, frac] = text.split(".");
   return `$${whole}.${(frac ?? "").padEnd(2, "0")}`;
 }
 
 function tokenBreakdown(tokens: TokenTotals): string {
   const parts = [`${formatCount(tokens.inputTokens)} input`];
-  if (tokens.cacheReadTokens > 0) parts.push(`${formatCount(tokens.cacheReadTokens)} cache read`);
-  if (tokens.cacheWriteTokens > 0) parts.push(`${formatCount(tokens.cacheWriteTokens)} cache write`);
+  if (tokens.cacheReadTokens > 0) { parts.push(`${formatCount(tokens.cacheReadTokens)} cache read`); }
+  if (tokens.cacheWriteTokens > 0) { parts.push(`${formatCount(tokens.cacheWriteTokens)} cache write`); }
   parts.push(`${formatCount(tokens.outputTokens)} output`);
   return parts.join(", ");
 }
@@ -211,7 +211,7 @@ function hasReportedCost(read: UsageRead | undefined): boolean {
 
 function usageReadyWithoutTokens(read: UsageRead | undefined): boolean {
   const usage = read?.usage;
-  if (!usage) return false;
+  if (!usage) { return false; }
   const fields = [
     usage.inputTokens,
     usage.outputTokens,
@@ -219,13 +219,13 @@ function usageReadyWithoutTokens(read: UsageRead | undefined): boolean {
     usage.cacheWriteTokens,
     usage.totalTokens,
   ];
-  if (fields.every((value) => value === undefined)) return false;
+  if (fields.every((value) => value === undefined)) { return false; }
   return fields.every((value) => !finite(value));
 }
 
 function toReportedUsage(read: UsageRead): ReportedUsage {
   const usage = normalizeReadUsage(read.usage);
-  if (!hasReportedCost(read) || !read.cost) return { usage };
+  if (!hasReportedCost(read) || !read.cost) { return { usage }; }
   const reported: ReportedUsage = {
     usage,
     rawCostCents: read.cost.rawCostCents,

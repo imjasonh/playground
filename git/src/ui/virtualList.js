@@ -25,7 +25,7 @@ export function computeWindow({
   total = 0,
   overscan = 8,
 } = {}) {
-  if (total <= 0) return { start: 0, end: 0, padTop: 0, padBottom: 0 };
+  if (total <= 0) { return { start: 0, end: 0, padTop: 0, padBottom: 0 }; }
   if (rowHeight <= 0 || viewportHeight <= 0) {
     return { start: 0, end: total, padTop: 0, padBottom: 0 };
   }

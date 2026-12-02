@@ -38,7 +38,7 @@ js_no_useless_computed_key: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@inner", "^['\"][A-Za-z_$][A-Za-z0-9_$]*['\"]$"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "computed key that is a literal identifier-like string"
 		}
 	}

@@ -37,7 +37,7 @@ js_prefer_arrow_callback: schema.#Analyzer & {
 			}
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "function expression used as a callback"
 		}
 	}

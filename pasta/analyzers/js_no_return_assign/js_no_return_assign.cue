@@ -32,7 +32,7 @@ js_no_return_assign: schema.#Analyzer & {
 			children: [{node: "assignment_expression"}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "assignment in a return statement"
 		}
 	}

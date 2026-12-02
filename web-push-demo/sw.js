@@ -111,7 +111,7 @@ self.addEventListener("pushsubscriptionchange", (event) => {
         }
         await broadcast({ type: "resubscribed", at: Date.now() });
       } catch (err) {
-        await broadcast({ type: "error", message: "Re-subscribe failed: " + String(err), at: Date.now() });
+        await broadcast({ type: "error", message: `Re-subscribe failed: ${String(err)}`, at: Date.now() });
       }
     })(),
   );

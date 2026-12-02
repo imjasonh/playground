@@ -3,8 +3,8 @@
 // dithering engine.
 
 export function paletteCategory(palette) {
-  if (palette.kind === "list") return "discrete-color";
-  if (palette.grayscale) return "monochrome";
+  if (palette.kind === "list") { return "discrete-color"; }
+  if (palette.grayscale) { return "monochrome"; }
   return "continuous-color";
 }
 

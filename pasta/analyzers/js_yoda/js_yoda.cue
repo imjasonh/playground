@@ -40,7 +40,7 @@ js_yoda: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "literal on the left of a comparison"
 		}
 	}

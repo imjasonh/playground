@@ -5,7 +5,7 @@
 
 /** Collapse duplicate slashes and strip leading "./" and surrounding slashes. */
 export function normalizePath(path) {
-  if (!path) return '';
+  if (!path) { return ''; }
   return String(path)
     .replace(/\\/g, '/')
     .replace(/^\.\//, '')
@@ -40,7 +40,7 @@ export function dirname(path) {
 export function extname(path) {
   const name = basename(path);
   const dot = name.lastIndexOf('.');
-  if (dot <= 0) return '';
+  if (dot <= 0) { return ''; }
   return name.slice(dot).toLowerCase();
 }
 
@@ -63,15 +63,15 @@ export function joinPath(...parts) {
  * @returns {string|null}    resolved repo path (e.g. 'a/c/file.txt'), or null
  */
 export function resolveSymlinkTarget(linkPath, target) {
-  if (target == null) return null;
+  if (target == null) { return null; }
   const raw = String(target).replace(/\\/g, '/').trim();
-  if (raw === '' || raw.startsWith('/')) return null;
+  if (raw === '' || raw.startsWith('/')) { return null; }
 
   const stack = splitPath(dirname(linkPath));
   for (const segment of raw.split('/')) {
-    if (segment === '' || segment === '.') continue;
+    if (segment === '' || segment === '.') { continue; }
     if (segment === '..') {
-      if (stack.length === 0) return null; // escapes the repository root
+      if (stack.length === 0) { return null; } // escapes the repository root
       stack.pop();
     } else {
       stack.push(segment);

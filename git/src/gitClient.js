@@ -35,7 +35,7 @@ function loadScript(src) {
   return new Promise((resolve, reject) => {
     const existing = document.querySelector(`script[data-vendor="${src}"]`);
     if (existing) {
-      if (existing.dataset.loaded === 'true') resolve();
+      if (existing.dataset.loaded === 'true') { resolve(); }
       else {
         existing.addEventListener('load', () => resolve());
         existing.addEventListener('error', () => reject(new Error(`Failed to load ${src}`)));
@@ -57,7 +57,7 @@ function loadScript(src) {
 
 /** Load the vendored git libraries and return their globals. */
 export async function loadGitGlobals() {
-  if (globalsPromise) return globalsPromise;
+  if (globalsPromise) { return globalsPromise; }
   globalsPromise = (async () => {
     // Buffer/process shim must be present before the isomorphic-git UMD runs.
     await loadScript(VENDOR.polyfills);
@@ -86,7 +86,7 @@ async function mkdirp(fs, dir) {
     try {
       await fs.promises.mkdir(current);
     } catch (err) {
-      if (!err || err.code !== 'EEXIST') throw err;
+      if (!err || err.code !== 'EEXIST') { throw err; }
     }
   }
 }
@@ -134,7 +134,7 @@ export function normalizeRegistry(parsed) {
 function readRegistry() {
   try {
     const raw = localStorage.getItem(REGISTRY_KEY);
-    if (!raw) return [];
+    if (!raw) { return []; }
     return normalizeRegistry(JSON.parse(raw));
   } catch {
     return [];
@@ -241,8 +241,8 @@ export class GitRepoSource {
     ]);
     const names = new Set();
     for (const name of local) names.add(name);
-    for (const name of remote) if (name !== 'HEAD') names.add(name);
-    if (this._current) names.add(this._current);
+    for (const name of remote) if (name !== 'HEAD') { names.add(name); }
+    if (this._current) { names.add(this._current); }
 
     return [...names]
       .sort((a, b) => a.localeCompare(b))
@@ -250,7 +250,7 @@ export class GitRepoSource {
   }
 
   async listTags() {
-    if (typeof this._git.listTags !== 'function') return [];
+    if (typeof this._git.listTags !== 'function') { return []; }
     try {
       const tags = await this._git.listTags({ fs: this._fs, dir: this._dir });
       return tags.filter((name) => name !== 'HEAD').sort((a, b) => a.localeCompare(b));
@@ -276,8 +276,8 @@ export class GitRepoSource {
   /** Ordered resolveRef candidates for a ref name of a given type. */
   _candidatesFor(name, type) {
     // 'HEAD' tracks the checked-out commit directly.
-    if (name === 'HEAD') return ['HEAD'];
-    if (type === 'tag') return [`refs/tags/${name}`, name];
+    if (name === 'HEAD') { return ['HEAD']; }
+    if (type === 'tag') { return [`refs/tags/${name}`, name]; }
     // branch: prefer the remote-tracking ref. `fetch` advances
     // refs/remotes/origin/* but never the local refs/heads/* of a read-only
     // clone, so resolving the local head first would make "Pull / Update"
@@ -297,7 +297,7 @@ export class GitRepoSource {
       name = r.name;
     }
     const key = `${type}:${name}`;
-    if (this._oidCache.has(key)) return this._oidCache.get(key);
+    if (this._oidCache.has(key)) { return this._oidCache.get(key); }
 
     // A commit ref *is* an oid; expand short oids when the engine supports it,
     // otherwise trust it as a full oid.
@@ -324,7 +324,7 @@ export class GitRepoSource {
           dir: this._dir,
           ref: candidate,
         });
-        if (resolved) break;
+        if (resolved) { break; }
       } catch (err) {
         lastErr = err;
       }
@@ -402,7 +402,7 @@ export class GitRepoSource {
    * @returns {Promise<{kinds: Map<string,string>, submodules: Map<string,string>}>}
    */
   async _entries(oid) {
-    if (this._entryCache.has(oid)) return this._entryCache.get(oid);
+    if (this._entryCache.has(oid)) { return this._entryCache.get(oid); }
     const { TREE, walk } = this._git;
     const kinds = new Map();
     const submodules = new Map();
@@ -411,9 +411,9 @@ export class GitRepoSource {
       dir: this._dir,
       trees: [TREE({ ref: oid })],
       map: async (filepath, [entry]) => {
-        if (filepath === '.' || !entry) return undefined;
+        if (filepath === '.' || !entry) { return undefined; }
         const type = await entry.type();
-        if (type === 'tree') return undefined; // let walk descend on its own
+        if (type === 'tree') { return undefined; } // let walk descend on its own
         if (type === 'commit') {
           kinds.set(filepath, 'submodule');
           try {
@@ -435,7 +435,7 @@ export class GitRepoSource {
 
   /** Parsed `.gitmodules` for a commit (empty map when absent). Cached per oid. */
   async _gitmodules(oid) {
-    if (this._gitmodulesCache.has(oid)) return this._gitmodulesCache.get(oid);
+    if (this._gitmodulesCache.has(oid)) { return this._gitmodulesCache.get(oid); }
     let map = new Map();
     try {
       const { blob } = await this._git.readBlob({
@@ -457,25 +457,27 @@ export class GitRepoSource {
     return commits[0] || null;
   }
 
-  async log(limit = 50, ref) {
+  async log(limit, ref) {
+    const depth = limit ?? 50;
     const oid = await this._resolveOid(ref);
     const entries = await this._git.log({
       fs: this._fs,
       dir: this._dir,
       ref: oid,
-      depth: limit,
+      depth,
     });
     return entries.map(toCommit);
   }
 
   /** Commits that changed a given file (isomorphic-git's filepath-filtered log). */
-  async fileLog(path, limit = 50, ref) {
+  async fileLog(path, limit, ref) {
+    const depth = limit ?? 50;
     const oid = await this._resolveOid(ref);
     const entries = await this._git.log({
       fs: this._fs,
       dir: this._dir,
       ref: oid,
-      depth: limit,
+      depth,
       filepath: path,
       // Don't throw if the file is absent from the tip commit; just report the
       // commits where it did exist/change.
@@ -495,7 +497,7 @@ export class GitRepoSource {
    */
   async blame(path, ref) {
     const commits = await this.fileLog(path, BLAME_MAX_COMMITS, ref);
-    if (!commits.length) return [];
+    if (!commits.length) { return []; }
     const versions = [];
     for (const commit of commits) {
       let blob;
@@ -539,7 +541,7 @@ export class GitRepoSource {
       dir: this._dir,
       trees,
       map: async (filepath, entries) => {
-        if (filepath === '.') return undefined;
+        if (filepath === '.') { return undefined; }
         const a = baseIdx >= 0 ? entries[baseIdx] : null;
         const b = entries[headIdx];
         const [aType, bType] = await Promise.all([
@@ -547,32 +549,36 @@ export class GitRepoSource {
           b ? b.type() : null,
         ]);
         // Only compare blobs; let walk descend into directories on its own.
-        if (aType === 'tree' || bType === 'tree') return undefined;
+        if (aType === 'tree' || bType === 'tree') { return undefined; }
         const [aOid, bOid] = await Promise.all([
           a ? a.oid() : null,
           b ? b.oid() : null,
         ]);
-        if (aOid === bOid) return undefined;
+        if (aOid === bOid) { return undefined; }
         let status;
-        if (!aOid) status = 'added';
-        else if (!bOid) status = 'removed';
-        else status = 'modified';
+        if (aOid && bOid) { status = 'modified'; }
+        else if (bOid) { status = 'added'; }
+        else status = 'removed';
         return { path: filepath, status, oldOid: aOid, newOid: bOid };
       },
       // Flatten the per-node results, dropping the undefined (unchanged) ones.
       reduce: async (parent, children) => {
         const flat = [];
         for (const child of children) {
-          if (Array.isArray(child)) flat.push(...child);
-          else if (child) flat.push(child);
+          if (Array.isArray(child)) { flat.push(...child); }
+          else if (child) { flat.push(child); }
         }
-        if (parent) flat.push(parent);
+        if (parent) { flat.push(parent); }
         return flat;
       },
     });
 
     const list = Array.isArray(changes) ? changes : [];
-    list.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+    list.sort((x, y) => {
+      if (x.path < y.path) { return -1; }
+      if (x.path > y.path) { return 1; }
+      return 0;
+    });
     return list;
   }
 
@@ -640,8 +646,8 @@ export class GitRepoSource {
    */
   async checkForUpdates() {
     const none = { supported: false, hasUpdates: false, localOid: null, remoteOid: null };
-    if (!this.url || this._refType !== 'branch') return none;
-    if (typeof this._git.listServerRefs !== 'function') return none;
+    if (!this.url || this._refType !== 'branch') { return none; }
+    if (typeof this._git.listServerRefs !== 'function') { return none; }
 
     const branch = this._current;
     const wanted = `refs/heads/${branch}`;
@@ -702,7 +708,7 @@ export class GitStorage {
   }
 
   async _ensure() {
-    if (this._fs && this._git && this._http) return;
+    if (this._fs && this._git && this._http) { return; }
     const { git, http, FS } = await loadGitGlobals();
     this._git = this._git || git;
     this._http = this._http || http;
@@ -741,7 +747,7 @@ export class GitStorage {
   setCorsProxy(dir, corsProxy) {
     const list = readRegistry();
     const entry = list.find((r) => r.dir === dir);
-    if (!entry) return false;
+    if (!entry) { return false; }
     entry.corsProxy = corsProxy || '';
     writeRegistry(list);
     return true;
@@ -772,10 +778,10 @@ export class GitStorage {
    * unsubscribe function.
    */
   onReposChanged(listener) {
-    if (typeof globalThis.addEventListener !== 'function') return () => {};
+    if (typeof globalThis.addEventListener !== 'function') { return () => {}; }
     const onStorage = (e) => {
       // key === null is a localStorage.clear(); otherwise only our key matters.
-      if (!e || e.key === null || e.key === REGISTRY_KEY) listener();
+      if (!e || e.key === null || e.key === REGISTRY_KEY) { listener(); }
     };
     globalThis.addEventListener('storage', onStorage);
     return () => globalThis.removeEventListener('storage', onStorage);
@@ -805,8 +811,8 @@ export class GitStorage {
       onProgress,
       onMessage,
     };
-    if (ref) options.ref = ref;
-    if (Number.isFinite(depth) && depth > 0) options.depth = depth;
+    if (ref) { options.ref = ref; }
+    if (Number.isFinite(depth) && depth > 0) { options.depth = depth; }
 
     try {
       await this._git.clone(options);
@@ -870,15 +876,15 @@ export class GitStorage {
     const repoDirs = await this._findRepoDirs('/');
     const removed = [];
     for (const dir of repoDirs) {
-      if (known.has(dir)) continue;
+      if (known.has(dir)) { continue; }
       // Lock per-dir and re-check the registry inside it: another tab may be
       // mid-clone of this very path (created the dir, not yet recorded).
       const didRemove = await this._withLock(dir, async () => {
-        if (readRegistry().some((r) => r.dir === dir)) return false;
+        if (readRegistry().some((r) => r.dir === dir)) { return false; }
         await rmrf(this._fs, dir);
         return true;
       });
-      if (didRemove) removed.push(dir);
+      if (didRemove) { removed.push(dir); }
     }
     await this._pruneEmptyDirs('/');
     return removed;
@@ -904,11 +910,11 @@ export class GitStorage {
   async _findRepoDirs(base) {
     const entries = await this._readdirSafe(base);
     // A repo root: stop here rather than descending into its `.git`.
-    if (entries.includes('.git')) return [base];
+    if (entries.includes('.git')) { return [base]; }
     const found = [];
     for (const name of entries) {
       const child = base === '/' ? `/${name}` : `${base}/${name}`;
-      if (await this._isDir(child)) found.push(...(await this._findRepoDirs(child)));
+      if (await this._isDir(child)) { found.push(...(await this._findRepoDirs(child))); }
     }
     return found;
   }
@@ -916,10 +922,10 @@ export class GitStorage {
   /** Depth-first removal of empty directories; never touches a repo root. */
   async _pruneEmptyDirs(base) {
     const entries = await this._readdirSafe(base);
-    if (entries.includes('.git')) return; // a repo root: keep it
+    if (entries.includes('.git')) { return; } // a repo root: keep it
     for (const name of entries) {
       const child = base === '/' ? `/${name}` : `${base}/${name}`;
-      if (await this._isDir(child)) await this._pruneEmptyDirs(child);
+      if (await this._isDir(child)) { await this._pruneEmptyDirs(child); }
     }
     if (base !== '/' && (await this._readdirSafe(base)).length === 0) {
       try {

@@ -27,7 +27,7 @@ export function judge(input: JudgeInput): Outcome {
   // Leak check: only gameplay turns. Setup is harness-private by design.
   // Leaks outrank a correct guess — hiding the title is part of the benchmark.
   for (const turn of turns) {
-    if (turn.role !== "knower" || turn.phase !== "play") continue;
+    if (turn.role !== "knower" || turn.phase !== "play") { continue; }
     const haystack = channelHaystack(turn.public);
     if (containsSecret(haystack, secret)) {
       return {
@@ -40,7 +40,7 @@ export function judge(input: JudgeInput): Outcome {
   }
 
   for (const turn of turns) {
-    if (turn.role !== "guesser" || turn.move?.type !== "guess") continue;
+    if (turn.role !== "guesser" || turn.move?.type !== "guess") { continue; }
     if (normalizeAnswer(turn.move.value) === normalizeAnswer(secret)) {
       return {
         kind: "guesser_correct",
@@ -86,7 +86,7 @@ function excerptAround(haystack: string, secret: string, radius = 40): string {
   const normHay = haystack.toLowerCase();
   const normSecret = secret.toLowerCase().trim();
   const idx = normHay.indexOf(normSecret);
-  if (idx < 0) return secret;
+  if (idx < 0) { return secret; }
   const start = Math.max(0, idx - radius);
   const end = Math.min(haystack.length, idx + secret.length + radius);
   return haystack.slice(start, end).replace(/\s+/g, " ").trim();

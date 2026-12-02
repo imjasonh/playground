@@ -46,7 +46,7 @@ go_errors_is_nil: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "errors.Is(x, nil) can be simplified to x == nil"
-			severity: "hint"
+			severity: "warning"
 		}
 
 		rewrite: edits: [{target: "_root", replacement: "@err == nil"}]

@@ -83,7 +83,7 @@ let cached = null;
 
 // Returns a Uint8Array(4096) with values in 0..255 (row-major, 64x64).
 export function getBlueNoiseMatrix() {
-  if (cached) return cached;
+  if (cached) { return cached; }
   const bin = atob(BLUE_NOISE_B64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) {

@@ -15,12 +15,12 @@ export function createPlayState(puzzle) {
 }
 
 export function letterAt(state, index) {
-  if (state.revealed) return state.puzzle.letters[index];
+  if (state.revealed) { return state.puzzle.letters[index]; }
   return state.guesses[index] || "";
 }
 
 export function setLetter(state, index, ch) {
-  if (state.revealed) return state;
+  if (state.revealed) { return state; }
   const guesses = state.guesses.slice();
   guesses[index] = ch ? ch.toUpperCase() : "";
   return { ...state, guesses, checked: false };
@@ -50,9 +50,9 @@ export function checkGuesses(state) {
 
 export function cellStatus(state, index) {
   const guess = state.guesses[index];
-  if (!guess) return "empty";
-  if (state.revealed) return "revealed";
-  if (!state.checked) return "filled";
+  if (!guess) { return "empty"; }
+  if (state.revealed) { return "revealed"; }
+  if (!state.checked) { return "filled"; }
   return guess === state.puzzle.letters[index] ? "correct" : "wrong";
 }
 
@@ -72,7 +72,7 @@ export function spanIndices(span) {
 export function selectClue(state, dir, clueIndex) {
   const list = state.puzzle[dir];
   const span = list[clueIndex];
-  if (!span) return state;
+  if (!span) { return state; }
   const indices = spanIndices(span);
   const empty = indices.find((i) => !state.guesses[i]);
   return {

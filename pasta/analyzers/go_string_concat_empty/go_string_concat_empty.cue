@@ -42,7 +42,7 @@ _concatRule: {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "concatenating with an empty string is a no-op"
 		}
 

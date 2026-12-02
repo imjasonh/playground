@@ -35,7 +35,7 @@ function pointerText(input) {
     return input.length <= MAX_POINTER_BYTES ? input : null;
   }
   if (input && typeof input.length === 'number') {
-    if (input.length === 0 || input.length > MAX_POINTER_BYTES) return null;
+    if (input.length === 0 || input.length > MAX_POINTER_BYTES) { return null; }
     return decoder.decode(input);
   }
   return null;
@@ -51,25 +51,25 @@ function pointerText(input) {
  */
 export function parseLfsPointer(input) {
   const text = pointerText(input);
-  if (!text || !text.includes(SPEC_PREFIX)) return null;
+  if (!text || !text.includes(SPEC_PREFIX)) { return null; }
 
   const fields = new Map();
   const lines = text.split('\n');
   for (const line of lines) {
-    if (line === '') continue;
+    if (line === '') { continue; }
     const space = line.indexOf(' ');
-    if (space === -1) return null; // every directive is "key value"
+    if (space === -1) { return null; } // every directive is "key value"
     fields.set(line.slice(0, space), line.slice(space + 1).trim());
   }
 
   const version = fields.get('version');
   const oid = fields.get('oid');
   const size = fields.get('size');
-  if (!version || !version.startsWith(SPEC_PREFIX)) return null;
+  if (!version || !version.startsWith(SPEC_PREFIX)) { return null; }
   // Per spec the first non-empty line must be the version directive.
-  if (!lines[0] || !lines[0].startsWith('version ')) return null;
-  if (!oid || !/^[\w.-]+:[0-9a-f]+$/i.test(oid)) return null;
-  if (!size || !/^\d+$/.test(size)) return null;
+  if (!lines[0] || !lines[0].startsWith('version ')) { return null; }
+  if (!oid || !/^[\w.-]+:[0-9a-f]+$/i.test(oid)) { return null; }
+  if (!size || !/^\d+$/.test(size)) { return null; }
 
   return { version, oid, size: parseInt(size, 10) };
 }

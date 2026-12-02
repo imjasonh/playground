@@ -92,7 +92,7 @@ const state = {
 
 async function fetchJson(path) {
   const response = await fetch(path, { cache: "no-store" });
-  if (!response.ok) throw new Error(`HTTP ${response.status} for ${path}`);
+  if (!response.ok) { throw new Error(`HTTP ${response.status} for ${path}`); }
   return response.json();
 }
 
@@ -130,7 +130,7 @@ function fillYears() {
   const previousThrough = el.throughYear.value;
   el.fromYear.replaceChildren(...years.map(option));
   el.throughYear.replaceChildren(...years.map(option));
-  if (years.length === 0) return;
+  if (years.length === 0) { return; }
   el.fromYear.value = years.includes(Number(previousFrom)) ? previousFrom : String(years[0]);
   const last = String(years[years.length - 1]);
   el.throughYear.value = years.includes(Number(previousThrough)) ? previousThrough : last;
@@ -186,7 +186,7 @@ function renderLegend() {
     input.type = "checkbox";
     input.checked = !state.hiddenWeekdays.has(weekday);
     input.addEventListener("change", () => {
-      if (input.checked) state.hiddenWeekdays.delete(weekday);
+      if (input.checked) { state.hiddenWeekdays.delete(weekday); }
       else state.hiddenWeekdays.add(weekday);
       render();
     });
@@ -218,7 +218,7 @@ function chartPixelWidth() {
 }
 
 function minViewSpan() {
-  if (state.bucketCount <= 2) return 1;
+  if (state.bucketCount <= 2) { return 1; }
   return 1 / (state.bucketCount - 1);
 }
 
@@ -251,7 +251,7 @@ function syncPanBar() {
   const span = state.viewEnd - state.viewStart;
   const zoomed = span < 0.999 && state.bucketCount > 2;
   el.chartPan.hidden = !zoomed;
-  if (!zoomed) return;
+  if (!zoomed) { return; }
   const viewport = el.chartPan.clientWidth || el.chartScroll.clientWidth || 1;
   const inner = Math.max(viewport + 1, viewport / span);
   el.chartPanInner.style.width = `${inner}px`;
@@ -264,7 +264,7 @@ function syncPanBar() {
 
 function drawTrend(line, slug) {
   const trend = trendLine(line.points);
-  if (!trend) return;
+  if (!trend) { return; }
   el.chart.append(
     svgEl("line", {
       class: `trend ${slug}`,
@@ -391,7 +391,7 @@ function renderChart(series, overall) {
       dot.dataset.bucket = point.bucket;
       dot.dataset.weekday = line.weekday;
       el.chart.append(dot);
-      if (point.x < layout.pad.left - 1 || point.x > layout.width - layout.pad.right + 1) continue;
+      if (point.x < layout.pad.left - 1 || point.x > layout.width - layout.pad.right + 1) { continue; }
       state.chartPoints.push({
         x: point.x,
         y: point.y,
@@ -401,13 +401,13 @@ function renderChart(series, overall) {
         count: point.count,
       });
     }
-    if (el.trendDays.checked) drawTrend(line, slug);
+    if (el.trendDays.checked) { drawTrend(line, slug); }
   }
 }
 
 function pointerOnChart(event) {
   const rect = el.chart.getBoundingClientRect();
-  if (rect.width === 0 || rect.height === 0) return null;
+  if (rect.width === 0 || rect.height === 0) { return null; }
   const width = Number(el.chart.getAttribute("width")) || rect.width;
   const height = Number(el.chart.getAttribute("height")) || rect.height;
   return {
@@ -452,9 +452,9 @@ function showTip(event) {
   const tipHeight = el.chartTip.offsetHeight;
   let left = event.clientX - frame.left + 14;
   let top = event.clientY - frame.top - tipHeight - 12;
-  if (left + tipWidth > frame.width - 8) left = event.clientX - frame.left - tipWidth - 14;
-  if (left < 8) left = 8;
-  if (top < 8) top = event.clientY - frame.top + 16;
+  if (left + tipWidth > frame.width - 8) { left = event.clientX - frame.left - tipWidth - 14; }
+  if (left < 8) { left = 8; }
+  if (top < 8) { top = event.clientY - frame.top + 16; }
   el.chartTip.style.left = `${left}px`;
   el.chartTip.style.top = `${top}px`;
 }
@@ -468,7 +468,7 @@ function zoomAt(factor, clientX) {
   const span = state.viewEnd - state.viewStart;
   let nextSpan = span / factor;
   nextSpan = Math.min(1, Math.max(minViewSpan(), nextSpan));
-  if (Math.abs(nextSpan - span) < 1e-4) return;
+  if (Math.abs(nextSpan - span) < 1e-4) { return; }
   const anchor = state.viewStart + fraction * span;
   setView(anchor - fraction * nextSpan, anchor + (1 - fraction) * nextSpan);
   render();
@@ -487,7 +487,7 @@ function unfinishedLink(puzzle) {
   link.rel = "noopener noreferrer";
   link.textContent = formatShortDate(puzzle.date);
   item.append(link);
-  if (puzzle.percentFilled > 0) item.append(` ${formatPercent(puzzle.percentFilled)}`);
+  if (puzzle.percentFilled > 0) { item.append(` ${formatPercent(puzzle.percentFilled)}`); }
   return item;
 }
 
@@ -569,7 +569,7 @@ function renderPartials(puzzles) {
 }
 
 function render() {
-  if (!state.doc) return;
+  if (!state.doc) { return; }
   const range = yearRange();
   const { kept } = selectSolves(state.doc.puzzles, {
     ...range,
@@ -636,8 +636,8 @@ el.zoomReset.addEventListener("click", () => {
 });
 
 el.chart.addEventListener("pointerdown", (event) => {
-  if (event.button !== 0) return;
-  if (state.viewEnd - state.viewStart >= 0.999) return;
+  if (event.button !== 0) { return; }
+  if (state.viewEnd - state.viewStart >= 0.999) { return; }
   pan = {
     id: event.pointerId,
     x: event.clientX,
@@ -656,7 +656,7 @@ el.chart.addEventListener("pointermove", (event) => {
       el.chart.classList.add("is-panning");
       hideTip();
     }
-    if (!pan.moved) return;
+    if (!pan.moved) { return; }
     const rect = el.chart.getBoundingClientRect();
     const span = pan.end - pan.start;
     const delta = rect.width > 0 ? (-dx / rect.width) * span : 0;
@@ -664,11 +664,11 @@ el.chart.addEventListener("pointermove", (event) => {
     render();
     return;
   }
-  if (!el.chart.hidden) showTip(event);
+  if (!el.chart.hidden) { showTip(event); }
 });
 
 function endPan(event) {
-  if (!pan || pan.id !== event.pointerId) return;
+  if (!pan || pan.id !== event.pointerId) { return; }
   pan = null;
   el.chart.classList.remove("is-panning");
 }
@@ -676,11 +676,11 @@ function endPan(event) {
 el.chart.addEventListener("pointerup", endPan);
 el.chart.addEventListener("pointercancel", endPan);
 el.chart.addEventListener("pointerleave", () => {
-  if (!pan) hideTip();
+  if (!pan) { hideTip(); }
 });
 
 el.chart.addEventListener("dblclick", () => {
-  if (state.viewEnd - state.viewStart >= 0.999) return;
+  if (state.viewEnd - state.viewStart >= 0.999) { return; }
   state.viewStart = 0;
   state.viewEnd = 1;
   render();
@@ -689,9 +689,9 @@ el.chart.addEventListener("dblclick", () => {
 el.chartFrame.addEventListener(
   "wheel",
   (event) => {
-    if (el.chart.hidden) return;
+    if (el.chart.hidden) { return; }
     if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
-      if (state.viewEnd - state.viewStart >= 0.999) return;
+      if (state.viewEnd - state.viewStart >= 0.999) { return; }
       event.preventDefault();
       const span = state.viewEnd - state.viewStart;
       const rect = el.chart.getBoundingClientRect();
@@ -707,12 +707,12 @@ el.chartFrame.addEventListener(
 );
 
 el.chartPan.addEventListener("scroll", () => {
-  if (state.syncingPan || pan) return;
+  if (state.syncingPan || pan) { return; }
   const span = state.viewEnd - state.viewStart;
   const maxScroll = el.chartPan.scrollWidth - el.chartPan.clientWidth;
-  if (maxScroll <= 0) return;
+  if (maxScroll <= 0) { return; }
   const start = (el.chartPan.scrollLeft / maxScroll) * (1 - span);
-  if (Math.abs(start - state.viewStart) < 0.001) return;
+  if (Math.abs(start - state.viewStart) < 0.001) { return; }
   state.viewStart = start;
   state.viewEnd = start + span;
   render();

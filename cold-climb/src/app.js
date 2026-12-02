@@ -89,10 +89,10 @@ class TouchStick {
     this.element.style.setProperty("--axis", axis.toFixed(3));
     this.element.style.setProperty("--knob-y", `${Math.round(axis * -25)}px`);
     this.element.setAttribute("aria-valuenow", String(Math.round(axis * 100)));
-    this.element.setAttribute(
-      "aria-valuetext",
-      axis > 0.08 ? "Rising" : axis < -0.08 ? "Lowering" : "Stopped",
-    );
+    let axisLabel = "Stopped";
+    if (axis > 0.08) { axisLabel = "Rising"; }
+    else if (axis < -0.08) { axisLabel = "Lowering"; }
+    this.element.setAttribute("aria-valuetext", axisLabel);
   }
 
   reset() {

@@ -46,11 +46,11 @@ const ROM = readFileSync(`${OUT}/rampart.nes`);
 const sym = {};
 for (const line of readFileSync(SYMS, "utf8").split("\n")) {
   const [kind, addr, name] = line.split(":");
-  if (name) sym[`${kind}:${name}`] = parseInt(addr, 16);
+  if (name) { sym[`${kind}:${name}`] = parseInt(addr, 16); }
 }
 function ram(name) {
   const a = sym[`R:${name}`];
-  if (a === undefined) throw new Error(`no RAM symbol ${name} in ${SYMS}`);
+  if (a === undefined) { throw new Error(`no RAM symbol ${name} in ${SYMS}`); }
   return a;
 }
 const A = {
@@ -123,8 +123,8 @@ const ringLog = [];
 const origWrite = nes.mmap.write.bind(nes.mmap);
 nes.mmap.write = (addr, val) => {
   let reg = -1;
-  if (addr >= 0x2000 && addr < 0x4000) reg = 0x2000 + (addr & 7);
-  else if (addr === 0x4014) reg = 0x4014;
+  if (addr >= 0x2000 && addr < 0x4000) { reg = 0x2000 + (addr & 7); }
+  else if (addr === 0x4014) { reg = 0x4014; }
   if (reg >= 0) {
     frameWrites.push({
       reg,
@@ -148,7 +148,7 @@ function note(kind, detail, shot) {
   f.count++;
   const key = `state${detail.state} phase${detail.phase}${detail.onCard ? " card" : ""}`;
   f.by[key] = (f.by[key] || 0) + 1;
-  if (f.examples.length < 8) f.examples.push(detail);
+  if (f.examples.length < 8) { f.examples.push(detail); }
   if (shot && f.shots < 4) {
     f.shots++;
     save(`${kind}-${f.shots}`);
@@ -184,9 +184,9 @@ function checkWrites() {
   let end = null;
   let drained = 0;
   for (const w of frameWrites) {
-    if (w.sl > 40) break;
-    if (w.reg === 0x2005) end = w;
-    if (w.reg === 0x2007) drained++;
+    if (w.sl > 40) { break; }
+    if (w.reg === 0x2005) { end = w; }
+    if (w.reg === 0x2007) { drained++; }
   }
   if (dma && end && frameNo > 10) {
     nmiTiming.push({ dma: cyc(dma), end: cyc(end), bytes: drained, on: end.on });
@@ -231,11 +231,11 @@ function checkWrites() {
 // where every sprite vanished from a battle board that had them.
 let lastVisible = 0;
 function checkSprites() {
-  if (frameNo < 10) return;
+  if (frameNo < 10) { return; }
   const counts = new Uint8Array(240);
   let visible = 0;
   for (let i = 0; i < 64; i++) {
-    if (ppu.spriteMem[i * 4] < 0xef) visible++;
+    if (ppu.spriteMem[i * 4] < 0xef) { visible++; }
   }
   const board =
     peek(A.state) === ST_BATTLE &&
@@ -248,10 +248,10 @@ function checkSprites() {
   lastVisible = board ? visible : 0;
   for (let i = 0; i < 64; i++) {
     const y = ppu.spriteMem[i * 4];
-    if (y >= 0xef) continue;
+    if (y >= 0xef) { continue; }
     for (let r = 1; r <= 8; r++) {
       const line = y + r;
-      if (line < 240) counts[line]++;
+      if (line < 240) { counts[line]++; }
     }
   }
   let worst = 0;
@@ -288,7 +288,7 @@ let midHandlerWait = false;
 const overrunPcs = {};
 function checkOverrun() {
   midHandlerWait = false;
-  if (frameNo < 10) return false;
+  if (frameNo < 10) { return false; }
   const pc = cpu.REG_PC;
   if (pc >= WAIT_LOOP[0] && pc <= WAIT_LOOP[1]) {
     overrunRun = 0;
@@ -300,7 +300,7 @@ function checkOverrun() {
     return false;
   }
   const shown = ppu.f_bgVisibility === 1 || ppu.f_spVisibility === 1;
-  if (shown) overrunPcs[pc.toString(16)] = (overrunPcs[pc.toString(16)] || 0) + 1;
+  if (shown) { overrunPcs[pc.toString(16)] = (overrunPcs[pc.toString(16)] || 0) + 1; }
   note(`frame-overrun-${shown ? "shown" : "blanked"}`, { ...ctx(), pc: pc.toString(16) }, false);
   overrunRun++;
   return overrunRun >= HANG_FRAMES;
@@ -350,11 +350,11 @@ const BOARD_COLS = Array.from({ length: 24 }, (_, i) => 1 + i);
 // Skips frames that end inside a swap's wait, while the old screen is
 // still showing, and frames with rendering off.
 function checkBoard() {
-  if (peek(A.state) !== ST_BATTLE || peek(A.unblank) !== 0) return;
-  if (midHandlerWait || ppu.f_bgVisibility !== 1) return;
+  if (peek(A.state) !== ST_BATTLE || peek(A.unblank) !== 0) { return; }
+  if (midHandlerWait || ppu.f_bgVisibility !== 1) { return; }
   if (peek(A.onCard)) {
     const snap = snapshot([], []);
-    if (!cardRef || !wasOnCard) cardRef = snap;
+    if (!cardRef || !wasOnCard) { cardRef = snap; }
     else if (snap.some((v, i) => v !== cardRef[i])) {
       note("card-attr-changed", ctx(), true);
       cardRef = snap;
@@ -394,10 +394,10 @@ function pumpInput() {
     cur = { ...queue.shift(), t: 0 };
     nes.buttonDown(1, cur.button);
   }
-  if (!cur) return;
+  if (!cur) { return; }
   cur.t++;
-  if (cur.t === cur.hold) nes.buttonUp(1, cur.button);
-  if (cur.t >= cur.hold + cur.gap) cur = null;
+  if (cur.t === cur.hold) { nes.buttonUp(1, cur.button); }
+  if (cur.t >= cur.hold + cur.gap) { cur = null; }
 }
 
 let gameNo = 0;
@@ -415,9 +415,9 @@ function planTitle() {
   press(B.UP);
   for (let i = rnd(3); i > 0; i--) press(B.RIGHT);
   press(B.DOWN);
-  if (rnd(2)) press(B.RIGHT);
+  if (rnd(2)) { press(B.RIGHT); }
   press(B.DOWN);
-  if (rnd(2)) press(B.RIGHT);
+  if (rnd(2)) { press(B.RIGHT); }
   press(B.START);
 }
 
@@ -445,15 +445,15 @@ function drive() {
   const entered = st !== lastState || ph !== lastPhase;
   lastState = st;
   lastPhase = ph;
-  if (queue.length || cur) return;
+  if (queue.length || cur) { return; }
 
   if (st === ST_TITLE) {
-    if (phaseFrames === 30) planTitle();
+    if (phaseFrames === 30) { planTitle(); }
     return;
   }
   if (st === ST_CUSTOM) {
-    if (phaseFrames === 60) planCustom();
-    if (phaseFrames > 600 && phaseFrames % 120 === 0) press(B.START);
+    if (phaseFrames === 60) { planCustom(); }
+    if (phaseFrames > 600 && phaseFrames % 120 === 0) { press(B.START); }
     return;
   }
   if (ph === P_LOCK && peek(A.lkReady) === 0) {
@@ -467,7 +467,7 @@ function drive() {
   if (ph === P_MOVE && peek(A.actor) === 0) {
     if (phaseFrames % 40 === 20) {
       for (let i = rnd(4); i > 0; i--) press(DIRS[rnd(4)]);
-      if (phaseFrames > 200) press(B.B);
+      if (phaseFrames > 200) { press(B.B); }
       press(B.A);
     }
     return;
@@ -510,7 +510,7 @@ while (gameNo < GAMES && frameNo < MAX_FRAMES) {
       .map((w) => `${w.reg.toString(16)}=${w.val.toString(16)}@${w.sl}`)
       .join(" "),
   });
-  if (ringLog.length > HANG_FRAMES + 40) ringLog.shift();
+  if (ringLog.length > HANG_FRAMES + 40) { ringLog.shift(); }
   checkWrites();
   checkSprites();
   if (checkOverrun()) {

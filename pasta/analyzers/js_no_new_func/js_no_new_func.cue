@@ -35,7 +35,7 @@ js_no_new_func: schema.#Analyzer & {
 			where: [{op: "eq", args: ["@ctor", "Function"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Function constructor"
 		}
 	}
@@ -52,7 +52,7 @@ js_no_new_func: schema.#Analyzer & {
 			where: [{op: "eq", args: ["@fn", "Function"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Function() call"
 		}
 	}

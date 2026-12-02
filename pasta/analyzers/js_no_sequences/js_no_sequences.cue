@@ -31,7 +31,7 @@ js_no_sequences: schema.#Analyzer & {
 			node: "sequence_expression"
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "comma (sequence) expression"
 		}
 	}

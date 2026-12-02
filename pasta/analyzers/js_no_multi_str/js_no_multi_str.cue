@@ -32,7 +32,7 @@ js_no_multi_str: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@_root", "\\\\\n"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "multiline string with a backslash continuation"
 		}
 	}

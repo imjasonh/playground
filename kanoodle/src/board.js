@@ -65,7 +65,7 @@ export function countEmptyCells(board) {
   let count = 0;
   for (const row of board) {
     for (const cell of row) {
-      if (cell === null) count += 1;
+      if (cell === null) { count += 1; }
     }
   }
   return count;

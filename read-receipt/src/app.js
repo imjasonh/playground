@@ -24,7 +24,7 @@ import {wrapWords} from './words.js';
  */
 function byId(id) {
   const element = document.getElementById(id);
-  if (!element) throw new Error(`missing #${id}`);
+  if (!element) { throw new Error(`missing #${id}`); }
   return element;
 }
 
@@ -76,7 +76,7 @@ function markWord(index, className, on) {
 
 /** @param {'compose'|'reading'|'receipt'} view */
 function show(view) {
-  if (view !== 'reading') reader = null;
+  if (view !== 'reading') { reader = null; }
   compose.hidden = view !== 'compose';
   toolbar.hidden = view !== 'reading';
   done.hidden = true;
@@ -121,7 +121,7 @@ function keepInView(word) {
   const height = window.innerHeight;
   const top = Math.max(0, toolbar.getBoundingClientRect().bottom);
   const drift = (rect.top + rect.bottom) / 2 - (top + height) / 2;
-  if (Math.abs(drift) > height * 0.1) window.scrollBy({top: drift});
+  if (Math.abs(drift) > height * 0.1) { window.scrollBy({top: drift}); }
   // Code blocks and tables scroll sideways on their own.
   const box = word.closest('pre, table');
   if (box) {
@@ -143,10 +143,7 @@ async function startReading(text) {
   if (length > MAX_LINK_LENGTH) {
     show('compose');
     showComposeError(
-      `This doc is too long for a receipt link. Its link would be about ` +
-        `${length.toLocaleString()} characters, and the limit is ` +
-        `${MAX_LINK_LENGTH.toLocaleString()}. Ask your agent to make it ` +
-        'shorter?',
+      `This doc is too long for a receipt link. Its link would be about ${length.toLocaleString()} characters, and the limit is ${MAX_LINK_LENGTH.toLocaleString()}. Ask your agent to make it shorter?`,
     );
     return;
   }
@@ -219,7 +216,7 @@ const dateFormat = new Intl.DateTimeFormat(undefined, {
 function describeReading(total, {seconds, finished}) {
   let read = `all ${total.toLocaleString()} words in ${formatDuration(seconds)}`;
   const wpm = wordsPerMinute(total, seconds);
-  if (wpm !== null) read += ` (${wpm.toLocaleString()} words a minute)`;
+  if (wpm !== null) { read += ` (${wpm.toLocaleString()} words a minute)`; }
   return finished ? `${read}, finishing ${dateFormat.format(finished)}` : read;
 }
 
@@ -240,16 +237,12 @@ function judgeReceipt(total, reading) {
   if (!withinSpeedLimit(total, reading.seconds)) {
     return {
       ok: false,
-      message: `This receipt is too fast to be real: ` +
-        `${total.toLocaleString()} words in ` +
-        `${formatDuration(reading.seconds)} is over the limit of ` +
-        `${MAX_WPM} words a minute.`,
+      message: `This receipt is too fast to be real: ${total.toLocaleString()} words in ${formatDuration(reading.seconds)} is over the limit of ${MAX_WPM} words a minute.`,
     };
   }
   return {
     ok: true,
-    message: 'Receipt checks out. The person who sent you this clicked ' +
-      `through ${describeReading(total, reading)}.`,
+    message: `Receipt checks out. The person who sent you this clicked through ${describeReading(total, reading)}.`,
   };
 }
 
@@ -258,7 +251,7 @@ async function finish(finished) {
   const seconds = finished.seconds;
   const end = Math.floor(/** @type {number} */ (finished.finishedAt) / 1000);
   const fragment = await receiptFragment(markdown, seconds, end);
-  if (reader !== finished) return;
+  if (reader !== finished) { return; }
   const href = `${pageAddress()}#${fragment}`;
   doc.classList.remove('reading');
   link.value = href;
@@ -321,10 +314,10 @@ byId('read-yourself').addEventListener('click', () => {
 
 // A click or tap anywhere on the page moves to the next word.
 document.addEventListener('click', (event) => {
-  if (!reader || reader.done || isControl(event.target)) return;
+  if (!reader || reader.done || isControl(event.target)) { return; }
   const target = event.target;
   if (target instanceof Element && target.closest('a')) {
-    if (!doc.contains(target)) return;
+    if (!doc.contains(target)) { return; }
     // Links in the doc only open once it's read.
     event.preventDefault();
   }
@@ -332,11 +325,11 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (!reader || reader.done || !isStepKey(event)) return;
-  if (isControl(event.target)) return;
+  if (!reader || reader.done || !isStepKey(event)) { return; }
+  if (isControl(event.target)) { return; }
   // Held keys still don't scroll the page, but only fresh presses count.
   event.preventDefault();
-  if (!event.repeat) advance(reader);
+  if (!event.repeat) { advance(reader); }
 });
 
 doc.addEventListener('animationend', (event) => {

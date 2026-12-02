@@ -68,7 +68,7 @@ js_object_assign_spread: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "Object.assign({}, x) can be written as {...x}"
-			severity: "hint"
+			severity: "warning"
 		}
 
 		rewrite: edits: [{

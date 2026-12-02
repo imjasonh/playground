@@ -12,15 +12,16 @@ const DOWNLOAD_AFTER = 64 * 1024;
 /** Parse one git progress line, or return null when it isn't one. */
 export function parseGitProgressLine(line) {
   let text = line.trim();
-  if (text.startsWith("remote:")) text = text.slice("remote:".length).trim();
-  if (!text) return null;
+  if (text.startsWith("remote:")) { text = text.slice("remote:".length).trim(); }
+  if (!text) { return null; }
 
   const phase = text.match(
     /^(Enumerating|Counting|Compressing) objects:\s+(?:(\d+)%\s*)?(?:\((\d+)\/(\d+)\)|(\d+))?(?:,\s*done\.)?/,
   );
   if (phase && (phase[2] || phase[3] || phase[5])) {
     const percent = phase[2] != null ? Number(phase[2]) : null;
-    const done = phase[3] != null ? Number(phase[3]) : phase[5] != null ? Number(phase[5]) : null;
+    const doneRaw = phase[3] ?? phase[5];
+    const done = doneRaw != null ? Number(doneRaw) : null;
     const total = phase[4] != null ? Number(phase[4]) : null;
     return {
       stage: phase[1].toLowerCase(),
@@ -33,7 +34,7 @@ export function parseGitProgressLine(line) {
   }
 
   const packed = text.match(/^Total\s+(\d+)\s+\(delta\s+(\d+)\)/);
-  if (!packed) return null;
+  if (!packed) { return null; }
   return {
     stage: "total",
     label: "Pack ready",
@@ -55,7 +56,7 @@ export function createServerProgress() {
       buf = parts.pop() ?? "";
       for (const part of parts) {
         const parsed = parseGitProgressLine(part);
-        if (parsed) current = parsed;
+        if (parsed) { current = parsed; }
       }
       // A chunk often ends mid-update. Trust the tail only once it has a
       // percentage or a count, so "Compressing objects:  1" doesn't count as
@@ -85,17 +86,17 @@ export function tidyServerProgress(text) {
 
 /** Seconds since the activity started, blank under a second. */
 export function formatElapsed(ms) {
-  if (ms < 1000) return "";
+  if (ms < 1000) { return ""; }
   const total = Math.floor(ms / 1000);
   const minutes = Math.floor(total / 60);
   const seconds = total % 60;
-  if (minutes === 0) return `${seconds}s`;
+  if (minutes === 0) { return `${seconds}s`; }
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
 /** Average throughput, blank until a fraction of a second of bytes. */
 export function formatRate(bytes, elapsedMs) {
-  if (elapsedMs < 400 || bytes <= 0) return "";
+  if (elapsedMs < 400 || bytes <= 0) { return ""; }
   return `${formatBytes(Math.round(bytes / (elapsedMs / 1000)))}/s`;
 }
 

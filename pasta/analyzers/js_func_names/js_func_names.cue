@@ -32,7 +32,7 @@ js_func_names: schema.#Analyzer & {
 			absent_fields: ["name"]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "unnamed function expression"
 		}
 	}

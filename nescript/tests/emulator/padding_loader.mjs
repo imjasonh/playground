@@ -77,8 +77,8 @@ export function paddingLoaderReport(romBytes) {
   if (prgPadded !== prgBanks) {
     notes.push(
       `PRG ${prgBanks} x 16 KB is padded to ${prgPadded} banks, so the bank the ` +
-        `mapper wires to $E000-$FFFF becomes $FF filler and the CHR data is read ` +
-        `into PRG space`,
+        'mapper wires to $E000-$FFFF becomes $FF filler and the CHR data is read ' +
+        'into PRG space',
     );
   }
   if (chrPadded !== chrBanks) {

@@ -57,7 +57,7 @@ class FakeWorker {
   }
 
   postMessage(msg) {
-    if (this._dead) return;
+    if (this._dead) { return; }
     if (msg.type === 'begin') {
       this._re = buildPattern(msg.query, msg.options || {}).re;
       this._id = msg.id;
@@ -68,13 +68,13 @@ class FakeWorker {
       const re = msg.id === this._id ? this._re : null;
       const matches = re ? searchContent(dec.decode(msg.bytes), re, msg.limits) : [];
       const reply = { type: 'matches', id: msg.id, reqId: msg.reqId, path: msg.path, matches };
-      if (this._autoDeliver) Promise.resolve().then(() => this._deliver(reply));
+      if (this._autoDeliver) { Promise.resolve().then(() => this._deliver(reply)); }
       else this._queue.push(reply);
     }
   }
 
   _deliver(reply) {
-    if (!this._dead && this.onmessage) this.onmessage({ data: reply });
+    if (!this._dead && this.onmessage) { this.onmessage({ data: reply }); }
   }
 
   flush() {
@@ -84,7 +84,7 @@ class FakeWorker {
 
   fail() {
     this._dead = true;
-    if (this.onerror) this.onerror(new Error('boom'));
+    if (this.onerror) { this.onerror(new Error('boom')); }
   }
 
   terminate() {

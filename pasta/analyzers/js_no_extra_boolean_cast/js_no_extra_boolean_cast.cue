@@ -22,44 +22,109 @@ js_no_extra_boolean_cast: schema.#Analyzer & {
 	doc:     "double negation"
 	facts: {}
 	rules: {
-	js_no_extra_boolean_cast_bang: _base & {
-		name: "js_no_extra_boolean_cast_bang"
-		doc:  "double negation"
-		requires: []
-		provides: []
-		match: {
-			node: "unary_expression"
-			fields: {
-				operator: {capture: "op"}
-				argument: {capture: "arg", pattern: {node: "unary_expression"}}
+		js_no_extra_boolean_cast_bang: _base & {
+			name: "js_no_extra_boolean_cast_bang"
+			doc:  "double negation in a boolean condition"
+			requires: []
+			provides: []
+			match: {
+				node: ["if_statement", "while_statement", "do_statement"]
+				fields: {
+					condition: {
+						node: "parenthesized_expression"
+						children: [{
+							node: "unary_expression"
+							fields: {
+								operator: {capture: "op"}
+								argument: {capture: "arg", pattern: {node: "unary_expression"}}
+							}
+						}]
+					}
+				}
+				where: [
+					{op: "token_eq", args: ["@op", "!"]},
+					{op: "matches", args: ["@arg", "^!"]},
+				]
 			}
-			where: [
-				{op: "token_eq", args: ["@op", "!"]},
-				{op: "matches", args: ["@arg", "^!"]},
-			]
-		}
-		diagnose: {
-			severity: "hint"
-			message:  "double negation"
-		}
-	}
-	js_no_extra_boolean_cast_boolean: _base & {
-		name: "js_no_extra_boolean_cast_boolean"
-		doc:  "Boolean() call"
-		requires: []
-		provides: []
-		match: {
-			node: "call_expression"
-			fields: {
-				function: {capture: "fn", pattern: {node: "identifier"}}
-				arguments: {capture: "args", pattern: {node: "arguments"}}
+			diagnose: {
+				severity: "warning"
+				message:  "redundant double negation in boolean context"
 			}
-			where: [{op: "eq", args: ["@fn", "Boolean"]}]
 		}
-		diagnose: {
-			severity: "hint"
-			message:  "Boolean() call"
+		js_no_extra_boolean_cast_bang_ternary: _base & {
+			name: "js_no_extra_boolean_cast_bang_ternary"
+			doc:  "double negation in a ternary condition"
+			requires: []
+			provides: []
+			match: {
+				node: "ternary_expression"
+				fields: {
+					condition: {
+						node: "unary_expression"
+						fields: {
+							operator: {capture: "op"}
+							argument: {capture: "arg", pattern: {node: "unary_expression"}}
+						}
+					}
+				}
+				where: [
+					{op: "token_eq", args: ["@op", "!"]},
+					{op: "matches", args: ["@arg", "^!"]},
+				]
+			}
+			diagnose: {
+				severity: "warning"
+				message:  "redundant double negation in boolean context"
+			}
 		}
-	}
+		js_no_extra_boolean_cast_boolean: _base & {
+			name: "js_no_extra_boolean_cast_boolean"
+			doc:  "Boolean() call in a boolean condition"
+			requires: []
+			provides: []
+			match: {
+				node: ["if_statement", "while_statement", "do_statement"]
+				fields: {
+					condition: {
+						node: "parenthesized_expression"
+						children: [{
+							node: "call_expression"
+							fields: {
+								function: {capture: "fn", pattern: {node: "identifier"}}
+								arguments: {capture: "args", pattern: {node: "arguments"}}
+							}
+						}]
+					}
+				}
+				where: [{op: "eq", args: ["@fn", "Boolean"]}]
+			}
+			diagnose: {
+				severity: "warning"
+				message:  "redundant Boolean() cast in boolean context"
+			}
+		}
+		js_no_extra_boolean_cast_boolean_ternary: _base & {
+			name: "js_no_extra_boolean_cast_boolean_ternary"
+			doc:  "Boolean() call in a ternary condition"
+			requires: []
+			provides: []
+			match: {
+				node: "ternary_expression"
+				fields: {
+					condition: {
+						node: "call_expression"
+						fields: {
+							function: {capture: "fn", pattern: {node: "identifier"}}
+							arguments: {capture: "args", pattern: {node: "arguments"}}
+						}
+					}
+				}
+				where: [{op: "eq", args: ["@fn", "Boolean"]}]
+			}
+			diagnose: {
+				severity: "warning"
+				message:  "redundant Boolean() cast in boolean context"
+			}
+		}
 	}
 }

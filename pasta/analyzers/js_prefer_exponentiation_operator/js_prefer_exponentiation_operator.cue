@@ -44,7 +44,7 @@ js_prefer_exponentiation_operator: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Math.pow instead of **"
 		}
 	}

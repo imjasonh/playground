@@ -46,7 +46,7 @@ function initMap() {
 
 async function fetchJson(path) {
   const res = await fetch(path, { cache: "no-store" });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${path}`);
+  if (!res.ok) { throw new Error(`HTTP ${res.status} for ${path}`); }
   return res.json();
 }
 
@@ -55,7 +55,7 @@ async function fetchJson(path) {
 async function loadIndex() {
   const urls = ["data/index.json"];
   const published = publishedDataUrl(window.location.pathname, "data/index.json");
-  if (published) urls.push(published);
+  if (published) { urls.push(published); }
   for (const url of urls) {
     try {
       const idx = await fetchJson(url);
@@ -82,7 +82,7 @@ function setBadge(kind, text) {
 }
 
 async function loadDay(date) {
-  if (state.dayCache.has(date)) return state.dayCache.get(date);
+  if (state.dayCache.has(date)) { return state.dayCache.get(date); }
   const day = await fetchJson(`${state.base}/${date}.json`);
   const samples = Array.isArray(day.samples) ? day.samples : [];
   state.dayCache.set(date, { samples, meta: day });
@@ -263,7 +263,7 @@ function renderMap(selection, samples, price, ctx) {
         .addTo(flightLayer);
       drewAny = true;
     }
-    if (drewAny) legendItems.push(a);
+    if (drewAny) { legendItems.push(a); }
   }
 
   renderLegend(legendItems);

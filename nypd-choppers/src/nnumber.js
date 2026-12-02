@@ -33,14 +33,14 @@ function isDigit(ch) {
 // Offset contributed by a 0-, 1-, or 2-letter suffix. Returns null if the
 // suffix contains an invalid character. Range: 0 ("") .. 600 ("ZZ").
 function suffixOffset(suffix) {
-  if (suffix.length === 0) return 0;
+  if (suffix.length === 0) { return 0; }
   const first = CHARSET.indexOf(suffix[0]);
-  if (first < 0) return null;
+  if (first < 0) { return null; }
   let offset = first * 25 + 1;
-  if (suffix.length === 1) return offset;
-  if (suffix.length > 2) return null;
+  if (suffix.length === 1) { return offset; }
+  if (suffix.length > 2) { return null; }
   const second = CHARSET.indexOf(suffix[1]);
-  if (second < 0) return null;
+  if (second < 0) { return null; }
   return offset + second + 1;
 }
 
@@ -51,12 +51,12 @@ function suffixOffset(suffix) {
  * @returns {string|null} e.g. "ACB1F5"
  */
 export function nNumberToIcao(nnumber) {
-  if (typeof nnumber !== "string") return null;
+  if (typeof nnumber !== "string") { return null; }
   const tail = nnumber.trim().toUpperCase();
-  if (tail.length < 2 || tail.length > 6 || tail[0] !== "N") return null;
+  if (tail.length < 2 || tail.length > 6 || tail[0] !== "N") { return null; }
 
   const rest = tail.slice(1);
-  if (!isDigit(rest[0]) || rest[0] === "0") return null;
+  if (!isDigit(rest[0]) || rest[0] === "0") { return null; }
 
   let offset = (Number(rest[0]) - 1) * BUCKET_1;
   const buckets = [BUCKET_2, BUCKET_3, BUCKET_4];
@@ -65,13 +65,13 @@ export function nNumberToIcao(nnumber) {
   // Positions 2-4: each may be a digit (advancing to the next bucket) or the
   // start of the letter suffix (which ends the number).
   for (const bucket of buckets) {
-    if (i >= rest.length) return finish(offset);
+    if (i >= rest.length) { return finish(offset); }
     const ch = rest[i];
     if (CHARSET.includes(ch)) {
       const s = suffixOffset(rest.slice(i));
       return s === null ? null : finish(offset + s);
     }
-    if (!isDigit(ch)) return null;
+    if (!isDigit(ch)) { return null; }
     offset += SUFFIX_STATES + Number(ch) * bucket;
     i += 1;
   }

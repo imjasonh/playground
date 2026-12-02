@@ -60,24 +60,24 @@ export function isPartial(puzzle) {
 }
 
 export function formatSolveTime(seconds) {
-  if (!(seconds > 0) || !Number.isFinite(seconds)) return "";
+  if (!(seconds > 0) || !Number.isFinite(seconds)) { return ""; }
   const total = Math.round(seconds);
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const secs = total % 60;
   const pad = (n) => String(n).padStart(2, "0");
-  if (hours > 0) return `${hours}:${pad(minutes)}:${pad(secs)}`;
+  if (hours > 0) { return `${hours}:${pad(minutes)}:${pad(secs)}`; }
   return `${minutes}:${pad(secs)}`;
 }
 
 export function formatPercent(value) {
-  if (!Number.isFinite(value)) return "0%";
+  if (!Number.isFinite(value)) { return "0%"; }
   return `${Math.round(value)}%`;
 }
 
 export function formatUnsolvedCount(count) {
   const n = count > 0 ? count : 0;
-  if (n === 1) return "1 unsolved puzzle.";
+  if (n === 1) { return "1 unsolved puzzle."; }
   return `${n.toLocaleString("en-US")} unsolved puzzles.`;
 }
 
@@ -94,7 +94,7 @@ export function formatDate(isoDate) {
 
 export function formatUpdated(iso) {
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
+  if (Number.isNaN(date.getTime())) { return ""; }
   return new Intl.DateTimeFormat("en-US", {
     timeZone: "UTC",
     month: "long",
@@ -107,19 +107,19 @@ export function formatUpdated(iso) {
 }
 
 export function median(values) {
-  if (values.length === 0) return null;
+  if (values.length === 0) { return null; }
   const sorted = values.slice().sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
-  if (sorted.length % 2 === 1) return sorted[mid];
+  if (sorted.length % 2 === 1) { return sorted[mid]; }
   return (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 function quantile(sorted, p) {
-  if (sorted.length === 0) return null;
+  if (sorted.length === 0) { return null; }
   const idx = (sorted.length - 1) * p;
   const lo = Math.floor(idx);
   const hi = Math.ceil(idx);
-  if (lo === hi) return sorted[lo];
+  if (lo === hi) { return sorted[lo]; }
   const frac = idx - lo;
   return sorted[lo] * (1 - frac) + sorted[hi] * frac;
 }
@@ -131,7 +131,7 @@ export function excludedDates(raw) {
   const rows = raw && Array.isArray(raw.dates) ? raw.dates : [];
   const dates = new Set();
   for (const row of rows) {
-    if (typeof row === "string" && DATE_RE.test(row)) dates.add(row);
+    if (typeof row === "string" && DATE_RE.test(row)) { dates.add(row); }
   }
   return dates;
 }
@@ -143,7 +143,7 @@ export function fencesByWeekday(puzzles) {
   for (const puzzle of puzzles) {
     const day = weekdayName(puzzle.date);
     const group = groups.get(day);
-    if (group) group.push(puzzle.seconds);
+    if (group) { group.push(puzzle.seconds); }
   }
   const fences = new Map();
   for (const [day, values] of groups) {
@@ -160,9 +160,9 @@ export function fencesByWeekday(puzzles) {
 
 export function maxSecondsFromMinutes(raw) {
   const trimmed = String(raw ?? "").trim();
-  if (trimmed === "") return null;
+  if (trimmed === "") { return null; }
   const minutes = Number(trimmed);
-  if (!Number.isFinite(minutes) || minutes < 0) return null;
+  if (!Number.isFinite(minutes) || minutes < 0) { return null; }
   return minutes * 60;
 }
 
@@ -190,9 +190,9 @@ export function selectSolves(puzzles, options = {}) {
   const excluded = [];
   const pool = [];
   for (const puzzle of puzzles) {
-    if (puzzle.solved !== true || !(puzzle.seconds > 0)) continue;
-    if (puzzle.date < CHART_START) continue;
-    if (!inYearRange(puzzle.date, fromYear, throughYear)) continue;
+    if (puzzle.solved !== true || !(puzzle.seconds > 0)) { continue; }
+    if (puzzle.date < CHART_START) { continue; }
+    if (!inYearRange(puzzle.date, fromYear, throughYear)) { continue; }
     if (listed.has(puzzle.date)) {
       excluded.push({ puzzle, reason: "listed" });
     } else if (maxSeconds != null && puzzle.seconds > maxSeconds) {
@@ -223,7 +223,7 @@ export function selectSolves(puzzles, options = {}) {
 export function bestByWeekday(puzzles) {
   const best = new Map();
   for (const puzzle of puzzles) {
-    if (!(puzzle.seconds > 0)) continue;
+    if (!(puzzle.seconds > 0)) { continue; }
     const day = weekdayName(puzzle.date);
     const current = best.get(day);
     if (
@@ -241,7 +241,7 @@ export function medianByWeekday(puzzles) {
   const groups = new Map(WEEKDAYS.map((day) => [day, []]));
   for (const puzzle of puzzles) {
     const group = groups.get(weekdayName(puzzle.date));
-    if (group) group.push(puzzle.seconds);
+    if (group) { group.push(puzzle.seconds); }
   }
   return WEEKDAYS.map((weekday) => {
     const values = groups.get(weekday);
@@ -256,14 +256,14 @@ export function medianByWeekday(puzzles) {
 export function bucketKey(isoDate, bucket) {
   const year = isoDate.slice(0, 4);
   const month = Number(isoDate.slice(5, 7));
-  if (bucket === "year") return year;
-  if (bucket === "quarter") return `${year}-Q${Math.floor((month - 1) / 3) + 1}`;
+  if (bucket === "year") { return year; }
+  if (bucket === "quarter") { return `${year}-Q${Math.floor((month - 1) / 3) + 1}`; }
   return `${year}-${isoDate.slice(5, 7)}`;
 }
 
 export function bucketLabel(bucket) {
   const quarter = /^(\d{4})-Q([1-4])$/.exec(bucket);
-  if (quarter) return `${quarter[1]} Q${quarter[2]}`;
+  if (quarter) { return `${quarter[1]} Q${quarter[2]}`; }
   const month = /^(\d{4})-(\d{2})$/.exec(bucket);
   if (month) {
     const name = MONTHS_SHORT[Number(month[2]) - 1];
@@ -274,7 +274,7 @@ export function bucketLabel(bucket) {
 
 export function bucketLabelLong(bucket) {
   const quarter = /^(\d{4})-Q([1-4])$/.exec(bucket);
-  if (quarter) return `${quarter[1]} Q${quarter[2]}`;
+  if (quarter) { return `${quarter[1]} Q${quarter[2]}`; }
   const month = /^(\d{4})-(\d{2})$/.exec(bucket);
   if (month) {
     const name = MONTHS[Number(month[2]) - 1];
@@ -304,9 +304,9 @@ export function bucketSpan(bucket) {
 export function placeView(start, span) {
   const width = Math.min(1, Math.max(0, span));
   let next = start;
-  if (next < 0) next = 0;
-  if (next + width > 1) next = 1 - width;
-  if (next < 0) next = 0;
+  if (next < 0) { next = 0; }
+  if (next + width > 1) { next = 1 - width; }
+  if (next < 0) { next = 0; }
   return [next, Math.min(1, next + width)];
 }
 
@@ -330,10 +330,10 @@ export function trendByWeekday(puzzles, bucket) {
   for (const puzzle of puzzles) {
     const day = weekdayName(puzzle.date);
     const byBucket = groups.get(day);
-    if (!byBucket) continue;
+    if (!byBucket) { continue; }
     const key = bucketKey(puzzle.date, bucket);
     const list = byBucket.get(key);
-    if (list) list.push(puzzle.seconds);
+    if (list) { list.push(puzzle.seconds); }
     else byBucket.set(key, [puzzle.seconds]);
   }
   return WEEKDAYS.map((weekday) => {
@@ -351,7 +351,7 @@ export function overallByBucket(puzzles, bucket) {
   for (const puzzle of puzzles) {
     const key = bucketKey(puzzle.date, bucket);
     const list = groups.get(key);
-    if (list) list.push(puzzle.seconds);
+    if (list) { list.push(puzzle.seconds); }
     else groups.set(key, [puzzle.seconds]);
   }
   const points = [...groups.keys()].sort().map((key) => {
@@ -366,7 +366,7 @@ export function trendLine(points) {
   const usable = (points ?? []).filter(
     (point) => Number.isFinite(point.x) && Number.isFinite(point.y),
   );
-  if (usable.length < 2) return null;
+  if (usable.length < 2) { return null; }
   let sumX = 0;
   let sumY = 0;
   let sumXX = 0;
@@ -379,14 +379,14 @@ export function trendLine(points) {
   }
   const n = usable.length;
   const denom = n * sumXX - sumX * sumX;
-  if (denom === 0) return null;
+  if (denom === 0) { return null; }
   const slope = (n * sumXY - sumX * sumY) / denom;
   const intercept = (sumY - slope * sumX) / n;
   let minX = usable[0].x;
   let maxX = usable[0].x;
   for (const point of usable) {
-    if (point.x < minX) minX = point.x;
-    if (point.x > maxX) maxX = point.x;
+    if (point.x < minX) { minX = point.x; }
+    if (point.x > maxX) { maxX = point.x; }
   }
   return {
     x1: minX,
@@ -430,10 +430,10 @@ export function completedSince(puzzles, today) {
     .sort((a, b) => compareIso(a.date, b.date));
   let lastMiss = -1;
   for (let i = 0; i < rows.length; i += 1) {
-    if (!isCompleted(rows[i]) && rows[i].date < today) lastMiss = i;
+    if (!isCompleted(rows[i]) && rows[i].date < today) { lastMiss = i; }
   }
   const first = rows[lastMiss + 1];
-  if (!first || !isCompleted(first)) return null;
+  if (!first || !isCompleted(first)) { return null; }
   return first.date;
 }
 
@@ -441,18 +441,18 @@ export function completedSince(puzzles, today) {
 // completed. Null when there is no run.
 export function currentStreak(puzzles, today) {
   const since = completedSince(puzzles, today);
-  if (!since) return null;
+  if (!since) { return null; }
   let end = since;
   for (const puzzle of puzzles) {
-    if (puzzle.date < since || puzzle.date > today) continue;
-    if (puzzle.date === today && !isCompleted(puzzle)) continue;
-    if (puzzle.date > end) end = puzzle.date;
+    if (puzzle.date < since || puzzle.date > today) { continue; }
+    if (puzzle.date === today && !isCompleted(puzzle)) { continue; }
+    if (puzzle.date > end) { end = puzzle.date; }
   }
   return { since, days: daysBetween(since, end) + 1 };
 }
 
 export function formatStreak(streak) {
-  if (!streak || !(streak.days > 0)) return "";
+  if (!streak || !(streak.days > 0)) { return ""; }
   const days = streak.days === 1
     ? "1 day"
     : `${streak.days.toLocaleString("en-US")} days`;
@@ -464,12 +464,12 @@ export function formatStreak(streak) {
 export function yearBreakdown(puzzles) {
   const years = new Map();
   for (const puzzle of puzzles) {
-    if (puzzle.date < CHART_START) continue;
+    if (puzzle.date < CHART_START) { continue; }
     const year = yearOf(puzzle.date);
-    if (!years.has(year)) years.set(year, { year, total: 0, completed: 0, unfinished: [] });
+    if (!years.has(year)) { years.set(year, { year, total: 0, completed: 0, unfinished: [] }); }
     const row = years.get(year);
     row.total += 1;
-    if (isCompleted(puzzle)) row.completed += 1;
+    if (isCompleted(puzzle)) { row.completed += 1; }
     else row.unfinished.push(puzzle);
   }
   const rows = [...years.values()].sort((a, b) => a.year - b.year);
@@ -494,19 +494,19 @@ export function partialPuzzles(puzzles, sort) {
 }
 
 function compareIso(a, b) {
-  if (a === b) return 0;
-  if (a < b) return -1;
+  if (a === b) { return 0; }
+  if (a < b) { return -1; }
   return 1;
 }
 
 function comparePartial(a, b, sort) {
   if (sort === "percent") {
-    if (a.percentFilled !== b.percentFilled) return b.percentFilled - a.percentFilled;
+    if (a.percentFilled !== b.percentFilled) { return b.percentFilled - a.percentFilled; }
     return compareIso(b.date, a.date);
   }
   if (sort === "weekday") {
     const byDay = weekdayIndex(a.date) - weekdayIndex(b.date);
-    if (byDay !== 0) return byDay;
+    if (byDay !== 0) { return byDay; }
     return compareIso(a.date, b.date);
   }
   return compareIso(b.date, a.date);
@@ -516,13 +516,13 @@ export function niceMinuteStep(maxMinutes) {
   const steps = [1, 2, 5, 10, 15, 20, 30, 60, 120, 180, 240];
   const target = Math.max(maxMinutes, 1) / 4;
   for (const step of steps) {
-    if (step >= target) return step;
+    if (step >= target) { return step; }
   }
   return 360;
 }
 
 export function formatAxisMinutes(minutes) {
-  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}h`;
+  if (minutes >= 60 && minutes % 60 === 0) { return `${minutes / 60}h`; }
   return `${minutes}m`;
 }
 
@@ -531,23 +531,23 @@ function round1(n) {
 }
 
 function pickTicks(buckets, maxTicks) {
-  if (buckets.length <= maxTicks) return buckets.slice();
+  if (buckets.length <= maxTicks) { return buckets.slice(); }
   const ticks = [];
   for (let i = 0; i < maxTicks; i += 1) {
     const idx = Math.round((i * (buckets.length - 1)) / (maxTicks - 1));
     const bucket = buckets[idx];
-    if (ticks[ticks.length - 1] !== bucket) ticks.push(bucket);
+    if (ticks[ticks.length - 1] !== bucket) { ticks.push(bucket); }
   }
   return ticks;
 }
 
 export function viewIndexes(count, viewStart = 0, viewEnd = 1) {
-  if (count <= 1) return [0, Math.max(0, count - 1)];
+  if (count <= 1) { return [0, Math.max(0, count - 1)]; }
   const start = Math.min(Math.max(viewStart, 0), 1);
   const end = Math.min(Math.max(viewEnd, start), 1);
   let i0 = Math.round(start * (count - 1));
   let i1 = Math.round(end * (count - 1));
-  if (i1 <= i0) i1 = Math.min(count - 1, i0 + 1);
+  if (i1 <= i0) { i1 = Math.min(count - 1, i0 + 1); }
   return [i0, i1];
 }
 
@@ -574,8 +574,8 @@ export function chartLayout(series, options = {}) {
   let maxSeconds = 60;
   for (const seriesRow of series) {
     for (const point of seriesRow.points) {
-      if (!visibleSet.has(point.bucket)) continue;
-      if (point.median > maxSeconds) maxSeconds = point.median;
+      if (!visibleSet.has(point.bucket)) { continue; }
+      if (point.median > maxSeconds) { maxSeconds = point.median; }
     }
   }
   const maxMinutes = maxSeconds / 60;
@@ -583,7 +583,7 @@ export function chartLayout(series, options = {}) {
   const yMaxMinutes = Math.max(step, Math.ceil(maxMinutes / step) * step);
   const yMax = yMaxMinutes * 60;
   const xOf = (bucket) => {
-    if (buckets.length <= 1) return pad.left + innerW / 2;
+    if (buckets.length <= 1) { return pad.left + innerW / 2; }
     const index = buckets.indexOf(bucket);
     const span = Math.max(1, i1 - i0);
     return pad.left + ((index - i0) / span) * innerW;
@@ -610,8 +610,8 @@ export function chartLayout(series, options = {}) {
   const picked = pickTicks(visibleBuckets, 6);
   const xTicks = picked.map((bucket, index) => {
     let anchor = "middle";
-    if (picked.length > 1 && index === 0) anchor = "start";
-    if (picked.length > 1 && index === picked.length - 1) anchor = "end";
+    if (picked.length > 1 && index === 0) { anchor = "start"; }
+    if (picked.length > 1 && index === picked.length - 1) { anchor = "end"; }
     return {
       bucket,
       x: round1(xOf(bucket)),

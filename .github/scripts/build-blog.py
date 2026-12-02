@@ -271,9 +271,81 @@ def strip_markup(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_IMG_TAG_RE = re.compile(r"<img\b([^>]*?)/?>(?:\s*</img>)?", re.IGNORECASE)
+_ATTR_RE = re.compile(
+    r"""([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"""
+)
+_HTML_P_START_RE = re.compile(r"^<p(?:\s|>)", re.IGNORECASE)
+_HTML_P_BLOCK_RE = re.compile(r"^<p(?:\s+([^>]*?))?>(.*)</p>\s*$", re.IGNORECASE | re.DOTALL)
+_IMG_ALLOWED_ATTRS = ("src", "alt", "title", "width", "height")
+_DIM_RE = re.compile(r"^\d+(?:%|px)?$", re.IGNORECASE)
+_ALIGN_VALUES = {"left", "center", "right"}
+
+
+def _parse_html_attrs(raw: str) -> dict[str, str] | None:
+    """Parse HTML attribute pairs; return None on malformed or duplicate attrs."""
+    attrs: dict[str, str] = {}
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        while pos < n and raw[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        match = _ATTR_RE.match(raw, pos)
+        if not match:
+            return None
+        name = match.group(1).lower()
+        if name in attrs:
+            return None
+        val = match.group(2)
+        if val is None:
+            val = match.group(3) if match.group(3) is not None else match.group(4)
+        attrs[name] = html.unescape(val)
+        pos = match.end()
+    return attrs
+
+
+def _parse_html_img(raw_attrs: str) -> dict[str, str] | None:
+    """Validate an HTML <img> tag's attributes against a safe allowlist."""
+    attrs = _parse_html_attrs(raw_attrs)
+    if attrs is None:
+        return None
+    if any(k not in _IMG_ALLOWED_ATTRS for k in attrs):
+        return None
+    src = attrs.get("src", "").strip()
+    if not src:
+        return None
+    if urlparse(src).scheme.lower() not in {"", "http", "https"}:
+        return None
+    for dim in ("width", "height"):
+        if dim in attrs and not _DIM_RE.match(attrs[dim].strip()):
+            return None
+    return attrs
+
+
+def _strip_code_for_refs(markdown: str) -> str:
+    text = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    in_fence = False
+    for line in text.split("\n"):
+        if line.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            out.append(line)
+    return re.sub(r"`+[^`]*`+", "", "\n".join(out))
+
+
 def local_asset_refs(markdown: str) -> list[str]:
-    """Relative image destinations referenced in Markdown."""
-    return [m.group(1).strip() for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", markdown)]
+    """Relative image destinations referenced in Markdown or HTML <img> tags."""
+    cleaned = _strip_code_for_refs(markdown)
+    refs = [m.group(1).strip() for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", cleaned)]
+    for match in _IMG_TAG_RE.finditer(cleaned):
+        attrs = _parse_html_img(match.group(1))
+        if attrs is not None:
+            refs.append(attrs["src"].strip())
+    return refs
 
 
 def resolve_local_asset(post_dir: Path, ref: str) -> Path | None:
@@ -526,6 +598,12 @@ def markdown_to_html(
             html_list, i = _render_list(lines, i)
             blocks.append(html_list)
             continue
+        if _HTML_P_START_RE.match(line):
+            html_p = _render_html_p_block(lines, i)
+            if html_p is not None:
+                block, i = html_p
+                blocks.append(block)
+                continue
         para = [line]
         i += 1
         while i < n and lines[i].strip() and not _starts_block(lines[i]):
@@ -542,7 +620,39 @@ def _starts_block(line: str) -> bool:
         return True
     if _UL_RE.match(line) or _OL_RE.match(line):
         return True
+    if _HTML_P_START_RE.match(line):
+        return True
     return False
+
+
+def _render_html_p_block(lines: list[str], start: int) -> tuple[str, int] | None:
+    """Render a safe ``<p [align="..."]>...</p>`` block without double-wrapping."""
+    buf: list[str] = []
+    i = start
+    n = len(lines)
+    while i < n and lines[i].strip():
+        buf.append(lines[i])
+        i += 1
+        if buf[-1].rstrip().lower().endswith("</p>"):
+            break
+    else:
+        return None
+    match = _HTML_P_BLOCK_RE.match(" ".join(buf))
+    if not match:
+        return None
+    raw_attrs = match.group(1)
+    if raw_attrs:
+        attrs = _parse_html_attrs(raw_attrs)
+        if attrs is None or set(attrs) != {"align"}:
+            return None
+        align = attrs["align"].strip().lower()
+        if align not in _ALIGN_VALUES:
+            return None
+        open_tag = f'<p align="{align}">'
+    else:
+        open_tag = "<p>"
+    inner = render_inline(match.group(2).strip())
+    return f"{open_tag}{inner}</p>", i
 
 
 def _render_blockquote(
@@ -583,12 +693,33 @@ def _render_list(lines: list[str], start: int) -> tuple[str, int]:
     return f"<{tag}>\n" + "\n".join(items) + f"\n</{tag}>", i
 
 
+def _consume_html_img(text: str, i: int, out: list[str]) -> int | None:
+    match = _IMG_TAG_RE.match(text, i)
+    if not match:
+        return None
+    attrs = _parse_html_img(match.group(1))
+    if attrs is None:
+        return None
+    parts = [
+        f'{name}="{html.escape(attrs[name].strip(), quote=True)}"'
+        for name in _IMG_ALLOWED_ATTRS
+        if name in attrs
+    ]
+    out.append(f"<img {' '.join(parts)}>")
+    return match.end()
+
+
 def render_inline(text: str) -> str:
     """Render inline Markdown: images, links, code, emphasis, autolinks."""
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
+        if text[i] == "<":
+            consumed = _consume_html_img(text, i, out)
+            if consumed:
+                i = consumed
+                continue
         if text.startswith("![", i):
             consumed = _consume_image(text, i, out)
             if consumed:

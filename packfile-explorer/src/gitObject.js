@@ -12,14 +12,14 @@ export function parseCommit(data) {
   const commit = { tree: null, parents: [], author: null, committer: null, message, headers: [] };
   for (const line of headerText.split("\n")) {
     const sp = line.indexOf(" ");
-    if (sp === -1) continue;
+    if (sp === -1) { continue; }
     const key = line.slice(0, sp);
     const value = line.slice(sp + 1);
     commit.headers.push({ key, value });
-    if (key === "tree") commit.tree = value;
-    else if (key === "parent") commit.parents.push(value);
-    else if (key === "author") commit.author = parseIdentity(value);
-    else if (key === "committer") commit.committer = parseIdentity(value);
+    if (key === "tree") { commit.tree = value; }
+    else if (key === "parent") { commit.parents.push(value); }
+    else if (key === "author") { commit.author = parseIdentity(value); }
+    else if (key === "committer") { commit.committer = parseIdentity(value); }
   }
   return commit;
 }
@@ -27,7 +27,7 @@ export function parseCommit(data) {
 /** Parse a `name <email> timestamp tz` identity line. */
 export function parseIdentity(value) {
   const match = value.match(/^(.*?) <([^>]*)> (\d+) ([+-]\d{4})$/);
-  if (!match) return { raw: value };
+  if (!match) { return { raw: value }; }
   const [, name, email, ts, tz] = match;
   return {
     raw: value,
@@ -48,8 +48,8 @@ const MODE_TYPE = {
 
 /** Map a tree entry mode string to the referenced object type. */
 export function treeEntryType(mode) {
-  if (MODE_TYPE[mode]) return MODE_TYPE[mode];
-  if (mode.startsWith("100")) return "blob";
+  if (MODE_TYPE[mode]) { return MODE_TYPE[mode]; }
+  if (mode.startsWith("100")) { return "blob"; }
   return "blob";
 }
 
@@ -80,13 +80,13 @@ export function parseTag(data) {
   const tag = { object: null, type: null, tag: null, tagger: null, message };
   for (const line of headerText.split("\n")) {
     const sp = line.indexOf(" ");
-    if (sp === -1) continue;
+    if (sp === -1) { continue; }
     const key = line.slice(0, sp);
     const value = line.slice(sp + 1);
-    if (key === "object") tag.object = value;
-    else if (key === "type") tag.type = value;
-    else if (key === "tag") tag.tag = value;
-    else if (key === "tagger") tag.tagger = parseIdentity(value);
+    if (key === "object") { tag.object = value; }
+    else if (key === "type") { tag.type = value; }
+    else if (key === "tag") { tag.tag = value; }
+    else if (key === "tagger") { tag.tagger = parseIdentity(value); }
   }
   return tag;
 }
@@ -95,7 +95,7 @@ export function parseTag(data) {
 export function looksBinary(data) {
   const limit = Math.min(data.length, 8000);
   for (let i = 0; i < limit; i += 1) {
-    if (data[i] === 0) return true;
+    if (data[i] === 0) { return true; }
   }
   return false;
 }

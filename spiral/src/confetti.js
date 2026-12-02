@@ -23,7 +23,7 @@ function prefersReducedMotion() {
 }
 
 function ensureCanvas() {
-  if (canvas) return;
+  if (canvas) { return; }
   canvas = document.createElement("canvas");
   canvas.className = "confetti-layer";
   canvas.setAttribute("aria-hidden", "true");
@@ -34,11 +34,11 @@ function ensureCanvas() {
 }
 
 function resize() {
-  if (!canvas) return;
+  if (!canvas) { return; }
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   canvas.width = Math.floor(window.innerWidth * dpr);
   canvas.height = Math.floor(window.innerHeight * dpr);
-  if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (ctx) { ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
 }
 
 function stop() {
@@ -75,7 +75,7 @@ function spawn(originX, originY, count) {
 }
 
 function tick() {
-  if (!ctx || !canvas) return;
+  if (!ctx || !canvas) { return; }
   const w = window.innerWidth;
   const h = window.innerHeight;
   ctx.clearRect(0, 0, w, h);
@@ -89,7 +89,7 @@ function tick() {
     p.y += p.vy;
     p.rot += p.vr;
     p.life -= 0.006;
-    if (p.life <= 0 || p.y > h + 40) continue;
+    if (p.life <= 0 || p.y > h + 40) { continue; }
 
     ctx.save();
     ctx.translate(p.x, p.y);
@@ -116,8 +116,8 @@ function tick() {
  * @param {Element | null} [originEl]
  */
 export function celebrate(originEl = null) {
-  if (typeof document === "undefined") return;
-  if (prefersReducedMotion()) return;
+  if (typeof document === "undefined") { return; }
+  if (prefersReducedMotion()) { return; }
 
   ensureCanvas();
   let originX = window.innerWidth / 2;
@@ -130,11 +130,11 @@ export function celebrate(originEl = null) {
 
   spawn(originX, originY, 160);
   window.setTimeout(() => {
-    if (!canvas) return;
+    if (!canvas) { return; }
     spawn(originX, originY, 100);
   }, 180);
 
-  if (raf == null) raf = requestAnimationFrame(tick);
+  if (raf == null) { raf = requestAnimationFrame(tick); }
 }
 
 /** Tear down any running celebration. */

@@ -35,7 +35,7 @@ js_no_extend_native: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@lhs", "^(Object|Array|Function|String|Number|Boolean|Date|RegExp|Promise|Map|Set|WeakMap|WeakSet|Error)\\.prototype\\."]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "assignment to a built-in prototype"
 		}
 	}

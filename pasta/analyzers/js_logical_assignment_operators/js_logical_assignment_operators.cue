@@ -46,7 +46,7 @@ js_logical_assignment_operators: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "x = x && y can be x &&= y"
 		}
 	}

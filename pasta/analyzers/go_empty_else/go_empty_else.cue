@@ -36,7 +36,7 @@ go_empty_else: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "empty else branch can be removed"
-			severity: "hint"
+			severity: "warning"
 		}
 
 		// Delete the bytes from the end of the consequence (just after

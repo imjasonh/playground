@@ -27,7 +27,7 @@ export function blobReader(blob) {
     async read(offset, length) {
       const start = Math.max(0, Math.min(offset, blob.size));
       const end = Math.max(start, Math.min(offset + length, blob.size));
-      if (end <= start) return new Uint8Array(0);
+      if (end <= start) { return new Uint8Array(0); }
       return new Uint8Array(await blob.slice(start, end).arrayBuffer());
     },
   };

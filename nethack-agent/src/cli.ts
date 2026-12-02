@@ -33,13 +33,13 @@ The fake screen is not available here. Tests use it without writing notes.
 
 function argValue(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
-  if (idx < 0) return undefined;
+  if (idx < 0) { return undefined; }
   return args[idx + 1];
 }
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  if (args.includes("--help") || args.includes("-h")) usage();
+  if (args.includes("--help") || args.includes("-h")) { usage(); }
 
   const backend = argValue(args, "--backend") ?? "cursor";
   if (backend !== "cursor") {
@@ -119,7 +119,7 @@ async function main(): Promise<void> {
 
 async function appendStepSummary(costReport: string): Promise<void> {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-  if (!summaryPath) return;
+  if (!summaryPath) { return; }
   await appendFile(summaryPath, `## NetHack play\n\n${costReport}\n`);
 }
 

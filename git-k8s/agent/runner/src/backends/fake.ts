@@ -44,20 +44,26 @@ export const fakeBackend: Backend = async (request) => {
     request.log(`fake agent: applied ${fixed} fixes`);
   }
   const where = marked.map((l) => `${l.path}:${l.line}`).join(", ");
-  const answer =
-    marked.length > 0
-      ? {
-          verdict: "fail",
-          summary: `${marked.length} added ${marked.length === 1 ? "line holds" : "lines hold"} ${MARKER}`,
-          reasoning: `The change adds ${MARKER} at ${where}.${request.edit ? " The fake agent deleted those lines." : ""}`,
-        }
-      : fixed > 0
-        ? {
-            verdict: "pass",
-            summary: `applied ${fixed} ${fixed === 1 ? "fix" : "fixes"}`,
-            reasoning: `The fake agent replaced ${fixed} ${fixed === 1 ? "line that holds" : "lines that hold"} ${FIX_MARKER} with the text after it.`,
-          }
-        : { verdict: "pass", summary: `no added lines hold ${MARKER}`, reasoning: `The fake agent found no added line that holds ${MARKER}.` };
+  let answer;
+  if (marked.length > 0) {
+    answer = {
+      verdict: "fail",
+      summary: `${marked.length} added ${marked.length === 1 ? "line holds" : "lines hold"} ${MARKER}`,
+      reasoning: `The change adds ${MARKER} at ${where}.${request.edit ? " The fake agent deleted those lines." : ""}`,
+    };
+  } else if (fixed > 0) {
+    answer = {
+      verdict: "pass",
+      summary: `applied ${fixed} ${fixed === 1 ? "fix" : "fixes"}`,
+      reasoning: `The fake agent replaced ${fixed} ${fixed === 1 ? "line that holds" : "lines that hold"} ${FIX_MARKER} with the text after it.`,
+    };
+  } else {
+    answer = {
+      verdict: "pass",
+      summary: `no added lines hold ${MARKER}`,
+      reasoning: `The fake agent found no added line that holds ${MARKER}.`,
+    };
+  }
   return respond(request, "I read the change.", answer);
 };
 

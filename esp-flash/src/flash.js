@@ -19,7 +19,7 @@ export function toBinaryString(bytes) {
   const chunk = 8192;
   let out = "";
   for (let i = 0; i < bytes.length; i += chunk) {
-    out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    out += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return out;
 }

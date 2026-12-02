@@ -35,7 +35,7 @@ js_default_param_last: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "default parameter followed by a required parameter"
 		}
 	}

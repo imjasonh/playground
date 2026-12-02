@@ -15,7 +15,7 @@ export function parseAction(text: string): ParseResult {
   }
   for (let i = objects.length - 1; i >= 0; i--) {
     const parsed = asAction(objects[i]);
-    if (parsed.ok) return parsed;
+    if (parsed.ok) { return parsed; }
   }
   return { ok: false, error: "JSON object is not an action" };
 }
@@ -126,8 +126,8 @@ function asAction(value: unknown): ParseResult {
 function hasDisallowedControl(keys: string): boolean {
   for (const ch of keys) {
     const code = ch.codePointAt(0) ?? 0;
-    if (code === 0x1b || code === 0x0a || code === 0x0d || code === 0x09) continue;
-    if (code < 0x20 || code === 0x7f) return true;
+    if (code === 0x1b || code === 0x0a || code === 0x0d || code === 0x09) { continue; }
+    if (code < 0x20 || code === 0x7f) { return true; }
   }
   return false;
 }
@@ -179,7 +179,7 @@ function matchingBrace(text: string, start: number): number {
       depth += 1;
     } else if (ch === "}") {
       depth -= 1;
-      if (depth === 0) return i;
+      if (depth === 0) { return i; }
     }
   }
   return -1;
@@ -199,7 +199,7 @@ export function screenDiff(prev: string, next: string): string {
       lines.push(`+ ${right}`);
     }
   }
-  if (lines.length === 0) return "";
+  if (lines.length === 0) { return ""; }
   if (lines.length > 40) {
     return `${lines.slice(0, 40).join("\n")}\n(truncated)`;
   }

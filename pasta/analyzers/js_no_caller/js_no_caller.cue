@@ -39,7 +39,7 @@ js_no_caller: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "arguments.callee or arguments.caller"
 		}
 	}

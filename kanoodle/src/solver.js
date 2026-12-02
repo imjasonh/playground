@@ -32,7 +32,7 @@ function piecesOnBoard(board) {
   const set = new Set();
   for (const row of board) {
     for (const cell of row) {
-      if (cell) set.add(cell);
+      if (cell) { set.add(cell); }
     }
   }
   return set;

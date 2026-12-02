@@ -141,7 +141,7 @@ export async function decodeSignalCompressed(token) {
 // then fall back to decompression. Returns { type, sdp } or throws.
 export async function decodeAnySignal(token) {
   const plain = safeDecodeSignal(token);
-  if (plain) return plain;
+  if (plain) { return plain; }
   return decodeSignalCompressed(token);
 }
 
@@ -168,9 +168,9 @@ export async function buildCompressedLink(baseUrl, description) {
 // Pull a signaling token out of a full URL's hash, preferring the compressed
 // (`z`) key and falling back to the plain (`c`) key. Returns null if absent.
 export function tokenFromUrl(url) {
-  if (typeof url !== "string") return null;
+  if (typeof url !== "string") { return null; }
   const hashIndex = url.indexOf("#");
-  if (hashIndex === -1) return null;
+  if (hashIndex === -1) { return null; }
   const hash = url.slice(hashIndex + 1);
   const params = new URLSearchParams(hash);
   const token = params.get(COMPRESSED_KEY) || params.get(LINK_KEY);
@@ -180,12 +180,12 @@ export function tokenFromUrl(url) {
 // Accept whatever a user pastes — a full invite link or a bare token — and
 // return just the token. Returns null when nothing usable is found.
 export function extractToken(input) {
-  if (typeof input !== "string") return null;
+  if (typeof input !== "string") { return null; }
   const trimmed = input.trim();
-  if (trimmed.length === 0) return null;
+  if (trimmed.length === 0) { return null; }
   if (trimmed.includes("#")) {
     const fromHash = tokenFromUrl(trimmed);
-    if (fromHash) return fromHash;
+    if (fromHash) { return fromHash; }
   }
   // Otherwise assume the whole string is the token itself.
   return trimmed;

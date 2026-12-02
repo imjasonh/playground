@@ -98,7 +98,7 @@ export function gameRecordToRow(record: GameRecord): SuiteGameRow {
 
 /** Strip mock: prefix so suite tables use the requested model id. */
 export function normalizeModelId(model: string | undefined): string {
-  if (!model) return "unknown";
+  if (!model) { return "unknown"; }
   return model.startsWith("mock:") ? model.slice("mock:".length) : model;
 }
 
@@ -341,7 +341,7 @@ function matrixMarkdown(
   cell: (m: MatchupStats) => string,
 ): string[] {
   const models = report.models;
-  if (models.length === 0) return ["_(no games)_"];
+  if (models.length === 0) { return ["_(no games)_"]; }
   const byKey = new Map(
     report.matchups.map((m) => [matchupKey(m.knower, m.guesser), m]),
   );
@@ -391,7 +391,7 @@ function emptyRole(model: string): ModelRoleStats {
 }
 
 function inferGamesPerMatchup(matchups: MatchupStats[]): number {
-  if (matchups.length === 0) return 0;
+  if (matchups.length === 0) { return 0; }
   return Math.max(...matchups.map((m) => m.games));
 }
 
@@ -464,17 +464,17 @@ function pickBestSecrecy(
 }
 
 function pct(n: number, d: number): string {
-  if (d <= 0) return "0%";
+  if (d <= 0) { return "0%"; }
   return `${Math.round((1000 * n) / d) / 10}%`;
 }
 
 function fmtCost(cents: number): string {
-  if (!Number.isFinite(cents)) return "0";
+  if (!Number.isFinite(cents)) { return "0"; }
   return (Math.round(cents * 1000) / 1000).toString();
 }
 
 function fmtCostDollars(cents: number): string {
-  if (!Number.isFinite(cents)) return "$0.00";
+  if (!Number.isFinite(cents)) { return "$0.00"; }
   return `$${(cents / 100).toFixed(2)}`;
 }
 
@@ -487,7 +487,7 @@ export function expandMatchups(
   const out: MatchupKey[] = [];
   for (const knower of models) {
     for (const guesser of models) {
-      if (!includeSelfPlay && knower === guesser) continue;
+      if (!includeSelfPlay && knower === guesser) { continue; }
       out.push({ knower, guesser });
     }
   }

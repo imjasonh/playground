@@ -74,14 +74,14 @@ export class Narrator extends EventTarget {
 
   /** Stops speaking and remembers the current cue. */
   pause() {
-    if (!this.active || this.paused) return;
+    if (!this.active || this.paused) { return; }
     this.paused = true;
     this.halt();
   }
 
   /** Speaks the paused cue again from its start. */
   resume() {
-    if (!this.active || !this.paused) return;
+    if (!this.active || !this.paused) { return; }
     this.paused = false;
     this.speakCurrent();
   }
@@ -112,7 +112,7 @@ export class Narrator extends EventTarget {
 
   /** Says the current cue again so a new setting takes effect. */
   restart() {
-    if (!this.active || this.paused) return;
+    if (!this.active || this.paused) { return; }
     this.halt();
     this.speakCurrent();
   }
@@ -156,9 +156,9 @@ export class Narrator extends EventTarget {
     const u = new this.Utterance(text);
     u.rate = this.rate;
     u.lang = this.voice?.lang || this.lang;
-    if (this.voice) u.voice = this.voice;
+    if (this.voice) { u.voice = this.voice; }
     u.onboundary = (e) => {
-      if (token !== this.token || e.name === 'sentence') return;
+      if (token !== this.token || e.name === 'sentence') { return; }
       this.dispatchEvent(
         new CustomEvent('word', {
           detail: {index, charIndex: e.charIndex, charLength: e.charLength},
@@ -167,8 +167,8 @@ export class Narrator extends EventTarget {
     };
     u.onend = () => this.advance(token);
     u.onerror = (e) => {
-      if (token !== this.token) return;
-      if (e.error === 'interrupted' || e.error === 'canceled') return;
+      if (token !== this.token) { return; }
+      if (e.error === 'interrupted' || e.error === 'canceled') { return; }
       this.utterance = null;
       this.clearTimers();
       this.dispatchEvent(
@@ -186,12 +186,12 @@ export class Narrator extends EventTarget {
     );
     if (this.voice && this.voice.localService === false) {
       this.keepalive = this.timer.setInterval(() => {
-        if (token !== this.token || !this.synth.speaking) return;
+        if (token !== this.token || !this.synth.speaking) { return; }
         this.synth.pause();
         this.synth.resume();
       }, KEEPALIVE_MS);
     }
-    if (this.synth.paused) this.synth.resume();
+    if (this.synth.paused) { this.synth.resume(); }
     this.synth.speak(u);
   }
 
@@ -205,7 +205,7 @@ export class Narrator extends EventTarget {
 
   /** @param {number} token */
   advance(token) {
-    if (token !== this.token) return;
+    if (token !== this.token) { return; }
     this.clearTimers();
     this.utterance = null;
     this.index++;

@@ -36,7 +36,7 @@ js_object_shorthand: schema.#Analyzer & {
 			where: [{op: "same_ident", args: ["@key", "@val"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "object property that can be shorthand"
 		}
 	}

@@ -68,7 +68,7 @@ export function createViewer(ctx) {
     clearCurrent();
     dom.viewerHead.hidden = false;
     renderFilePath(path);
-    if (dom.fileHistoryBtn) dom.fileHistoryBtn.hidden = false;
+    if (dom.fileHistoryBtn) { dom.fileHistoryBtn.hidden = false; }
     // The file type (and thus whether blame applies) isn't known yet.
     showBlameButton(false);
     dom.fileInfo.textContent = 'Loading…';
@@ -85,7 +85,7 @@ export function createViewer(ctx) {
 
   /** Show/hide the Blame action — only meaningful for blame-capable sources. */
   function showBlameButton(visible) {
-    if (!dom.fileBlameBtn) return;
+    if (!dom.fileBlameBtn) { return; }
     const canBlame = typeof ctx.canBlame === 'function' ? ctx.canBlame() : false;
     dom.fileBlameBtn.hidden = !(visible && canBlame);
   }
@@ -196,7 +196,7 @@ export function createViewer(ctx) {
     // "Copy contents"; `lines` was trimmed only for display.
     setCurrent(path, bytes, decoded);
     gutter.addEventListener('click', onGutterClick);
-    if (target) applyLineSelection(target, { scroll: true, notify: false });
+    if (target) { applyLineSelection(target, { scroll: true, notify: false }); }
   }
 
   /**
@@ -266,7 +266,7 @@ export function createViewer(ctx) {
     }
     const frag = document.createDocumentFragment();
     for (const token of highlight(source, grammar)) {
-      if (token.type) frag.appendChild(el('span', `tok-${token.type}`, token.text));
+      if (token.type) { frag.appendChild(el('span', `tok-${token.type}`, token.text)); }
       else frag.appendChild(document.createTextNode(token.text));
     }
     code.replaceChildren(frag);
@@ -281,9 +281,9 @@ export function createViewer(ctx) {
   }
 
   function onGutterClick(event) {
-    if (!text) return;
+    if (!text) { return; }
     const { lineH, padTop } = lineMetrics();
-    if (!lineH) return;
+    if (!lineH) { return; }
     const clicked = Math.floor((event.offsetY - padTop) / lineH) + 1;
     const line = Math.max(1, Math.min(clicked, text.count));
     // Shift-click extends from the existing anchor into a range.
@@ -300,7 +300,7 @@ export function createViewer(ctx) {
    * @param {{scroll?: boolean, notify?: boolean}} [opts]
    */
   function applyLineSelection(range, { scroll = false, notify = false } = {}) {
-    if (!text) return;
+    if (!text) { return; }
     const start = Math.max(1, Math.min(range.start, text.count));
     const end = Math.max(start, Math.min(range.end, text.count));
     text.range = { start, end };
@@ -317,7 +317,7 @@ export function createViewer(ctx) {
     }
     // Keep the "Open on host" link pointing at the current selection.
     refreshOpenLink();
-    if (notify && typeof ctx.onLinesChange === 'function') ctx.onLinesChange(text.range);
+    if (notify && typeof ctx.onLinesChange === 'function') { ctx.onLinesChange(text.range); }
   }
 
   /** The path of the text file currently shown, or null. */
@@ -402,7 +402,7 @@ export function createViewer(ctx) {
       link.type = 'button';
       link.title = `Open ${resolved}`;
       link.addEventListener('click', () => {
-        if (typeof ctx.openFile === 'function') ctx.openFile(resolved);
+        if (typeof ctx.openFile === 'function') { ctx.openFile(resolved); }
       });
       line.appendChild(link);
     } else {
@@ -422,7 +422,7 @@ export function createViewer(ctx) {
     text = null;
     dom.viewerHead.hidden = false;
     renderFilePath(path);
-    if (dom.fileHistoryBtn) dom.fileHistoryBtn.hidden = false;
+    if (dom.fileHistoryBtn) { dom.fileHistoryBtn.hidden = false; }
     showBlameButton(false); // a submodule has no lines to attribute
     // No blob: copy the path, but there's nothing to copy-as-text, download, or
     // open as a file on the host.
@@ -453,17 +453,17 @@ export function createViewer(ctx) {
       }
       notice.appendChild(line);
     }
-    if (meta.oid) notice.appendChild(el('p', 'submodule-oid', `Pinned at ${meta.oid}`));
+    if (meta.oid) { notice.appendChild(el('p', 'submodule-oid', `Pinned at ${meta.oid}`)); }
     dom.viewerBody.replaceChildren(notice);
   }
 
   /** Best-effort https URL for a submodule's remote (so the link is clickable). */
   function webUrlForRemote(url) {
-    if (typeof url !== 'string') return null;
+    if (typeof url !== 'string') { return null; }
     const scp = url.match(/^git@([^:]+):(.+?)(?:\.git)?\/?$/);
-    if (scp) return `https://${scp[1]}/${scp[2]}`;
+    if (scp) { return `https://${scp[1]}/${scp[2]}`; }
     const m = url.match(/^(?:https?|git|ssh):\/\/(?:[^@/]+@)?([^/]+)\/(.+?)(?:\.git)?\/?$/);
-    if (m) return `https://${m[1]}/${m[2]}`;
+    if (m) { return `https://${m[1]}/${m[2]}`; }
     return null;
   }
 
@@ -477,7 +477,7 @@ export function createViewer(ctx) {
     clearCurrent(); // a diff isn't a single file: no copy/download/open
     dom.viewerHead.hidden = false;
     dom.filePath.replaceChildren(el('span', 'name', title));
-    if (dom.fileHistoryBtn) dom.fileHistoryBtn.hidden = true; // a diff isn't a file
+    if (dom.fileHistoryBtn) { dom.fileHistoryBtn.hidden = true; } // a diff isn't a file
     showBlameButton(false); // nor blame
     dom.fileInfo.textContent = subtitle || '';
   }
@@ -509,15 +509,15 @@ export function createViewer(ctx) {
     const counts = { added: 0, removed: 0, modified: 0 };
     for (const c of changes) counts[c.status] = (counts[c.status] || 0) + 1;
     const parts = [];
-    if (counts.added) parts.push(`${counts.added} added`);
-    if (counts.modified) parts.push(`${counts.modified} modified`);
-    if (counts.removed) parts.push(`${counts.removed} removed`);
+    if (counts.added) { parts.push(`${counts.added} added`); }
+    if (counts.modified) { parts.push(`${counts.modified} modified`); }
+    if (counts.removed) { parts.push(`${counts.removed} removed`); }
     return parts.join(' · ') || `${changes.length} files`;
   }
 
   function statusGlyph(status) {
-    if (status === 'added') return 'A';
-    if (status === 'removed') return 'D';
+    if (status === 'added') { return 'A'; }
+    if (status === 'removed') { return 'D'; }
     return 'M';
   }
 
@@ -540,7 +540,7 @@ export function createViewer(ctx) {
       body.hidden = !open;
       head.setAttribute('aria-expanded', String(open));
       head.classList.toggle('open', open);
-      if (!open || loaded) return;
+      if (!open || loaded) { return; }
       loaded = true;
       body.replaceChildren(el('div', 'notice', 'Loading diff…'));
       let result;
@@ -550,7 +550,7 @@ export function createViewer(ctx) {
         body.replaceChildren(el('div', 'notice', `Diff unavailable: ${err.message}`));
         return;
       }
-      if (!body.isConnected) return; // navigated away while loading
+      if (!body.isConnected) { return; } // navigated away while loading
       renderFileDiff(body, result);
     });
     return wrap;
@@ -574,7 +574,9 @@ export function createViewer(ctx) {
       const line = el('div', `diff-row ${row.type}`);
       line.appendChild(el('span', 'diff-ln', row.oldLine == null ? '' : String(row.oldLine)));
       line.appendChild(el('span', 'diff-ln', row.newLine == null ? '' : String(row.newLine)));
-      const sign = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
+      let sign = ' ';
+      if (row.type === 'add') { sign = '+'; }
+      else if (row.type === 'del') { sign = '-'; }
       line.appendChild(el('span', 'diff-text', `${sign} ${row.text}`));
       rows.appendChild(line);
     }
@@ -591,7 +593,7 @@ export function createViewer(ctx) {
     text = null;
     dom.viewerHead.hidden = false;
     renderFilePath(path);
-    if (dom.fileHistoryBtn) dom.fileHistoryBtn.hidden = false;
+    if (dom.fileHistoryBtn) { dom.fileHistoryBtn.hidden = false; }
     showBlameButton(true);
     // Keep copy-path available on the file; there are no bytes loaded for blame.
     setCurrent(path, null, null, { web: false });
@@ -613,7 +615,7 @@ export function createViewer(ctx) {
     text = null;
     dom.viewerHead.hidden = false;
     renderFilePath(path);
-    if (dom.fileHistoryBtn) dom.fileHistoryBtn.hidden = false;
+    if (dom.fileHistoryBtn) { dom.fileHistoryBtn.hidden = false; }
     showBlameButton(true);
     setCurrent(path, null, null, { web: false });
 
@@ -622,7 +624,7 @@ export function createViewer(ctx) {
     const back = el('button', 'btn ghost small', '\u2190 Back to file');
     back.type = 'button';
     back.addEventListener('click', () => {
-      if (typeof ctx.openFile === 'function') ctx.openFile(path);
+      if (typeof ctx.openFile === 'function') { ctx.openFile(path); }
     });
     toolbar.appendChild(back);
     wrap.appendChild(toolbar);
@@ -645,7 +647,7 @@ export function createViewer(ctx) {
       const line = el('div', 'blame-row');
       const chipCell = el('div', 'blame-commit-cell');
       // One chip per contiguous run of the same commit, like git blame.
-      if (commit.oid !== prevOid) chipCell.appendChild(buildBlameChip(commit, onOpenCommit));
+      if (commit.oid !== prevOid) { chipCell.appendChild(buildBlameChip(commit, onOpenCommit)); }
       line.appendChild(chipCell);
       line.appendChild(el('span', 'blame-ln', String(i + 1)));
       // A non-breaking space keeps blank source lines from collapsing to 0 height.
@@ -688,7 +690,7 @@ export function createViewer(ctx) {
         copyToClipboard(current && current.text, 'Contents copied')
       );
     }
-    if (dom.fileDownloadBtn) dom.fileDownloadBtn.addEventListener('click', downloadCurrent);
+    if (dom.fileDownloadBtn) { dom.fileDownloadBtn.addEventListener('click', downloadCurrent); }
     // The Blame button is wired in the controller (next to History, the action
     // it most resembles). Binding it here too would run blame twice per click.
   }
@@ -716,16 +718,16 @@ export function createViewer(ctx) {
 
   /** Show/hide each header action to match the active file. */
   function refreshActions() {
-    if (dom.fileCopyPathBtn) dom.fileCopyPathBtn.hidden = !(current && current.path);
-    if (dom.fileDownloadBtn) dom.fileDownloadBtn.hidden = !(current && current.bytes);
-    if (dom.fileCopyBtn) dom.fileCopyBtn.hidden = !(current && current.text != null);
+    if (dom.fileCopyPathBtn) { dom.fileCopyPathBtn.hidden = !(current && current.path); }
+    if (dom.fileDownloadBtn) { dom.fileDownloadBtn.hidden = !(current && current.bytes); }
+    if (dom.fileCopyBtn) { dom.fileCopyBtn.hidden = !(current && current.text != null); }
     refreshOpenLink();
   }
 
   /** Point the "Open" link at the active file on its host, or hide it. */
   function refreshOpenLink() {
     const a = dom.fileOpenBtn;
-    if (!a) return;
+    if (!a) { return; }
     let url = null;
     if (current && current.web && typeof ctx.fileWebUrl === 'function') {
       const lines = text && text.path === current.path ? text.range : null;
@@ -746,9 +748,9 @@ export function createViewer(ctx) {
   function hostLabelFromUrl(url) {
     try {
       const host = new URL(url).hostname;
-      if (host === 'github.com') return 'GitHub';
-      if (host === 'bitbucket.org') return 'Bitbucket';
-      if (host === 'gitlab.com' || host.startsWith('gitlab.')) return 'GitLab';
+      if (host === 'github.com') { return 'GitHub'; }
+      if (host === 'bitbucket.org') { return 'Bitbucket'; }
+      if (host === 'gitlab.com' || host.startsWith('gitlab.')) { return 'GitLab'; }
       return host;
     } catch {
       return 'the host';
@@ -756,7 +758,7 @@ export function createViewer(ctx) {
   }
 
   async function copyToClipboard(value, okMessage) {
-    if (value == null) return;
+    if (value == null) { return; }
     const clip = typeof navigator !== 'undefined' ? navigator.clipboard : null;
     if (!clip || typeof clip.writeText !== 'function') {
       toast('Clipboard is unavailable in this browser.', 'error');
@@ -772,7 +774,7 @@ export function createViewer(ctx) {
 
   /** Save the active file's raw bytes to disk via a transient object URL. */
   function downloadCurrent() {
-    if (!current || !current.bytes) return;
+    if (!current || !current.bytes) { return; }
     const blob = new Blob([current.bytes]);
     const url = URL.createObjectURL(blob);
     const a = el('a');
@@ -785,7 +787,7 @@ export function createViewer(ctx) {
   }
 
   function toast(message, type) {
-    if (typeof ctx.toast === 'function') ctx.toast(message, type);
+    if (typeof ctx.toast === 'function') { ctx.toast(message, type); }
   }
 
   /** A shimmer placeholder shown while a file's bytes are being fetched. */

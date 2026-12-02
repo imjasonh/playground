@@ -13,7 +13,7 @@ export function buildPrefix(encode, ids, question, headMaxLength = 192) {
   let headIds = encode(`${question.type} question: ${instructions}`);
 
   let optionIds = options.map((option) => {
-    const text = " " + option.split(maskTok).join(" ");
+    const text = ` ${option.split(maskTok).join(" ")}`;
     return [ids.mask, ...encode(text).slice(0, OPTION_TOKEN_CAP)];
   });
 

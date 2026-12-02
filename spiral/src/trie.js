@@ -41,7 +41,7 @@ export function wordBreak(
   const n = text.length;
 
   function seamAllowed(endExclusive) {
-    if (!forbiddenSeams || endExclusive >= n) return true;
+    if (!forbiddenSeams || endExclusive >= n) { return true; }
     return !forbiddenSeams.has(n - endExclusive);
   }
 
@@ -49,19 +49,19 @@ export function wordBreak(
   const prevWord = new Array(n + 1).fill("");
   prev[0] = -2;
   for (let i = 0; i < n; i += 1) {
-    if (prev[i] === -1) continue;
+    if (prev[i] === -1) { continue; }
     const upper = Math.min(n, i + maxLen);
     for (let j = i + minLen; j <= upper; j += 1) {
-      if (prev[j] !== -1) continue;
+      if (prev[j] !== -1) { continue; }
       const piece = text.slice(i, j);
-      if (!wordSet.has(piece)) continue;
-      if (forbiddenWords?.has(piece)) continue;
-      if (!seamAllowed(j)) continue;
+      if (!wordSet.has(piece)) { continue; }
+      if (forbiddenWords?.has(piece)) { continue; }
+      if (!seamAllowed(j)) { continue; }
       prev[j] = i;
       prevWord[j] = piece;
     }
   }
-  if (prev[n] === -1) return null;
+  if (prev[n] === -1) { return null; }
 
   const words = [];
   for (let i = n; i > 0; i = prev[i]) {
@@ -84,7 +84,7 @@ export function isValidOutwardSuffix(
   maxLen = 8,
 ) {
   const n = rev.length;
-  if (n === 0) return true;
+  if (n === 0) { return true; }
 
   const canBreakFrom = new Array(n + 1).fill(false);
   canBreakFrom[n] = true;
@@ -98,10 +98,10 @@ export function isValidOutwardSuffix(
     }
   }
 
-  if (canBreakFrom[0]) return true;
+  if (canBreakFrom[0]) { return true; }
 
   for (let i = 1; i <= Math.min(n, maxLen - 1); i += 1) {
-    if (canBreakFrom[i] && suffixSet.has(rev.slice(0, i))) return true;
+    if (canBreakFrom[i] && suffixSet.has(rev.slice(0, i))) { return true; }
   }
   return false;
 }

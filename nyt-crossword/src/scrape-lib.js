@@ -10,7 +10,7 @@ export const CHUNK_DAYS = 100;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function isIsoDate(value) {
-  if (typeof value !== "string" || !DATE_RE.test(value)) return false;
+  if (typeof value !== "string" || !DATE_RE.test(value)) { return false; }
   const [year, month, day] = value.split("-").map(Number);
   const date = new Date(Date.UTC(year, month - 1, day));
   return (
@@ -79,7 +79,7 @@ export function idBatches(ids, size = STATE_BATCH) {
 export function cookieValue(raw) {
   const trimmed = String(raw ?? "").trim();
   const prefix = "NYT-S=";
-  if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length).trim();
+  if (trimmed.startsWith(prefix)) { return trimmed.slice(prefix.length).trim(); }
   return trimmed;
 }
 
@@ -88,12 +88,12 @@ export function cookieHeader(raw) {
 }
 
 export function listItemToPuzzle(item) {
-  if (!item || typeof item !== "object") return null;
+  if (!item || typeof item !== "object") { return null; }
   const publish = item.publish_type;
-  if (typeof publish === "string" && publish.toLowerCase() !== "daily") return null;
-  if (!isIsoDate(item.print_date)) return null;
+  if (typeof publish === "string" && publish.toLowerCase() !== "daily") { return null; }
+  if (!isIsoDate(item.print_date)) { return null; }
   const id = Number(item.puzzle_id);
-  if (!Number.isInteger(id)) return null;
+  if (!Number.isInteger(id)) { return null; }
   const percent = Number(item.percent_filled);
   // A grid under 100% filled is not a solve, whatever the flag says.
   // completed.json is the exception, applied in mergeListed.
@@ -113,7 +113,7 @@ export function completedDates(raw) {
   const rows = raw && Array.isArray(raw.dates) ? raw.dates : [];
   const dates = new Set();
   for (const row of rows) {
-    if (isIsoDate(row)) dates.add(row);
+    if (isIsoDate(row)) { dates.add(row); }
   }
   return dates;
 }
@@ -121,10 +121,10 @@ export function completedDates(raw) {
 // Marks dates in completed.json solved and full. Other puzzles stay as they
 // are. Seconds are left alone.
 export function applyCompleted(puzzles, dates) {
-  if (!dates || dates.size === 0) return puzzles ?? [];
+  if (!dates || dates.size === 0) { return puzzles ?? []; }
   return (puzzles ?? []).map((puzzle) => {
-    if (!dates.has(puzzle.date)) return puzzle;
-    if (puzzle.solved === true && puzzle.percentFilled === 100) return puzzle;
+    if (!dates.has(puzzle.date)) { return puzzle; }
+    if (puzzle.solved === true && puzzle.percentFilled === 100) { return puzzle; }
     return { ...puzzle, solved: true, percentFilled: 100 };
   });
 }
@@ -137,11 +137,11 @@ export function isFinished(puzzle) {
 }
 
 export function needsGameFetch(prev, listed) {
-  if (isFinished(prev)) return false;
+  if (isFinished(prev)) { return false; }
   const progressed = listed.solved === true || listed.percentFilled > 0;
-  if (!prev) return progressed;
-  if (prev.solved !== listed.solved || prev.percentFilled !== listed.percentFilled) return true;
-  if (listed.solved === true && !(prev.seconds > 0)) return true;
+  if (!prev) { return progressed; }
+  if (prev.solved !== listed.solved || prev.percentFilled !== listed.percentFilled) { return true; }
+  if (listed.solved === true && !(prev.seconds > 0)) { return true; }
   return false;
 }
 
@@ -152,7 +152,7 @@ export function chunksNeedingList(chunks, puzzles) {
   return (chunks ?? []).filter(([start, end]) => {
     let cursor = start;
     while (cursor <= end) {
-      if (!isFinished(byDate.get(cursor))) return true;
+      if (!isFinished(byDate.get(cursor))) { return true; }
       cursor = addDays(cursor, 1);
     }
     return false;
@@ -160,7 +160,7 @@ export function chunksNeedingList(chunks, puzzles) {
 }
 
 function dateCovered(date, chunks) {
-  if (!chunks) return false;
+  if (!chunks) { return false; }
   return chunks.some(([start, end]) => date >= start && date <= end);
 }
 
@@ -182,7 +182,7 @@ export function mergeListed(
   }
   for (const item of listedItems ?? []) {
     const listed = listItemToPuzzle(item);
-    if (!listed) continue;
+    if (!listed) { continue; }
     const forced = completed != null && completed.has(listed.date);
     if (forced) {
       listed.solved = true;
@@ -218,14 +218,14 @@ export function mergeListed(
 // list says the puzzle is solved. An open puzzle can have a timer and a
 // firstSolve stamp and still be unfinished.
 export function applyPlayTime(puzzle, gameData) {
-  if (isFinished(puzzle)) return { ...puzzle };
+  if (isFinished(puzzle)) { return { ...puzzle }; }
   const data = gameData && typeof gameData === "object" ? gameData : {};
   const solved = puzzle.solved === true;
   const spent = Number(data.playTimeSeconds);
   let seconds = null;
   if (solved) {
-    if (Number.isFinite(spent) && spent > 0) seconds = spent;
-    else if (puzzle.seconds > 0) seconds = puzzle.seconds;
+    if (Number.isFinite(spent) && spent > 0) { seconds = spent; }
+    else if (puzzle.seconds > 0) { seconds = puzzle.seconds; }
   }
   return {
     date: puzzle.date,
@@ -237,23 +237,23 @@ export function applyPlayTime(puzzle, gameData) {
 }
 
 export function gameDataOf(state) {
-  if (!state || typeof state !== "object") return null;
-  if (state.game_data && typeof state.game_data === "object") return state.game_data;
-  if (state.gameData && typeof state.gameData === "object") return state.gameData;
-  if (Object.prototype.hasOwnProperty.call(state, "playTimeSeconds")) return state;
+  if (!state || typeof state !== "object") { return null; }
+  if (state.game_data && typeof state.game_data === "object") { return state.game_data; }
+  if (state.gameData && typeof state.gameData === "object") { return state.gameData; }
+  if (Object.hasOwn(state, "playTimeSeconds")) { return state; }
   return null;
 }
 
 export function puzzlesEqual(a, b) {
-  if (a.length !== b.length) return false;
+  if (a.length !== b.length) { return false; }
   for (let i = 0; i < a.length; i += 1) {
     const left = a[i];
     const right = b[i];
-    if (left.date !== right.date) return false;
-    if (left.id !== right.id) return false;
-    if (left.solved !== right.solved) return false;
-    if (left.percentFilled !== right.percentFilled) return false;
-    if (left.seconds !== right.seconds) return false;
+    if (left.date !== right.date) { return false; }
+    if (left.id !== right.id) { return false; }
+    if (left.solved !== right.solved) { return false; }
+    if (left.percentFilled !== right.percentFilled) { return false; }
+    if (left.seconds !== right.seconds) { return false; }
   }
   return true;
 }
@@ -273,7 +273,7 @@ export function normalizeDoc(raw) {
   const puzzles = [];
   const rows = raw && Array.isArray(raw.puzzles) ? raw.puzzles : [];
   for (const row of rows) {
-    if (!row || !isIsoDate(row.date)) continue;
+    if (!row || !isIsoDate(row.date)) { continue; }
     const id = Number(row.id);
     const percent = Number(row.percentFilled);
     const seconds = Number(row.seconds);

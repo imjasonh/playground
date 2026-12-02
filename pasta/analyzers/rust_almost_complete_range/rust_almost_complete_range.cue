@@ -38,7 +38,7 @@ _charRange: {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "`\(_lo)..\(_hi)` is almost a complete range; use `\(_lo)..=\(_hi)`"
 		}
 
