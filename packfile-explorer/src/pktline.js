@@ -96,7 +96,7 @@ export function createUploadPackReader({ onProgress = null } = {}) {
         return;
       }
     }
-    if (line.kind !== "data" || line.data.length === 0) return;
+    if (line.kind !== "data" || line.data.length === 0) { return; }
     const band = line.data[0];
     const rest = line.data.subarray(1);
     if (band === 1) {
@@ -104,7 +104,7 @@ export function createUploadPackReader({ onProgress = null } = {}) {
     } else if (band === 2) {
       const text = decodeUtf8(rest);
       progress += text;
-      if (onProgress) onProgress(text);
+      if (onProgress) { onProgress(text); }
     } else if (band === 3) {
       error += decodeUtf8(rest);
     }
@@ -130,8 +130,8 @@ export function createUploadPackReader({ onProgress = null } = {}) {
           at += 4;
           continue;
         }
-        if (len < 4) throw new Error(`invalid pkt-line length ${len} at byte ${at}`);
-        if (at + len > buffer.length) break; // wait for more bytes
+        if (len < 4) { throw new Error(`invalid pkt-line length ${len} at byte ${at}`); }
+        if (at + len > buffer.length) { break; } // wait for more bytes
         handleLine({ kind: "data", data: buffer.subarray(at + 4, at + len) });
         at += len;
       }
@@ -154,12 +154,12 @@ export function demuxSideband(lines) {
   let progress = "";
   let error = "";
   for (const line of lines) {
-    if (line.kind !== "data" || line.data.length === 0) continue;
+    if (line.kind !== "data" || line.data.length === 0) { continue; }
     const band = line.data[0];
     const rest = line.data.subarray(1);
-    if (band === 1) packChunks.push(rest);
-    else if (band === 2) progress += decodeUtf8(rest);
-    else if (band === 3) error += decodeUtf8(rest);
+    if (band === 1) { packChunks.push(rest); }
+    else if (band === 2) { progress += decodeUtf8(rest); }
+    else if (band === 3) { error += decodeUtf8(rest); }
   }
   return { pack: concatBytes(packChunks), progress, error };
 }

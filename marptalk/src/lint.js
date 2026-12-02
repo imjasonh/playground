@@ -84,7 +84,7 @@ export function lintDeck(markdown) {
   }
 
   const deck = parseDeck(markdown);
-  if (!deck.slides.length) add(0, 'The deck has no slides.');
+  if (!deck.slides.length) { add(0, 'The deck has no slides.'); }
   const bodies = slideBodies(deck.html);
 
   deck.slides.forEach((slide, i) => {

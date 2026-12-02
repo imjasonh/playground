@@ -55,7 +55,7 @@ export function createStore(initial = {}) {
   }
 
   function setState(patch) {
-    if (patch) Object.assign(state, patch);
+    if (patch) { Object.assign(state, patch); }
     notify();
     return state;
   }

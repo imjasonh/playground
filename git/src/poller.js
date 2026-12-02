@@ -39,12 +39,9 @@ export function createUpdatePoller(options) {
     options.setInterval || ((fn, ms) => globalThis.setInterval(fn, ms));
   const clearIntervalFn =
     options.clearInterval || ((id) => globalThis.clearInterval(id));
-  const doc =
-    options.doc !== undefined
-      ? options.doc
-      : typeof document !== 'undefined'
-        ? document
-        : null;
+  let doc = null;
+  if (options.doc !== undefined) { doc = options.doc; }
+  else if (typeof document !== 'undefined') { doc = document; }
 
   let running = false;
   let timerId = null;
@@ -55,21 +52,21 @@ export function createUpdatePoller(options) {
   }
 
   function schedule() {
-    if (timerId !== null) return;
+    if (timerId !== null) { return; }
     timerId = setIntervalFn(() => {
       void runTick();
     }, intervalMs);
   }
 
   function unschedule() {
-    if (timerId === null) return;
+    if (timerId === null) { return; }
     clearIntervalFn(timerId);
     timerId = null;
   }
 
   /** Run one tick unless hidden or a previous tick is still in flight. */
   async function runTick() {
-    if (!running || inFlight || isHidden()) return;
+    if (!running || inFlight || isHidden()) { return; }
     inFlight = true;
     try {
       await onPoll();
@@ -82,7 +79,7 @@ export function createUpdatePoller(options) {
   }
 
   function onVisibilityChange() {
-    if (!running) return;
+    if (!running) { return; }
     if (isHidden()) {
       unschedule();
     } else {
@@ -94,16 +91,16 @@ export function createUpdatePoller(options) {
   }
 
   function start() {
-    if (running) return;
+    if (running) { return; }
     running = true;
     if (doc && typeof doc.addEventListener === 'function') {
       doc.addEventListener('visibilitychange', onVisibilityChange);
     }
-    if (!isHidden()) schedule();
+    if (!isHidden()) { schedule(); }
   }
 
   function stop() {
-    if (!running) return;
+    if (!running) { return; }
     running = false;
     unschedule();
     if (doc && typeof doc.removeEventListener === 'function') {

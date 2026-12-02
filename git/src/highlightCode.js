@@ -277,7 +277,7 @@ const FILENAME_GRAMMARS = {
 /** Pick a grammar key for a path, or 'plain' when none applies. */
 export function grammarForPath(path) {
   const name = basename(path).toLowerCase();
-  if (FILENAME_GRAMMARS[name]) return FILENAME_GRAMMARS[name];
+  if (FILENAME_GRAMMARS[name]) { return FILENAME_GRAMMARS[name]; }
   return EXT_GRAMMARS[extname(path)] || 'plain';
 }
 
@@ -297,7 +297,7 @@ export function canHighlight(path) {
  */
 export function highlight(code, grammarKey) {
   const rules = GRAMMARS[grammarKey];
-  if (!rules) return [{ text: code, type: null }];
+  if (!rules) { return [{ text: code, type: null }]; }
   try {
     return tokenize(code, rules);
   } catch {
@@ -324,7 +324,7 @@ export function withinHighlightBudget(lines) {
   let cost = 0;
   for (const line of lines) {
     cost += line.length * line.length;
-    if (cost > HIGHLIGHT_COST_BUDGET) return false;
+    if (cost > HIGHLIGHT_COST_BUDGET) { return false; }
   }
   return true;
 }

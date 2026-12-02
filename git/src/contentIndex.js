@@ -49,7 +49,7 @@ export const INDEX_FORMAT_VERSION = 1;
  * @returns {Set<string>}
  */
 export function extractTrigrams(text, out = new Set()) {
-  if (!text) return out;
+  if (!text) { return out; }
   const lower = text.toLowerCase();
   const end = lower.length - TRIGRAM_LENGTH;
   for (let i = 0; i <= end; i += 1) {
@@ -84,8 +84,8 @@ export function createIndex() {
  * @param {string} text
  */
 export function indexFile(index, path, text) {
-  if (typeof path !== 'string') return;
-  if (index.fileTrigrams.has(path)) removeFile(index, path);
+  if (typeof path !== 'string') { return; }
+  if (index.fileTrigrams.has(path)) { removeFile(index, path); }
   const list = [...extractTrigrams(text || '')];
   index.fileTrigrams.set(path, list);
   for (const gram of list) {
@@ -107,12 +107,12 @@ export function indexFile(index, path, text) {
  */
 export function removeFile(index, path) {
   const list = index.fileTrigrams.get(path);
-  if (list === undefined) return;
+  if (list === undefined) { return; }
   for (const gram of list) {
     const set = index.postings.get(gram);
-    if (!set) continue;
+    if (!set) { continue; }
     set.delete(path);
-    if (set.size === 0) index.postings.delete(gram);
+    if (set.size === 0) { index.postings.delete(gram); }
   }
   index.fileTrigrams.delete(path);
 }
@@ -128,7 +128,7 @@ export function removeFile(index, path) {
 export function buildTrigramIndex(entries) {
   const index = createIndex();
   for (const entry of entries || []) {
-    if (!entry || typeof entry.path !== 'string') continue;
+    if (!entry || typeof entry.path !== 'string') { continue; }
     indexFile(index, entry.path, entry.text || '');
   }
   return index;
@@ -155,14 +155,14 @@ export function indexedPaths(index) {
  * @returns {string[]}
  */
 export function candidatePaths(index, query) {
-  if (!index || !index.postings) return [];
+  if (!index || !index.postings) { return []; }
   const grams = queryTrigrams(query);
-  if (grams.length === 0) return indexedPaths(index);
+  if (grams.length === 0) { return indexedPaths(index); }
 
   const sets = [];
   for (const gram of grams) {
     const set = index.postings.get(gram);
-    if (!set || set.size === 0) return []; // a needed trigram is missing
+    if (!set || set.size === 0) { return []; } // a needed trigram is missing
     sets.push(set);
   }
   sets.sort((a, b) => a.size - b.size);
@@ -177,7 +177,7 @@ export function candidatePaths(index, query) {
         break;
       }
     }
-    if (inAll) out.push(path);
+    if (inAll) { out.push(path); }
   }
   return out;
 }
@@ -199,7 +199,7 @@ export function serializeIndex(index) {
       const ids = [];
       for (const path of set) {
         const id = idOf.get(path);
-        if (id !== undefined) ids.push(id);
+        if (id !== undefined) { ids.push(id); }
       }
       ids.sort((a, b) => a - b);
       trigrams[gram] = ids;
@@ -217,8 +217,8 @@ export function serializeIndex(index) {
  * @returns {ContentIndex|null}
  */
 export function deserializeIndex(obj) {
-  if (!obj || obj.version !== INDEX_FORMAT_VERSION) return null;
-  if (!Array.isArray(obj.paths) || !obj.trigrams || typeof obj.trigrams !== 'object') return null;
+  if (!obj || obj.version !== INDEX_FORMAT_VERSION) { return null; }
+  if (!Array.isArray(obj.paths) || !obj.trigrams || typeof obj.trigrams !== 'object') { return null; }
 
   const index = createIndex();
   // Seed every path so an empty file (no trigrams) still counts as indexed.
@@ -226,16 +226,16 @@ export function deserializeIndex(obj) {
 
   for (const gram of Object.keys(obj.trigrams)) {
     const ids = obj.trigrams[gram];
-    if (!Array.isArray(ids)) continue;
+    if (!Array.isArray(ids)) { continue; }
     const set = new Set();
     for (const id of ids) {
       const path = obj.paths[id];
-      if (path === undefined) continue;
+      if (path === undefined) { continue; }
       set.add(path);
       const list = index.fileTrigrams.get(path);
-      if (list) list.push(gram);
+      if (list) { list.push(gram); }
     }
-    if (set.size > 0) index.postings.set(gram, set);
+    if (set.size > 0) { index.postings.set(gram, set); }
   }
   return index;
 }

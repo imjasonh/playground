@@ -273,7 +273,9 @@ function render() {
   for (let i = 0; i < cells.length; i += 1) {
     const cell = cells[i];
     const mark = marks[i];
-    const name = mark === STAR ? 'star' : mark === EMPTY ? 'x' : '';
+    let name = '';
+    if (mark === STAR) { name = 'star'; }
+    else if (mark === EMPTY) { name = 'x'; }
     if ((cell.dataset.mark ?? '') !== name) {
       if (name) {
         cell.dataset.mark = name;
@@ -339,9 +341,8 @@ function renderChrome() {
   const {size} = GAMES[state.game].levels[state.level];
   infoEl.textContent = `${LEVEL_NAMES[state.level]} · ${size}×${size}`;
   rulesEl.textContent = RULES_TEXT[state.game];
-  controlsEl.textContent = 'Tap a cell once to mark it ×, again for a ' +
-      `${one}, and again to clear it. Drag across cells to mark them all ` +
-      `×. With Auto × on, dots fill the cells your ${many} rule out.`;
+  controlsEl.textContent =
+      `Tap a cell once to mark it ×, again for a ${one}, and again to clear it. Drag across cells to mark them all ×. With Auto × on, dots fill the cells your ${many} rule out.`;
 }
 
 // Shows the puzzle for game, level, and seed and records them in the URL,

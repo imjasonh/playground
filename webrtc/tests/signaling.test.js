@@ -96,7 +96,7 @@ test("extractToken accepts either a full link or a bare token", () => {
 test("compressed encode/decode round-trips and shrinks large SDPs", async () => {
   const bigOffer = {
     type: "offer",
-    sdp: "v=0\r\n" + "a=candidate:demo host\r\n".repeat(200),
+    sdp: `v=0\r\n${"a=candidate:demo host\r\n".repeat(200)}`,
   };
   const token = await encodeSignalCompressed(bigOffer);
   assert.match(token, /^[A-Za-z0-9_-]+$/);

@@ -3,9 +3,9 @@
 import { decodeUtf8 } from "./hex.js";
 
 function startsWith(bytes, sig, offset = 0) {
-  if (bytes.length < offset + sig.length) return false;
+  if (bytes.length < offset + sig.length) { return false; }
   for (let i = 0; i < sig.length; i += 1) {
-    if (bytes[offset + i] !== sig[i]) return false;
+    if (bytes[offset + i] !== sig[i]) { return false; }
   }
   return true;
 }
@@ -17,11 +17,11 @@ function startsWith(bytes, sig, offset = 0) {
  * the formats a browser `<img>` can render from a data URL.
  */
 export function detectImage(bytes) {
-  if (!bytes || bytes.length < 4) return null;
-  if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47])) return "image/png";
-  if (startsWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
-  if (startsWith(bytes, [0x47, 0x49, 0x46, 0x38])) return "image/gif";
-  if (startsWith(bytes, [0x42, 0x4d])) return "image/bmp";
+  if (!bytes || bytes.length < 4) { return null; }
+  if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47])) { return "image/png"; }
+  if (startsWith(bytes, [0xff, 0xd8, 0xff])) { return "image/jpeg"; }
+  if (startsWith(bytes, [0x47, 0x49, 0x46, 0x38])) { return "image/gif"; }
+  if (startsWith(bytes, [0x42, 0x4d])) { return "image/bmp"; }
   if (
     startsWith(bytes, [0x52, 0x49, 0x46, 0x46]) &&
     startsWith(bytes, [0x57, 0x45, 0x42, 0x50], 8)
@@ -58,6 +58,6 @@ export function toBase64(bytes) {
 /** Build a data URL for an image blob, or null if it isn't a known image. */
 export function imageDataUrl(bytes) {
   const mime = detectImage(bytes);
-  if (!mime) return null;
+  if (!mime) { return null; }
   return `data:${mime};base64,${toBase64(bytes)}`;
 }

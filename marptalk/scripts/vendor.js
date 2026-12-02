@@ -64,7 +64,7 @@ const stubs = {
     }));
     b.onResolve({filter: /^highlight\.js\/lib\/languages\//}, (args) => {
       const lang = args.path.split('/').pop().replace(/\.js$/, '');
-      if (KEEP_LANGUAGES.has(lang)) return undefined;
+      if (KEEP_LANGUAGES.has(lang)) { return undefined; }
       return {path: lang, namespace: 'stub-hljs'};
     });
     b.onLoad({filter: /.*/, namespace: 'stub-hljs'}, () => ({

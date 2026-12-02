@@ -47,7 +47,7 @@ scene.add(modelGroup);
 function resizeViewport() {
   const w = viewport.clientWidth;
   const h = viewport.clientHeight;
-  if (w === 0 || h === 0) return;
+  if (w === 0 || h === 0) { return; }
   renderer.setSize(w, h);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
@@ -71,7 +71,7 @@ function drawEditor() {
   ectx.fillStyle = '#4ea1ff';
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
-      if (cells[y * width + x]) ectx.fillRect(x * px + 1, y * px + 1, px - 2, px - 2);
+      if (cells[y * width + x]) { ectx.fillRect(x * px + 1, y * px + 1, px - 2, px - 2); }
     }
   }
   ectx.strokeStyle = 'rgba(255,255,255,0.06)';
@@ -96,16 +96,16 @@ editor.addEventListener('pointerdown', (ev) => {
   ev.preventDefault();
   editor.setPointerCapture(ev.pointerId);
   const cell = editorCell(ev);
-  if (!cell) return;
-  painting = ev.buttons === 2 ? 0 : getCell(state.cells, state.width, cell.x, cell.y) ? 0 : 1;
+  if (!cell) { return; }
+  painting = ev.buttons === 2 || getCell(state.cells, state.width, cell.x, cell.y) ? 0 : 1;
   setCell(state.cells, state.width, cell.x, cell.y, painting);
   drawEditor();
   scheduleSimulate();
 });
 editor.addEventListener('pointermove', (ev) => {
-  if (painting === null) return;
+  if (painting === null) { return; }
   const cell = editorCell(ev);
-  if (!cell) return;
+  if (!cell) { return; }
   setCell(state.cells, state.width, cell.x, cell.y, painting);
   drawEditor();
   scheduleSimulate();
@@ -142,7 +142,9 @@ function renderModel(result) {
     const m = new THREE.Matrix4();
     const color = new THREE.Color();
     for (let i = 0; i < count; i++) {
-      const x = voxels[i * 3], y = voxels[i * 3 + 1], z = voxels[i * 3 + 2];
+      const x = voxels[i * 3];
+      const y = voxels[i * 3 + 1];
+      const z = voxels[i * 3 + 2];
       m.setPosition(x + 0.5, y + 0.5, z + 0.5);
       mesh.setMatrixAt(i, m);
       // Height gradient: deep blue → cyan → warm amber near the top.
@@ -240,7 +242,7 @@ cellMmInput.addEventListener('change', () => {
 
 function stampPattern() {
   const name = patternSel.value;
-  if (!name) return;
+  if (!name) { return; }
   densityRow.hidden = name !== 'soup';
   state.cells = pattern_cells(name, state.width, state.height, state.seed, Number(densityInput.value));
   drawEditor();

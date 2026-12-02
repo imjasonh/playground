@@ -49,14 +49,14 @@ export function createContentSearch(ctx) {
       pressedOutside = outside(event);
     });
     dom.contentSearch.addEventListener('pointerup', (event) => {
-      if (pressedOutside && outside(event)) close();
+      if (pressedOutside && outside(event)) { close(); }
     });
   }
 
   // Fires however the dialog closes (Esc, outside click, or close()), so the
   // in-flight search is abandoned in every case.
   dom.contentSearch.addEventListener('close', () => {
-    if (activeSignal) activeSignal.aborted = true;
+    if (activeSignal) { activeSignal.aborted = true; }
   });
 
   function isOpen() {
@@ -64,7 +64,7 @@ export function createContentSearch(ctx) {
   }
 
   function open() {
-    if (!state.source) return;
+    if (!state.source) { return; }
     dom.contentSearch.showModal();
     dom.contentSearchInput.focus();
     dom.contentSearchInput.select();
@@ -81,7 +81,7 @@ export function createContentSearch(ctx) {
 
   async function warmIndex() {
     const key = indexKey();
-    if (!key || ctx.contentSearch.hasIndex(key.repoId, key.oid)) return;
+    if (!key || ctx.contentSearch.hasIndex(key.repoId, key.oid)) { return; }
     // If the query box already has text, run() shows its own status; don't fight
     // it. Otherwise surface a lightweight "building" note while it warms.
     const quiet = Boolean(dom.contentSearchInput.value.trim());
@@ -90,13 +90,13 @@ export function createContentSearch(ctx) {
       files: state.files,
       readFile: (path) => state.source.readFile(path),
       onStatus: (info) => {
-        if (!quiet && isOpen() && info.phase === 'building') setStatus(indexingText(info));
+        if (!quiet && isOpen() && info.phase === 'building') { setStatus(indexingText(info)); }
       },
     });
   }
 
   function indexingText(info) {
-    if (info && info.total) return `Building search index… ${info.processed}/${info.total}`;
+    if (info && info.total) { return `Building search index… ${info.processed}/${info.total}`; }
     return 'Building search index…';
   }
 
@@ -120,9 +120,9 @@ export function createContentSearch(ctx) {
   }
 
   async function run() {
-    if (!state.source) return;
+    if (!state.source) { return; }
     // Supersede any search still in flight.
-    if (activeSignal) activeSignal.aborted = true;
+    if (activeSignal) { activeSignal.aborted = true; }
     const signal = { aborted: false };
     activeSignal = signal;
 
@@ -138,20 +138,20 @@ export function createContentSearch(ctx) {
       ...indexKey(),
       readFile: (path) => state.source.readFile(path),
       onResult: (result) => {
-        if (!signal.aborted) appendResult(result);
+        if (!signal.aborted) { appendResult(result); }
       },
       onProgress: (processed, total) => {
-        if (!signal.aborted) setStatus(`Searching… ${processed}/${total}`);
+        if (!signal.aborted) { setStatus(`Searching… ${processed}/${total}`); }
       },
       onStatus: (info) => {
         // Shown only while the one-time index build runs; once it's cached,
         // subsequent searches skip straight to the candidate scan.
-        if (!signal.aborted && info.phase === 'building') setStatus(indexingText(info));
+        if (!signal.aborted && info.phase === 'building') { setStatus(indexingText(info)); }
       },
       signal,
     });
 
-    if (signal.aborted) return;
+    if (signal.aborted) { return; }
     showSummary(summary);
   }
 
@@ -219,11 +219,11 @@ export function createContentSearch(ctx) {
     }
     let cursor = 0;
     for (const [start, end] of ranges) {
-      if (start > cursor) span.appendChild(document.createTextNode(text.slice(cursor, start)));
+      if (start > cursor) { span.appendChild(document.createTextNode(text.slice(cursor, start))); }
       span.appendChild(el('span', 'cs-hit', text.slice(start, end)));
       cursor = end;
     }
-    if (cursor < text.length) span.appendChild(document.createTextNode(text.slice(cursor)));
+    if (cursor < text.length) { span.appendChild(document.createTextNode(text.slice(cursor))); }
     return span;
   }
 
@@ -233,8 +233,8 @@ export function createContentSearch(ctx) {
   }
 
   function setActive(index) {
-    if (rows.length === 0) return;
-    if (activeIndex >= 0 && rows[activeIndex]) rows[activeIndex].el.classList.remove('active');
+    if (rows.length === 0) { return; }
+    if (activeIndex >= 0 && rows[activeIndex]) { rows[activeIndex].el.classList.remove('active'); }
     activeIndex = Math.max(0, Math.min(index, rows.length - 1));
     const entry = rows[activeIndex];
     entry.el.classList.add('active');
@@ -251,7 +251,7 @@ export function createContentSearch(ctx) {
     } else if (event.key === 'Enter') {
       event.preventDefault();
       const entry = rows[activeIndex] || rows[0];
-      if (entry) openAt(entry.path, entry.line);
+      if (entry) { openAt(entry.path, entry.line); }
     }
   }
 

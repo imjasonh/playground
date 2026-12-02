@@ -83,7 +83,7 @@ export function spiralLayout(size, options = {}) {
     let hi = spine.length - 1;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (spine[mid].s < clamped) lo = mid + 1;
+      if (spine[mid].s < clamped) { lo = mid + 1; }
       else hi = mid;
     }
     const i = Math.max(1, lo);

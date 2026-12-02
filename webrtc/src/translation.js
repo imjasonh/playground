@@ -33,7 +33,7 @@ export const COMMON_LANGUAGES = [
 
 // Reduce a BCP-47 tag to its base language, lowercased: "en-US" -> "en".
 export function baseLanguage(tag) {
-  if (typeof tag !== "string") return "";
+  if (typeof tag !== "string") { return ""; }
   const base = tag.trim().toLowerCase().split(/[-_]/)[0];
   return base || "";
 }
@@ -50,8 +50,8 @@ export function sameLanguage(a, b) {
 export function shouldTranslate(sourceLang, targetLang) {
   const target = baseLanguage(targetLang);
   const source = baseLanguage(sourceLang);
-  if (!target) return false;
-  if (!source) return true; // unknown source — worth attempting a translation
+  if (!target) { return false; }
+  if (!source) { return true; } // unknown source — worth attempting a translation
   return source !== target;
 }
 
@@ -77,13 +77,13 @@ export function translatorKey(sourceLang, targetLang) {
 // Choose the best SpeechSynthesis voice for `lang` from a list of voices.
 // Prefers an exact tag match, then any voice sharing the base language.
 export function pickVoice(voices, lang) {
-  if (!Array.isArray(voices) || voices.length === 0 || !lang) return null;
+  if (!Array.isArray(voices) || voices.length === 0 || !lang) { return null; }
   const wanted = String(lang).toLowerCase();
   const base = baseLanguage(lang);
   const exact = voices.find(
     (v) => v && typeof v.lang === "string" && v.lang.toLowerCase() === wanted,
   );
-  if (exact) return exact;
+  if (exact) { return exact; }
   const byBase = voices.find(
     (v) => v && typeof v.lang === "string" && baseLanguage(v.lang) === base,
   );

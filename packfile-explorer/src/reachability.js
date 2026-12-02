@@ -19,33 +19,33 @@ export function computeReachability({ byOid, contentByOid, roots }) {
   const reachable = new Set();
   const stack = [];
   for (const oid of roots || []) {
-    if (oid && byOid.has(oid)) stack.push(oid);
+    if (oid && byOid.has(oid)) { stack.push(oid); }
   }
 
   while (stack.length > 0) {
     const oid = stack.pop();
-    if (reachable.has(oid)) continue;
+    if (reachable.has(oid)) { continue; }
     reachable.add(oid);
 
     const entry = byOid.get(oid);
     const content = contentByOid.get(oid);
-    if (!entry || !content) continue;
+    if (!entry || !content) { continue; }
 
     if (entry.typeName === "commit") {
       const commit = parseCommit(content);
-      if (commit.tree) stack.push(commit.tree);
+      if (commit.tree) { stack.push(commit.tree); }
       for (const parent of commit.parents) stack.push(parent);
     } else if (entry.typeName === "tree") {
       for (const child of parseTree(content)) stack.push(child.oid);
     } else if (entry.typeName === "tag") {
       const tag = parseTag(content);
-      if (tag.object) stack.push(tag.object);
+      if (tag.object) { stack.push(tag.object); }
     }
   }
 
   const unreachableOids = [];
   for (const oid of byOid.keys()) {
-    if (!reachable.has(oid)) unreachableOids.push(oid);
+    if (!reachable.has(oid)) { unreachableOids.push(oid); }
   }
   return { reachable, unreachableOids, rootCount: reachable.size ? roots.length : 0 };
 }
@@ -53,9 +53,9 @@ export function computeReachability({ byOid, contentByOid, roots }) {
 /** Default reachability roots: the head oid plus every advertised ref oid. */
 export function defaultRoots({ head, refs }) {
   const roots = new Set();
-  if (head) roots.add(head);
+  if (head) { roots.add(head); }
   for (const ref of refs || []) {
-    if (ref.oid) roots.add(ref.oid);
+    if (ref.oid) { roots.add(ref.oid); }
   }
   return [...roots];
 }

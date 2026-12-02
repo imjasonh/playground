@@ -96,7 +96,7 @@ test('Reader at its fastest stays within the speed limit', () => {
   let now = 0;
   const reader = new Reader(400, () => now);
   while (!reader.done) {
-    if (!reader.advance()) now += 1;
+    if (!reader.advance()) { now += 1; }
   }
   assert.equal(reader.seconds, 59);
   assert.equal(withinSpeedLimit(400, reader.seconds), true);

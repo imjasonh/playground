@@ -36,7 +36,7 @@ const KM_PER_MILE = 1.609344;
 
 /** Great-circle distance between two {lat, lon} points, in kilometres. */
 export function haversineKm(a, b) {
-  if (!a || !b) return 0;
+  if (!a || !b) { return 0; }
   const toRad = (d) => (d * Math.PI) / 180;
   const dLat = toRad(b.lat - a.lat);
   const dLon = toRad(b.lon - a.lon);
@@ -55,10 +55,10 @@ export function kmToMiles(km) {
 /** Was the aircraft flying (as opposed to parked/taxiing) in this sample? */
 export function isAirborne(sample, opts = {}) {
   const { minAltFt, minGroundSpeedKt } = { ...DEFAULTS, ...opts };
-  if (!sample || sample.lat == null || sample.lon == null) return false;
-  if (sample.ground) return false;
-  if (sample.alt != null) return sample.alt >= minAltFt;
-  if (sample.gs != null) return sample.gs >= minGroundSpeedKt;
+  if (!sample || sample.lat == null || sample.lon == null) { return false; }
+  if (sample.ground) { return false; }
+  if (sample.alt != null) { return sample.alt >= minAltFt; }
+  if (sample.gs != null) { return sample.gs >= minGroundSpeedKt; }
   // Position present, no altitude/speed hint: assume tracked because airborne.
   return true;
 }
@@ -91,7 +91,7 @@ export function estimateSampleInterval(samples, opts = {}) {
   const byHex = new Map();
   for (const s of samples || []) {
     const key = String(s.hex || "").toUpperCase();
-    if (!byHex.has(key)) byHex.set(key, []);
+    if (!byHex.has(key)) { byHex.set(key, []); }
     byHex.get(key).push(s.t);
   }
   const gaps = [];
@@ -99,10 +99,10 @@ export function estimateSampleInterval(samples, opts = {}) {
     times.sort((a, b) => a - b);
     for (let i = 1; i < times.length; i++) {
       const d = times[i] - times[i - 1];
-      if (d > 0) gaps.push(d);
+      if (d > 0) { gaps.push(d); }
     }
   }
-  if (!gaps.length) return sampleIntervalSec;
+  if (!gaps.length) { return sampleIntervalSec; }
   gaps.sort((a, b) => a - b);
   const median = gaps[Math.floor(gaps.length / 2)];
   return Math.min(maxSampleIntervalSec, Math.max(minSampleIntervalSec, median));
@@ -131,10 +131,10 @@ export function segmentFlights(samples, opts = {}) {
       flights.push(finalizeFlight(current, cfg));
       current = null;
     }
-    if (!current) current = { points: [] };
+    if (!current) { current = { points: [] }; }
     current.points.push(s);
   }
-  if (current) flights.push(finalizeFlight(current, cfg));
+  if (current) { flights.push(finalizeFlight(current, cfg)); }
   return flights;
 }
 
@@ -204,7 +204,7 @@ export function analyzeDay(samples, ctx, opts = {}) {
   const grouped = new Map();
   for (const s of samples || []) {
     const key = String(s.hex || "").toUpperCase();
-    if (!grouped.has(key)) grouped.set(key, []);
+    if (!grouped.has(key)) { grouped.set(key, []); }
     grouped.get(key).push(s);
   }
 
@@ -213,13 +213,13 @@ export function analyzeDay(samples, ctx, opts = {}) {
     const key = member.hex.toUpperCase();
     const group = grouped.get(key) || [];
     const result = analyzeAircraft(member, group, cfg);
-    if (result.flightCount > 0) perAircraft.push(result);
+    if (result.flightCount > 0) { perAircraft.push(result); }
   }
   // Any tracked aircraft not in the known roster (e.g. a new tail number).
   for (const [key, group] of grouped) {
-    if (byHex.has(key)) continue;
+    if (byHex.has(key)) { continue; }
     const result = analyzeAircraft(null, group, cfg);
-    if (result.flightCount > 0) perAircraft.push(result);
+    if (result.flightCount > 0) { perAircraft.push(result); }
   }
 
   perAircraft.sort((a, b) => b.estimatedSeconds - a.estimatedSeconds);

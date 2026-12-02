@@ -47,9 +47,9 @@ const PALETTE = [
 
 export const FLEET = ROSTER.map((entry, i) => {
   const meta = MODELS[entry.model];
-  if (!meta) throw new Error(`Unknown model for ${entry.tail}: ${entry.model}`);
+  if (!meta) { throw new Error(`Unknown model for ${entry.tail}: ${entry.model}`); }
   const hex = nNumberToIcao(entry.tail);
-  if (!hex) throw new Error(`Could not derive ICAO hex for ${entry.tail}`);
+  if (!hex) { throw new Error(`Could not derive ICAO hex for ${entry.tail}`); }
   return {
     tail: entry.tail,
     hex,

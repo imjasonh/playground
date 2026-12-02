@@ -120,7 +120,7 @@ const REF_TYPES = new Set(['branch', 'tag', 'commit']);
  * @returns {Ref}
  */
 export function normalizeRef(ref) {
-  if (typeof ref === 'string') return { type: 'branch', name: ref };
+  if (typeof ref === 'string') { return { type: 'branch', name: ref }; }
   if (ref && typeof ref.name === 'string') {
     const type = REF_TYPES.has(ref.type) ? ref.type : 'branch';
     return { type, name: ref.name };
@@ -144,21 +144,21 @@ export function refValue(ref) {
 export function parseRefValue(value) {
   const str = String(value || '');
   const idx = str.indexOf(':');
-  if (idx === -1) return { type: 'branch', name: str };
+  if (idx === -1) { return { type: 'branch', name: str }; }
   return normalizeRef({ type: str.slice(0, idx), name: str.slice(idx + 1) });
 }
 
 function toBytes(content) {
-  if (content == null) return new Uint8Array(0);
-  if (content instanceof Uint8Array) return content;
-  if (ArrayBuffer.isView(content)) return new Uint8Array(content.buffer);
+  if (content == null) { return new Uint8Array(0); }
+  if (content instanceof Uint8Array) { return content; }
+  if (ArrayBuffer.isView(content)) { return new Uint8Array(content.buffer); }
   return textEncoder.encode(String(content));
 }
 
 function bytesEqual(a, b) {
-  if (a.length !== b.length) return false;
+  if (a.length !== b.length) { return false; }
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
+    if (a[i] !== b[i]) { return false; }
   }
   return true;
 }
@@ -242,32 +242,32 @@ export class InMemoryRepoSource {
       const hit = (branch.commits || []).some(
         (c) => c.oid === oid || (oid.length >= 4 && c.oid.startsWith(oid))
       );
-      if (hit) return name;
+      if (hit) { return name; }
     }
     return null;
   }
 
   /** Resolve a ref (descriptor, string, or current) to a branch snapshot. */
   _snapshot(ref) {
-    if (ref == null) return this._snapshot(this._ref);
+    if (ref == null) { return this._snapshot(this._ref); }
     const r = normalizeRef(ref);
     if (r.type === 'tag') {
       const target = this._tags[r.name];
       const branch = target && this._branches[target];
-      if (!branch) throw new Error(`Unknown tag: ${r.name}`);
+      if (!branch) { throw new Error(`Unknown tag: ${r.name}`); }
       return branch;
     }
     if (r.type === 'commit') {
       const name = this._commitBranch(r.name);
-      if (!name) throw new Error(`Unknown commit: ${r.name}`);
+      if (!name) { throw new Error(`Unknown commit: ${r.name}`); }
       return this._branches[name];
     }
     // branch — but tolerate a bare string that is actually a tag/commit so the
     // optional `ref` argument stays forgiving for callers.
-    if (this._branches[r.name]) return this._branches[r.name];
-    if (this._tags[r.name]) return this._snapshot({ type: 'tag', name: r.name });
+    if (this._branches[r.name]) { return this._branches[r.name]; }
+    if (this._tags[r.name]) { return this._snapshot({ type: 'tag', name: r.name }); }
     const commitBranch = this._commitBranch(r.name);
-    if (commitBranch) return this._branches[commitBranch];
+    if (commitBranch) { return this._branches[commitBranch]; }
     throw new Error(`Unknown branch: ${r.name}`);
   }
 
@@ -324,13 +324,14 @@ export class InMemoryRepoSource {
 
   async headCommit(ref) {
     const commits = this._snapshot(ref).commits || [];
-    if (!commits.length) return null;
+    if (!commits.length) { return null; }
     return this._normalizeCommits([commits[0]], commits)[0];
   }
 
-  async log(limit = 50, ref) {
+  async log(limit, ref) {
+    const max = limit ?? 50;
     const commits = this._snapshot(ref).commits || [];
-    return this._normalizeCommits(commits.slice(0, limit), commits);
+    return this._normalizeCommits(commits.slice(0, max), commits);
   }
 
   /**
@@ -338,13 +339,14 @@ export class InMemoryRepoSource {
    * `changed` path list this filters precisely; otherwise (no change data at
    * all) it falls back to the full history so callers still get something.
    */
-  async fileLog(path, limit = 50, ref) {
+  async fileLog(path, limit, ref) {
+    const max = limit ?? 50;
     const commits = this._snapshot(ref).commits || [];
     const annotated = commits.some((c) => Array.isArray(c.changed));
     const filtered = annotated
       ? commits.filter((c) => Array.isArray(c.changed) && c.changed.includes(path))
       : commits;
-    return this._normalizeCommits(filtered.slice(0, limit), commits);
+    return this._normalizeCommits(filtered.slice(0, max), commits);
   }
 
   /**
@@ -360,12 +362,12 @@ export class InMemoryRepoSource {
   async blame(path, ref) {
     const snap = this._snapshot(ref);
     const spec = (snap.fileVersions || {})[path];
-    if (!Array.isArray(spec) || !spec.length) return null;
+    if (!Array.isArray(spec) || !spec.length) { return null; }
     const all = snap.commits || [];
     const byOid = new Map(all.map((c) => [c.oid, c]));
     const versions = [];
     for (const v of spec) {
-      if (!v || !byOid.has(v.oid)) continue;
+      if (!v || !byOid.has(v.oid)) { continue; }
       versions.push({
         commit: this._normalizeCommits([byOid.get(v.oid)], all)[0],
         content: v.content,
@@ -386,13 +388,17 @@ export class InMemoryRepoSource {
     for (const path of paths) {
       const inBase = path in base;
       const inHead = path in head;
-      if (inBase && !inHead) changes.push({ path, status: 'removed' });
-      else if (!inBase && inHead) changes.push({ path, status: 'added' });
+      if (inBase && !inHead) { changes.push({ path, status: 'removed' }); }
+      else if (!inBase && inHead) { changes.push({ path, status: 'added' }); }
       else if (!bytesEqual(toBytes(base[path]), toBytes(head[path]))) {
         changes.push({ path, status: 'modified' });
       }
     }
-    changes.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+    changes.sort((x, y) => {
+      if (x.path < y.path) { return -1; }
+      if (x.path > y.path) { return 1; }
+      return 0;
+    });
     return changes;
   }
 

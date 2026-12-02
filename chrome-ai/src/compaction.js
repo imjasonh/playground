@@ -72,7 +72,7 @@ export function foldPoint(
 export function summarizerPrompts(previous, transcript) {
   const instructions = previous
     ? `${SUMMARIZER_INSTRUCTIONS}\n\nThe conversation before this ` +
-      `transcript was already summarized as follows. Fold it into your ` +
+      'transcript was already summarized as follows. Fold it into your ' +
       `summary.\n\n${previous}`
     : SUMMARIZER_INSTRUCTIONS;
   return [{role: 'system', content: instructions}, ...transcript];

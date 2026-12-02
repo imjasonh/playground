@@ -84,7 +84,7 @@ function buildCourse() {
 }
 function resetGame() {
   scoreState = createScoreState();
-  if (skier) skier.mesh.removeFromParent();
+  if (skier) { skier.mesh.removeFromParent(); }
   buildCourse();
   skier = new Skier(courseCurve, terrain);
   scene.add(skier.mesh);
@@ -110,7 +110,7 @@ const countdownEl = document.getElementById("countdown");
 const countdownNumber = document.getElementById("countdown-number");
 const endScreen = document.getElementById("end-screen");
 startScreen.addEventListener("click", () => {
-  if (state !== "start") return;
+  if (state !== "start") { return; }
   if (!droneAudio) {
     droneAudio = new DroneAudio();
   }
@@ -120,9 +120,9 @@ startScreen.addEventListener("click", () => {
   startCountdown();
 });
 endScreen.addEventListener("click", () => {
-  if (state !== "ended") return;
+  if (state !== "ended") { return; }
   resetGame();
-  if (droneAudio) droneAudio.resume();
+  if (droneAudio) { droneAudio.resume(); }
   drone.lockPointer();
   startCountdown();
 });
@@ -158,7 +158,7 @@ function startCountdown() {
       countdownEl.style.display = "none";
       state = "playing";
       showRec(true);
-      if (droneAudio) droneAudio.fadeIn();
+      if (droneAudio) { droneAudio.fadeIn(); }
       updateMuteIndicator(droneAudio?.isMuted() ?? false, true);
     }
   }, 1e3);
@@ -176,11 +176,11 @@ function animate() {
   drone.update(dt, allCollisionPositions);
   if (state === "playing") {
     checkOutOfBounds();
-    if (droneAudio) droneAudio.update(drone.getAudioState());
+    if (droneAudio) { droneAudio.update(drone.getAudioState()); }
     if (drone.crashed) {
       state = "ended";
       showRec(false);
-      if (droneAudio) droneAudio.fadeOut();
+      if (droneAudio) { droneAudio.fadeOut(); }
       document.exitPointerLock();
       showEndScreen(scoreState, drone.crashReason);
     }
@@ -195,7 +195,7 @@ function animate() {
       const d = Math.sqrt(
         (dronePos.x - tp.x) ** 2 + (dronePos.y - tp.y) ** 2 + (dronePos.z - tp.z) ** 2
       );
-      if (d < nearestTreeDist) nearestTreeDist = d;
+      if (d < nearestTreeDist) { nearestTreeDist = d; }
     }
     const boundaryDist = Math.min(
       dronePos.x - BOUNDS.minX,
@@ -221,7 +221,7 @@ function animate() {
     if (skier.finished) {
       state = "ended";
       showRec(false);
-      if (droneAudio) droneAudio.fadeOut();
+      if (droneAudio) { droneAudio.fadeOut(); }
       document.exitPointerLock();
       showEndScreen(scoreState);
     }

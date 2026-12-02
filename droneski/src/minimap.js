@@ -33,7 +33,7 @@ class Minimap {
     ctx.beginPath();
     for (let i = 0; i < this.coursePoints.length; i++) {
       const [px, py] = this.worldToMinimap(this.coursePoints[i].x, this.coursePoints[i].z);
-      if (i === 0) ctx.moveTo(px, py);
+      if (i === 0) { ctx.moveTo(px, py); }
       else ctx.lineTo(px, py);
     }
     ctx.stroke();

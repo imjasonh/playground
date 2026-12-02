@@ -19,7 +19,7 @@ export function loosePreimage(typeName, data) {
  */
 export function makeComputeOid(digest) {
   return async (typeName, data) => {
-    if (data == null) return null;
+    if (data == null) { return null; }
     const hash = await digest(loosePreimage(typeName, data));
     return bytesToHex(hash);
   };

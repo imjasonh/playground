@@ -222,7 +222,7 @@ function updateContextualControls() {
 }
 
 function clearActivePreset() {
-  if (!state.activePreset) return;
+  if (!state.activePreset) { return; }
   state.activePreset = null;
   els.presetRow
     .querySelectorAll("button.active")
@@ -230,10 +230,10 @@ function clearActivePreset() {
 }
 
 function applyPreset(preset) {
-  if (!preset) return;
+  if (!preset) { return; }
   state.activePreset = preset.id;
   if (preset.dither) {
-    if (preset.dither.method) els.ditherSelect.value = preset.dither.method;
+    if (preset.dither.method) { els.ditherSelect.value = preset.dither.method; }
     if (preset.dither.serpentine !== undefined) {
       els.serpentine.checked = preset.dither.serpentine;
     }
@@ -307,7 +307,7 @@ function swatchesFor(display) {
   }
   // Render swatches through the (muted) panel response so they match output.
   return colors.map((c) => {
-    if (!els.realism.checked) return rgbToHex(c[0], c[1], c[2]);
+    if (!els.realism.checked) { return rgbToHex(c[0], c[1], c[2]); }
     const l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     const sat = response.saturation;
     const rr = l + (c[0] - l) * sat;
@@ -380,7 +380,7 @@ function loadImageFromDataURL(url) {
 }
 
 function handleFile(file) {
-  if (!file || !file.type.startsWith("image/")) return;
+  if (!file || !file.type.startsWith("image/")) { return; }
   const reader = new FileReader();
   reader.onload = () => loadImageFromDataURL(reader.result);
   reader.readAsDataURL(file);
@@ -563,16 +563,20 @@ function hill(ctx, w, baseY, amp, bumps) {
 }
 
 function hslToRgb(h, s, l) {
-  let r, g, b;
+  let r;
+  let g;
+  let b;
   if (s === 0) {
-    r = g = b = l;
+    r = l;
+    g = l;
+    b = l;
   } else {
     const hue2rgb = (p, q, t) => {
-      if (t < 0) t += 1;
-      if (t > 1) t -= 1;
-      if (t < 1 / 6) return p + (q - p) * 6 * t;
-      if (t < 1 / 2) return q;
-      if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+      if (t < 0) { t += 1; }
+      if (t > 1) { t -= 1; }
+      if (t < 1 / 6) { return p + (q - p) * 6 * t; }
+      if (t < 1 / 2) { return q; }
+      if (t < 2 / 3) { return p + (q - p) * (2 / 3 - t) * 6; }
       return p;
     };
     const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
@@ -624,7 +628,7 @@ function fitSourceToPanel(width, height) {
 
 let renderQueued = false;
 function scheduleRender() {
-  if (renderQueued) return;
+  if (renderQueued) { return; }
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
@@ -684,7 +688,7 @@ function render() {
 
 function computeScale(width, height) {
   const zoom = els.zoomSelect.value;
-  if (zoom !== "fit") return Number(zoom);
+  if (zoom !== "fit") { return Number(zoom); }
   const rect = els.viewport.getBoundingClientRect();
   const maxW = Math.max(240, rect.width - 48);
   const maxH = Math.max(240, rect.height - 48);
@@ -767,7 +771,7 @@ function drawPanelScaled(ctx, source, srcW, srcH, cssW, cssH) {
 
 let textureCanvas = null;
 function getTexture() {
-  if (textureCanvas) return textureCanvas;
+  if (textureCanvas) { return textureCanvas; }
   const size = 160;
   textureCanvas = document.createElement("canvas");
   textureCanvas.width = size;
@@ -819,12 +823,12 @@ function drawGrid(ctx, width, height, scale) {
 function updateRenderCaption(width, height, palette) {
   const method = DITHER_LABELS[els.ditherSelect.value];
   const count = paletteColorCount(palette);
-  const colorLabel =
-    palette.kind === "list"
-      ? `${count}-ink palette`
-      : palette.grayscale
-        ? `${count} gray levels`
-        : `${count.toLocaleString()} colors`;
+  let colorLabel = `${count.toLocaleString()} colors`;
+  if (palette.kind === "list") {
+    colorLabel = `${count}-ink palette`;
+  } else if (palette.grayscale) {
+    colorLabel = `${count} gray levels`;
+  }
   const parts = [`${width}×${height}`, colorLabel, method];
   if (palette.kind === "list") {
     parts.push(METRIC_LABELS[els.metricSelect.value] ?? els.metricSelect.value);
@@ -836,7 +840,7 @@ function updateRenderCaption(width, height, palette) {
   }
   parts.push(els.realism.checked ? "reflective response on" : "ideal colors");
   const zoom = els.zoomSelect.value;
-  if (zoom !== "fit") parts.push(`${zoom}× pixels`);
+  if (zoom !== "fit") { parts.push(`${zoom}× pixels`); }
   els.renderCaption.textContent = parts.join(" · ");
 }
 
@@ -845,7 +849,7 @@ function updateRenderCaption(width, height, palette) {
 // ---------------------------------------------------------------------------
 
 function download() {
-  if (!state.source) return;
+  if (!state.source) { return; }
   const link = document.createElement("a");
   const name = `${state.display.id}-${els.ditherSelect.value}.png`;
   link.download = name;
@@ -899,16 +903,16 @@ function wireEvents() {
 
   els.sampleRow.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-sample]");
-    if (!btn) return;
+    if (!btn) { return; }
     state.source = makeSample(btn.dataset.sample);
     render();
   });
 
   els.presetRow.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-preset]");
-    if (!btn) return;
+    if (!btn) { return; }
     const preset = getPreset(getPalette(state.display), btn.dataset.preset);
-    if (preset) applyPreset(preset);
+    if (preset) { applyPreset(preset); }
   });
 
   els.ditherSelect.addEventListener("change", () => {
@@ -993,7 +997,7 @@ function wireEvents() {
   els.download.addEventListener("click", download);
 
   window.addEventListener("resize", () => {
-    if (els.zoomSelect.value === "fit") scheduleRender();
+    if (els.zoomSelect.value === "fit") { scheduleRender(); }
   });
 }
 
@@ -1015,7 +1019,7 @@ function setAdjust(values, { renderNow = true } = {}) {
     output.textContent = Number(state.adjust[key]).toFixed(2);
   });
   els.autoLevels.checked = Boolean(state.adjust.autoLevels);
-  if (renderNow) render();
+  if (renderNow) { render(); }
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,7 +1038,7 @@ function applyUrlParams() {
   const presetId = params.get("preset");
   if (presetId) {
     const preset = getPreset(getPalette(state.display), presetId);
-    if (preset) applyPreset(preset);
+    if (preset) { applyPreset(preset); }
   }
   const dither = params.get("dither");
   if (dither && DITHER_METHODS.includes(dither)) {

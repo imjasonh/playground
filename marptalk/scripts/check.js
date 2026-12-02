@@ -30,6 +30,6 @@ for (const file of files) {
   for (const {slide, message} of findings) {
     stdout.write(`  ${slide ? `slide ${slide}` : 'deck'}: ${message}\n`);
   }
-  if (findings.length) failed = true;
+  if (findings.length) { failed = true; }
 }
 exit(failed ? 1 : 0);

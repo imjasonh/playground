@@ -62,7 +62,7 @@ test("getSpeechRecognition finds either the standard or webkit constructor", () 
 });
 
 test("isSpeechRecognitionSupported reflects availability", () => {
-  assert.equal(isSpeechRecognitionSupported({ SpeechRecognition: function () {} }), true);
+  assert.equal(isSpeechRecognitionSupported({ SpeechRecognition: function SpeechRecognition() {} }), true);
   assert.equal(isSpeechRecognitionSupported({}), false);
 });
 

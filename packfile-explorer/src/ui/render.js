@@ -45,7 +45,7 @@ export function setStatus(el, message, { error = false } = {}) {
 // Object content, resident for small packs or prefetched for the selected
 // object in a large pack. Returns null when content is not available.
 function contentFor(session, oid) {
-  if (!oid) return null;
+  if (!oid) { return null; }
   if (session.contentByOid && session.contentByOid.has(oid)) {
     return session.contentByOid.get(oid);
   }
@@ -72,7 +72,7 @@ function rawFor(session, obj) {
 function packEntryFor(session, obj) {
   if (session.packBytes) {
     const raw = rawFor(session, obj);
-    if (!raw) return null;
+    if (!raw) { return null; }
     const slice = session.packBytes.subarray(raw.offset, raw.offset + raw.packedSize);
     return annotatePackEntrySlice(slice, raw);
   }
@@ -88,13 +88,13 @@ function packEntryFor(session, obj) {
  * the oid.
  */
 function objectLabel(session, obj) {
-  if (!obj || !obj.oid) return null;
+  if (!obj || !obj.oid) { return null; }
   const path = session.pathByOid?.get(obj.oid);
-  if (path != null) return path === "" ? "/" : path;
+  if (path != null) { return path === "" ? "/" : path; }
   if (obj.typeName === "commit" || obj.typeName === "tag") {
     const content = session.contentByOid?.get(obj.oid);
-    if (!content) return null;
-    if (obj.typeName === "commit") return commitSubject(content);
+    if (!content) { return null; }
+    if (obj.typeName === "commit") { return commitSubject(content); }
     const tag = parseTag(content);
     return tag.tag || null;
   }
@@ -105,7 +105,7 @@ function objectLabel(session, obj) {
 function commitSubject(content) {
   const text = decodeUtf8(content);
   const split = text.indexOf("\n\n");
-  if (split === -1) return null;
+  if (split === -1) { return null; }
   const line = text.slice(split + 2).split("\n", 1)[0].trim();
   return line || null;
 }
@@ -136,7 +136,7 @@ export function renderPackTitle(el, session) {
  */
 export function renderObjectRows(el, rows, session, { selectedOid = null, limit = 500 } = {}) {
   if (rows.length === 0) {
-    replaceHtml(el, `<li class="empty-row">No matching objects.</li>`);
+    replaceHtml(el, '<li class="empty-row">No matching objects.</li>');
     return;
   }
   const parts = [];
@@ -147,7 +147,7 @@ export function renderObjectRows(el, rows, session, { selectedOid = null, limit 
     const key = obj.oid
       ? `data-oid="${escapeHtml(obj.oid)}"`
       : `data-index="${obj.index}"`;
-    const current = obj.oid && obj.oid === selectedOid ? ` aria-current="true"` : "";
+    const current = obj.oid && obj.oid === selectedOid ? ' aria-current="true"' : "";
     const idText = obj.oid ? shortOid(obj.oid) : `@${obj.offset}`;
     const main = label
       ? `<span class="row-label">${escapeHtml(label)}</span><span class="row-sub">${escapeHtml(idText)}</span>`
@@ -157,7 +157,7 @@ export function renderObjectRows(el, rows, session, { selectedOid = null, limit 
         typePill(obj.typeName) +
         `<span class="row-main">${main}</span>` +
         `<span class="row-size">${escapeHtml(formatBytes(obj.packedSize))}</span>` +
-        `</button></li>`,
+        '</button></li>',
     );
   }
   replaceHtml(el, parts.join(""));
@@ -168,7 +168,7 @@ export function markSelected(el, oid) {
   for (const row of el.querySelectorAll('[aria-current="true"]')) {
     row.removeAttribute("aria-current");
   }
-  if (!oid) return;
+  if (!oid) { return; }
   const row = el.querySelector(`[data-oid="${oid}"]`);
   if (row) {
     row.setAttribute("aria-current", "true");
@@ -198,7 +198,7 @@ export function renderRefs(el, session) {
     refs
       .map((ref) => {
         const obj = session.byOid.get(ref.oid);
-        const head = ref.oid === session.head && ref.name !== "HEAD" ? ` <span class="tag">HEAD</span>` : "";
+        const head = ref.oid === session.head && ref.name !== "HEAD" ? ' <span class="tag">HEAD</span>' : "";
         const name = `<span class="row-label">${escapeHtml(ref.name)}${head}</span>`;
         const sub = `<span class="row-sub">${escapeHtml(shortOid(ref.oid))}</span>`;
         if (!obj) {
@@ -216,7 +216,7 @@ export function renderRefs(el, session) {
 /** Paths tab: flattened tree entries, each opening its blob. */
 export function renderPaths(el, entries, { limit = 2000 } = {}) {
   if (!entries || entries.length === 0) {
-    replaceHtml(el, `<li class="empty-row">No paths match.</li>`);
+    replaceHtml(el, '<li class="empty-row">No paths match.</li>');
     return;
   }
   replaceHtml(
@@ -249,10 +249,10 @@ export function renderSaved(el, list) {
           `<li><div class="saved-info"><span class="saved-name">${escapeHtml(row.base)}</span>` +
           `<span class="muted">${escapeHtml(formatBytes(row.packBytes))} · ${row.refCount} refs · ` +
           `${escapeHtml(new Date(row.savedAt).toLocaleString())}</span></div>` +
-          `<div class="saved-actions">` +
+          '<div class="saved-actions">' +
           `<button type="button" class="primary" data-open="${escapeHtml(row.key)}">Open</button>` +
           `<button type="button" data-delete="${escapeHtml(row.key)}">Delete</button>` +
-          `</div></li>`,
+          '</div></li>',
       )
       .join(""),
   );
@@ -277,16 +277,16 @@ export function renderOverview(el, session, state) {
     ["Max delta depth", String(stats.maxDepth)],
   ];
   const unresolved = session.unresolved?.length || 0;
-  if (unresolved > 0) figures.push(["Unresolved", unresolved.toLocaleString()]);
+  if (unresolved > 0) { figures.push(["Unresolved", unresolved.toLocaleString()]); }
 
   replaceHtml(
     el,
-    `<div class="view-inner">` +
-      `<h2 class="view-title">Overview</h2>` +
+    '<div class="view-inner">' +
+      '<h2 class="view-title">Overview</h2>' +
       `<dl class="figures">${figures
         .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
         .join("")}</dl>` +
-      `<div class="cards">` +
+      '<div class="cards">' +
       typesCard(session) +
       largestCard(session, state.metric || "packed") +
       authorCard(session.attribution, state.authorMetric || "packed") +
@@ -294,7 +294,7 @@ export function renderOverview(el, session, state) {
       reachCard(session) +
       packCard(session, state) +
       (state.compare ? compareCard(state.compare) : "") +
-      `</div></div>`,
+      '</div></div>',
   );
 }
 
@@ -319,8 +319,8 @@ function typesCard(session) {
   });
   return card(
     "Object types",
-    `<table class="data"><caption class="sr-only">Objects by type</caption>` +
-      `<thead><tr><th scope="col" class="start">Type</th><th scope="col">Count</th><th scope="col">Packed</th>` +
+    '<table class="data"><caption class="sr-only">Objects by type</caption>' +
+      '<thead><tr><th scope="col" class="start">Type</th><th scope="col">Count</th><th scope="col">Packed</th>' +
       `<th scope="col">Share of pack</th></tr></thead><tbody>${rows.join("")}</tbody></table>`,
   );
 }
@@ -341,16 +341,14 @@ function largestCard(session, metric) {
     );
   });
   const select =
-    `<label class="metric">Rank by <select data-metric="metric">` +
-    metricOption("packed", "packed size", metric) +
+    `<label class="metric">Rank by <select data-metric="metric">${metricOption("packed", "packed size", metric)}` +
     metricOption("inflated", "inflated size", metric) +
     metricOption("savings", "delta savings", metric) +
-    metricOption("depth", "delta depth", metric) +
-    `</select></label>`;
+    `${metricOption("depth", "delta depth", metric)}</select></label>`;
   return card(
     "Largest objects",
     `<table class="data"><caption class="sr-only">Top objects by ${escapeHtml(metric)}</caption>` +
-      `<thead><tr><th scope="col" class="start">Type</th><th scope="col" class="start">Object</th><th scope="col">Value</th></tr></thead>` +
+      '<thead><tr><th scope="col" class="start">Type</th><th scope="col" class="start">Object</th><th scope="col">Value</th></tr></thead>' +
       `<tbody>${rows.join("")}</tbody></table>`,
     { actions: select },
   );
@@ -358,14 +356,12 @@ function largestCard(session, metric) {
 
 function authorCard(attribution, metric) {
   if (!attribution || attribution.totalBlobs === 0) {
-    return card("Blobs by author", `<p class="empty">No blobs in this pack.</p>`);
+    return card("Blobs by author", '<p class="empty">No blobs in this pack.</p>');
   }
   const select =
-    `<label class="metric">Rank by <select data-metric="authorMetric">` +
-    metricOption("packed", "packed size", metric) +
+    `<label class="metric">Rank by <select data-metric="authorMetric">${metricOption("packed", "packed size", metric)}` +
     metricOption("inflated", "inflated size", metric) +
-    metricOption("blobs", "blob count", metric) +
-    `</select></label>`;
+    `${metricOption("blobs", "blob count", metric)}</select></label>`;
 
   const { top, other, special, total } = rankAuthors(attribution, { metric, limit: 10 });
   const slices = top.map(({ row, value }, i) => ({ row, value, color: AUTHOR_COLORS[i] }));
@@ -391,9 +387,7 @@ function authorCard(attribution, metric) {
   const rows = slices.map((slice) => {
     const swatch = `<span class="swatch" style="background:${slice.color}"></span>`;
     let who;
-    if (!slice.row) {
-      who = `<span class="author-name muted">${escapeHtml(slice.label)}</span>`;
-    } else {
+    if (slice.row) {
       const name = slice.row.special ? `<em>${escapeHtml(slice.row.key)}</em>` : escapeHtml(slice.row.name);
       const email =
         slice.row.email && slice.row.email !== slice.row.name
@@ -402,6 +396,8 @@ function authorCard(attribution, metric) {
       who =
         `<button type="button" class="author-name linkish" data-author="${escapeHtml(slice.row.key)}" ` +
         `title="List ${slice.row.blobs.toLocaleString()} blobs">${name}${email}</button>`;
+    } else {
+      who = `<span class="author-name muted">${escapeHtml(slice.label)}</span>`;
     }
     return (
       `<tr><th scope="row"><span class="author-cell">${swatch}${who}</span></th>` +
@@ -412,13 +408,12 @@ function authorCard(attribution, metric) {
   const note = attribution.byKey.has(BOUNDARY)
     ? `<p class="note">${escapeHtml(BOUNDARY)} is every blob in the trees of the oldest fetched ` +
       `commits, whose parents aren't in this pack. Fetch more depth or open a full pack to credit ` +
-      `those to authors.</p>`
+      'those to authors.</p>'
     : "";
 
   return card(
     "Blobs by author",
-    `<div class="author-layout">` +
-      `<div class="author-pie" aria-hidden="true" style="background: conic-gradient(${stops.join(", ")})"></div>` +
+    `<div class="author-layout"><div class="author-pie" aria-hidden="true" style="background: conic-gradient(${stops.join(", ")})"></div>` +
       `<table class="data author-table"><caption class="sr-only">Blob ${escapeHtml(metricLabel(metric))} by commit author</caption>` +
       `<thead><tr><th scope="col" class="start">Author</th><th scope="col">${escapeHtml(metricLabel(metric))}</th>` +
       `<th scope="col">Share</th></tr></thead><tbody>${rows.join("")}</tbody></table>` +
@@ -436,8 +431,8 @@ function depthCard(stats) {
   );
   return card(
     "Delta depth",
-    `<table class="data"><caption class="sr-only">Objects by delta chain depth</caption>` +
-      `<thead><tr><th scope="col" class="start">Depth</th><th scope="col">Objects</th></tr></thead>` +
+    '<table class="data"><caption class="sr-only">Objects by delta chain depth</caption>' +
+      '<thead><tr><th scope="col" class="start">Depth</th><th scope="col">Objects</th></tr></thead>' +
       `<tbody>${rows.join("")}</tbody></table>`,
   );
 }
@@ -454,7 +449,7 @@ function reachCard(session) {
     bar(total ? reach / total : 0, "t-commit") +
     (orphan > 0
       ? `<p><button type="button" data-action="show-unreachable">List ${orphan.toLocaleString()} unreachable</button></p>`
-      : `<p class="muted">Every object is reachable from the fetched refs.</p>`);
+      : '<p class="muted">Every object is reachable from the fetched refs.</p>');
   return card("Reachability", body);
 }
 
@@ -464,21 +459,19 @@ function packCard(session, state) {
     checksum =
       `<span class="mono">${escapeHtml(shortOid(session.trailer.storedTrailer))}</span> ` +
       (session.trailer.valid
-        ? `<span class="badge ok">valid</span>`
-        : `<span class="badge bad">mismatch</span>`);
+        ? '<span class="badge ok">valid</span>'
+        : '<span class="badge bad">mismatch</span>');
   } else if (session.large) {
-    checksum += ` <span class="badge">not verified</span>`;
+    checksum += ' <span class="badge">not verified</span>';
   }
   const facts =
-    `<dl class="facts">` +
-    fact("Version", String(session.parsed.version)) +
+    `<dl class="facts">${fact("Version", String(session.parsed.version))}` +
     fact("Header count", session.parsed.count.toLocaleString()) +
     fact("Checksum", checksum) +
-    fact("Source", escapeHtml(session.base)) +
-    `</dl>`;
+    `${fact("Source", escapeHtml(session.base))}</dl>`;
   const compare =
     state.savedCount > 1 && !session.large
-      ? `<p><button type="button" data-action="compare">Compare with another saved pack</button></p>`
+      ? '<p><button type="button" data-action="compare">Compare with another saved pack</button></p>'
       : "";
   const progress = session.progress
     ? `<details class="disclosure"><summary>Server progress</summary><pre class="progress-log">${escapeHtml(session.progress)}</pre></details>`
@@ -499,15 +492,13 @@ function compareCard(compare) {
   }
   const { diff, meta } = compare;
   const facts =
-    `<dl class="facts">` +
-    fact("Objects", `${diff.a.count} → ${diff.b.count} (${signed(diff.countDelta)})`) +
+    `<dl class="facts">${fact("Objects", `${diff.a.count} → ${diff.b.count} (${signed(diff.countDelta)})`)}` +
     fact("Packed", `${formatBytes(diff.a.packed)} → ${formatBytes(diff.b.packed)} (${signedBytes(diff.packedDelta)})`) +
     fact(
       "Inflated",
       `${formatBytes(diff.a.inflated)} → ${formatBytes(diff.b.inflated)} (${signedBytes(diff.inflatedDelta)})`,
     ) +
-    fact("In both", diff.common.toLocaleString()) +
-    `</dl>`;
+    `${fact("In both", diff.common.toLocaleString())}</dl>`;
   return card(
     `${shortName(meta.aName)} → ${shortName(meta.bName)}`,
     facts + `<div class="diff-cols">${diffList("Added", diff.added)}${diffList("Removed", diff.removed)}</div>`,
@@ -516,7 +507,7 @@ function compareCard(compare) {
 }
 
 function closeCompare() {
-  return `<button type="button" data-action="close-compare">Close</button>`;
+  return '<button type="button" data-action="close-compare">Close</button>';
 }
 
 function diffList(title, rows) {
@@ -529,7 +520,7 @@ function diffList(title, rows) {
   return (
     `<div><h4>${title} (${rows.length.toLocaleString()})</h4>` +
     (rows.length ? `<ul class="diff-list">${items.join("")}${more}</ul>` : "") +
-    `</div>`
+    '</div>'
   );
 }
 
@@ -537,27 +528,25 @@ function diffList(title, rows) {
 
 export function renderDetail(el, obj, session) {
   if (!obj) {
-    replaceHtml(el, `<div class="view-inner"><p class="empty">Pick an object from the list.</p></div>`);
+    replaceHtml(el, '<div class="view-inner"><p class="empty">Pick an object from the list.</p></div>');
     return;
   }
 
   const content = contentFor(session, obj.oid);
   const raw = rawFor(session, obj);
   const label = objectLabel(session, obj);
-  const parts = [`<div class="view-inner">`];
+  const parts = ['<div class="view-inner">'];
 
   parts.push(
-    `<header class="obj-head">` +
-      `<div class="obj-title-row">${typePill(obj.typeName)}` +
+    `<header class="obj-head"><div class="obj-title-row">${typePill(obj.typeName)}` +
       `<h2 class="obj-title">${escapeHtml(label || shortOid(obj.oid) || `entry @${obj.offset}`)}</h2></div>` +
       `<div class="obj-id-row"><code class="oid">${escapeHtml(obj.oid || "no oid: unresolved delta")}</code>` +
       (obj.oid ? `<button type="button" class="small" data-action="copy-oid" data-value="${escapeHtml(obj.oid)}">Copy oid</button>` : "") +
       (content && obj.oid ? `<button type="button" class="small" data-action="download" data-value="${escapeHtml(obj.oid)}">Download loose object</button>` : "") +
-      `</div>` +
-      `</header>`,
+      '</div></header>',
   );
 
-  parts.push(`<dl class="facts obj-facts">`);
+  parts.push('<dl class="facts obj-facts">');
   parts.push(fact("Stored as", storedAs(obj)));
   parts.push(fact("Pack offset", obj.offset.toLocaleString()));
   parts.push(fact("Inflated", sizeText(obj.size)));
@@ -575,12 +564,12 @@ export function renderDetail(el, obj, session) {
       fact(
         "Reachable",
         session.reachable.has(obj.oid)
-          ? `<span class="badge ok">yes</span>`
-          : `<span class="badge bad">no</span>`,
+          ? '<span class="badge ok">yes</span>'
+          : '<span class="badge bad">no</span>',
       ),
     );
   }
-  parts.push(`</dl>`);
+  parts.push('</dl>');
 
   let deltaParsed = null;
   let deltaBaseOid = null;
@@ -605,16 +594,16 @@ export function renderDetail(el, obj, session) {
     parts.push(
       `<details class="disclosure"><summary>Pack entry bytes <span class="muted">(${entry.bytes.length.toLocaleString()} B at offset ${obj.offset.toLocaleString()})</span></summary>` +
         renderHexEditor(entry.bytes, entry.regions, { baseOffset: obj.offset }) +
-        `</details>`,
+        '</details>',
     );
   }
 
-  parts.push(`</div>`);
+  parts.push('</div>');
   replaceHtml(el, parts.join(""));
 }
 
 function storedAs(obj) {
-  if (obj.deltaType === "none") return "whole object";
+  if (obj.deltaType === "none") { return "whole object"; }
   return `${obj.deltaType}-delta, depth ${obj.depth}`;
 }
 
@@ -636,9 +625,9 @@ function contentSection(obj, content, session, { deltaParsed, deltaBaseOid }) {
     return section("Content", `<p class="empty">Content isn't available.</p>`);
   }
 
-  if (obj.typeName === "commit") return commitSection(parseCommit(content));
-  if (obj.typeName === "tree") return treeSection(parseTree(content), session);
-  if (obj.typeName === "tag") return tagSection(parseTag(content));
+  if (obj.typeName === "commit") { return commitSection(parseCommit(content)); }
+  if (obj.typeName === "tree") { return treeSection(parseTree(content), session); }
+  if (obj.typeName === "tag") { return tagSection(parseTag(content)); }
 
   const parts = [];
   const dataUrl = imageDataUrl(content);
@@ -649,11 +638,11 @@ function contentSection(obj, content, session, { deltaParsed, deltaBaseOid }) {
   if (deltaParsed) {
     const segments = buildResolvedSegments(deltaParsed, deltaBaseOid);
     parts.push(
-      `<p class="note">Colored bytes were copied from the delta base. White bytes are literal inserts.</p>`,
+      '<p class="note">Colored bytes were copied from the delta base. White bytes are literal inserts.</p>',
     );
     parts.push(binary ? renderSegmentedHex(content, segments) : renderSegmentedText(content, segments));
   } else if (binary) {
-    if (!dataUrl) parts.push(renderHexEditor(content, [], { maxBytes: BINARY_PREVIEW_BYTES }));
+    if (!dataUrl) { parts.push(renderHexEditor(content, [], { maxBytes: BINARY_PREVIEW_BYTES })); }
   } else {
     const text = decodeUtf8(content);
     const shown =
@@ -662,7 +651,9 @@ function contentSection(obj, content, session, { deltaParsed, deltaBaseOid }) {
         : text;
     parts.push(`<pre class="content">${escapeHtml(shown)}</pre>`);
   }
-  const kind = dataUrl ? "Image" : binary ? "Binary" : "Text";
+  let kind = "Text";
+  if (dataUrl) { kind = "Image"; }
+  else if (binary) { kind = "Binary"; }
   return section(`${kind} · ${formatBytes(content.length)}`, parts.join(""));
 }
 
@@ -672,26 +663,26 @@ function commitSection(commit) {
   const subject = nl === -1 ? text : text.slice(0, nl);
   const body = nl === -1 ? "" : text.slice(nl + 1).replace(/^\n+/, "");
   const parts = [`<p class="commit-subject">${escapeHtml(subject || "(no message)")}</p>`];
-  if (body) parts.push(`<pre class="commit-body">${escapeHtml(body)}</pre>`);
-  parts.push(`<dl class="facts">`);
-  if (commit.author) parts.push(fact("Author", identityHtml(commit.author)));
+  if (body) { parts.push(`<pre class="commit-body">${escapeHtml(body)}</pre>`); }
+  parts.push('<dl class="facts">');
+  if (commit.author) { parts.push(fact("Author", identityHtml(commit.author))); }
   if (commit.committer && commit.committer.raw !== commit.author?.raw) {
     parts.push(fact("Committer", identityHtml(commit.committer)));
   }
-  if (commit.tree) parts.push(fact("Tree", oidLink(commit.tree)));
-  if (commit.parents.length === 0) parts.push(fact("Parents", `<span class="muted">none (root commit)</span>`));
+  if (commit.tree) { parts.push(fact("Tree", oidLink(commit.tree))); }
+  if (commit.parents.length === 0) { parts.push(fact("Parents", '<span class="muted">none (root commit)</span>')); }
   else parts.push(fact(commit.parents.length === 1 ? "Parent" : "Parents", commit.parents.map(oidLink).join(" ")));
-  parts.push(`</dl>`);
+  parts.push('</dl>');
   return section("Commit", parts.join(""));
 }
 
 function tagSection(tag) {
-  const parts = [`<dl class="facts">`];
+  const parts = ['<dl class="facts">'];
   parts.push(fact("Name", escapeHtml(tag.tag || "")));
-  if (tag.object) parts.push(fact("Points at", `${oidLink(tag.object)} <span class="muted">${escapeHtml(tag.type || "")}</span>`));
-  if (tag.tagger) parts.push(fact("Tagger", identityHtml(tag.tagger)));
-  parts.push(`</dl>`);
-  if (tag.message) parts.push(`<pre class="commit-body">${escapeHtml(tag.message)}</pre>`);
+  if (tag.object) { parts.push(fact("Points at", `${oidLink(tag.object)} <span class="muted">${escapeHtml(tag.type || "")}</span>`)); }
+  if (tag.tagger) { parts.push(fact("Tagger", identityHtml(tag.tagger))); }
+  parts.push('</dl>');
+  if (tag.message) { parts.push(`<pre class="commit-body">${escapeHtml(tag.message)}</pre>`); }
   return section("Tag", parts.join(""));
 }
 
@@ -701,9 +692,9 @@ const ENTRY_KIND = {
 };
 
 function entryKind(entry) {
-  if (ENTRY_KIND[entry.type]) return ENTRY_KIND[entry.type];
-  if (entry.mode === "120000") return "link";
-  if (entry.mode === "100755") return "exec";
+  if (ENTRY_KIND[entry.type]) { return ENTRY_KIND[entry.type]; }
+  if (entry.mode === "120000") { return "link"; }
+  if (entry.mode === "100755") { return "exec"; }
   return "file";
 }
 
@@ -721,8 +712,8 @@ function treeSection(entries, session) {
   });
   return section(
     `Tree · ${entries.length.toLocaleString()} entries`,
-    `<table class="data tree-table"><caption class="sr-only">Tree entries</caption>` +
-      `<thead><tr><th scope="col" class="start">Kind</th><th scope="col" class="start">Name</th><th scope="col">Size</th><th scope="col" class="start">Object</th></tr></thead>` +
+    '<table class="data tree-table"><caption class="sr-only">Tree entries</caption>' +
+      '<thead><tr><th scope="col" class="start">Kind</th><th scope="col" class="start">Name</th><th scope="col">Size</th><th scope="col" class="start">Object</th></tr></thead>' +
       `<tbody>${rows.join("")}</tbody></table>`,
   );
 }
@@ -769,11 +760,9 @@ function deltaSection(obj, session, { raw, deltaParsed, deltaBaseOid, deltaError
     }
   }
   parts.push(
-    `<dl class="facts">` +
-      fact("Copied from base", `${escapeHtml(formatBytes(copied))} <span class="muted">in ${copies.toLocaleString()} copies</span>`) +
+    `<dl class="facts">${fact("Copied from base", `${escapeHtml(formatBytes(copied))} <span class="muted">in ${copies.toLocaleString()} copies</span>`)}` +
       fact("Inserted", `${escapeHtml(formatBytes(inserted))} <span class="muted">in ${inserts.toLocaleString()} inserts</span>`) +
-      fact("Delta size", sizeText(raw.data.length)) +
-      `</dl>`,
+      `${fact("Delta size", sizeText(raw.data.length))}</dl>`,
   );
 
   const baseLink = deltaBaseOid ? oidLink(deltaBaseOid) : "base";
@@ -796,15 +785,13 @@ function deltaSection(obj, session, { raw, deltaParsed, deltaBaseOid, deltaError
       : "";
   parts.push(
     `<details class="disclosure"><summary>Instructions <span class="muted">(${deltaParsed.ops.length.toLocaleString()})</span></summary>` +
-      `<table class="data"><caption class="sr-only">Delta instructions</caption>` +
-      `<thead><tr><th scope="col" class="start">Op</th><th scope="col" class="start">Source</th><th scope="col">Size</th></tr></thead>` +
+      '<table class="data"><caption class="sr-only">Delta instructions</caption>' +
+      '<thead><tr><th scope="col" class="start">Op</th><th scope="col" class="start">Source</th><th scope="col">Size</th></tr></thead>' +
       `<tbody>${ops.join("")}</tbody></table>${more}</details>`,
   );
 
   parts.push(
-    `<details class="disclosure"><summary>Delta stream bytes <span class="muted">(inflated)</span></summary>` +
-      renderHexEditor(raw.data, deltaParsed.regions) +
-      `</details>`,
+    `<details class="disclosure"><summary>Delta stream bytes <span class="muted">(inflated)</span></summary>${renderHexEditor(raw.data, deltaParsed.regions)}</details>`,
   );
 
   const baseContent = contentFor(session, deltaBaseOid);
@@ -822,9 +809,9 @@ function deltaSection(obj, session, { raw, deltaParsed, deltaBaseOid, deltaError
     parts.push(
       `<details class="disclosure base-bytes"><summary>Base bytes reused <span class="muted">(${escapeHtml(formatBytes(reused))} of ` +
         `${escapeHtml(formatBytes(baseContent.length))}, ${pct})</span></summary>` +
-        `<p class="note">Colored ranges are bytes this delta copies from the base. Grey bytes were dropped.</p>` +
+        '<p class="note">Colored ranges are bytes this delta copies from the base. Grey bytes were dropped.</p>' +
         renderHexEditor(baseContent, baseRegions) +
-        `</details>`,
+        '</details>',
     );
   }
 
@@ -855,7 +842,7 @@ function oidLink(oid) {
 }
 
 function identityHtml(id) {
-  if (!id.name) return escapeHtml(id.raw);
+  if (!id.name) { return escapeHtml(id.raw); }
   const when = id.date ? id.date.toISOString().replace("T", " ").replace(/:\d\d\.\d+Z$/, " UTC") : "";
   return (
     `${escapeHtml(id.name)} <span class="muted">&lt;${escapeHtml(id.email)}&gt;</span>` +
@@ -868,8 +855,8 @@ function metricOption(value, label, current) {
 }
 
 function metricLabel(metric) {
-  if (metric === "blobs") return "Blobs";
-  if (metric === "inflated") return "Inflated";
+  if (metric === "blobs") { return "Blobs"; }
+  if (metric === "inflated") { return "Inflated"; }
   return "Packed";
 }
 
@@ -882,13 +869,15 @@ function signed(n) {
 }
 
 function signedBytes(n) {
-  const sign = n > 0 ? "+" : n < 0 ? "−" : "";
+  let sign = "";
+  if (n > 0) { sign = "+"; }
+  else if (n < 0) { sign = "−"; }
   return `${sign}${formatBytes(Math.abs(n))}`;
 }
 
 function previewBytes(bytes, max) {
   let text = decodeUtf8(bytes.subarray(0, max)).replace(/[^\x20-\x7e]/g, "·");
-  if (bytes.length > max) text += "…";
+  if (bytes.length > max) { text += "…"; }
   return text;
 }
 

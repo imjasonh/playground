@@ -28,7 +28,7 @@ export const GIT_MODE = {
  */
 export function classifyGitMode(mode) {
   const n = typeof mode === 'string' ? parseInt(mode, 8) : Number(mode);
-  if (!Number.isFinite(n)) return 'file';
+  if (!Number.isFinite(n)) { return 'file'; }
   switch (n) {
     case GIT_MODE.TREE:
       return 'tree';
@@ -54,7 +54,7 @@ const decoder = new TextDecoder('utf-8', { fatal: false });
  * @returns {string}
  */
 export function symlinkTarget(input) {
-  if (input == null) return '';
+  if (input == null) { return ''; }
   const text = typeof input === 'string' ? input : decoder.decode(input);
   return text.replace(/\r?\n+$/, '');
 }
@@ -68,13 +68,14 @@ export function symlinkTarget(input) {
  * @returns {Map<string, {name: string, path: string, url: string, branch?: string}>}
  */
 export function parseGitmodules(input) {
-  const text =
-    input == null ? '' : typeof input === 'string' ? input : decoder.decode(input);
+  let text = '';
+  if (typeof input === 'string') { text = input; }
+  else if (input != null) { text = decoder.decode(input); }
   const byPath = new Map();
   let current = null;
   for (const rawLine of text.split('\n')) {
     const line = rawLine.trim();
-    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    if (!line || line.startsWith('#') || line.startsWith(';')) { continue; }
 
     const header = line.match(/^\[submodule\s+"?(.*?)"?\]$/i);
     if (header) {
@@ -86,16 +87,16 @@ export function parseGitmodules(input) {
       current = null;
       continue;
     }
-    if (!current) continue;
+    if (!current) { continue; }
 
     const eq = line.indexOf('=');
-    if (eq === -1) continue;
+    if (eq === -1) { continue; }
     const key = line.slice(0, eq).trim().toLowerCase();
     const value = line.slice(eq + 1).trim();
     if (key === 'path') {
       current.path = value;
       // Same object reference, so a later url=/branch= still updates the map.
-      if (value) byPath.set(value, current);
+      if (value) { byPath.set(value, current); }
     } else if (key === 'url') {
       current.url = value;
     } else if (key === 'branch') {

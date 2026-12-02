@@ -107,7 +107,7 @@ function makeContentCache(budgetBytes) {
   return {
     get(offset) {
       const hit = map.get(offset);
-      if (hit === undefined) return undefined;
+      if (hit === undefined) { return undefined; }
       map.delete(offset);
       map.set(offset, hit);
       return hit;
@@ -135,7 +135,7 @@ function makeContentCache(budgetBytes) {
  */
 async function resolveAt(reader, inflate, offset, { cache, oidToOffset, seen }) {
   const cached = cache.get(offset);
-  if (cached) return cached;
+  if (cached) { return cached; }
   const raw = await readEntryAt(reader, inflate, offset);
   let result;
   if (raw.type !== OBJ_OFS_DELTA && raw.type !== OBJ_REF_DELTA) {
@@ -203,8 +203,9 @@ export async function indexPack({
     const offset = at;
     const raw = await readEntryAt(reader, inflate, offset);
     at = offset + raw.packedSize;
-    const deltaType =
-      raw.type === OBJ_OFS_DELTA ? "ofs" : raw.type === OBJ_REF_DELTA ? "ref" : "none";
+    let deltaType = "none";
+    if (raw.type === OBJ_OFS_DELTA) { deltaType = "ofs"; }
+    else if (raw.type === OBJ_REF_DELTA) { deltaType = "ref"; }
 
     let resolved = null;
     let thinBaseOid = null;
@@ -215,7 +216,7 @@ export async function indexPack({
         seen: new Set([offset]),
       });
     } catch (err) {
-      if (err.thinBaseOid) thinBaseOid = err.thinBaseOid;
+      if (err.thinBaseOid) { thinBaseOid = err.thinBaseOid; }
       else throw err;
     }
 
@@ -246,7 +247,7 @@ export async function indexPack({
     const finalTypeName = typeName(resolved.type);
     const oid = await computeOid(finalTypeName, resolved.data);
     oidToOffset.set(oid, offset);
-    if (KEPT_TYPES.has(finalTypeName)) contentByOid.set(oid, resolved.data);
+    if (KEPT_TYPES.has(finalTypeName)) { contentByOid.set(oid, resolved.data); }
 
     let baseOid = null;
     if (deltaType === "ofs" && raw.baseOffset != null) {
@@ -292,7 +293,7 @@ export async function indexPack({
 function offsetToOid(objects, offset) {
   for (let i = objects.length - 1; i >= 0; i -= 1) {
     const obj = objects[i];
-    if (obj && obj.offset === offset) return obj.oid;
+    if (obj && obj.offset === offset) { return obj.oid; }
   }
   return null;
 }
@@ -314,7 +315,7 @@ export function lazyContent({ reader, inflate, objects, byOid, cacheBytes = 128 
   return {
     async contentByOid(oid) {
       const entry = byOid.get(oid);
-      if (!entry || entry.offset == null) return null;
+      if (!entry || entry.offset == null) { return null; }
       try {
         const resolved = await resolveAt(reader, inflate, entry.offset, {
           cache,
@@ -328,7 +329,7 @@ export function lazyContent({ reader, inflate, objects, byOid, cacheBytes = 128 
     },
     async rawEntry(index) {
       const target = objects[index];
-      if (!target) return null;
+      if (!target) { return null; }
       const raw = await readEntryAt(reader, inflate, target.offset);
       return {
         index: target.index,
