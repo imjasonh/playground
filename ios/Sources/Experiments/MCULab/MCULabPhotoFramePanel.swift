@@ -9,6 +9,7 @@ import UIKit
 /// controls for the Waveshare 7.5″ V2 (`waveshare-epd75-photo`) firmware app.
 struct MCULabPhotoFramePanel: View {
     @ObservedObject var controller: MCULabController
+    let deviceId: UUID
 
     private struct LoadedPhoto: Identifiable, Sendable {
         let id = UUID()
@@ -50,7 +51,7 @@ struct MCULabPhotoFramePanel: View {
     @State private var processingTask: Task<Void, Never>?
 
     private var isUploadingPhotos: Bool {
-        controller.otaTransferKind == .dataBlob && controller.otaPhase.isActive
+        controller.otaTransferKind == .dataBlob && controller.isOTAActive(for: deviceId)
     }
 
     private var readyFrames: [Data] {
@@ -65,7 +66,7 @@ struct MCULabPhotoFramePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Waveshare Photo Frame")
+                Text("Photo Frame")
                     .font(.subheadline.bold())
                 Spacer()
                 if !photos.isEmpty {
@@ -115,7 +116,10 @@ struct MCULabPhotoFramePanel: View {
                     .accessibilityIdentifier("mcuLabPhotoEmptyHint")
             }
 
-            if controller.otaTransferKind == .dataBlob, !controller.otaStatusText.isEmpty {
+            if controller.otaTransferKind == .dataBlob,
+               controller.isOTATargeted(to: deviceId),
+               !controller.otaStatusText.isEmpty
+            {
                 Text(controller.otaStatusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -452,7 +456,8 @@ struct MCULabPhotoFramePanel: View {
         controller.armDataBlobUpload(
             data: albumData,
             name: label,
-            targetBoard: .waveshareEPD75
+            targetBoard: .waveshareEPD75,
+            deviceId: deviceId
         )
     }
 }

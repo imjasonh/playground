@@ -289,9 +289,22 @@ final class PlaygroundUITests: XCTestCase {
         let simulateButton = app.buttons["mcuLabSimulateWakeButton"]
         XCTAssertTrue(simulateButton.waitForExistence(timeout: 8))
         simulateButton.tap()
+
+        let boardLabel = app.staticTexts["XIAO ESP32-C3"]
+        XCTAssertTrue(
+            boardLabel.waitForExistence(timeout: 5),
+            "Simulated board should appear in the Reachable Boards list"
+        )
+        boardLabel.tap()
+
         XCTAssertTrue(
             app.otherElements["mcuLabMetricsDashboard"].waitForExistence(timeout: 5)
-                || app.staticTexts["Latest wake cycle"].waitForExistence(timeout: 5)
+                || app.staticTexts["Metrics"].waitForExistence(timeout: 5),
+            "Selecting a board should open its device detail metrics"
+        )
+        XCTAssertTrue(
+            app.staticTexts["mcuLabDeviceInstalledApp"].waitForExistence(timeout: 5)
+                || app.staticTexts["Installed app"].waitForExistence(timeout: 5)
         )
     }
 

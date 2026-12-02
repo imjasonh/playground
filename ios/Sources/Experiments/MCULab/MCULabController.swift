@@ -17,12 +17,69 @@ struct MCULabSample: Identifiable, Equatable {
     var profile: MCULabWakeProfile?
 }
 
+/// Per-board live state tracked by `MCULabController`, keyed by CoreBluetooth peripheral UUID.
+struct MCULabDevice: Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    var board: MCULabBoard
+    var rssi: Int
+    var firstSeenAt: Date
+    var lastSeenAt: Date
+    var latestSample: MCULabSample
+    var latestProfile: MCULabWakeProfile?
+    var history: [MCULabSample]
+    var commands: [MCULabAppCommandSpec]
+    var latestTraceId: String?
+    var resolvedHotspots: [String: MCULabResolvedSymbol]
+    var forwardedCount: Int
+    var lastOTAReport: MCULabOTAReport?
+
+    /// Short 4-character hex suffix of the BLE peripheral UUID to distinguish
+    /// multiple boards of the same hardware type.
+    var shortID: String {
+        String(id.uuidString.prefix(4)).uppercased()
+    }
+
+    /// Raw `WakeProfile.app` string advertised by the firmware, when available.
+    var installedAppRaw: String? {
+        guard let raw = latestProfile?.app?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        return raw
+    }
+
+    /// Known `MCULabApp` resolved from `installedAppRaw`, if it matches a catalog app.
+    var installedApp: MCULabApp? {
+        MCULabApp.resolve(from: installedAppRaw, board: board)
+    }
+
+    /// Human-friendly name of the currently installed app, or nil if no profile has been pulled yet.
+    var installedAppDisplayName: String? {
+        if let app = installedApp {
+            return app.displayName
+        }
+        return installedAppRaw
+    }
+
+    /// Local HTTP server URL advertised by a XIAO ESP32-S3 Sense recorder in `WakeProfile.attrs`.
+    var senseHTTPURL: String? {
+        if let url = latestProfile?.attrs?["sense.http_url"], !url.isEmpty {
+            return url
+        }
+        return history
+            .compactMap { $0.profile?.attrs?["sense.http_url"] }
+            .first { !$0.isEmpty }
+    }
+}
+
 /// Scans for MCU Lab BLE Manufacturer Specific Data (`0xFFFF`) bursts,
-/// deduplicates frames per device by sequence number (`seq`), updates the live
-/// performance and e-paper refresh dashboard, forwards OTLP/HTTP JSON payloads
-/// to an OpenTelemetry Collector or the `mcu-lab-backend` Cloud Run service
-/// (authorized with Apple App Attest), and installs OTA firmware updates over
-/// BLE GATT on the matching board's next wake burst.
+/// deduplicates frames per device by sequence number (`seq`), tracks every
+/// reachable board independently, forwards OTLP/HTTP JSON payloads for all
+/// reachable boards to an OpenTelemetry Collector or the `mcu-lab-backend`
+/// Cloud Run service (authorized with Apple App Attest), and installs OTA
+/// firmware updates over BLE GATT on the targeted board's next wake burst.
 @MainActor
 final class MCULabController: NSObject, ObservableObject {
     enum OTAPhase: Equatable {
@@ -56,6 +113,7 @@ final class MCULabController: NSObject, ObservableObject {
 
     @Published var bluetoothState: CBManagerState = .unknown
     @Published var isScanning = false
+    @Published var devices: [UUID: MCULabDevice] = [:]
     @Published var latestSample: MCULabSample?
     @Published var history: [MCULabSample] = []
     @Published var otelEndpoint: String
@@ -66,7 +124,21 @@ final class MCULabController: NSObject, ObservableObject {
     @Published var resolvedHotspots: [String: MCULabResolvedSymbol] = [:]
     @Published var forwardedCount = 0
     @Published var lastForwardStatus = "Not forwarded yet."
-    @Published var statusMessage = "Flash mcu-lab firmware or inject a simulated wake burst."
+    @Published var statusMessage = "Scanning for nearby MCU Lab boards…"
+
+    /// All discovered boards in a stable display order (board type, name, first seen, UUID).
+    var sortedDevices: [MCULabDevice] {
+        devices.values.sorted {
+            if $0.board.rawValue != $1.board.rawValue { return $0.board.rawValue < $1.board.rawValue }
+            if $0.name != $1.name { return $0.name < $1.name }
+            if $0.firstSeenAt != $1.firstSeenAt { return $0.firstSeenAt < $1.firstSeenAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+    }
+
+    func device(for id: UUID) -> MCULabDevice? {
+        devices[id]
+    }
 
     // BLE GATT OTA state
     @Published var selectedBoard: MCULabBoard = .xiaoESP32C3 {
@@ -90,12 +162,26 @@ final class MCULabController: NSObject, ObservableObject {
     @Published var stagedFirmwareData: Data?
     @Published var stagedFirmwareName = ""
     @Published var stagedFirmwareSHA256 = ""
-    @Published var otaStatusText = "Choose a board and app to pull from GHCR (or pick a .bin) to arm an update."
+    @Published private(set) var stagedFirmwareBoard: MCULabBoard?
+    @Published private(set) var otaTargetDeviceId: UUID?
+    @Published var otaStatusText = "Choose an app to pull from GHCR (or pick a .bin) to arm an update."
     @Published var lastOTAReport: MCULabOTAReport?
     private var otaTargetBoard: MCULabBoard?
 
     var activeTransferBoard: MCULabBoard {
         otaTargetBoard ?? selectedBoard
+    }
+
+    func isOTAActive(for deviceId: UUID) -> Bool {
+        otaPhase.isActive && (otaTargetDeviceId == nil || otaTargetDeviceId == deviceId)
+    }
+
+    func isOTAActiveForOtherDevice(_ deviceId: UUID) -> Bool {
+        otaPhase.isActive && otaTargetDeviceId != nil && otaTargetDeviceId != deviceId
+    }
+
+    func isOTATargeted(to deviceId: UUID) -> Bool {
+        otaTargetDeviceId == nil || otaTargetDeviceId == deviceId
     }
 
     // Declarative app command state (zero app-specific hardcoding)
@@ -145,6 +231,8 @@ final class MCULabController: NSObject, ObservableObject {
     }
 
     private var central: CBCentralManager?
+    private var activeViewCount = 0
+    private var deferredStopTask: Task<Void, Never>?
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var otaPeripheral: CBPeripheral?
     private var otaControlChar: CBCharacteristic?
@@ -210,7 +298,11 @@ final class MCULabController: NSObject, ObservableObject {
         } else {
             self.otelEndpoint = MCULabProtocol.defaultOtelEndpoint
         }
-        self.forwardingEnabled = defaults.bool(forKey: Self.forwardingDefaultsKey)
+        if defaults.object(forKey: Self.forwardingDefaultsKey) != nil {
+            self.forwardingEnabled = defaults.bool(forKey: Self.forwardingDefaultsKey)
+        } else {
+            self.forwardingEnabled = true
+        }
         if defaults.object(forKey: Self.appAttestEnabledDefaultsKey) != nil {
             self.useAppAttest = defaults.bool(forKey: Self.appAttestEnabledDefaultsKey)
         } else {
@@ -237,13 +329,42 @@ final class MCULabController: NSObject, ObservableObject {
         case .unauthorized:
             return "Allow Bluetooth in Settings to scan for MCU Lab boards."
         case .unsupported:
-            return "BLE needs a physical iPhone. Use Simulate Wake on the Simulator."
+            return "BLE needs a physical iPhone. Use Simulate Board on the Simulator."
         case .resetting:
             return "Bluetooth is resetting."
         case .unknown:
             return "Waiting for Bluetooth."
         @unknown default:
             return "Bluetooth is unavailable."
+        }
+    }
+
+    /// Retain the BLE scanning & OTel forwarding session across MCU Lab views
+    /// (device list and device detail) so pushing a detail screen never stops BLE.
+    func retainSession() {
+        deferredStopTask?.cancel()
+        deferredStopTask = nil
+        activeViewCount += 1
+        if central == nil || !isScanning {
+            start()
+        }
+    }
+
+    /// Release a view's hold on the BLE session. Stops scanning once all MCU Lab
+    /// views have disappeared (i.e. after leaving MCU Lab back to the launcher).
+    func releaseSession() {
+        activeViewCount = max(0, activeViewCount - 1)
+        guard activeViewCount == 0 else {
+            return
+        }
+        deferredStopTask?.cancel()
+        deferredStopTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled, self.activeViewCount == 0 else {
+                return
+            }
+            self.deferredStopTask = nil
+            self.stop()
         }
     }
 
@@ -255,6 +376,8 @@ final class MCULabController: NSObject, ObservableObject {
     }
 
     func stop() {
+        deferredStopTask?.cancel()
+        deferredStopTask = nil
         otaStreamTask?.cancel()
         central?.stopScan()
         isScanning = false
@@ -302,7 +425,7 @@ final class MCULabController: NSObject, ObservableObject {
     // MARK: - BLE GATT OTA Update
 
     /// Stage a firmware binary for BLE OTA installation.
-    func stageFirmware(data: Data, name: String) {
+    func stageFirmware(data: Data, name: String, board: MCULabBoard? = nil) {
         guard !data.isEmpty, UInt32(data.count) <= MCULabProtocol.otaSlotBytes else {
             otaPhase = .failed("Firmware size (\(data.count) B) exceeds OTA slot (\(MCULabProtocol.otaSlotBytes) B).")
             otaStatusText = "Firmware size is out of bounds."
@@ -312,21 +435,26 @@ final class MCULabController: NSObject, ObservableObject {
         stagedFirmwareData = data
         stagedFirmwareName = name
         stagedFirmwareSHA256 = sha
+        stagedFirmwareBoard = board ?? selectedBoard
         otaTransferKind = .firmware
         otaTargetBoard = nil
+        otaTargetDeviceId = nil
         otaPhase = .idle
         otaStatusText = "Staged \(name) (\(data.count) B, sha256 \(sha.prefix(12))…)."
     }
 
     /// Stage a synthetic test firmware binary on Simulator or when testing the OTA flow without GHCR.
-    func stageSimulatedFirmware() {
+    func stageSimulatedFirmware(board: MCULabBoard? = nil, app: MCULabApp? = nil) {
+        let targetBoard = board ?? selectedBoard
+        let targetApp = app ?? (targetBoard.compatibleApps.contains(selectedApp) ? selectedApp : (targetBoard.compatibleApps.first ?? .base))
+        let target = MCULabFirmwareTarget(board: targetBoard, app: targetApp)
         var fake = Data(repeating: 0x00, count: 24)
         fake[0] = 0xE9 // ESP_IMAGE_HEADER_MAGIC
-        let chipID = selectedFirmwareTarget.chipID
+        let chipID = target.chipID
         fake[12] = UInt8(truncatingIfNeeded: chipID)
         fake[13] = UInt8(truncatingIfNeeded: chipID >> 8)
         fake.append(Data(repeating: 0xA5, count: 4096))
-        stageFirmware(data: fake, name: "\(selectedFirmwareTarget.binName)-sim.bin")
+        stageFirmware(data: fake, name: "\(target.binName)-sim.bin", board: targetBoard)
     }
 
     /// Pull the latest published `mcu-lab` firmware layer from GHCR anonymously.
@@ -429,7 +557,11 @@ final class MCULabController: NSObject, ObservableObject {
                 otaStatusText = headerError
                 return
             }
-            stageFirmware(data: blobData, name: "\(resolvedTarget.binName)@\(shortTag) (\(digest.prefix(19)))")
+            stageFirmware(
+                data: blobData,
+                name: "\(resolvedTarget.binName)@\(shortTag) (\(digest.prefix(19)))",
+                board: resolvedTarget.board
+            )
         } catch {
             otaPhase = .failed(error.localizedDescription)
             otaStatusText = "GHCR pull error: \(error.localizedDescription)"
@@ -489,23 +621,38 @@ final class MCULabController: NSObject, ObservableObject {
     }
 
     /// Arm the iPhone to connect on the very next matching board BLE wake burst and stream the staged firmware.
-    func armOTAUpdate() {
+    /// When `deviceId` is specified, only that specific peripheral will be flashed (safe when multiple
+    /// identical boards are nearby).
+    func armOTAUpdate(
+        for deviceId: UUID? = nil,
+        board: MCULabBoard? = nil,
+        app: MCULabApp? = nil
+    ) {
+        if let board {
+            selectedBoard = board
+        }
+        if let app, selectedBoard.compatibleApps.contains(app) {
+            selectedApp = app
+        }
         guard let data = stagedFirmwareData, !data.isEmpty else {
             otaStatusText = "Stage a firmware image first."
             return
         }
+        let target = selectedFirmwareTarget
         if let err = MCULabProtocol.validateESPImageHeader(
             data,
-            expectedChipID: selectedFirmwareTarget.chipID
+            expectedChipID: target.chipID
         ) {
             otaPhase = .failed(err)
-            otaStatusText = "Staged image does not match \(selectedFirmwareTarget.displayName): \(err)"
+            otaStatusText = "Staged image does not match \(target.displayName): \(err)"
             return
         }
         otaTransferKind = .firmware
-        otaTargetBoard = nil
+        otaTargetBoard = target.board
+        otaTargetDeviceId = deviceId
+        let deviceLabel = deviceId.flatMap { devices[$0]?.name } ?? target.displayName
         prepareAndArmTransfer(
-            statusMessage: "Armed (\(data.count) B). Waiting for the next \(selectedFirmwareTarget.displayName) wake burst to connect…"
+            statusMessage: "Armed (\(data.count) B). Waiting for the next \(deviceLabel) wake burst to connect…"
         )
     }
 
@@ -514,7 +661,8 @@ final class MCULabController: NSObject, ObservableObject {
     func armDataBlobUpload(
         data: Data,
         name: String,
-        targetBoard: MCULabBoard = .waveshareEPD75
+        targetBoard: MCULabBoard = .waveshareEPD75,
+        deviceId: UUID? = nil
     ) {
         guard !data.isEmpty, UInt32(data.count) <= MCULabProtocol.otaSlotBytes else {
             otaPhase = .failed("Data size (\(data.count) B) exceeds slot (\(MCULabProtocol.otaSlotBytes) B).")
@@ -525,10 +673,13 @@ final class MCULabController: NSObject, ObservableObject {
         stagedFirmwareData = data
         stagedFirmwareName = name
         stagedFirmwareSHA256 = sha
+        stagedFirmwareBoard = targetBoard
         otaTransferKind = .dataBlob
         otaTargetBoard = targetBoard
+        otaTargetDeviceId = deviceId
+        let deviceLabel = deviceId.flatMap { devices[$0]?.name } ?? targetBoard.displayName
         prepareAndArmTransfer(
-            statusMessage: "Armed \(name) (\(data.count / 1024) KB). Waiting for \(targetBoard.displayName) wake burst…"
+            statusMessage: "Armed \(name) (\(data.count / 1024) KB). Waiting for \(deviceLabel) wake burst…"
         )
     }
 
@@ -583,12 +734,14 @@ final class MCULabController: NSObject, ObservableObject {
         otaControlChar = nil
         otaDataChar = nil
         otaStatusChar = nil
+        otaTargetDeviceId = nil
+        otaTargetBoard = nil
         otaPhase = .idle
         otaStatusText = otaTransferKind == .dataBlob ? "Photo transfer cancelled." : "OTA update cancelled."
     }
 
     /// Simulate a complete BLE OTA transfer (used when tapping Simulate Wake while OTA is armed).
-    private func runSimulatedOTATransfer() {
+    private func runSimulatedOTATransfer(deviceId: UUID) {
         guard let data = stagedFirmwareData else {
             return
         }
@@ -601,10 +754,13 @@ final class MCULabController: NSObject, ObservableObject {
         let streamMs = packets * 30
         let totalMs = 350 + 6_200 + streamMs + 280
         let now = Date()
-        let startMv = latestSample?.metrics.batteryMv ?? 3_840
+        let startMv = devices[deviceId]?.latestSample.metrics.batteryMv
+            ?? latestSample?.metrics.batteryMv
+            ?? 3_840
+        let targetApp: MCULabApp = otaTransferKind == .dataBlob ? .photo : selectedApp
         let report = MCULabOTAReport(
             board: activeTransferBoard,
-            app: otaTransferKind == .dataBlob ? .photo : selectedApp,
+            app: targetApp,
             imageName: stagedFirmwareName,
             sha256: sha,
             compression: useDeflate ? .deflate : .none,
@@ -626,6 +782,11 @@ final class MCULabController: NSObject, ObservableObject {
             phoneBatteryEndPct: readPhoneBatteryPercent()
         )
         lastOTAReport = report
+        devices[deviceId]?.lastOTAReport = report
+        if otaTransferKind == .firmware, var existing = devices[deviceId]?.latestProfile {
+            existing.app = "\(activeTransferBoard.rawValue)-\(targetApp.rawValue)"
+            devices[deviceId]?.latestProfile = existing
+        }
         otaPhase = .streaming(written: total, total: total)
         otaPhase = .completed(sha256: sha)
         if otaTransferKind == .dataBlob {
@@ -634,7 +795,7 @@ final class MCULabController: NSObject, ObservableObject {
             otaStatusText = "Installed \(stagedFirmwareName) (\(total) B, sha256 \(sha.prefix(12))…)."
         }
         if forwardingEnabled {
-            forwardOTAReportToOtel(report, deviceId: simulatedDeviceId)
+            forwardOTAReportToOtel(report, deviceId: deviceId)
         }
     }
 
@@ -714,6 +875,7 @@ final class MCULabController: NSObject, ObservableObject {
             phoneBatteryEndPct: endPct
         )
         lastOTAReport = report
+        devices[session.deviceId]?.lastOTAReport = report
         if outcome == "ok" {
             pendingPostOTABatteryDeviceId = session.deviceId
         }
@@ -735,6 +897,7 @@ final class MCULabController: NSObject, ObservableObject {
         let rootSpanId = MCULabProtocol.randomHex(byteCount: 8)
         let traceparent = "00-\(traceId)-\(rootSpanId)-01"
         latestTraceId = traceId
+        devices[deviceId]?.latestTraceId = traceId
 
         let metricsJSON = MCULabProtocol.formatOTAOTLPMetricsJSON(
             deviceId: deviceId.uuidString,
@@ -773,6 +936,7 @@ final class MCULabController: NSObject, ObservableObject {
                 )
                 if (200..<300).contains(metricsResult.status) {
                     self.forwardedCount += 1
+                    self.devices[deviceId]?.forwardedCount += 1
                     self.lastForwardStatus = "Exported OTA report (\(String(format: "%.1f", Double(report.totalMs) / 1000.0)) s, trace \(traceId.prefix(8))…, HTTP \(traceResult.status))."
                 }
             } catch {
@@ -1059,16 +1223,32 @@ final class MCULabController: NSObject, ObservableObject {
     // MARK: - Telemetry & OTLP Forwarding
 
     /// Inject a realistic wake-cycle telemetry packet for testing on Simulator or without a board nearby.
-    func injectSimulatedWake() {
+    func injectSimulatedWake(
+        for deviceId: UUID? = nil,
+        board: MCULabBoard? = nil,
+        app: MCULabApp? = nil
+    ) {
+        let targetId = deviceId ?? simulatedDeviceId
+        let existingDevice = devices[targetId]
+        let resolvedBoard = board ?? existingDevice?.board ?? selectedBoard
+        let resolvedApp = app
+            ?? existingDevice?.installedApp
+            ?? (resolvedBoard.compatibleApps.contains(selectedApp)
+                ? selectedApp
+                : (resolvedBoard.compatibleApps.first ?? .base))
+
         simulatedSeq = simulatedSeq &+ 1
         simulatedWakeCount += 1
 
+        let hasEpd = resolvedBoard.capabilities.contains(.epd75)
         let isPartial = (simulatedWakeCount % 10) != 0
         var flags: UInt8 = MCULabProtocol.flagDeepSleepWake
-            | MCULabProtocol.flagEpdAttached
-            | ((selectedFirmwareTarget.boardID & 0x0F) << 4)
-        if isPartial {
-            flags |= MCULabProtocol.flagEpdPartial
+            | ((resolvedBoard.boardID & 0x0F) << 4)
+        if hasEpd {
+            flags |= MCULabProtocol.flagEpdAttached
+            if isPartial {
+                flags |= MCULabProtocol.flagEpdPartial
+            }
         }
 
         let metrics = MCULabMetrics(
@@ -1077,23 +1257,23 @@ final class MCULabController: NSObject, ObservableObject {
             wakeCount: simulatedWakeCount,
             sensorUs: 1_380 + UInt32((simulatedWakeCount * 73) % 350),
             computeUs: 3_920 + UInt32((simulatedWakeCount * 131) % 600),
-            epdRefreshUs: isPartial ? 320_400 : 1_852_000,
+            epdRefreshUs: hasEpd ? (isPartial ? 320_400 : 1_852_000) : 0,
             radioUs: simulatedWakeCount == 1 ? 0 : 150_800,
             batteryMv: UInt16(max(3_300, 4_050 - Int(simulatedWakeCount % 400)))
         )
         let mfg = MCULabProtocol.encodeManufacturerData(metrics)
         let simulatedProfile = collectDetailedProfile
-            ? MCULabProtocol.simulatedWakeProfile(for: metrics)
+            ? MCULabProtocol.simulatedWakeProfile(for: metrics, app: resolvedApp)
             : nil
         ingestManufacturerData(
             mfg,
-            deviceId: simulatedDeviceId,
-            deviceName: selectedBoard.gapName,
+            deviceId: targetId,
+            deviceName: existingDevice?.name ?? resolvedBoard.gapName,
             rssi: -54,
             profile: simulatedProfile
         )
-        if otaPhase == .armed {
-            runSimulatedOTATransfer()
+        if otaPhase == .armed, (otaTargetDeviceId == nil || otaTargetDeviceId == targetId) {
+            runSimulatedOTATransfer(deviceId: targetId)
         }
     }
 
@@ -1122,7 +1302,7 @@ final class MCULabController: NSObject, ObservableObject {
     }
 
     /// Parse a raw `CBAdvertisementDataManufacturerDataKey` buffer, deduplicate by `seq`,
-    /// append to history, and optionally forward to the configured OTLP/HTTP endpoint.
+    /// update per-device state, append to history, and optionally forward to the configured OTLP/HTTP endpoint.
     @discardableResult
     func ingestManufacturerData(
         _ mfgData: Data,
@@ -1136,18 +1316,29 @@ final class MCULabController: NSObject, ObservableObject {
             return false
         }
         // Capture post-reboot MCU battery voltage from the first wake burst after a completed OTA.
-        if pendingPostOTABatteryDeviceId == deviceId, metrics.batteryMv > 0, var report = lastOTAReport {
+        if pendingPostOTABatteryDeviceId == deviceId, metrics.batteryMv > 0 {
             pendingPostOTABatteryDeviceId = nil
-            report.mcuBatteryEndMv = metrics.batteryMv
-            lastOTAReport = report
+            if var report = lastOTAReport {
+                report.mcuBatteryEndMv = metrics.batteryMv
+                lastOTAReport = report
+            }
+            if var devReport = devices[deviceId]?.lastOTAReport {
+                devReport.mcuBatteryEndMv = metrics.batteryMv
+                devices[deviceId]?.lastOTAReport = devReport
+            }
         }
-        // If an OTA update is armed and this advertisement comes from the matching board
-        // (`boardID == 0` is legacy XIAO ESP32-C3), connect immediately during its wake window,
-        // even if we already saw an earlier advertisement packet from this same burst!
+        // If an OTA update is armed and this advertisement comes from the matching device
+        // (or matching board when no specific deviceId was targeted), connect immediately during
+        // its wake window, even if we already saw an earlier advertisement packet from this same burst!
         let advBoardID = metrics.boardID
         let targetBoard = activeTransferBoard
-        let matchesOTATarget = advBoardID == targetBoard.boardID
-            || (advBoardID == 0 && targetBoard == .xiaoESP32C3)
+        let matchesOTATarget: Bool
+        if let targetDeviceId = otaTargetDeviceId {
+            matchesOTATarget = (deviceId == targetDeviceId)
+        } else {
+            matchesOTATarget = advBoardID == targetBoard.boardID
+                || (advBoardID == 0 && targetBoard == .xiaoESP32C3)
+        }
         if otaPhase == .armed, matchesOTATarget, let peripheral = peripherals[deviceId] {
             beginOTAConnection(to: peripheral)
         }
@@ -1156,6 +1347,15 @@ final class MCULabController: NSObject, ObservableObject {
         // recording history or initiating a GATT profile pull.
         let hasArmedCommand = pendingAppCommand?.deviceId == deviceId
         if lastSeqByDevice[deviceId] == metrics.seq {
+            // Keep reachability metadata (RSSI and lastSeenAt) fresh even for duplicate seq packets.
+            if var existing = devices[deviceId] {
+                existing.rssi = rssi
+                existing.lastSeenAt = now
+                if !deviceName.isEmpty {
+                    existing.name = deviceName
+                }
+                devices[deviceId] = existing
+            }
             // If a declarative app command was armed after we recorded this burst's `seq`,
             // still connect during its wake window, attaching any profile to *this device's*
             // sample for that burst (new bursts take the normal path below).
@@ -1185,6 +1385,7 @@ final class MCULabController: NSObject, ObservableObject {
         if history.count > 25 {
             history = Array(history.prefix(25))
         }
+        upsertDevice(sample: sample, now: now)
         statusMessage = "Wake #\(metrics.wakeCount) (seq \(metrics.seq)) from \(deviceName) at \(rssi) dBm."
 
         var initiatedProfilePull = false
@@ -1207,6 +1408,42 @@ final class MCULabController: NSObject, ObservableObject {
             forwardToOtel(sample: sample)
         }
         return true
+    }
+
+    private func upsertDevice(sample: MCULabSample, now: Date) {
+        let board = sample.metrics.inferredBoard
+        if var existing = devices[sample.deviceId] {
+            existing.name = sample.deviceName
+            existing.board = board
+            existing.rssi = sample.rssi
+            existing.lastSeenAt = now
+            existing.latestSample = sample
+            if let profile = sample.profile {
+                existing.latestProfile = profile
+            }
+            existing.history.insert(sample, at: 0)
+            if existing.history.count > 25 {
+                existing.history = Array(existing.history.prefix(25))
+            }
+            devices[sample.deviceId] = existing
+        } else {
+            devices[sample.deviceId] = MCULabDevice(
+                id: sample.deviceId,
+                name: sample.deviceName,
+                board: board,
+                rssi: sample.rssi,
+                firstSeenAt: now,
+                lastSeenAt: now,
+                latestSample: sample,
+                latestProfile: sample.profile,
+                history: [sample],
+                commands: sample.profile?.commands ?? [],
+                latestTraceId: nil,
+                resolvedHotspots: [:],
+                forwardedCount: 0,
+                lastOTAReport: nil
+            )
+        }
     }
 
     func saveCollectDetailedProfile(_ enabled: Bool) {
@@ -1257,8 +1494,10 @@ final class MCULabController: NSObject, ObservableObject {
             if deviceCommands[deviceId] != entry {
                 deviceCommands[deviceId] = entry
             }
+            devices[deviceId]?.commands = commands
         } else {
             deviceCommands.removeValue(forKey: deviceId)
+            devices[deviceId]?.commands = []
         }
     }
 
@@ -1293,7 +1532,27 @@ final class MCULabController: NSObject, ObservableObject {
             latestSample = latest
             updatedSample = latest
         }
+        if var dev = devices[deviceId] {
+            dev.latestProfile = profile
+            if let targetId = profileTargetSampleId,
+               let idx = dev.history.firstIndex(where: { $0.id == targetId })
+            {
+                dev.history[idx].profile = profile
+                if dev.latestSample.id == targetId {
+                    dev.latestSample = dev.history[idx]
+                }
+            } else if let idx = dev.history.firstIndex(where: { $0.metrics.wakeCount == profile.wakeCount }) {
+                dev.history[idx].profile = profile
+                if dev.latestSample.id == dev.history[idx].id {
+                    dev.latestSample = dev.history[idx]
+                }
+            } else {
+                dev.latestSample.profile = profile
+            }
+            devices[deviceId] = dev
+        }
         let resolvedName = updatedSample?.deviceName
+            ?? devices[deviceId]?.name
             ?? history.first(where: { $0.deviceId == deviceId })?.deviceName
             ?? "MCU-LAB"
         updateDeviceCommands(from: profile, deviceId: deviceId, deviceName: resolvedName)
@@ -1351,6 +1610,14 @@ final class MCULabController: NSObject, ObservableObject {
         forwardToOtel(sample: sample, isManual: true)
     }
 
+    func forwardLatestSampleNow(for deviceId: UUID) {
+        guard let sample = devices[deviceId]?.latestSample else {
+            lastForwardStatus = "No wake sample for this board yet."
+            return
+        }
+        forwardToOtel(sample: sample, isManual: true)
+    }
+
     private func forwardToOtel(sample: MCULabSample, isManual: Bool = false) {
         if !isManual,
            let lastForwarded = lastAutoForwardByDevice[sample.deviceId],
@@ -1373,6 +1640,7 @@ final class MCULabController: NSObject, ObservableObject {
         let rootSpanId = MCULabProtocol.randomHex(byteCount: 8)
         let traceparent = "00-\(traceId)-\(rootSpanId)-01"
         latestTraceId = traceId
+        devices[sample.deviceId]?.latestTraceId = traceId
 
         let metricsJSON = MCULabProtocol.formatOTLPJSON(
             deviceId: sample.deviceId.uuidString,
@@ -1397,6 +1665,7 @@ final class MCULabController: NSObject, ObservableObject {
         }
 
         let wakeNumber = sample.metrics.wakeCount
+        let deviceId = sample.deviceId
         let shouldAttest = useAppAttest
         lastForwardStatus = "POSTing wake #\(wakeNumber) metrics + trace to \(metricsURL.host ?? trimmed)…"
         Task { @MainActor in
@@ -1423,6 +1692,7 @@ final class MCULabController: NSObject, ObservableObject {
                     traceparent: nil
                 )
                 self.forwardedCount += 1
+                self.devices[deviceId]?.forwardedCount += 1
                 if (200..<300).contains(traceResult.status) {
                     if let body = traceResult.responseBody,
                        let decoded = try? JSONDecoder().decode(TraceIngestResponse.self, from: body),
@@ -1430,6 +1700,7 @@ final class MCULabController: NSObject, ObservableObject {
                     {
                         for (pc, sym) in hotspots {
                             self.resolvedHotspots[pc] = sym
+                            self.devices[deviceId]?.resolvedHotspots[pc] = sym
                         }
                     }
                     self.lastForwardStatus = shouldAttest
@@ -1706,10 +1977,12 @@ final class MCULabController: NSObject, ObservableObject {
             return
         }
         let coredumpsURL = Self.resolveCoredumpsURL(from: baseURL)
-        let profile = latestSample?.profile
+        let device = devices[peripheral.identifier]
+        let profile = device?.latestProfile ?? latestSample?.profile
+        let board = device?.board ?? selectedBoard
         let payload: [String: Any] = [
-            "app": profile?.app ?? selectedFirmwareTarget.binName,
-            "board": profile?.board ?? selectedBoard.rawValue,
+            "app": profile?.app ?? "\(board.rawValue)-\(selectedApp.rawValue)",
+            "board": profile?.board ?? board.rawValue,
             "deviceId": peripheral.identifier.uuidString,
             "gitSha": profile?.gitSha ?? "",
             "buildId": profile?.buildId ?? "",

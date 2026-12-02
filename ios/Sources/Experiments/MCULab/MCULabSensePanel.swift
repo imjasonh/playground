@@ -6,6 +6,7 @@ import SwiftUI
 /// and stream them with `AVPlayer`.
 struct MCULabSensePanel: View {
     @ObservedObject var controller: MCULabController
+    let deviceId: UUID
 
     private struct StreamingClipItem: Identifiable {
         let clip: MCULabSenseClip
@@ -24,15 +25,10 @@ struct MCULabSensePanel: View {
     @State private var errorMessage: String?
     @State private var streamingClip: StreamingClipItem?
 
-    /// If a connected BLE XIAO ESP32-S3 Sense advertised its HTTP URL in `WakeProfile.attrs`,
-    /// surface a quick one-tap fill button (checking history too when multiple boards are nearby).
+    /// If this BLE XIAO ESP32-S3 Sense advertised its HTTP URL in `WakeProfile.attrs`,
+    /// surface a quick one-tap fill button.
     private var discoveredBleURL: String? {
-        if let url = controller.latestSample?.profile?.attrs?["sense.http_url"], !url.isEmpty {
-            return url
-        }
-        return controller.history
-            .compactMap { $0.profile?.attrs?["sense.http_url"] }
-            .first { !$0.isEmpty }
+        controller.device(for: deviceId)?.senseHTTPURL
     }
 
     private var availableTags: [MCULabSenseTagCount] {

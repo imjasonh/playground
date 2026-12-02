@@ -5,7 +5,7 @@ enum MCULabExperiment {
     static let experiment = Experiment(
         id: "mcu-lab",
         title: "MCU Lab",
-        summary: "Multi-MCU BLE telemetry, Cloud Trace profiling, and BLE GATT OTA for XIAO ESP32-C3 and Waveshare 7.5″ e-Paper ESP32.",
+        summary: "Scan nearby MCU Lab boards, inspect per-board metrics & controls, OTA update apps, and forward OTel telemetry.",
         icon: "cpu"
     ) {
         MCULabView()
