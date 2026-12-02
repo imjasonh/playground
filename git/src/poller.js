@@ -39,12 +39,9 @@ export function createUpdatePoller(options) {
     options.setInterval || ((fn, ms) => globalThis.setInterval(fn, ms));
   const clearIntervalFn =
     options.clearInterval || ((id) => globalThis.clearInterval(id));
-  const doc =
-    options.doc !== undefined
-      ? options.doc
-      : typeof document !== 'undefined'
-        ? document
-        : null;
+  let doc = null;
+  if (options.doc !== undefined) doc = options.doc;
+  else if (typeof document !== 'undefined') doc = document;
 
   let running = false;
   let timerId = null;

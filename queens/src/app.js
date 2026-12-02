@@ -273,7 +273,9 @@ function render() {
   for (let i = 0; i < cells.length; i += 1) {
     const cell = cells[i];
     const mark = marks[i];
-    const name = mark === STAR ? 'star' : mark === EMPTY ? 'x' : '';
+    let name = '';
+    if (mark === STAR) name = 'star';
+    else if (mark === EMPTY) name = 'x';
     if ((cell.dataset.mark ?? '') !== name) {
       if (name) {
         cell.dataset.mark = name;

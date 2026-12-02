@@ -97,7 +97,7 @@ editor.addEventListener('pointerdown', (ev) => {
   editor.setPointerCapture(ev.pointerId);
   const cell = editorCell(ev);
   if (!cell) return;
-  painting = ev.buttons === 2 ? 0 : getCell(state.cells, state.width, cell.x, cell.y) ? 0 : 1;
+  painting = ev.buttons === 2 || getCell(state.cells, state.width, cell.x, cell.y) ? 0 : 1;
   setCell(state.cells, state.width, cell.x, cell.y, painting);
   drawEditor();
   scheduleSimulate();

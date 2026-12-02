@@ -330,11 +330,12 @@ async function fetchChoice(which) {
     return;
   }
   const deepen = fetchDepth();
-  const scope = which === "branches"
-    ? `all ${choice.branchCount.toLocaleString()} branch${choice.branchCount === 1 ? "" : "es"}`
-    : choice.defaultName
-      ? `the default branch (${choice.defaultName})`
-      : "the default branch";
+  let scope = "the default branch";
+  if (which === "branches") {
+    scope = `all ${choice.branchCount.toLocaleString()} branch${choice.branchCount === 1 ? "" : "es"}`;
+  } else if (choice.defaultName) {
+    scope = `the default branch (${choice.defaultName})`;
+  }
   const depthLabel = deepen == null ? "at full depth" : `at depth ${deepen}`;
   els.pickerMax.disabled = true;
   els.pickerDepth.disabled = true;

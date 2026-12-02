@@ -47,12 +47,9 @@ function createNullStore() {
  * }}
  */
 export function createIndexStore(options = {}) {
-  const idb =
-    options.indexedDB !== undefined
-      ? options.indexedDB
-      : typeof indexedDB !== 'undefined'
-        ? indexedDB
-        : null;
+  let idb = null;
+  if (options.indexedDB !== undefined) idb = options.indexedDB;
+  else if (typeof indexedDB !== 'undefined') idb = indexedDB;
   if (!idb) return createNullStore();
 
   let dbPromise = null;

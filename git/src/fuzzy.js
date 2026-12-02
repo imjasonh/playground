@@ -107,7 +107,9 @@ export function buildIndex(items, key = (x) => x) {
 function compareResults(a, b) {
   if (b.score !== a.score) return b.score - a.score;
   if (a.target.length !== b.target.length) return a.target.length - b.target.length;
-  return a.target < b.target ? -1 : a.target > b.target ? 1 : 0;
+  if (a.target < b.target) return -1;
+  if (a.target > b.target) return 1;
+  return 0;
 }
 
 /**

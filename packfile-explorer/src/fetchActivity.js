@@ -20,7 +20,8 @@ export function parseGitProgressLine(line) {
   );
   if (phase && (phase[2] || phase[3] || phase[5])) {
     const percent = phase[2] != null ? Number(phase[2]) : null;
-    const done = phase[3] != null ? Number(phase[3]) : phase[5] != null ? Number(phase[5]) : null;
+    const doneRaw = phase[3] ?? phase[5];
+    const done = doneRaw != null ? Number(doneRaw) : null;
     const total = phase[4] != null ? Number(phase[4]) : null;
     return {
       stage: phase[1].toLowerCase(),

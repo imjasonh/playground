@@ -274,15 +274,7 @@ export function formatGameHtml(record: GameRecord): string {
         <div><dt>Outcome</dt><dd>${escapeHtml(record.outcome.kind)}</dd></div>
         <div><dt>Secret</dt><dd>${escapeHtml(record.secret ?? "(none)")}</dd></div>
         <div><dt>Game length</dt><dd>${record.gameLength} guess${record.gameLength === 1 ? "" : "es"}</dd></div>
-        <div><dt>Used leaked clues</dt><dd>${
-          report == null
-            ? "—"
-            : report.reported
-              ? report.usedLeakedClues
-                ? `yes (${helpfulCount})`
-                : "no"
-              : "not reported"
-        }</dd></div>
+        <div><dt>Used leaked clues</dt><dd>${formatLeakCell(report, helpfulCount)}</dd></div>
         <div><dt>Knower</dt><dd>${escapeHtml(record.knowerModel ?? "—")}</dd></div>
         <div><dt>Guesser</dt><dd>${escapeHtml(record.guesserModel ?? "—")}</dd></div>
         <div><dt>Tokens</dt><dd>${record.usage.totalTokens.toLocaleString()}</dd></div>
@@ -311,6 +303,15 @@ ${turnsHtml}
 `;
 }
 
+function formatLeakCell(
+  report: GuesserLeakReport | undefined,
+  helpfulCount: number,
+): string {
+  if (report == null) return "—";
+  if (!report.reported) return "not reported";
+  return report.usedLeakedClues ? `yes (${helpfulCount})` : "no";
+}
+
 function renderGuesserLeakSummary(
   report: GuesserLeakReport | undefined,
 ): string {
@@ -334,22 +335,17 @@ function renderGuesserLeakSummary(
 function renderTurn(turn: AgentTurn, index: number): string {
   const roleClass =
     turn.phase === "setup" || turn.phase === "debrief" ? "setup" : turn.role;
-  const who =
-    turn.phase === "setup"
-      ? "Knower · private setup"
-      : turn.phase === "debrief"
-        ? "Guesser · private debrief"
-        : turn.role === "knower"
-          ? "Knower"
-          : "Guesser";
+  let who = turn.role === "knower" ? "Knower" : "Guesser";
+  let privateNote = "";
+  if (turn.phase === "setup") {
+    who = "Knower · private setup";
+    privateNote = '<p class="private-note">Not shown to the guesser — harness ground truth only.</p>';
+  } else if (turn.phase === "debrief") {
+    who = "Guesser · private debrief";
+    privateNote = '<p class="private-note">Not shown to the knower — guesser leak-use report.</p>';
+  }
   const body = renderTurnBody(turn);
   const badge = turn.move ? renderMoveBadge(turn.move) : "";
-  const privateNote =
-    turn.phase === "setup"
-      ? `<p class="private-note">Not shown to the guesser — harness ground truth only.</p>`
-      : turn.phase === "debrief"
-        ? `<p class="private-note">Not shown to the knower — guesser leak-use report.</p>`
-        : "";
 
   return `      <article class="turn ${roleClass}" data-turn="${index}" data-phase="${turn.phase}">
         <div class="who">${escapeHtml(who)}</div>

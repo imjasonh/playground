@@ -50,11 +50,11 @@ export function createSearchClient(options = {}) {
     if (options.useWorker === false) return;
     // An injected factory wins outright (used by tests); otherwise only spawn a
     // worker where the platform actually provides one.
-    const make = options.createWorker
-      ? options.createWorker
-      : typeof Worker !== 'undefined'
+    const make =
+      options.createWorker ||
+      (typeof Worker !== 'undefined'
         ? () => new Worker(WORKER_URL, { type: 'module' })
-        : null;
+        : null);
     if (!make) return;
     try {
       worker = make();

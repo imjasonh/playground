@@ -194,11 +194,8 @@ export function rankAuthors(attribution, { metric = "packed", limit = 10 } = {})
     .filter((row) => row.special)
     .map((row) => ({ row, value: value(row) }))
     .filter((r) => r.value > 0);
-  const total =
-    metric === "blobs"
-      ? attribution.totalBlobs
-      : metric === "inflated"
-        ? attribution.totalInflated
-        : attribution.totalPacked;
+  let total = attribution.totalPacked;
+  if (metric === "blobs") total = attribution.totalBlobs;
+  else if (metric === "inflated") total = attribution.totalInflated;
   return { top, other, special, total };
 }

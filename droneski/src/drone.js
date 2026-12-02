@@ -169,7 +169,9 @@ class Drone {
     return this.camera.position.clone();
   }
   getAudioState() {
-    const throttle = this.keys.KeyW ? "full" : this.keys.KeyS ? "cut" : "idle";
+    let throttle = "idle";
+    if (this.keys.KeyW) throttle = "full";
+    else if (this.keys.KeyS) throttle = "cut";
     const speed = this.velocity.length();
     return { throttle, speed, rollAngVel: this.angVelRoll };
   }

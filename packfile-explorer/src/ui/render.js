@@ -662,7 +662,9 @@ function contentSection(obj, content, session, { deltaParsed, deltaBaseOid }) {
         : text;
     parts.push(`<pre class="content">${escapeHtml(shown)}</pre>`);
   }
-  const kind = dataUrl ? "Image" : binary ? "Binary" : "Text";
+  let kind = "Text";
+  if (dataUrl) kind = "Image";
+  else if (binary) kind = "Binary";
   return section(`${kind} · ${formatBytes(content.length)}`, parts.join(""));
 }
 
@@ -882,7 +884,9 @@ function signed(n) {
 }
 
 function signedBytes(n) {
-  const sign = n > 0 ? "+" : n < 0 ? "−" : "";
+  let sign = "";
+  if (n > 0) sign = "+";
+  else if (n < 0) sign = "−";
   return `${sign}${formatBytes(Math.abs(n))}`;
 }
 

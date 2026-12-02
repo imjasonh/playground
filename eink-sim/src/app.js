@@ -823,12 +823,12 @@ function drawGrid(ctx, width, height, scale) {
 function updateRenderCaption(width, height, palette) {
   const method = DITHER_LABELS[els.ditherSelect.value];
   const count = paletteColorCount(palette);
-  const colorLabel =
-    palette.kind === "list"
-      ? `${count}-ink palette`
-      : palette.grayscale
-        ? `${count} gray levels`
-        : `${count.toLocaleString()} colors`;
+  let colorLabel = `${count.toLocaleString()} colors`;
+  if (palette.kind === "list") {
+    colorLabel = `${count}-ink palette`;
+  } else if (palette.grayscale) {
+    colorLabel = `${count} gray levels`;
+  }
   const parts = [`${width}×${height}`, colorLabel, method];
   if (palette.kind === "list") {
     parts.push(METRIC_LABELS[els.metricSelect.value] ?? els.metricSelect.value);

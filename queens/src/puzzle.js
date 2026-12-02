@@ -187,8 +187,9 @@ function countUnits(shape, state) {
   const stars = new Int8Array(shape.units.length);
   const open = new Int8Array(shape.units.length);
   for (let cell = 0; cell < state.length; cell += 1) {
-    const counts = state[cell] === STAR ? stars :
-        state[cell] === UNKNOWN ? open : null;
+    let counts = null;
+    if (state[cell] === STAR) counts = stars;
+    else if (state[cell] === UNKNOWN) counts = open;
     if (counts) {
       for (const u of shape.unitsOf[cell]) {
         counts[u] += 1;

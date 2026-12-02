@@ -203,8 +203,9 @@ export async function indexPack({
     const offset = at;
     const raw = await readEntryAt(reader, inflate, offset);
     at = offset + raw.packedSize;
-    const deltaType =
-      raw.type === OBJ_OFS_DELTA ? "ofs" : raw.type === OBJ_REF_DELTA ? "ref" : "none";
+    let deltaType = "none";
+    if (raw.type === OBJ_OFS_DELTA) deltaType = "ofs";
+    else if (raw.type === OBJ_REF_DELTA) deltaType = "ref";
 
     let resolved = null;
     let thinBaseOid = null;

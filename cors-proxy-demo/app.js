@@ -152,7 +152,9 @@
       const elapsed = Math.round(performance.now() - started);
       const text = await res.text();
 
-      const state = res.ok ? "ok" : res.status >= 500 ? "bad" : "warn";
+      let state = "warn";
+      if (res.ok) state = "ok";
+      else if (res.status >= 500) state = "bad";
       setBadge(el.respStatus, `${res.status} ${res.statusText}`.trim(), state);
       el.respTime.textContent = `${elapsed} ms`;
       el.respHeaders.textContent = formatResponseHeaders(res.headers);

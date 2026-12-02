@@ -574,7 +574,11 @@ export class GitRepoSource {
     });
 
     const list = Array.isArray(changes) ? changes : [];
-    list.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+    list.sort((x, y) => {
+      if (x.path < y.path) return -1;
+      if (x.path > y.path) return 1;
+      return 0;
+    });
     return list;
   }
 

@@ -145,14 +145,16 @@ export function createNavHistory({
       pos = 0;
       max = 0;
     }
-    const chosen =
-      target != null
-        ? normalizeNavTarget(target)
-        : isOwnState(existing) &&
-            (existing.packId || null) === (fromUrl.packId || null) &&
-            (existing.objectId || null) === (fromUrl.objectId || null)
-          ? normalizeNavTarget(existing)
-          : fromUrl;
+    let chosen = fromUrl;
+    if (target != null) {
+      chosen = normalizeNavTarget(target);
+    } else if (
+      isOwnState(existing) &&
+      (existing.packId || null) === (fromUrl.packId || null) &&
+      (existing.objectId || null) === (fromUrl.objectId || null)
+    ) {
+      chosen = normalizeNavTarget(existing);
+    }
     current = chosen;
     writeUrlState(chosen, locationLike, historyLike, {
       replace: true,

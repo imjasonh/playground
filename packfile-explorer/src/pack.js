@@ -262,8 +262,9 @@ export async function resolveObjects(parsed, computeOid, { onProgress = null } =
     const data = contentByOffset.get(raw.offset);
     const type = finalTypeByOffset.get(raw.offset);
     const depth = depthByOffset.get(raw.offset);
-    const deltaType =
-      raw.type === OBJ_OFS_DELTA ? "ofs" : raw.type === OBJ_REF_DELTA ? "ref" : "none";
+    let deltaType = "none";
+    if (raw.type === OBJ_OFS_DELTA) deltaType = "ofs";
+    else if (raw.type === OBJ_REF_DELTA) deltaType = "ref";
     let baseOid = null;
     if (deltaType === "ofs") {
       const base = byOffset.get(raw.baseOffset);

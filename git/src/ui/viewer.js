@@ -574,7 +574,9 @@ export function createViewer(ctx) {
       const line = el('div', `diff-row ${row.type}`);
       line.appendChild(el('span', 'diff-ln', row.oldLine == null ? '' : String(row.oldLine)));
       line.appendChild(el('span', 'diff-ln', row.newLine == null ? '' : String(row.newLine)));
-      const sign = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
+      let sign = ' ';
+      if (row.type === 'add') sign = '+';
+      else if (row.type === 'del') sign = '-';
       line.appendChild(el('span', 'diff-text', `${sign} ${row.text}`));
       rows.appendChild(line);
     }

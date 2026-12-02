@@ -279,15 +279,27 @@ export class UI {
     const lat = g.avgLatencySeconds();
     const outdated = g.outdatedNodeCount();
     const spot = s.spotPrice;
+    let utilCls = "";
+    if (util >= 0.5) utilCls = "good";
+    else if (util < 0.3) utilCls = "warn";
+    let latCls = "good";
+    if (lat > 6) latCls = "bad";
+    else if (lat > 3) latCls = "warn";
+    let pendingCls = "";
+    if (pending > 8) pendingCls = "bad";
+    else if (pending > 3) pendingCls = "warn";
+    let spotCls = "";
+    if (spot <= 0.5) spotCls = "good";
+    else if (spot >= 0.75) spotCls = "bad";
     const tiles = [
       { l: "Score", v: Math.round(s.score), cls: "score" },
-      { l: "Utilization", v: `${Math.round(util * 100)}%`, cls: util >= 0.5 ? "good" : util < 0.3 ? "warn" : "" },
-      { l: "Avg latency", v: `${lat.toFixed(1)}s`, cls: lat > 6 ? "bad" : lat > 3 ? "warn" : "good" },
-      { l: "Pending", v: pending, cls: pending > 8 ? "bad" : pending > 3 ? "warn" : "" },
+      { l: "Utilization", v: `${Math.round(util * 100)}%`, cls: utilCls },
+      { l: "Avg latency", v: `${lat.toFixed(1)}s`, cls: latCls },
+      { l: "Pending", v: pending, cls: pendingCls },
       { l: "Running", v: g.runningCount(), cls: "" },
       { l: "Nodes", v: `${ready}/${s.nodes.length}`, cls: "" },
       { l: "Cost", v: `$${g.hourlyCost().toFixed(2)}/hr`, cls: "" },
-      { l: "spot vs on-dmd", v: `${spot.toFixed(2)}×`, cls: spot <= 0.5 ? "good" : spot >= 0.75 ? "bad" : "" },
+      { l: "spot vs on-dmd", v: `${spot.toFixed(2)}×`, cls: spotCls },
       {
         l: s.upgradePending ? `upgrade: ${outdated} left` : "k8s version",
         v: `v1.${s.clusterMinor}`,

@@ -96,11 +96,11 @@ export function createContentSearchClient(options = {}) {
 
   function startWorker() {
     if (options.useWorker === false) return;
-    const make = options.createWorker
-      ? options.createWorker
-      : typeof Worker !== 'undefined'
+    const make =
+      options.createWorker ||
+      (typeof Worker !== 'undefined'
         ? () => new Worker(WORKER_URL, { type: 'module' })
-        : null;
+        : null);
     if (!make) return;
     try {
       worker = make();

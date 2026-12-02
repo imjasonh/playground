@@ -320,6 +320,9 @@ function renderHud() {
   els.moveCounter.textContent = `${tierLabel(vp.train_tier)} · ${maxSpd} mp/turn`;
 
   const curCity = vp.train_pos != null ? app.renderer.cityById.get(app.renderer.mpById.get(vp.train_pos)?.city_id) : null;
+  let trainLoc = "Not placed";
+  if (curCity) trainLoc = `At ${curCity.name}`;
+  else if (vp.train_pos != null) trainLoc = `Milepost #${vp.train_pos}`;
   const trainNodes = [
     h(
       "div",
@@ -328,7 +331,7 @@ function renderHud() {
       h(
         "span",
         { style: { color: "var(--muted)", fontSize: "12px" } },
-        curCity ? `At ${curCity.name}` : vp.train_pos != null ? `Milepost #${vp.train_pos}` : "Not placed"
+        trainLoc
       )
     ),
   ];
@@ -806,13 +809,16 @@ function renderOnlineLobby(lobby) {
   els.onlineMode.value = lobby.config.mode;
   els.onlineEvents.value = lobby.config.events_enabled ? "on" : "off";
   els.onlineSeats.replaceChildren(
-    ...lobby.seats.map((s) =>
-      h(
+    ...lobby.seats.map((s) => {
+      let badge = "Offline";
+      if (s.is_bot) badge = "RailBot";
+      else if (s.connected) badge = "Online";
+      return h(
         "div",
         { className: "seat-item" },
         h("span", { className: "color-dot", style: { background: s.color } }),
         h("span", { style: { flex: "1" } }, h("b", null, s.name), s.slot === app.mySlot ? " (You)" : ""),
-        h("span", { className: "badge" }, s.is_bot ? "RailBot" : s.connected ? "Online" : "Offline"),
+        h("span", { className: "badge" }, badge),
         s.is_bot
           ? h(
               "button",
@@ -824,8 +830,8 @@ function renderOnlineLobby(lobby) {
               "×"
             )
           : null
-      )
-    )
+      );
+    })
   );
   els.roomBadge.textContent = `ROOM ${lobby.code} 📋`;
   els.roomBadge.style.display = "";

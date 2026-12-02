@@ -68,8 +68,9 @@ export function symlinkTarget(input) {
  * @returns {Map<string, {name: string, path: string, url: string, branch?: string}>}
  */
 export function parseGitmodules(input) {
-  const text =
-    input == null ? '' : typeof input === 'string' ? input : decoder.decode(input);
+  let text = '';
+  if (typeof input === 'string') text = input;
+  else if (input != null) text = decoder.decode(input);
   const byPath = new Map();
   let current = null;
   for (const rawLine of text.split('\n')) {
