@@ -89,6 +89,7 @@ class DroneAudio {
         spoolRate = this.rpm > 0.45 ? RPM_SPOOL_DOWN : RPM_SPOOL_UP;
         break;
       case "cut":
+      default:
         targetRpm = 0;
         spoolRate = RPM_CUT_DECAY;
         break;
