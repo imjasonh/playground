@@ -22,11 +22,18 @@ has_rust_harness() {
   [[ -f "$1/uatu/Cargo.toml" ]]
 }
 
-# requires_go_sdk reports whether go.mod requires the Go SDK directly.
+# requires_go_sdk reports whether go.mod (or uatu/go.mod) requires the Go SDK
+# directly.
 requires_go_sdk() {
-  [[ -f "$1/go.mod" ]] &&
-    grep -E '^[[:space:]]*(require[[:space:]]+)?github\.com/imjasonh/playground/uatu/go[[:space:]]' "$1/go.mod" |
-    grep -qv '// indirect'
+  local mod
+  for mod in "$1/go.mod" "$1/uatu/go.mod"; do
+    if [[ -f "$mod" ]] &&
+      grep -E '^[[:space:]]*(require[[:space:]]+)?github\.com/imjasonh/playground/uatu/go[[:space:]]' "$mod" |
+      grep -qv '// indirect'; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # uses_rust_sdk reports whether Cargo.toml has a path dependency on the Rust

@@ -875,6 +875,9 @@ func (c *controller[T, P]) reconcileKey(ctx context.Context, key Key) (time.Dura
 	if s.err != nil {
 		err = s.err
 	}
+	if pre.held && !c.sh.stillHolds(key, pre.tenure) {
+		return 0, nil
+	}
 	if err == nil {
 		// execute may have applied some documents before it failed, and the
 		// records don't show them, so the next reconcile sends every one.
@@ -883,6 +886,9 @@ func (c *controller[T, P]) reconcileKey(ctx context.Context, key Key) (time.Dura
 		}
 	}
 	c.m.tracker.retain(ref{c: &c.core, key: key}, s.deps)
+	if pre.held && !c.sh.stillHolds(key, pre.tenure) {
+		return 0, nil
+	}
 	if serr := c.writeStatus(ctx, cached, obj, err, pre); serr != nil {
 		switch {
 		case err == nil:
@@ -1297,8 +1303,14 @@ func (c *controller[T, P]) finalize(ctx context.Context, key Key, cached, obj *T
 			err = s.err
 		}
 	}
+	if pre.held && !c.sh.stillHolds(key, pre.tenure) {
+		return 0, nil
+	}
 	if err == nil {
 		err = c.cleanupOwned(ctx, obj, nil)
+	}
+	if err == nil && pre.held && !c.sh.stillHolds(key, pre.tenure) {
+		return 0, nil
 	}
 	if err == nil {
 		// A status write follows the removal only if it fails, so the
@@ -1307,6 +1319,9 @@ func (c *controller[T, P]) finalize(ctx context.Context, key Key, cached, obj *T
 	}
 	c.m.tracker.forget(ref{c: &c.core, key: key})
 	if err != nil {
+		if pre.held && !c.sh.stillHolds(key, pre.tenure) {
+			return 0, nil
+		}
 		if serr := c.writeStatus(ctx, cached, obj, err, pre); serr != nil && !client.IsNotFound(serr) && !errors.Is(serr, errStale) {
 			c.logger(ctx).Warn("writing status failed", "key", key.String(), "err", serr)
 		}

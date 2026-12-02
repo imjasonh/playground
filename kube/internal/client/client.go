@@ -40,44 +40,48 @@ func New(cfg *Config, userAgent string) (*Client, error) {
 	if u.Scheme != "https" && u.Scheme != "http" {
 		return nil, fmt.Errorf("host %q must be an http or https URL", cfg.Host)
 	}
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ForceAttemptHTTP2:     true,
-		DisableCompression:    !cfg.Compression,
-		MaxIdleConnsPerHost:   25,
-		IdleConnTimeout:       90 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		// Watches are long-lived streams. Without pings, a connection that
-		// dies without a FIN or RST leaves every watch on it hanging.
-		HTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second},
-	}
-	if cfg.proxyURL != nil {
-		tr.Proxy = http.ProxyURL(cfg.proxyURL)
-	}
-	if u.Scheme == "https" {
-		tc := &tls.Config{MinVersion: tls.VersionTLS12}
-		if cfg.tlsConfig != nil {
-			tc = cfg.tlsConfig.Clone()
+	var base http.RoundTripper = cfg.Transport
+	if base == nil {
+		tr := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ForceAttemptHTTP2:     true,
+			DisableCompression:    !cfg.Compression,
+			MaxIdleConnsPerHost:   25,
+			IdleConnTimeout:       90 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			// Watches are long-lived streams. Without pings, a connection that
+			// dies without a FIN or RST leaves every watch on it hanging.
+			HTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second},
 		}
-		if a := cfg.auth; a != nil {
-			if _, ok := a.(*execAuth); ok {
-				tc.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-					cert, err := a.certificate(context.Background())
-					if err != nil || cert == nil {
-						return &tls.Certificate{}, err
+		if cfg.proxyURL != nil {
+			tr.Proxy = http.ProxyURL(cfg.proxyURL)
+		}
+		if u.Scheme == "https" {
+			tc := &tls.Config{MinVersion: tls.VersionTLS12}
+			if cfg.tlsConfig != nil {
+				tc = cfg.tlsConfig.Clone()
+			}
+			if a := cfg.auth; a != nil {
+				if _, ok := a.(*execAuth); ok {
+					tc.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+						cert, err := a.certificate(context.Background())
+						if err != nil || cert == nil {
+							return &tls.Certificate{}, err
+						}
+						return cert, nil
 					}
-					return cert, nil
 				}
 			}
+			tr.TLSClientConfig = tc
 		}
-		tr.TLSClientConfig = tc
+		base = tr
 	}
 	return &Client{
 		Namespace: cfg.Namespace,
 		host:      strings.TrimSuffix(u.String(), "/"),
-		hc:        &http.Client{Transport: &authTransport{base: tr, auth: cfg.auth, userAgent: userAgent}},
+		hc:        &http.Client{Transport: &authTransport{base: base, auth: cfg.auth, userAgent: userAgent}},
 	}, nil
 }
 

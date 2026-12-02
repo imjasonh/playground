@@ -25,6 +25,9 @@ type precondition struct {
 	rv string
 	// tenure is the hold on the object's shard in which the reconcile ran.
 	tenure uint64
+	// held is set when this replica held the object's shard when the
+	// reconcile started.
+	held bool
 	// diverged is set if the cache that Get reads held another version of
 	// the object when the reconcile started.
 	diverged bool
@@ -39,7 +42,8 @@ type precondition struct {
 // namespace, it must hold the same version, or the precondition wouldn't
 // cover what the reconcile read.
 func (c *controller[T, P]) precondition(key Key, cached *T) precondition {
-	p := precondition{tenure: c.sh.tenure(key)}
+	tenure := c.sh.tenure(key)
+	p := precondition{tenure: tenure, held: c.sh != nil && c.sh.stillHolds(key, tenure)}
 	if c.sh == nil || c.hasCaughtUp(key, p.tenure) {
 		return p
 	}

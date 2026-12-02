@@ -35,10 +35,11 @@ build_uatu() {
 }
 
 test_go_app() {
+  local mod_dir="$1"
   local uatu
   uatu=$(build_uatu)
 
-  cd "$repo_root/$app"
+  cd "$mod_dir"
   local listed pkgs
   # go list runs on its own so that set -e stops on its failure.
   listed=$(go list -f '{{.ImportPath}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...)
@@ -103,11 +104,13 @@ test_rust_harness() {
 
 if [[ -f "$harness_dir/Cargo.toml" ]]; then
   test_rust_harness
+elif [[ -f "$harness_dir/go.mod" ]] && grep "$sdk " "$harness_dir/go.mod" | grep -qv '// indirect'; then
+  test_go_app "$harness_dir"
 elif [[ -f "$repo_root/$app/go.mod" ]] && grep "$sdk " "$repo_root/$app/go.mod" | grep -qv '// indirect'; then
-  test_go_app
+  test_go_app "$repo_root/$app"
 elif [[ -f "$repo_root/$app/Cargo.toml" ]] && grep -Eq "$rust_sdk_dep" "$repo_root/$app/Cargo.toml"; then
   test_rust_sdk_app
 else
-  echo "test-uatu-app.sh: $app has no uatu harness ($harness_dir/Cargo.toml) and uses neither SDK" >&2
+  echo "test-uatu-app.sh: $app has no uatu harness ($harness_dir/Cargo.toml or $harness_dir/go.mod) and uses neither SDK" >&2
   exit 1
 fi

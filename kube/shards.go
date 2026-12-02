@@ -204,6 +204,19 @@ func (s *sharder) tenure(k Key) uint64 {
 	return s.shards[s.shardOf(k)].tenure
 }
 
+// stillHolds reports whether this replica still holds k's shard in tenure
+// (including while draining for a graceful handover, where no other replica
+// can acquire the shard until in-flight reconciles finish).
+func (s *sharder) stillHolds(k Key, tenure uint64) bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sh := s.shards[s.shardOf(k)]
+	return sh.held && sh.tenure == tenure
+}
+
 // onAcquire calls fn with each shard this replica acquires from now on.
 func (s *sharder) onAcquire(fn func(int)) {
 	if s == nil {

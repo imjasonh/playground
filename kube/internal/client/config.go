@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,6 +35,8 @@ type Config struct {
 	// saves bandwidth on slow links, but the API server then compresses
 	// every streaming list, which costs its CPU and delays the client.
 	Compression bool
+	// Transport, if set, replaces the default net/http transport.
+	Transport http.RoundTripper
 
 	tlsConfig *tls.Config
 	proxyURL  *url.URL
