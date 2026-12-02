@@ -1202,6 +1202,7 @@ mod tests {
             min_free_heap_bytes: 198_400,
             stack_high_water_bytes: 3_072,
             cpu_cycles: 7_420_000,
+            silicon_temp_mc: Some(42_350),
             spans: rec.into_spans(),
             pc_samples: vec![
                 PcSample {
@@ -1237,6 +1238,7 @@ mod tests {
         assert!(json.contains(r#""min_heap":198400"#));
         assert!(json.contains(r#""stack_hw":3072"#));
         assert!(json.contains(r#""cycles":7420000"#));
+        assert!(json.contains(r#""temp_mc":42350"#));
         assert!(json.contains(
             r#""name":"epd.busy_wait","parent":"epd_refresh","start_us":4800,"dur_us":32000,"attrs":{"mode":"partial"}"#
         ));
@@ -1246,6 +1248,11 @@ mod tests {
             r#""metrics":[{"name":"gzip.inflate_bps","val":1850000,"unit":"By/s","attrs":{"corpus":"json_otel"}}]"#
         ));
         assert!(json.contains(r#""cmds":[{"id":"run","label":"Run Benchmark","count":10}]"#));
+
+        let mut no_temp = profile;
+        no_temp.silicon_temp_mc = None;
+        let json_no_temp = format_wake_profile_json(&no_temp);
+        assert!(!json_no_temp.contains("temp_mc"));
     }
 
     #[test]
@@ -1515,6 +1522,8 @@ pub struct WakeProfile {
     pub min_free_heap_bytes: u32,
     pub stack_high_water_bytes: u32,
     pub cpu_cycles: u64,
+    /// Optional internal silicon die temperature in millidegrees Celsius (`42_350` = 42.35 °C).
+    pub silicon_temp_mc: Option<i32>,
     pub spans: Vec<ProfileSpan>,
     pub pc_samples: Vec<PcSample>,
     pub attrs: Vec<(String, String)>,
@@ -1610,9 +1619,13 @@ pub fn format_wake_profile_json(p: &WakeProfile) -> String {
         ));
     }
     out.push_str(&format!(
-        r#""free_heap":{},"min_heap":{},"stack_hw":{},"cycles":{},"spans":["#,
+        r#""free_heap":{},"min_heap":{},"stack_hw":{},"cycles":{},"#,
         p.free_heap_bytes, p.min_free_heap_bytes, p.stack_high_water_bytes, p.cpu_cycles,
     ));
+    if let Some(temp_mc) = p.silicon_temp_mc {
+        out.push_str(&format!(r#""temp_mc":{temp_mc},"#));
+    }
+    out.push_str(r#""spans":["#);
     for (idx, sp) in p.spans.iter().enumerate() {
         if idx > 0 {
             out.push(',');

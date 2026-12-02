@@ -249,7 +249,11 @@ mod inner {
             });
         }
 
-        pub fn finish_json(mut self, metrics: &AdvMetrics) -> Option<String> {
+        pub fn finish_json(
+            mut self,
+            metrics: &AdvMetrics,
+            silicon_temp_mc: Option<i32>,
+        ) -> Option<String> {
             self.stop_timer();
             let (free_heap_bytes, min_free_heap_bytes, stack_high_water_bytes) = unsafe {
                 (
@@ -273,7 +277,7 @@ mod inner {
                 Vec::new()
             };
             info!(
-                "profile({}): free_heap={free_heap_bytes} min_heap={min_free_heap_bytes} stack_hw={stack_high_water_bytes} pc_hotspots={} app_metrics={}",
+                "profile({}): free_heap={free_heap_bytes} min_heap={min_free_heap_bytes} stack_hw={stack_high_water_bytes} temp_mc={silicon_temp_mc:?} pc_hotspots={} app_metrics={}",
                 self.target_app,
                 pc_samples.len(),
                 self.metrics.len()
@@ -296,6 +300,7 @@ mod inner {
                 min_free_heap_bytes,
                 stack_high_water_bytes,
                 cpu_cycles,
+                silicon_temp_mc,
                 spans,
                 pc_samples,
                 attrs,
@@ -433,7 +438,11 @@ mod inner {
         }
 
         #[inline(always)]
-        pub fn finish_json(self, _metrics: &AdvMetrics) -> Option<String> {
+        pub fn finish_json(
+            self,
+            _metrics: &AdvMetrics,
+            _silicon_temp_mc: Option<i32>,
+        ) -> Option<String> {
             None
         }
     }

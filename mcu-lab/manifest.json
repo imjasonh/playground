@@ -5,7 +5,7 @@
       "chip": "esp32c3",
       "target": "riscv32imc-esp-espidf",
       "sdkconfig": "sdkconfig.defaults.xiao.in",
-      "capabilities": ["logic-probe", "deep-sleep"]
+      "capabilities": ["logic-probe", "deep-sleep", "silicon-temp"]
     },
     "waveshare-epd75": {
       "board_id": 2,
@@ -20,7 +20,7 @@
       "target": "xtensa-esp32s3-espidf",
       "sdkconfig": "sdkconfig.defaults.xiao-s3-sense.in",
       "extra_components": "extra_components.xiao-s3-sense.toml",
-      "capabilities": ["camera", "mic", "sdcard", "wifi"]
+      "capabilities": ["camera", "mic", "sdcard", "wifi", "silicon-temp"]
     }
   },
   "apps": {

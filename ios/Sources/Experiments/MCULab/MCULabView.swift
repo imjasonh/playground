@@ -354,6 +354,13 @@ struct MCULabView: View {
                     Text("\(profile.cpuCycles)")
                         .font(.caption.monospacedDigit())
                 }
+                if let tempC = profile.siliconTempCelsius {
+                    LabeledContent("Silicon temperature") {
+                        Label(String(format: "%.1f °C", tempC), systemImage: "thermometer.medium")
+                            .font(.caption.monospacedDigit())
+                    }
+                    .accessibilityIdentifier("mcuLabSiliconTemp")
+                }
 
                 if !profile.spans.isEmpty {
                     let maxEnd = max(

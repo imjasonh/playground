@@ -56,6 +56,7 @@ use esp_idf_svc::wifi::{
 };
 use log::{info, warn};
 
+use crate::boards::silicon_temp::SiliconTempSensor;
 use crate::boards::{Board, HasSenseAV};
 use crate::platform::RunMode;
 use crate::protocol::{BoardSpec, BOARD_XIAO_ESP32S3_SENSE, CHIP_ID_ESP32S3};
@@ -93,6 +94,7 @@ pub struct SenseHardware {
 /// Seeed Studio XIAO ESP32-S3 Sense (Xtensa LX7 dual-core 160 MHz, 8 MB Flash, 8 MB Octal PSRAM).
 pub struct XiaoEsp32S3Sense {
     hardware: Option<SenseHardware>,
+    temp_sensor: Option<SiliconTempSensor>,
 }
 
 impl Board for XiaoEsp32S3Sense {
@@ -125,13 +127,21 @@ impl Board for XiaoEsp32S3Sense {
             mic_clk: peripherals.pins.gpio42.into(),
             mic_data: peripherals.pins.gpio41.into(),
         };
+        let temp_sensor = SiliconTempSensor::try_init();
         Ok(Self {
             hardware: Some(hardware),
+            temp_sensor,
         })
     }
 
     fn read_battery_mv(&mut self) -> u16 {
         USB_RAIL_MV
+    }
+
+    fn read_silicon_temp_mc(&mut self) -> Option<i32> {
+        self.temp_sensor
+            .as_mut()
+            .and_then(SiliconTempSensor::read_mc)
     }
 }
 
