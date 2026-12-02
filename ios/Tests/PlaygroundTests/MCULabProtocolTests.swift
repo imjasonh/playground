@@ -1066,6 +1066,119 @@ final class MCULabProtocolTests: XCTestCase {
         XCTAssertTrue(controller.deviceCommands.isEmpty)
     }
 
+    func testMCULabAppResolveFromProfileAppStrings() {
+        XCTAssertEqual(
+            MCULabApp.resolve(from: "waveshare-epd75-photo", board: .waveshareEPD75),
+            .photo
+        )
+        XCTAssertEqual(
+            MCULabApp.resolve(from: "waveshare-epd75-grayscale", board: .waveshareEPD75),
+            .grayscale
+        )
+        XCTAssertEqual(
+            MCULabApp.resolve(from: "xiao-esp32c3-base", board: .xiaoESP32C3),
+            .base
+        )
+        XCTAssertEqual(
+            MCULabApp.resolve(from: "xiao-esp32s3-sense-recorder", board: .xiaoESP32S3Sense),
+            .recorder
+        )
+        XCTAssertEqual(
+            MCULabApp.resolve(from: "maze", board: .waveshareEPD75),
+            .maze
+        )
+        XCTAssertEqual(
+            MCULabApp.resolve(from: "epd-maze", board: .waveshareEPD75),
+            .maze
+        )
+        XCTAssertNil(
+            MCULabApp.resolve(from: "xiao-esp32c3-gzip-bench", board: .xiaoESP32C3)
+        )
+        XCTAssertNil(MCULabApp.resolve(from: nil, board: .xiaoESP32C3))
+        XCTAssertNil(MCULabApp.resolve(from: "   ", board: .xiaoESP32C3))
+    }
+
+    @MainActor
+    func testMultipleSameBoardDevicesTrackedSeparatelyAndTargetedForOTA() throws {
+        let suite = "mcu-lab.per-device.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let controller = MCULabController(defaults: defaults)
+        // Fresh installs default to background OTel forwarding enabled for all boards.
+        XCTAssertTrue(controller.forwardingEnabled)
+        controller.updateForwardingEnabled(false)
+
+        let epdA = UUID()
+        let epdB = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let metricsA = MCULabMetrics(
+            seq: 1,
+            flags: MCULabProtocol.flagEpdAttached | (MCULabBoard.waveshareEPD75.boardID << 4),
+            wakeCount: 1,
+            sensorUs: 100,
+            computeUs: 2000,
+            epdRefreshUs: 320_000,
+            radioUs: 150_000,
+            batteryMv: 4100
+        )
+        let metricsB = MCULabMetrics(
+            seq: 1,
+            flags: MCULabProtocol.flagEpdAttached | (MCULabBoard.waveshareEPD75.boardID << 4),
+            wakeCount: 5,
+            sensorUs: 120,
+            computeUs: 3000,
+            epdRefreshUs: 400_000,
+            radioUs: 150_000,
+            batteryMv: 3950
+        )
+        let profileA = MCULabProtocol.simulatedWakeProfile(for: metricsA, app: .photo)
+        let profileB = MCULabProtocol.simulatedWakeProfile(for: metricsB, app: .maze)
+
+        XCTAssertTrue(controller.ingestManufacturerData(
+            MCULabProtocol.encodeManufacturerData(metricsA),
+            deviceId: epdA,
+            deviceName: "EPD-75",
+            rssi: -48,
+            now: t0,
+            profile: profileA
+        ))
+        XCTAssertTrue(controller.ingestManufacturerData(
+            MCULabProtocol.encodeManufacturerData(metricsB),
+            deviceId: epdB,
+            deviceName: "EPD-75",
+            rssi: -62,
+            now: t0.addingTimeInterval(1),
+            profile: profileB
+        ))
+
+        XCTAssertEqual(controller.sortedDevices.count, 2)
+        XCTAssertEqual(controller.device(for: epdA)?.installedApp, .photo)
+        XCTAssertEqual(controller.device(for: epdA)?.installedAppDisplayName, "Photo Frame")
+        XCTAssertEqual(controller.device(for: epdB)?.installedApp, .maze)
+        XCTAssertEqual(controller.device(for: epdB)?.installedAppDisplayName, "Maze Animator")
+
+        // Stage and arm an OTA update specifically for epdB.
+        controller.stageSimulatedFirmware(board: .waveshareEPD75, app: .grayscale)
+        controller.armOTAUpdate(for: epdB, board: .waveshareEPD75, app: .grayscale)
+        XCTAssertEqual(controller.otaTargetDeviceId, epdB)
+        XCTAssertTrue(controller.isOTAActive(for: epdB))
+        XCTAssertFalse(controller.isOTAActive(for: epdA))
+        XCTAssertTrue(controller.isOTAActiveForOtherDevice(epdA))
+
+        // A simulated wake on epdA must NOT consume epdB's armed OTA.
+        controller.injectSimulatedWake(for: epdA)
+        XCTAssertEqual(controller.otaPhase, .armed)
+
+        // A simulated wake on epdB completes the OTA and updates epdB's lastOTAReport.
+        controller.injectSimulatedWake(for: epdB)
+        XCTAssertEqual(controller.otaPhase, .completed(sha256: controller.stagedFirmwareSHA256))
+        XCTAssertNotNil(controller.device(for: epdB)?.lastOTAReport)
+        XCTAssertNil(controller.device(for: epdA)?.lastOTAReport)
+    }
+
     private static func jsonResponse(_ body: String, status: Int) throws -> (Data, URLResponse) {
         let url = try XCTUnwrap(URL(string: "https://xiao-otel.example.test"))
         let response = try XCTUnwrap(HTTPURLResponse(

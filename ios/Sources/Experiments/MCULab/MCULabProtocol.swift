@@ -243,6 +243,14 @@ enum MCULabBoard: String, CaseIterable, Identifiable {
     var compatibleApps: [MCULabApp] {
         MCULabApp.allCases.filter { $0.requiredCapabilities.isSubset(of: capabilities) }
     }
+
+    var symbolName: String {
+        switch self {
+        case .xiaoESP32C3: return "cpu"
+        case .waveshareEPD75: return "photo.artframe"
+        case .xiaoESP32S3Sense: return "video.fill"
+        }
+    }
 }
 
 /// Hardware-agnostic application that runs on top of any compatible `MCULabBoard`.
@@ -276,6 +284,34 @@ enum MCULabApp: String, CaseIterable, Identifiable {
         case .photo: return [.epd75]
         case .recorder: return [.camera, .mic, .sdcard, .wifi]
         }
+    }
+
+    /// Resolve a known `MCULabApp` from a firmware `WakeProfile.app` string (e.g.
+    /// `"waveshare-epd75-photo"`, `"photo"`, or legacy `"epd-maze"`).
+    static func resolve(from rawApp: String?, board: MCULabBoard) -> MCULabApp? {
+        guard let trimmed = rawApp?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        let normalized = trimmed.lowercased()
+        if let exact = MCULabApp(rawValue: normalized) {
+            return exact
+        }
+        let boardPrefix = "\(board.rawValue)-"
+        if normalized.hasPrefix(boardPrefix) {
+            let suffix = String(normalized.dropFirst(boardPrefix.count))
+            if let matched = MCULabApp(rawValue: suffix) {
+                return matched
+            }
+        }
+        if normalized == "epd-maze" {
+            return .maze
+        }
+        if normalized == "xiao-esp32c3" {
+            return .bench
+        }
+        return nil
     }
 }
 
@@ -713,7 +749,12 @@ enum MCULabProtocol {
     }
 
     /// Generate a realistic simulated `WakeProfile` for bench / Simulator testing.
-    static func simulatedWakeProfile(for metrics: MCULabMetrics) -> MCULabWakeProfile {
+    static func simulatedWakeProfile(
+        for metrics: MCULabMetrics,
+        app: MCULabApp? = nil
+    ) -> MCULabWakeProfile {
+        let board = metrics.inferredBoard
+        let resolvedApp = app ?? board.compatibleApps.first ?? .base
         let bootUs: UInt32 = 420
         let sensorStart = bootUs
         let computeStart = sensorStart + metrics.sensorUs
@@ -725,6 +766,9 @@ enum MCULabProtocol {
             version: 1,
             wakeCount: metrics.wakeCount,
             seq: metrics.seq,
+            board: board.rawValue,
+            chip: board.chip,
+            app: "\(board.rawValue)-\(resolvedApp.rawValue)",
             freeHeapBytes: 210_944,
             minFreeHeapBytes: 198_400,
             stackHighWaterBytes: 3_072,
