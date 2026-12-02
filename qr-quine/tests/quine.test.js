@@ -43,7 +43,7 @@ function countDiffs(text) {
 
 test("version 40 byte symbols match the reference encoder", () => {
   for (const length of [1, 2, 8, 9, 17, 100, 500, 2000, 2952, 2953]) {
-    assert.equal(countDiffs(textOf(length)), 0, "length " + length);
+    assert.equal(countDiffs(textOf(length)), 0, `length ${length}`);
   }
 });
 
@@ -56,7 +56,7 @@ test("the data URL is the script and fits in the symbol", () => {
   assert.equal(payload.includes("?"), false);
   assert.equal(payload.includes("#"), false);
   const decoded = decodeURIComponent(payload);
-  assert.equal(decoded, "<script>" + minify(src) + "D(location.href)</script>");
+  assert.equal(decoded, `<script>${minify(src)}D(location.href)</script>`);
   assert.equal(quine.indexOf("\n"), -1);
   assert.equal(countDiffs(quine), 0);
 });

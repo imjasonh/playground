@@ -58,14 +58,14 @@ export function quineUrl(src) {
     .replaceAll("?", "%3F")
     .replaceAll("#", "%23")
     .replaceAll("`", "%60");
-  return "data:text/html,%3Cscript%3E" + encoded + "%3C/script%3E";
+  return `data:text/html,%3Cscript%3E${encoded}%3C/script%3E`;
 }
 
 const isMain = process.argv[1] && process.argv[1].endsWith("build.js");
 if (isMain) {
   const src = fs.readFileSync(new URL("./src/encode.js", import.meta.url), "utf8");
   const url = quineUrl(src);
-  const file = "export const quine = " + JSON.stringify(url) + ";\n";
+  const file = `export const quine = ${JSON.stringify(url)};\n`;
   fs.writeFileSync(new URL("./src/quine.js", import.meta.url), file);
   console.log(url.length);
 }

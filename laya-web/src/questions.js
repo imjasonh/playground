@@ -144,15 +144,12 @@ export function pyJsonDumps(value) {
     return value ? "true" : "false";
   }
   if (Array.isArray(value)) {
-    return "[" + value.map(pyJsonDumps).join(", ") + "]";
+    return `[${value.map(pyJsonDumps).join(", ")}]`;
   }
-  return (
-    "{" +
-    Object.entries(value)
-      .map(([key, item]) => `${JSON.stringify(key)}: ${pyJsonDumps(item)}`)
-      .join(", ") +
-    "}"
-  );
+  const entries = Object.entries(value)
+    .map(([key, item]) => `${JSON.stringify(key)}: ${pyJsonDumps(item)}`)
+    .join(", ");
+  return `{${entries}}`;
 }
 
 export function serializeState(state) {

@@ -86,15 +86,9 @@ export function cloneErrorMessage(err, corsProxy) {
   const { kind, message } = classifyCloneError(err);
   switch (kind) {
     case 'quota':
-      return (
-        'Out of browser storage while cloning. Remove a stored repository below, ' +
-        `or clone with a smaller depth, then try again. (${message})`
-      );
+      return `Out of browser storage while cloning. Remove a stored repository below, or clone with a smaller depth, then try again. (${message})`;
     case 'auth':
-      return (
-        'Authentication required or failed. If this repository is private, add a read-only ' +
-        `access token in Advanced options and try again. (${message})`
-      );
+      return `Authentication required or failed. If this repository is private, add a read-only access token in Advanced options and try again. (${message})`;
     case 'network':
       return corsProxy
         ? `Could not reach the repository. The CORS proxy may be down or the URL may be wrong. (${message})`
