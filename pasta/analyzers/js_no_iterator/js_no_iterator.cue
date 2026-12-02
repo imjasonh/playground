@@ -35,7 +35,7 @@ js_no_iterator: schema.#Analyzer & {
 			where: [{op: "eq", args: ["@prop", "__iterator__"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "__iterator__ property"
 		}
 	}

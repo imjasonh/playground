@@ -35,7 +35,7 @@ js_default_case_last: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "default clause is not last"
 		}
 	}

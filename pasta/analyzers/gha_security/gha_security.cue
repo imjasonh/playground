@@ -484,7 +484,7 @@ gha_security: schema.#Analyzer & {
 			}
 
 			diagnose: {
-				severity: "hint"
+				severity: "warning"
 				message:  "workflow has no top-level name: (zizmor anonymous-definition)"
 			}
 		}
@@ -514,7 +514,7 @@ gha_security: schema.#Analyzer & {
 			_key: "uses"
 			_regex: "^(ncipollo/release-action|softprops/action-gh-release|elgohr/Github-Release-Action|peter-evans/create-pull-request|peter-evans/create-or-update-comment|dacbd/create-issue-action|actions-ecosystem/action-add-labels|actions-ecosystem/action-remove-labels|svenstaro/upload-release-action|addnab/docker-run-action|sergeysova/jq-action|dtolnay/rust-toolchain|stefanzweifel/git-auto-commit-action|EndBug/add-and-commit)@"
 			_message: "superfluous action; prefer preinstalled runner tools / gh CLI (zizmor superfluous-actions)"
-			_severity: "info"
+			_severity: "warning"
 			_name: "superfluous_actions"
 			_doc:  "Flag common actions replaceable by gh/rustup/docker/jq"
 		}).out
@@ -593,7 +593,7 @@ gha_security: schema.#Analyzer & {
 			}
 
 			diagnose: {
-				severity: "hint"
+				severity: "warning"
 				message:  "workflow has no concurrency: limit (zizmor concurrency-limits)"
 			}
 		}

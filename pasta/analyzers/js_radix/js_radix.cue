@@ -39,7 +39,7 @@ js_radix: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "parseInt without a radix"
 		}
 	}

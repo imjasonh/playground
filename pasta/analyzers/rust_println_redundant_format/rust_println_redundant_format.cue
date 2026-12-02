@@ -46,7 +46,7 @@ rust_println_redundant_format: schema.#Analyzer & {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "redundant format placeholder; pass the literal directly"
 		}
 

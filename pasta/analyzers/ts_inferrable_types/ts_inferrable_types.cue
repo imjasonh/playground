@@ -54,7 +54,7 @@ _inferrable: {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "type `\(_ty)` is inferrable from the literal; drop the annotation"
 		}
 

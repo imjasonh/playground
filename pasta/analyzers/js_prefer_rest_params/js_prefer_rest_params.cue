@@ -32,7 +32,7 @@ js_prefer_rest_params: schema.#Analyzer & {
 			where: [{op: "eq", args: ["@_root", "arguments"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "arguments identifier; prefer rest parameters"
 		}
 	}

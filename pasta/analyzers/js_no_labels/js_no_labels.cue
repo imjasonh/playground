@@ -31,7 +31,7 @@ js_no_labels: schema.#Analyzer & {
 			node: "labeled_statement"
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "labeled statement"
 		}
 	}

@@ -36,7 +36,7 @@ js_no_implicit_coercion: schema.#Analyzer & {
 			where: [{op: "token_eq", args: ["@op", "+"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "unary plus used as a number cast"
 		}
 	}

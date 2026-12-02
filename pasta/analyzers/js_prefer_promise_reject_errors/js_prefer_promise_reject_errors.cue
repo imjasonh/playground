@@ -48,7 +48,7 @@ js_prefer_promise_reject_errors: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Promise.reject with a non-Error"
 		}
 	}

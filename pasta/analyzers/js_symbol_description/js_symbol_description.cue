@@ -39,7 +39,7 @@ js_symbol_description: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "Symbol() without a description"
 		}
 	}

@@ -53,7 +53,7 @@ go_for_range_one_literal: schema.#Analyzer & {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "single-element slice literal in for-range; bind directly with `v := x`"
 		}
 	}

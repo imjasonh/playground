@@ -47,7 +47,7 @@ js_prefer_spread: schema.#Analyzer & {
 			where: [{op: "eq", args: ["@prop", "apply"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  ".apply(undefined/null/obj, args) instead of spread"
 		}
 	}

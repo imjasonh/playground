@@ -40,7 +40,7 @@ js_guard_for_in: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "for-in body is not guarded by an if"
 		}
 	}

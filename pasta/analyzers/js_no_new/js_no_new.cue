@@ -32,7 +32,7 @@ js_no_new: schema.#Analyzer & {
 			children: [{node: "new_expression"}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "new used as a statement"
 		}
 	}

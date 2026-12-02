@@ -39,7 +39,7 @@ js_no_lonely_if: schema.#Analyzer & {
 			where: [{op: "named_child_count", args: ["@body", "1"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "if as the only statement in an else block"
 		}
 	}

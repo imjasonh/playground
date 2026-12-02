@@ -39,7 +39,7 @@ js_no_array_constructor: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "new Array with multiple arguments"
 		}
 	}

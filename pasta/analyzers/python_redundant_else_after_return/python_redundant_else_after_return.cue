@@ -58,7 +58,7 @@ python_redundant_else_after_return: schema.#Analyzer & {
 		}
 
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "redundant `else` after `return` — outdent the else branch"
 		}
 	}

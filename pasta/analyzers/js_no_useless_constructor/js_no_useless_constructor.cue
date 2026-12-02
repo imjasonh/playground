@@ -53,7 +53,7 @@ js_no_useless_constructor: schema.#Analyzer & {
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "empty constructor in a class that does not extend"
 		}
 	}

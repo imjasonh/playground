@@ -32,7 +32,7 @@ js_no_throw_literal: schema.#Analyzer & {
 			children: [{capture: "val", pattern: {node: ["string", "number", "true", "false", "null", "undefined", "object", "array"]}}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "throw of a literal"
 		}
 	}

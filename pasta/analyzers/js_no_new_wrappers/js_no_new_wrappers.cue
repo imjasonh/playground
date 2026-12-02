@@ -35,7 +35,7 @@ js_no_new_wrappers: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@ctor", "^(String|Number|Boolean)$"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "new String/Number/Boolean"
 		}
 	}

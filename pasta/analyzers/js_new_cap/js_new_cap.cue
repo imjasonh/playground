@@ -35,7 +35,7 @@ js_new_cap: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@ctor", "^[a-z]"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "new with a lowercase constructor"
 		}
 	}

@@ -33,7 +33,7 @@ js_no_lone_blocks: schema.#Analyzer & {
 			where: [{op: "named_child_count", args: ["@_root", "1"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "nested standalone block"
 		}
 	}

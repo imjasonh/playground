@@ -46,7 +46,7 @@ python_explicit_object_base: schema.#Analyzer & {
 
 		diagnose: {
 			message:  "explicit `(object)` base is redundant in Python 3"
-			severity: "hint"
+			severity: "warning"
 		}
 
 		// Surgical: delete the entire `(object)` argument list.
