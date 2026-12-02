@@ -589,7 +589,7 @@ async function showHistory() {
 }
 
 async function deleteConversation(record) {
-  if (!confirm(`Delete "${record.title}"?`)) {
+  if (!confirm(`Delete "${record.title}"?`)) { // pasta:ignore js_no_alert — intentional delete confirmation
     return;
   }
   deletedIds.add(record.id);
