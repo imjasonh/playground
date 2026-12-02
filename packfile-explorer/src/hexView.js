@@ -97,11 +97,11 @@ export function renderHexEditor(bytes, regions, { baseOffset = 0, maxBytes = 655
     }
     const pad = (rowEnd - row) * 3;
     rows.push(
-      `<div class="hex-row">` +
+      '<div class="hex-row">' +
         `<span class="hex-offset">${offsetLabel}</span>` +
         `<span class="hex-bytes">${hexCells}<span class="hex-pad" aria-hidden="true">${"   ".repeat(16 - (rowEnd - row))}</span></span>` +
         `<span class="hex-ascii">${asciiCells}</span>` +
-        `</div>`,
+        '</div>',
     );
   }
   const truncated =
@@ -109,11 +109,11 @@ export function renderHexEditor(bytes, regions, { baseOffset = 0, maxBytes = 655
       ? `<p class="hex-truncated">Showing first ${limit.toLocaleString()} of ${bytes.length.toLocaleString()} bytes.</p>`
       : "";
   return (
-    `<div class="hex-editor">` +
+    '<div class="hex-editor">' +
     renderLegend(regions) +
     `<div class="hex-body" tabindex="0" role="group" aria-label="hex dump (arrow keys scroll)">${rows.join("")}</div>` +
     truncated +
-    `</div>`
+    '</div>'
   );
 }
 
@@ -133,9 +133,9 @@ function renderLegend(regions) {
     }
   }
   const chips = [];
-  if (hasHeader) chips.push(`<span class="hex-legend-chip hx-header">header</span>`);
-  if (hasPointer) chips.push(`<span class="hex-legend-chip hx-pointer">base pointer</span>`);
-  if (hasZlib) chips.push(`<span class="hex-legend-chip hx-zlib">zlib</span>`);
+  if (hasHeader) chips.push('<span class="hex-legend-chip hx-header">header</span>');
+  if (hasPointer) chips.push('<span class="hex-legend-chip hx-pointer">base pointer</span>');
+  if (hasZlib) chips.push('<span class="hex-legend-chip hx-zlib">zlib</span>');
   for (const [idx] of [...copies.entries()].sort((a, b) => a[0] - b[0])) {
     const color = COPY_PALETTE[idx % COPY_PALETTE.length];
     chips.push(
@@ -143,7 +143,7 @@ function renderLegend(regions) {
     );
   }
   if (hasInsert) {
-    chips.push(`<span class="hex-legend-chip hx-insert">insert (literal)</span>`);
+    chips.push('<span class="hex-legend-chip hx-insert">insert (literal)</span>');
   }
   if (chips.length === 0) return "";
   return `<div class="hex-legend">${chips.join("")}</div>`;
@@ -229,9 +229,9 @@ function renderSegmentLegend(segments) {
         ` data-copy-start="${seg.baseOffset}" data-copy-end="${end}"${oidAttr}` +
         ` title="Show bytes ${seg.baseOffset} to ${end - 1} of ${escapeHtml(base)}">` +
         `copy #${idx} · ${escapeHtml(base)}@${seg.baseOffset}` +
-        `</button>`,
+        '</button>',
     );
   }
-  if (hasInsert) chips.push(`<span class="hex-legend-chip hx-insert">insert (white)</span>`);
+  if (hasInsert) chips.push('<span class="hex-legend-chip hx-insert">insert (white)</span>');
   return chips.join("");
 }

@@ -390,7 +390,7 @@ export class UI {
           )}">⚙ ${p.daemonOf}</span>`
       )
       .join("");
-    const podchips = workChips || daemonChips ? workChips + daemonChips : `<span class="podchip empty">empty</span>`;
+    const podchips = workChips || daemonChips ? workChips + daemonChips : '<span class="podchip empty">empty</span>';
 
     const booting = busy && node.status !== "Reclaiming"
       ? `<div class="muted">${node.status === "Upgrading" ? "upgrading" : "booting"}… ${
@@ -488,8 +488,8 @@ export class UI {
       constraints.push(`<span class="pill">tol ${t.key}</span>`);
     }
     if (p.gpu) constraints.push(`<span class="pill">🖥 ${p.gpu} GPU</span>`);
-    if (p.antiAffinity) constraints.push(`<span class="pill">⇄ anti-affinity</span>`);
-    else if (p.softAntiAffinity) constraints.push(`<span class="pill">⇄ spread</span>`);
+    if (p.antiAffinity) constraints.push('<span class="pill">⇄ anti-affinity</span>');
+    else if (p.softAntiAffinity) constraints.push('<span class="pill">⇄ spread</span>');
     constraints.push(
       `<span class="pill ${p.kind === "job" ? "kind-job" : ""}">${p.kind}</span>`
     );
