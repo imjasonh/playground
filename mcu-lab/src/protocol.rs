@@ -50,11 +50,15 @@ pub const FLAG_BROWNOUT_RESET: u8 = 1 << 3;
 pub const BOARD_XIAO_ESP32C3: u8 = 1;
 /// Waveshare e-Paper ESP32 Driver Board (classic ESP32 Xtensa + 7.5″ 800×480 UC8179).
 pub const BOARD_WAVESHARE_EPD75: u8 = 2;
+/// Seeed Studio XIAO ESP32-S3 Sense (Xtensa LX7 dual-core + OV2640/OV3660/OV5640 + PDM mic + microSD).
+pub const BOARD_XIAO_ESP32S3_SENSE: u8 = 3;
 
 /// ESP-IDF `esp_image_header_t.chip_id` for classic ESP32 (Xtensa LX6).
 pub const CHIP_ID_ESP32: u16 = 0x0000;
 /// ESP-IDF `esp_image_header_t.chip_id` for ESP32-C3 (RISC-V).
 pub const CHIP_ID_ESP32C3: u16 = 0x0005;
+/// ESP-IDF `esp_image_header_t.chip_id` for ESP32-S3 (Xtensa LX7).
+pub const CHIP_ID_ESP32S3: u16 = 0x0009;
 
 /// Static hardware board descriptor (independent of which [`App`] is running on it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +431,7 @@ pub fn format_otlp_json(device_id: &str, m: &AdvMetrics, rssi: i32, time_unix_na
     let escaped_device_id = escape_json_str(device_id);
     let service_name = match decode_board_id(m.flags) {
         BOARD_WAVESHARE_EPD75 => "waveshare-epd75",
+        BOARD_XIAO_ESP32S3_SENSE => "xiao-esp32s3-sense",
         _ => "xiao-esp32c3",
     };
     format!(
@@ -1197,6 +1202,7 @@ mod tests {
             min_free_heap_bytes: 198_400,
             stack_high_water_bytes: 3_072,
             cpu_cycles: 7_420_000,
+            silicon_temp_mc: Some(42_350),
             spans: rec.into_spans(),
             pc_samples: vec![
                 PcSample {
@@ -1232,6 +1238,7 @@ mod tests {
         assert!(json.contains(r#""min_heap":198400"#));
         assert!(json.contains(r#""stack_hw":3072"#));
         assert!(json.contains(r#""cycles":7420000"#));
+        assert!(json.contains(r#""temp_mc":42350"#));
         assert!(json.contains(
             r#""name":"epd.busy_wait","parent":"epd_refresh","start_us":4800,"dur_us":32000,"attrs":{"mode":"partial"}"#
         ));
@@ -1241,6 +1248,11 @@ mod tests {
             r#""metrics":[{"name":"gzip.inflate_bps","val":1850000,"unit":"By/s","attrs":{"corpus":"json_otel"}}]"#
         ));
         assert!(json.contains(r#""cmds":[{"id":"run","label":"Run Benchmark","count":10}]"#));
+
+        let mut no_temp = profile;
+        no_temp.silicon_temp_mc = None;
+        let json_no_temp = format_wake_profile_json(&no_temp);
+        assert!(!json_no_temp.contains("temp_mc"));
     }
 
     #[test]
@@ -1319,6 +1331,22 @@ mod tests {
         c3_hdr[12..14].copy_from_slice(&CHIP_ID_ESP32C3.to_le_bytes());
         assert!(validate_esp_image_header(&c3_hdr, CHIP_ID_ESP32C3).is_ok());
         assert!(validate_esp_image_header(&c3_hdr, CHIP_ID_ESP32).is_err());
+
+        let mut s3_hdr = [0u8; 24];
+        s3_hdr[0] = 0xE9;
+        s3_hdr[12..14].copy_from_slice(&CHIP_ID_ESP32S3.to_le_bytes());
+        assert!(validate_esp_image_header(&s3_hdr, CHIP_ID_ESP32S3).is_ok());
+        assert!(validate_esp_image_header(&s3_hdr, CHIP_ID_ESP32).is_err());
+        assert!(validate_esp_image_header(&s3_hdr, CHIP_ID_ESP32C3).is_err());
+
+        let s3_flags = encode_board_flags(BOARD_XIAO_ESP32S3_SENSE);
+        assert_eq!(decode_board_id(s3_flags), BOARD_XIAO_ESP32S3_SENSE);
+        let s3_metrics = AdvMetrics {
+            flags: s3_flags,
+            ..AdvMetrics::default()
+        };
+        let s3_json = format_otlp_json("dev-s3", &s3_metrics, -55, 1_000_000);
+        assert!(s3_json.contains(r#""service.name","value":{"stringValue":"xiao-esp32s3-sense"}"#));
 
         c3_hdr[0] = 0x00;
         assert!(validate_esp_image_header(&c3_hdr, CHIP_ID_ESP32C3).is_err());
@@ -1494,6 +1522,8 @@ pub struct WakeProfile {
     pub min_free_heap_bytes: u32,
     pub stack_high_water_bytes: u32,
     pub cpu_cycles: u64,
+    /// Optional internal silicon die temperature in millidegrees Celsius (`42_350` = 42.35 °C).
+    pub silicon_temp_mc: Option<i32>,
     pub spans: Vec<ProfileSpan>,
     pub pc_samples: Vec<PcSample>,
     pub attrs: Vec<(String, String)>,
@@ -1589,9 +1619,13 @@ pub fn format_wake_profile_json(p: &WakeProfile) -> String {
         ));
     }
     out.push_str(&format!(
-        r#""free_heap":{},"min_heap":{},"stack_hw":{},"cycles":{},"spans":["#,
+        r#""free_heap":{},"min_heap":{},"stack_hw":{},"cycles":{},"#,
         p.free_heap_bytes, p.min_free_heap_bytes, p.stack_high_water_bytes, p.cpu_cycles,
     ));
+    if let Some(temp_mc) = p.silicon_temp_mc {
+        out.push_str(&format!(r#""temp_mc":{temp_mc},"#));
+    }
+    out.push_str(r#""spans":["#);
     for (idx, sp) in p.spans.iter().enumerate() {
         if idx > 0 {
             out.push(',');

@@ -64,6 +64,17 @@ jobs:
           persist-credentials: false
           fetch-depth: 0   # git history for post published / updated dates
 
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: .github/mermaid/package-lock.json
+
+      - name: Install Mermaid CLI
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: npm --prefix .github/mermaid ci
+
       - name: Build preview
         env:
           PR: ${{ github.event.pull_request.number }}
@@ -154,42 +165,47 @@ jobs:
           script: |
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const workflowName = 'pages build and deployment';
             const timeoutMs = 20 * 60 * 1000;
             const pollMs = 15 * 1000;
             const startedAt = Date.now();
             function sleep(ms) {
               return new Promise((resolve) => setTimeout(resolve, ms));
             }
-            const { data: ref } = await github.rest.git.getRef({
+            const workflows = await github.paginate(github.rest.actions.listRepoWorkflows, {
+              owner,
+              repo,
+              per_page: 100,
+            });
+            // GitHub's built-in Pages workflow has path "dynamic/pages/pages-build-deployment"
+            // and name "pages-build-deployment" (even though its runs are titled
+            // "pages build and deployment").
+            const pagesWorkflow = workflows.find(
+              (w) =>
+                w.path === 'dynamic/pages/pages-build-deployment' ||
+                (w.name || '').toLowerCase() === 'pages-build-deployment' ||
+                (w.name || '').toLowerCase() === 'pages build and deployment',
+            );
+            if (!pagesWorkflow) {
+              core.info('Pages workflow is not configured; skipping wait.');
+              return;
+            }
+            let { data: ref } = await github.rest.git.getRef({
               owner,
               repo,
               ref: 'heads/gh-pages',
             });
-            const targetSha = ref.object.sha;
-            core.info(`Waiting for Pages deployment of gh-pages commit ${targetSha}`);
+            let targetSha = ref.object.sha;
+            core.info(`Waiting for Pages deployment (workflow ${pagesWorkflow.id}) of gh-pages commit ${targetSha}`);
             while (Date.now() - startedAt < timeoutMs) {
-              const workflows = await github.paginate(github.rest.actions.listRepoWorkflows, {
-                owner,
-                repo,
-                per_page: 100,
-              });
-              const pagesWorkflow = workflows.find(
-                (w) => (w.name || '').toLowerCase() === workflowName,
-              );
-              if (!pagesWorkflow) {
-                core.info('Pages workflow is not configured; skipping wait.');
-                return;
-              }
+              // Dynamic Pages runs use event="dynamic" and are not returned by
+              // server-side head_sha filtering, so fetch recent runs and match head_sha here.
               const { data: runsData } = await github.rest.actions.listWorkflowRuns({
                 owner,
                 repo,
                 workflow_id: pagesWorkflow.id,
-                head_sha: targetSha,
-                event: 'push',
-                per_page: 1,
+                per_page: 20,
               });
-              const run = runsData.workflow_runs[0];
+              const run = runsData.workflow_runs.find((r) => r.head_sha === targetSha);
               if (!run) {
                 core.info(`No Pages run yet for ${targetSha}; retrying...`);
                 await sleep(pollMs);
@@ -200,9 +216,22 @@ jobs:
                 await sleep(pollMs);
                 continue;
               }
-              if (run.conclusion !== 'success') {
-                core.setFailed(`Pages deployment for ${targetSha} concluded with ${run.conclusion}.`);
+              if (run.conclusion === 'success') {
+                return;
               }
+              if (run.conclusion === 'cancelled') {
+                const { data: latestRef } = await github.rest.git.getRef({
+                  owner,
+                  repo,
+                  ref: 'heads/gh-pages',
+                });
+                if (latestRef.object.sha !== targetSha) {
+                  core.info(`Pages run for ${targetSha} was superseded by ${latestRef.object.sha}; following latest gh-pages commit.`);
+                  targetSha = latestRef.object.sha;
+                  continue;
+                }
+              }
+              core.setFailed(`Pages deployment for ${targetSha} concluded with ${run.conclusion}.`);
               return;
             }
             core.setFailed(`Timed out waiting for Pages deployment on ${targetSha}.`);

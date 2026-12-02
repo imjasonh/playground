@@ -522,7 +522,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           default: true
-          buildtargets: esp32,esp32c3
+          buildtargets: esp32,esp32c3,esp32s3
           ldproxy: true
 
       # Each image builds into its own directory under APP/target. ESP-IDF
@@ -849,6 +849,17 @@ jobs:
           persist-credentials: false
           # build-blog_test.py dates posts from git history.
           fetch-depth: 0
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: .github/mermaid/package-lock.json
+
+      - name: Install Mermaid CLI
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: npm --prefix .github/mermaid ci
 
       - name: Test posts catalog
         run: bash .github/scripts/test-blog.sh

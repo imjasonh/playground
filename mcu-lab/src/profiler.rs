@@ -83,17 +83,22 @@ mod inner {
         if addr == 0 || (addr & 0x3) != 0 {
             return false;
         }
-        #[cfg(target_arch = "riscv32")]
+        #[cfg(mcu_esp32c3)]
         {
             // ESP32-C3 internal SRAM (DRAM): 0x3FC8_0000 .. 0x3FCE_0000
             (0x3FC8_0000..0x3FCE_0000).contains(&addr)
         }
-        #[cfg(target_arch = "xtensa")]
+        #[cfg(mcu_esp32)]
         {
             // Classic ESP32 internal DRAM: 0x3FFB_0000 .. 0x4000_0000
             (0x3FFB_0000..0x4000_0000).contains(&addr)
         }
-        #[cfg(not(any(target_arch = "riscv32", target_arch = "xtensa")))]
+        #[cfg(mcu_esp32s3)]
+        {
+            // ESP32-S3 internal DRAM: 0x3FC8_8000 .. 0x3FD0_0000
+            (0x3FC8_8000..0x3FD0_0000).contains(&addr)
+        }
+        #[cfg(not(any(mcu_esp32c3, mcu_esp32, mcu_esp32s3)))]
         {
             let _ = addr;
             false
@@ -244,7 +249,11 @@ mod inner {
             });
         }
 
-        pub fn finish_json(mut self, metrics: &AdvMetrics) -> Option<String> {
+        pub fn finish_json(
+            mut self,
+            metrics: &AdvMetrics,
+            silicon_temp_mc: Option<i32>,
+        ) -> Option<String> {
             self.stop_timer();
             let (free_heap_bytes, min_free_heap_bytes, stack_high_water_bytes) = unsafe {
                 (
@@ -268,7 +277,7 @@ mod inner {
                 Vec::new()
             };
             info!(
-                "profile({}): free_heap={free_heap_bytes} min_heap={min_free_heap_bytes} stack_hw={stack_high_water_bytes} pc_hotspots={} app_metrics={}",
+                "profile({}): free_heap={free_heap_bytes} min_heap={min_free_heap_bytes} stack_hw={stack_high_water_bytes} temp_mc={silicon_temp_mc:?} pc_hotspots={} app_metrics={}",
                 self.target_app,
                 pc_samples.len(),
                 self.metrics.len()
@@ -291,6 +300,7 @@ mod inner {
                 min_free_heap_bytes,
                 stack_high_water_bytes,
                 cpu_cycles,
+                silicon_temp_mc,
                 spans,
                 pc_samples,
                 attrs,
@@ -428,7 +438,11 @@ mod inner {
         }
 
         #[inline(always)]
-        pub fn finish_json(self, _metrics: &AdvMetrics) -> Option<String> {
+        pub fn finish_json(
+            self,
+            _metrics: &AdvMetrics,
+            _silicon_temp_mc: Option<i32>,
+        ) -> Option<String> {
             None
         }
     }

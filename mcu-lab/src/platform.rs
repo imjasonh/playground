@@ -486,8 +486,13 @@ fn run_step_with<B: Board, A: App<B>>(
         m
     };
 
-    let profile_json = prof.finish_json(&metrics);
-    info!("{}", format_status_line(&metrics));
+    let silicon_temp_mc = board.read_silicon_temp_mc();
+    let profile_json = prof.finish_json(&metrics, silicon_temp_mc);
+    if let Some(temp_mc) = silicon_temp_mc {
+        info!("{} temp_mc={temp_mc}", format_status_line(&metrics));
+    } else {
+        info!("{}", format_status_line(&metrics));
+    }
 
     let radio_start = now_us();
     ble.broadcast_burst(&metrics, profile_json.as_deref(), burst_ms);

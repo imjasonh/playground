@@ -135,12 +135,19 @@ def test_markdown_github_alert_and_inline_code_heading() -> None:
     html = bb.markdown_to_html(
         "# `pasta`\n\n"
         "> [!IMPORTANT]\n"
-        "> Be careful with `cue`.\n"
+        "> Be careful with `cue`.\n\n"
+        "> [!WARNING]\n"
+        "> Second alert.\n\n"
+        "-----\n"
     )
     check("<h1><code>pasta</code></h1>" in html, "code in heading")
     check('class="alert alert-important"' in html, "alert class")
     check("Important" in html, "alert label")
     check("<code>cue</code>" in html, "code inside alert")
+    check('class="alert alert-warning"' in html, "second alert separated by blank line")
+    check("[!WARNING]" not in html, "second alert marker not leaked into first alert")
+    check("<hr>" in html, "5-dash horizontal rule renders as hr")
+    check("-----" not in html, "5-dash horizontal rule not left as text")
 
 
 def test_markdown_escapes_html() -> None:
@@ -670,6 +677,133 @@ def test_real_repo_posts_build() -> None:
         index = json.loads((dest / "index.json").read_text())
         check([e["slug"] for e in index] == slugs, "index.json newest first")
         check("published" in index[0], "index.json has published")
+
+
+def _fake_png(width: int, height: int) -> bytes:
+    import struct
+
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", width, height)
+
+
+def test_mermaid_small_and_large_diagrams() -> None:
+    sizes = [
+        (600, 200),   # logical 300x100 -> small
+        (1800, 800),  # logical 900x400 -> large (wide)
+        (800, 1400),  # logical 400x700 -> large (tall)
+    ]
+    seen_sources: list[str] = []
+
+    def fake_renderer(src: str, out_path: Path) -> None:
+        idx = len(seen_sources)
+        seen_sources.append(src)
+        w, h = sizes[idx]
+        out_path.write_bytes(_fake_png(w, h))
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "posts").mkdir()
+        (root / "posts" / "diag.md").write_text(
+            "# Diagrams\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            "  A --> B\n"
+            "```\n\n"
+            "```mermaid\n"
+            "sequenceDiagram\n"
+            "  Alice->>Bob: Hi\n"
+            "```\n\n"
+            "```mermaid\n"
+            "stateDiagram-v2\n"
+            "  [*] --> Ready\n"
+            "```\n\n"
+            "```go\n"
+            "package main\n"
+            "```\n"
+        )
+        dest = root / "out"
+        bb.build(
+            root,
+            dest,
+            base_url="https://example.test/playground/posts",
+            mermaid_renderer=fake_renderer,
+        )
+        check(len(seen_sources) == 3, f"rendered 3 mermaid blocks: {len(seen_sources)}")
+        post_dir = dest / "diag"
+        for i in (1, 2, 3):
+            check((post_dir / f"mermaid-{i}.png").is_file(), f"mermaid-{i}.png exists")
+        post_html = (post_dir / "index.html").read_text()
+        check("language-mermaid" not in post_html, "mermaid fences replaced")
+        check('class="language-go"' in post_html, "non-mermaid code fence preserved")
+        check(
+            '<img src="mermaid-1.png" alt="Mermaid flowchart" width="300" height="100">'
+            in post_html,
+            "small diagram img tag with logical dimensions",
+        )
+        check(
+            'href="mermaid-1.png"' not in post_html,
+            "small diagram is not wrapped in a new-tab link",
+        )
+        check(
+            'href="mermaid-2.png" target="_blank" rel="noopener noreferrer"' in post_html,
+            "wide large diagram opens in new tab",
+        )
+        check(
+            'alt="Mermaid sequence diagram" width="900" height="400"' in post_html,
+            "wide large diagram alt and dimensions",
+        )
+        check(
+            'href="mermaid-3.png" target="_blank" rel="noopener noreferrer"' in post_html,
+            "tall large diagram opens in new tab",
+        )
+        check(
+            'alt="Mermaid state diagram" width="400" height="700"' in post_html,
+            "tall large diagram alt and dimensions",
+        )
+        feed = (dest / "feed.xml").read_text()
+        check(
+            'src="https://example.test/playground/posts/diag/mermaid-1.png"' in feed,
+            "RSS absolutizes mermaid img src",
+        )
+        check(
+            'href="https://example.test/playground/posts/diag/mermaid-2.png"' in feed,
+            "RSS absolutizes large mermaid link href",
+        )
+
+
+def test_mermaid_avoids_existing_filename_collision() -> None:
+    def fake_renderer(_src: str, out_path: Path) -> None:
+        out_path.write_bytes(_fake_png(400, 200))
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "posts").mkdir()
+        (root / "posts" / "mermaid-1.png").write_bytes(b"existing-asset")
+        (root / "posts" / "mix.md").write_text(
+            "# Mix\n\n"
+            "![existing](./mermaid-1.png)\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            "  A --> B\n"
+            "```\n"
+        )
+        dest = root / "out"
+        bb.build(root, dest, mermaid_renderer=fake_renderer)
+        check(
+            (dest / "mix" / "mermaid-1.png").read_bytes() == b"existing-asset",
+            "existing mermaid-1.png preserved",
+        )
+        check((dest / "mix" / "mermaid-2.png").is_file(), "rendered diagram written to mermaid-2.png")
+        post_html = (dest / "mix" / "index.html").read_text()
+        check('src="mermaid-2.png"' in post_html, "rendered diagram uses non-colliding name")
+
+
+def test_mermaid_real_render() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "diagram.png"
+        bb.render_mermaid_png("flowchart LR\n  A[One] --> B[Two]\n", out)
+        check(out.is_file(), "mmdc wrote PNG")
+        w, h = bb.read_png_dimensions(out)
+        check(w > 0 and h > 0, f"valid PNG dimensions: {w}x{h}")
 
 
 def test_catalog_loads_whbiab() -> None:

@@ -55,7 +55,7 @@ struct MCULabMetrics: Equatable, Identifiable {
         isEpdPartialRefresh ? "Partial LUT" : "Full LUT"
     }
 
-    /// Board ID encoded in the upper 4 bits of `flags` (`0` = legacy XIAO, `1` = XIAO ESP32-C3, `2` = Waveshare EPD-75).
+    /// Board ID encoded in the upper 4 bits of `flags` (`0` = legacy XIAO, `1` = XIAO ESP32-C3, `2` = Waveshare EPD-75, `3` = XIAO ESP32-S3 Sense).
     var boardID: UInt8 {
         (flags >> 4) & 0x0F
     }
@@ -65,6 +65,8 @@ struct MCULabMetrics: Equatable, Identifiable {
         switch boardID {
         case MCULabBoard.waveshareEPD75.boardID:
             return .waveshareEPD75
+        case MCULabBoard.xiaoESP32S3Sense.boardID:
+            return .xiaoESP32S3Sense
         default:
             return .xiaoESP32C3
         }
@@ -175,12 +177,17 @@ enum MCULabCapability: String, Hashable {
     case logicProbe = "logic-probe"
     case deepSleep = "deep-sleep"
     case epd75 = "epd75"
+    case camera = "camera"
+    case mic = "mic"
+    case sdcard = "sdcard"
+    case wifi = "wifi"
 }
 
 /// Physical MCU hardware board (silicon, pinout, power source, and capabilities).
 enum MCULabBoard: String, CaseIterable, Identifiable {
     case xiaoESP32C3 = "xiao-esp32c3"
     case waveshareEPD75 = "waveshare-epd75"
+    case xiaoESP32S3Sense = "xiao-esp32s3-sense"
 
     var id: String { rawValue }
 
@@ -188,6 +195,7 @@ enum MCULabBoard: String, CaseIterable, Identifiable {
         switch self {
         case .xiaoESP32C3: return "XIAO ESP32-C3"
         case .waveshareEPD75: return "Waveshare EPD-75 (ESP32)"
+        case .xiaoESP32S3Sense: return "XIAO ESP32-S3 Sense"
         }
     }
 
@@ -195,6 +203,7 @@ enum MCULabBoard: String, CaseIterable, Identifiable {
         switch self {
         case .xiaoESP32C3: return MCULabProtocol.deviceName
         case .waveshareEPD75: return "EPD-75"
+        case .xiaoESP32S3Sense: return "XIAO-S3"
         }
     }
 
@@ -202,6 +211,7 @@ enum MCULabBoard: String, CaseIterable, Identifiable {
         switch self {
         case .xiaoESP32C3: return "esp32c3"
         case .waveshareEPD75: return "esp32"
+        case .xiaoESP32S3Sense: return "esp32s3"
         }
     }
 
@@ -210,6 +220,7 @@ enum MCULabBoard: String, CaseIterable, Identifiable {
         switch self {
         case .xiaoESP32C3: return 0x0005
         case .waveshareEPD75: return 0x0000
+        case .xiaoESP32S3Sense: return 0x0009
         }
     }
 
@@ -217,6 +228,7 @@ enum MCULabBoard: String, CaseIterable, Identifiable {
         switch self {
         case .xiaoESP32C3: return 1
         case .waveshareEPD75: return 2
+        case .xiaoESP32S3Sense: return 3
         }
     }
 
@@ -224,6 +236,7 @@ enum MCULabBoard: String, CaseIterable, Identifiable {
         switch self {
         case .xiaoESP32C3: return [.logicProbe, .deepSleep]
         case .waveshareEPD75: return [.epd75]
+        case .xiaoESP32S3Sense: return [.camera, .mic, .sdcard, .wifi]
         }
     }
 
@@ -239,6 +252,7 @@ enum MCULabApp: String, CaseIterable, Identifiable {
     case maze = "maze"
     case grayscale = "grayscale"
     case photo = "photo"
+    case recorder = "recorder"
 
     var id: String { rawValue }
 
@@ -249,6 +263,7 @@ enum MCULabApp: String, CaseIterable, Identifiable {
         case .maze: return "Maze Animator"
         case .grayscale: return "Grayscale Boids"
         case .photo: return "Photo Frame"
+        case .recorder: return "Sense A/V Recorder"
         }
     }
 
@@ -259,6 +274,7 @@ enum MCULabApp: String, CaseIterable, Identifiable {
         case .maze: return [.epd75]
         case .grayscale: return [.epd75]
         case .photo: return [.epd75]
+        case .recorder: return [.camera, .mic, .sdcard, .wifi]
         }
     }
 }
@@ -289,11 +305,17 @@ struct MCULabWakeProfile: Equatable, Decodable {
     var minFreeHeapBytes: UInt32
     var stackHighWaterBytes: UInt32
     var cpuCycles: UInt64
+    var siliconTempMc: Int32? = nil
     var spans: [MCULabProfileSpan]
     var pcSamples: [MCULabPCSample]
     var attrs: [String: String]? = nil
     var metrics: [MCULabAppMetric]? = nil
     var commands: [MCULabAppCommandSpec]? = nil
+
+    /// Silicon die temperature in degrees Celsius when reported by the board.
+    var siliconTempCelsius: Double? {
+        siliconTempMc.map { Double($0) / 1000.0 }
+    }
 
     enum CodingKeys: String, CodingKey {
         case version = "v"
@@ -308,6 +330,7 @@ struct MCULabWakeProfile: Equatable, Decodable {
         case minFreeHeapBytes = "min_heap"
         case stackHighWaterBytes = "stack_hw"
         case cpuCycles = "cycles"
+        case siliconTempMc = "temp_mc"
         case spans
         case pcSamples = "pcs"
         case attrs
@@ -705,6 +728,11 @@ enum MCULabProtocol {
         let spiUs = min(metrics.epdRefreshUs / 10, 2_800)
         let busyUs = metrics.epdRefreshUs > spiUs ? metrics.epdRefreshUs - spiUs : 0
         let totalActiveUs = UInt64(bootUs) + UInt64(metrics.sensorUs) + UInt64(metrics.computeUs) + UInt64(metrics.epdRefreshUs)
+        let simulatedTempMc: Int32? = switch metrics.inferredBoard {
+        case .xiaoESP32C3: 36_400
+        case .xiaoESP32S3Sense: 43_200
+        case .waveshareEPD75: nil
+        }
         return MCULabWakeProfile(
             version: 1,
             wakeCount: metrics.wakeCount,
@@ -713,6 +741,7 @@ enum MCULabProtocol {
             minFreeHeapBytes: 198_400,
             stackHighWaterBytes: 3_072,
             cpuCycles: totalActiveUs * 160,
+            siliconTempMc: simulatedTempMc,
             spans: [
                 MCULabProfileSpan(name: "boot.init", parent: "wake", startUs: 0, durationUs: bootUs),
                 MCULabProfileSpan(name: "sensor.adc_filter", parent: "sensor", startUs: sensorStart, durationUs: metrics.sensorUs),
@@ -765,6 +794,9 @@ enum MCULabProtocol {
             extraMetrics = """
             ,{"name":"mcu.heap.free_bytes","gauge":{"dataPoints":[{"asInt":"\(profile.freeHeapBytes)","timeUnixNano":"\(ts)"}]}},{"name":"mcu.heap.min_free_bytes","gauge":{"dataPoints":[{"asInt":"\(profile.minFreeHeapBytes)","timeUnixNano":"\(ts)"}]}},{"name":"mcu.stack.high_water_bytes","gauge":{"dataPoints":[{"asInt":"\(profile.stackHighWaterBytes)","timeUnixNano":"\(ts)"}]}},{"name":"mcu.cpu.cycles","gauge":{"dataPoints":[{"asInt":"\(profile.cpuCycles)","timeUnixNano":"\(ts)"}]}}
             """
+            if let tempMc = profile.siliconTempMc {
+                extraMetrics += #",{"name":"mcu.silicon_temp_mc","gauge":{"dataPoints":[{"asInt":"\#(tempMc)","timeUnixNano":"\#(ts)"}]}}"#
+            }
             if let appMetrics = profile.metrics, !appMetrics.isEmpty {
                 var groupedOrder: [String] = []
                 var groupedPoints: [String: [String]] = [:]
@@ -867,6 +899,9 @@ enum MCULabProtocol {
             rootAttrs.append(#"{"key":"mcu.heap.min_free_bytes","value":{"intValue":"\#(profile.minFreeHeapBytes)"}}"#)
             rootAttrs.append(#"{"key":"mcu.stack.high_water_bytes","value":{"intValue":"\#(profile.stackHighWaterBytes)"}}"#)
             rootAttrs.append(#"{"key":"mcu.cpu.cycles","value":{"intValue":"\#(profile.cpuCycles)"}}"#)
+            if let tempMc = profile.siliconTempMc {
+                rootAttrs.append(#"{"key":"mcu.silicon_temp_mc","value":{"intValue":"\#(tempMc)"}}"#)
+            }
             rootAttrs.append(contentsOf: formatStringAttrs(profile.attrs))
             for sample in profile.pcSamples {
                 let safePc = escapeJSONString(sample.pc)
