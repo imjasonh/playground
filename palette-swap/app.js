@@ -235,7 +235,7 @@ function runSoon() {
   }
   setStatus("Benchmark is running.");
   setBusy(true);
-  setTimeout(function () {
+  setTimeout(() => {
     benchmark();
     setBusy(false);
   }, 0);
