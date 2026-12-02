@@ -167,7 +167,7 @@
       if (node) {
         setBadge(node.querySelector(".badge"), ok ? "yes" : "no", ok ? "ok" : "bad");
       }
-      allOk = allOk && ok;
+      allOk &&= ok;
     }
     return allOk;
   }
