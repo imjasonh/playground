@@ -131,6 +131,28 @@ h1 {
     margin: 1.6em auto;
     border-radius: 2px;
   }
+  .body .mermaid-diagram {
+    margin: 1.6em 0;
+    text-align: center;
+  }
+  .body .mermaid-diagram img {
+    margin: 0 auto;
+    background: #fff;
+    padding: 0.75rem;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+  }
+  .body .mermaid-diagram-large a {
+    display: inline-block;
+    max-width: 100%;
+    cursor: zoom-in;
+  }
+  .body .mermaid-diagram figcaption {
+    margin-top: 0.45em;
+    font-family: var(--font-ui);
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
   .body code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 0.86em;
@@ -365,5 +387,26 @@ ENTRYPOINT ["/docker-gs-ping"]
     </div>
   </article>
 </main>
+<script>
+  for (const fig of document.querySelectorAll('.mermaid-diagram:not(.mermaid-diagram-large)')) {
+    const img = fig.querySelector('img');
+    if (!img) continue;
+    const check = () => {
+      const logicalWidth = parseInt(img.getAttribute('width') || '0', 10) || img.naturalWidth;
+      if (logicalWidth > 0 && img.getBoundingClientRect().width + 4 < logicalWidth) {
+        const a = document.createElement('a');
+        a.href = img.getAttribute('src') || img.src;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.title = 'Open full-size diagram in a new tab';
+        img.replaceWith(a);
+        a.appendChild(img);
+        fig.classList.add('mermaid-diagram-large');
+      }
+    };
+    if (img.complete) check();
+    else img.addEventListener('load', check, { once: true });
+  }
+</script>
 <script src="../whbiab.js" data-app="posts-moving-and-building-images"></script>
 </body></html>
