@@ -29,6 +29,8 @@ use esp_idf_svc::hal::sd::{SdCardConfiguration, SdCardDriver};
 use esp_idf_svc::hal::spi::config::DriverConfig;
 use esp_idf_svc::hal::spi::{SpiDriver, SPI2};
 use esp_idf_svc::io::vfs::MountedFatfs;
+use esp_idf_svc::ipv4;
+use esp_idf_svc::netif::{EspNetif, NetifConfiguration, NetifStack};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::camera::{
     camera_config_t, camera_config_t__bindgen_ty_1, camera_config_t__bindgen_ty_2,
@@ -43,7 +45,8 @@ use esp_idf_svc::sys::sense_tflite::{
 };
 use esp_idf_svc::sys::{esp_vfs_fat_info, ESP_OK};
 use esp_idf_svc::wifi::{
-    AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi,
+    AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration,
+    EspWifi, WifiDriver,
 };
 use log::{info, warn};
 
@@ -151,8 +154,26 @@ impl SenseWifi {
     pub fn start(modem: Modem<'static>) -> Result<Self> {
         let sys_loop = EspSystemEventLoop::take()?;
         let nvs = EspDefaultNvsPartition::take()?;
-        let mut wifi =
-            BlockingWifi::wrap(EspWifi::new(modem, sys_loop.clone(), Some(nvs))?, sys_loop)?;
+        let ap_ip: ipv4::Ipv4Addr = DEFAULT_SOFTAP_IP
+            .parse()
+            .map_err(|_| anyhow!("invalid DEFAULT_SOFTAP_IP"))?;
+        let ap_netif_cfg = NetifConfiguration {
+            ip_configuration: Some(ipv4::Configuration::Router(ipv4::RouterConfiguration {
+                subnet: ipv4::Subnet {
+                    gateway: ap_ip,
+                    mask: ipv4::Mask(24),
+                },
+                ..Default::default()
+            })),
+            ..NetifConfiguration::wifi_default_router()
+        };
+        let wifi_driver = WifiDriver::new(modem, sys_loop.clone(), Some(nvs))?;
+        let esp_wifi = EspWifi::wrap_all(
+            wifi_driver,
+            EspNetif::new(NetifStack::Sta)?,
+            EspNetif::new_with_conf(&ap_netif_cfg)?,
+        )?;
+        let mut wifi = BlockingWifi::wrap(esp_wifi, sys_loop)?;
 
         if let Some(ssid) = option_env!("MCU_LAB_WIFI_SSID").filter(|s| !s.is_empty()) {
             let pass = option_env!("MCU_LAB_WIFI_PASS").unwrap_or("");
