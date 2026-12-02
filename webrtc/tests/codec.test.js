@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { deflateToBase64Url, inflateFromBase64Url } from "../src/codec.js";
 
 test("deflate/inflate round-trips text", async () => {
-  const text = "hello world " + "x".repeat(500);
+  const text = `hello world ${"x".repeat(500)}`;
   const token = await deflateToBase64Url(text);
   assert.equal(typeof token, "string");
   assert.equal(await inflateFromBase64Url(token), text);

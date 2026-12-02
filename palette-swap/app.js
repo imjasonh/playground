@@ -87,7 +87,7 @@ function showSwatches(rgb) {
   swatches.replaceChildren();
   for (let i = 0; i < rgb.length; i += 3) {
     const chip = document.createElement("span");
-    chip.style.background = "rgb(" + rgb[i] + ", " + rgb[i + 1] + ", " + rgb[i + 2] + ")";
+    chip.style.background = `rgb(${rgb[i]}, ${rgb[i + 1]}, ${rgb[i + 2]})`;
     swatches.appendChild(chip);
   }
 }
@@ -133,7 +133,7 @@ function renderTimes(rows) {
 }
 
 function sourceLink(which, text) {
-  const sourceAnchor = document.getElementById("src-" + which);
+  const sourceAnchor = document.getElementById(`src-${which}`);
   const link = document.createElement("a");
   link.href = sourceAnchor.href;
   link.target = "_blank";
@@ -144,7 +144,7 @@ function sourceLink(which, text) {
 
 function linkCaptions() {
   for (const method of methods) {
-    const caption = results.querySelector("[data-method='" + method.which + "'] figcaption");
+    const caption = results.querySelector(`[data-method='${method.which}'] figcaption`);
     caption.replaceChildren(sourceLink(method.which, method.label));
   }
 }
@@ -166,7 +166,7 @@ function markFastest(rows) {
   }
   for (const row of rows) {
     row.fastest = row.nsPerPixel === best;
-    const figure = results.querySelector("[data-method='" + row.which + "']");
+    const figure = results.querySelector(`[data-method='${row.which}']`);
     figure.classList.toggle("fastest", row.fastest);
   }
 }
@@ -211,20 +211,9 @@ function benchmark() {
   const matchText = match ? "The index buffers match." : "The index buffers differ.";
   const simdText = api.emulated
     ? "Portable SIMD is emulated in this process."
-    : "Portable SIMD is using " + api.lanes + " int32 lanes.";
+    : `Portable SIMD is using ${api.lanes} int32 lanes.`;
   setStatus(
-    "Each method ran for at least " +
-      budgetMs +
-      " ms after one warmup, on " +
-      image.width +
-      " by " +
-      image.height +
-      " pixels and " +
-      palette.count +
-      " colors. " +
-      matchText +
-      " " +
-      simdText,
+    `Each method ran for at least ${budgetMs} ms after one warmup, on ${image.width} by ${image.height} pixels and ${palette.count} colors. ${matchText} ${simdText}`,
   );
 }
 
@@ -297,7 +286,7 @@ async function boot() {
   try {
     compiled = await WebAssembly.instantiateStreaming(fetch("wasm/palette.wasm"), go.importObject);
   } catch (err) {
-    setStatus("Wasm did not start. " + err);
+    setStatus(`Wasm did not start. ${err}`);
     return;
   }
   go.run(compiled.instance);

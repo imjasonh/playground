@@ -92,7 +92,7 @@ function applyLines(textarea, postalLines) {
 
 function pickPlace(textarea, list, placeId) {
   hideList(list);
-  fetch("/place?id=" + encodeURIComponent(placeId))
+  fetch(`/place?id=${encodeURIComponent(placeId)}`)
     .then((resp) => {
       if (!resp.ok) {
         throw new Error("place failed");
@@ -158,7 +158,7 @@ function bindAddressField(textarea) {
     }
     seq += 1;
     const mine = seq;
-    fetch("/suggest?q=" + encodeURIComponent(q))
+    fetch(`/suggest?q=${encodeURIComponent(q)}`)
       .then((resp) => {
         if (!resp.ok) {
           throw new Error("suggest failed");

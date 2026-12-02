@@ -341,9 +341,8 @@ function renderChrome() {
   const {size} = GAMES[state.game].levels[state.level];
   infoEl.textContent = `${LEVEL_NAMES[state.level]} · ${size}×${size}`;
   rulesEl.textContent = RULES_TEXT[state.game];
-  controlsEl.textContent = 'Tap a cell once to mark it ×, again for a ' +
-      `${one}, and again to clear it. Drag across cells to mark them all ` +
-      `×. With Auto × on, dots fill the cells your ${many} rule out.`;
+  controlsEl.textContent =
+      `Tap a cell once to mark it ×, again for a ${one}, and again to clear it. Drag across cells to mark them all ×. With Auto × on, dots fill the cells your ${many} rule out.`;
 }
 
 // Shows the puzzle for game, level, and seed and records them in the URL,

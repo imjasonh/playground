@@ -144,8 +144,7 @@ export function summaryMessage(summary) {
   return {
     role: 'system',
     content:
-      'This conversation started earlier than the messages you can see. ' +
-      `Here is a summary of the earlier part:\n\n${summary}`,
+      `This conversation started earlier than the messages you can see. Here is a summary of the earlier part:\n\n${summary}`,
   };
 }
 

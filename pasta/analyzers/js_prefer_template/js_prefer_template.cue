@@ -37,10 +37,11 @@ js_prefer_template: schema.#Analyzer & {
 			where: [
 				{op: "token_eq", args: ["@op", "+"]},
 				{op: "node_is", args: ["@left", "string"]},
+				{op: "node_is_not", args: ["@right", "string"]},
 			]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "string concatenation with +"
 		}
 	}

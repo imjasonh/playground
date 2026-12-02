@@ -248,8 +248,7 @@ function judgeReceipt(total, reading) {
   }
   return {
     ok: true,
-    message: 'Receipt checks out. The person who sent you this clicked ' +
-      `through ${describeReading(total, reading)}.`,
+    message: `Receipt checks out. The person who sent you this clicked through ${describeReading(total, reading)}.`,
   };
 }
 
