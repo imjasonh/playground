@@ -57,20 +57,22 @@ export function applyNotebook(
   const acks: string[] = [];
   if (action.retract) {
     const note = memory.notes.find((item) => item.id === action.retract);
-    if (!note) {
-      acks.push(`unknown note ${action.retract}`);
-    } else if (!note.retracted) {
-      note.retracted = true;
-      if (budget) {
-        const index = budget.addedIds.indexOf(note.id);
-        if (index >= 0) {
-          budget.addedIds.splice(index, 1);
-          budget.notesAdded = Math.max(0, budget.notesAdded - 1);
+    if (note) {
+      if (note.retracted) {
+        acks.push(`already retracted ${note.id}`);
+      } else {
+        note.retracted = true;
+        if (budget) {
+          const index = budget.addedIds.indexOf(note.id);
+          if (index >= 0) {
+            budget.addedIds.splice(index, 1);
+            budget.notesAdded = Math.max(0, budget.notesAdded - 1);
+          }
         }
+        acks.push(`retracted ${note.id}`);
       }
-      acks.push(`retracted ${note.id}`);
     } else {
-      acks.push(`already retracted ${note.id}`);
+      acks.push(`unknown note ${action.retract}`);
     }
   }
   if (action.note) {

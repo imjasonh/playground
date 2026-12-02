@@ -456,10 +456,10 @@
     const ok = refreshSupport();
     refreshPermission();
 
-    if (!ok) {
-      log("Your browser can't run this demo. iOS Safari requires installing the page to the Home Screen first.", "warn");
-    } else {
+    if (ok) {
       log("Ready. Set your Worker URL, then Subscribe.");
+    } else {
+      log("Your browser can't run this demo. iOS Safari requires installing the page to the Home Screen first.", "warn");
     }
 
     el.checkBtn.addEventListener("click", () => {

@@ -391,9 +391,7 @@ function authorCard(attribution, metric) {
   const rows = slices.map((slice) => {
     const swatch = `<span class="swatch" style="background:${slice.color}"></span>`;
     let who;
-    if (!slice.row) {
-      who = `<span class="author-name muted">${escapeHtml(slice.label)}</span>`;
-    } else {
+    if (slice.row) {
       const name = slice.row.special ? `<em>${escapeHtml(slice.row.key)}</em>` : escapeHtml(slice.row.name);
       const email =
         slice.row.email && slice.row.email !== slice.row.name
@@ -402,6 +400,8 @@ function authorCard(attribution, metric) {
       who =
         `<button type="button" class="author-name linkish" data-author="${escapeHtml(slice.row.key)}" ` +
         `title="List ${slice.row.blobs.toLocaleString()} blobs">${name}${email}</button>`;
+    } else {
+      who = `<span class="author-name muted">${escapeHtml(slice.label)}</span>`;
     }
     return (
       `<tr><th scope="row"><span class="author-cell">${swatch}${who}</span></th>` +

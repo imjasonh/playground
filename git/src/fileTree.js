@@ -49,7 +49,12 @@ export function buildFileTree(paths) {
       const isFile = i === segments.length - 1;
 
       let child = node._index.get(segment);
-      if (!child) {
+      if (child) {
+        if (!isFile && child.type === 'file') {
+          // A file and a directory shared a name segment; prefer directory.
+          child.type = 'dir';
+        }
+      } else {
         child = {
           name: segment,
           path: prefix,
@@ -59,9 +64,6 @@ export function buildFileTree(paths) {
         };
         node._index.set(segment, child);
         node.children.push(child);
-      } else if (!isFile && child.type === 'file') {
-        // A file and a directory shared a name segment; prefer directory.
-        child.type = 'dir';
       }
       node = child;
     }

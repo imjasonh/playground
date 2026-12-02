@@ -503,10 +503,12 @@ function wire() {
     const link = e
       .composedPath()
       .find((n) => n instanceof Element && n.matches('a[href]'));
-    if (!link) {
+    if (link) {
+      if (link.target === '_blank') {
+        player?.pause();
+      }
+    } else {
       player?.toggle();
-    } else if (link.target === '_blank') {
-      player?.pause();
     }
   });
   els.stage.addEventListener('pointermove', pokeIdle);

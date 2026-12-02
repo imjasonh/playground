@@ -39,7 +39,7 @@ js_no_negated_condition: schema.#Analyzer & {
 			where: [{op: "matches", args: ["@inner", "^!"]}]
 		}
 		diagnose: {
-			severity: "hint"
+			severity: "warning"
 			message:  "if-condition starts with ! and has an else"
 		}
 	}

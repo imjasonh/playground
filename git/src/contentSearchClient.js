@@ -392,9 +392,11 @@ export function createContentSearchClient(options = {}) {
     // candidates; regex / too-short queries (and a missing index) fall back to
     // scanning the whole (text) corpus.
     let list;
-    if (!index) list = (files || []).filter((path) => !isBinaryExtension(path));
-    else if (queryOpts.regex) list = indexedPaths(index);
-    else list = candidatePaths(index, query);
+    if (index) {
+      list = queryOpts.regex ? indexedPaths(index) : candidatePaths(index, query);
+    } else {
+      list = (files || []).filter((path) => !isBinaryExtension(path));
+    }
 
     const limits = { maxMatches: cfg.maxMatchesPerFile };
     if (worker) worker.postMessage({ type: 'begin', id: searchId, query, options: queryOpts });

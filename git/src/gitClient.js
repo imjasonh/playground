@@ -556,9 +556,9 @@ export class GitRepoSource {
         ]);
         if (aOid === bOid) return undefined;
         let status;
-        if (!aOid) status = 'added';
-        else if (!bOid) status = 'removed';
-        else status = 'modified';
+        if (aOid && bOid) status = 'modified';
+        else if (bOid) status = 'added';
+        else status = 'removed';
         return { path: filepath, status, oldOid: aOid, newOid: bOid };
       },
       // Flatten the per-node results, dropping the undefined (unchanged) ones.
