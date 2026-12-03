@@ -35,12 +35,7 @@ func TestEnsureConcurrentUniqueTemp(t *testing.T) {
 	body := []byte("concurrent-tarball-body")
 	sum := sha512.Sum512(body)
 	integrity := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
-	var hits int
-	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		hits++
-		mu.Unlock()
 		time.Sleep(20 * time.Millisecond)
 		_, _ = w.Write(body)
 	}))
@@ -80,5 +75,4 @@ func TestEnsureConcurrentUniqueTemp(t *testing.T) {
 			t.Fatalf("leftover temp file: %s", e.Name())
 		}
 	}
-	_ = hits
 }

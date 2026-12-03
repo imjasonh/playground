@@ -55,9 +55,8 @@ type ledgerReconciler struct {
 func (r *ledgerReconciler) Reconcile(ctx context.Context, l *Ledger) error {
 	key := l.Key()
 	r.state.mu.Lock()
-	if other, busy := r.state.active[key]; busy {
+	if _, busy := r.state.active[key]; busy {
 		r.state.overlap = true
-		_ = other
 	}
 	r.state.active[key] = r.replicaID
 	r.state.reconcilers[r.replicaID]++
