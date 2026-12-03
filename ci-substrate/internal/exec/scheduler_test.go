@@ -608,3 +608,76 @@ func TestExecuteCacheMissWhenCASBlobEvicted(t *testing.T) {
 		t.Fatal("Execute returned a cached hit even though its output blob was evicted from CAS")
 	}
 }
+
+func TestClearDirty(t *testing.T) {
+	h := newHarness(t)
+	action := h.putAction(t, &repb.Action{
+		CommandDigest: digest.FromBytes([]byte("clean-cmd")),
+		DoNotCache:    true,
+		Platform: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: "ci-substrate/isolation", Value: "clean"},
+			},
+		},
+	})
+	stream, err := h.exec.Execute(ctxTok(t, "tok-a"), &repb.ExecuteRequest{InstanceName: "tenant-a", ActionDigest: action})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := h.worker.Lease(ctxTok(t, "tok-a"), &workerv1.LeaseRequest{
+		BotId:       "ci-runner-clean--abc",
+		PlatformKey: "isolation=clean",
+	})
+	if err != nil || lease.GetJob() == nil {
+		t.Fatalf("lease: %v, %v", lease, err)
+	}
+	resAny, err := anypb.New(&repb.ActionResult{ExitCode: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.worker.Complete(ctxTok(t, "tok-a"), &workerv1.CompleteRequest{
+		BotId:        "ci-runner-clean--abc",
+		JobId:        lease.GetJob().GetId(),
+		ActionResult: resAny,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := drain(t, stream); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := h.worker.Status(ctxTok(t, "tok-a"), &workerv1.StatusRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(st.GetDirtyBotIds(), []string{"ci-runner-clean--abc"}) {
+		t.Fatalf("dirty_bot_ids after complete = %v, want [ci-runner-clean--abc]", st.GetDirtyBotIds())
+	}
+
+	// Another tenant cannot clear tenant-a's dirty bot.
+	if _, err := h.worker.ClearDirty(ctxTok(t, "tok-b"), &workerv1.ClearDirtyRequest{BotId: "ci-runner-clean--abc"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = h.worker.Status(ctxTok(t, "tok-a"), &workerv1.StatusRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(st.GetDirtyBotIds(), []string{"ci-runner-clean--abc"}) {
+		t.Fatalf("dirty_bot_ids after cross-tenant ClearDirty = %v, want [ci-runner-clean--abc]", st.GetDirtyBotIds())
+	}
+
+	// Tenant A clears its own dirty bot.
+	if _, err := h.worker.ClearDirty(ctxTok(t, "tok-a"), &workerv1.ClearDirtyRequest{BotId: "ci-runner-clean--abc"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = h.worker.Status(ctxTok(t, "tok-a"), &workerv1.StatusRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.GetDirtyBotIds()) != 0 {
+		t.Fatalf("dirty_bot_ids after ClearDirty = %v, want empty", st.GetDirtyBotIds())
+	}
+}

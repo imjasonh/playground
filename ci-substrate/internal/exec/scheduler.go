@@ -232,6 +232,26 @@ func (s *Scheduler) WatchStatus(req *workerv1.StatusRequest, stream workerv1.Wor
 	}
 }
 
+// ClearDirty removes a clean-isolation runner from dirtyBots after the runner
+// pool has reverted or deleted it, scoped to the caller's allowed instances.
+func (s *Scheduler) ClearDirty(ctx context.Context, req *workerv1.ClearDirtyRequest) (*workerv1.ClearDirtyResponse, error) {
+	if req.GetBotId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "bot_id is required")
+	}
+	instances, err := s.leaseInstances(ctx, req.GetInstanceNames())
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if db, ok := s.dirtyBots[req.GetBotId()]; ok && instances[db.instance] {
+		delete(s.dirtyBots, req.GetBotId())
+		close(s.changed)
+		s.changed = make(chan struct{})
+	}
+	s.mu.Unlock()
+	return &workerv1.ClearDirtyResponse{}, nil
+}
+
 func (s *Scheduler) statusLocked(instances map[string]bool, platformKey string) *workerv1.StatusResponse {
 	resp := &workerv1.StatusResponse{}
 	busy := map[string]bool{}

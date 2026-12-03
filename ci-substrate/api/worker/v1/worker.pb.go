@@ -681,6 +681,95 @@ func (x *StatusResponse) GetDirtyBotIds() []string {
 	return nil
 }
 
+type ClearDirtyRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	BotId string                 `protobuf:"bytes,1,opt,name=bot_id,json=botId,proto3" json:"bot_id,omitempty"`
+	// Instances the caller manages. Empty means every instance the token allows.
+	InstanceNames []string `protobuf:"bytes,2,rep,name=instance_names,json=instanceNames,proto3" json:"instance_names,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClearDirtyRequest) Reset() {
+	*x = ClearDirtyRequest{}
+	mi := &file_api_worker_v1_worker_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClearDirtyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClearDirtyRequest) ProtoMessage() {}
+
+func (x *ClearDirtyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_worker_v1_worker_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClearDirtyRequest.ProtoReflect.Descriptor instead.
+func (*ClearDirtyRequest) Descriptor() ([]byte, []int) {
+	return file_api_worker_v1_worker_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ClearDirtyRequest) GetBotId() string {
+	if x != nil {
+		return x.BotId
+	}
+	return ""
+}
+
+func (x *ClearDirtyRequest) GetInstanceNames() []string {
+	if x != nil {
+		return x.InstanceNames
+	}
+	return nil
+}
+
+type ClearDirtyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClearDirtyResponse) Reset() {
+	*x = ClearDirtyResponse{}
+	mi := &file_api_worker_v1_worker_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClearDirtyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClearDirtyResponse) ProtoMessage() {}
+
+func (x *ClearDirtyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_worker_v1_worker_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClearDirtyResponse.ProtoReflect.Descriptor instead.
+func (*ClearDirtyResponse) Descriptor() ([]byte, []int) {
+	return file_api_worker_v1_worker_proto_rawDescGZIP(), []int{12}
+}
+
 var File_api_worker_v1_worker_proto protoreflect.FileDescriptor
 
 const file_api_worker_v1_worker_proto_rawDesc = "" +
@@ -733,13 +822,19 @@ const file_api_worker_v1_worker_proto_rawDesc = "" +
 	"\rdirty_bot_ids\x18\x05 \x03(\tR\vdirtyBotIds\x1aC\n" +
 	"\x15QueuedByPlatformEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x012\xdd\x02\n" +
+	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"Q\n" +
+	"\x11ClearDirtyRequest\x12\x15\n" +
+	"\x06bot_id\x18\x01 \x01(\tR\x05botId\x12%\n" +
+	"\x0einstance_names\x18\x02 \x03(\tR\rinstanceNames\"\x14\n" +
+	"\x12ClearDirtyResponse2\xa8\x03\n" +
 	"\rWorkerService\x12:\n" +
 	"\x05Lease\x12\x17.worker.v1.LeaseRequest\x1a\x18.worker.v1.LeaseResponse\x12F\n" +
 	"\tHeartbeat\x12\x1b.worker.v1.HeartbeatRequest\x1a\x1c.worker.v1.HeartbeatResponse\x12C\n" +
 	"\bComplete\x12\x1a.worker.v1.CompleteRequest\x1a\x1b.worker.v1.CompleteResponse\x12=\n" +
 	"\x06Status\x12\x18.worker.v1.StatusRequest\x1a\x19.worker.v1.StatusResponse\x12D\n" +
-	"\vWatchStatus\x12\x18.worker.v1.StatusRequest\x1a\x19.worker.v1.StatusResponse0\x01BDZBgithub.com/imjasonh/playground/ci-substrate/api/worker/v1;workerv1b\x06proto3"
+	"\vWatchStatus\x12\x18.worker.v1.StatusRequest\x1a\x19.worker.v1.StatusResponse0\x01\x12I\n" +
+	"\n" +
+	"ClearDirty\x12\x1c.worker.v1.ClearDirtyRequest\x1a\x1d.worker.v1.ClearDirtyResponseBDZBgithub.com/imjasonh/playground/ci-substrate/api/worker/v1;workerv1b\x06proto3"
 
 var (
 	file_api_worker_v1_worker_proto_rawDescOnce sync.Once
@@ -753,7 +848,7 @@ func file_api_worker_v1_worker_proto_rawDescGZIP() []byte {
 	return file_api_worker_v1_worker_proto_rawDescData
 }
 
-var file_api_worker_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_api_worker_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_api_worker_v1_worker_proto_goTypes = []any{
 	(*Digest)(nil),              // 0: worker.v1.Digest
 	(*Job)(nil),                 // 1: worker.v1.Job
@@ -766,30 +861,34 @@ var file_api_worker_v1_worker_proto_goTypes = []any{
 	(*RunnerMetadata)(nil),      // 8: worker.v1.RunnerMetadata
 	(*StatusRequest)(nil),       // 9: worker.v1.StatusRequest
 	(*StatusResponse)(nil),      // 10: worker.v1.StatusResponse
-	nil,                         // 11: worker.v1.Job.TraceContextEntry
-	nil,                         // 12: worker.v1.StatusResponse.QueuedByPlatformEntry
-	(*durationpb.Duration)(nil), // 13: google.protobuf.Duration
-	(*anypb.Any)(nil),           // 14: google.protobuf.Any
+	(*ClearDirtyRequest)(nil),   // 11: worker.v1.ClearDirtyRequest
+	(*ClearDirtyResponse)(nil),  // 12: worker.v1.ClearDirtyResponse
+	nil,                         // 13: worker.v1.Job.TraceContextEntry
+	nil,                         // 14: worker.v1.StatusResponse.QueuedByPlatformEntry
+	(*durationpb.Duration)(nil), // 15: google.protobuf.Duration
+	(*anypb.Any)(nil),           // 16: google.protobuf.Any
 }
 var file_api_worker_v1_worker_proto_depIdxs = []int32{
 	0,  // 0: worker.v1.Job.action_digest:type_name -> worker.v1.Digest
-	13, // 1: worker.v1.Job.lease_duration:type_name -> google.protobuf.Duration
-	11, // 2: worker.v1.Job.trace_context:type_name -> worker.v1.Job.TraceContextEntry
+	15, // 1: worker.v1.Job.lease_duration:type_name -> google.protobuf.Duration
+	13, // 2: worker.v1.Job.trace_context:type_name -> worker.v1.Job.TraceContextEntry
 	1,  // 3: worker.v1.LeaseResponse.job:type_name -> worker.v1.Job
-	14, // 4: worker.v1.CompleteRequest.action_result:type_name -> google.protobuf.Any
-	12, // 5: worker.v1.StatusResponse.queued_by_platform:type_name -> worker.v1.StatusResponse.QueuedByPlatformEntry
+	16, // 4: worker.v1.CompleteRequest.action_result:type_name -> google.protobuf.Any
+	14, // 5: worker.v1.StatusResponse.queued_by_platform:type_name -> worker.v1.StatusResponse.QueuedByPlatformEntry
 	2,  // 6: worker.v1.WorkerService.Lease:input_type -> worker.v1.LeaseRequest
 	4,  // 7: worker.v1.WorkerService.Heartbeat:input_type -> worker.v1.HeartbeatRequest
 	6,  // 8: worker.v1.WorkerService.Complete:input_type -> worker.v1.CompleteRequest
 	9,  // 9: worker.v1.WorkerService.Status:input_type -> worker.v1.StatusRequest
 	9,  // 10: worker.v1.WorkerService.WatchStatus:input_type -> worker.v1.StatusRequest
-	3,  // 11: worker.v1.WorkerService.Lease:output_type -> worker.v1.LeaseResponse
-	5,  // 12: worker.v1.WorkerService.Heartbeat:output_type -> worker.v1.HeartbeatResponse
-	7,  // 13: worker.v1.WorkerService.Complete:output_type -> worker.v1.CompleteResponse
-	10, // 14: worker.v1.WorkerService.Status:output_type -> worker.v1.StatusResponse
-	10, // 15: worker.v1.WorkerService.WatchStatus:output_type -> worker.v1.StatusResponse
-	11, // [11:16] is the sub-list for method output_type
-	6,  // [6:11] is the sub-list for method input_type
+	11, // 11: worker.v1.WorkerService.ClearDirty:input_type -> worker.v1.ClearDirtyRequest
+	3,  // 12: worker.v1.WorkerService.Lease:output_type -> worker.v1.LeaseResponse
+	5,  // 13: worker.v1.WorkerService.Heartbeat:output_type -> worker.v1.HeartbeatResponse
+	7,  // 14: worker.v1.WorkerService.Complete:output_type -> worker.v1.CompleteResponse
+	10, // 15: worker.v1.WorkerService.Status:output_type -> worker.v1.StatusResponse
+	10, // 16: worker.v1.WorkerService.WatchStatus:output_type -> worker.v1.StatusResponse
+	12, // 17: worker.v1.WorkerService.ClearDirty:output_type -> worker.v1.ClearDirtyResponse
+	12, // [12:18] is the sub-list for method output_type
+	6,  // [6:12] is the sub-list for method input_type
 	6,  // [6:6] is the sub-list for extension type_name
 	6,  // [6:6] is the sub-list for extension extendee
 	0,  // [0:6] is the sub-list for field type_name
@@ -806,7 +905,7 @@ func file_api_worker_v1_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_worker_v1_worker_proto_rawDesc), len(file_api_worker_v1_worker_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

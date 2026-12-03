@@ -113,6 +113,13 @@ func (q *queue) StatusByPlatform(ctx context.Context) (map[string]int, []string,
 	return out, resp.GetBusyBotIds(), resp.GetDirtyBotIds(), nil
 }
 
+func (q *queue) ClearDirty(ctx context.Context, botID string) error {
+	ctx, cancel := context.WithTimeout(tenant.Outgoing(ctx, q.token), 10*time.Second)
+	defer cancel()
+	_, err := q.client.ClearDirty(ctx, &workerv1.ClearDirtyRequest{BotId: botID, InstanceNames: q.instances})
+	return err
+}
+
 func (q *queue) Watch(ctx context.Context, changed func()) error {
 	stream, err := q.client.WatchStatus(tenant.Outgoing(ctx, q.token), &workerv1.StatusRequest{InstanceNames: q.instances})
 	if err != nil {

@@ -128,6 +128,12 @@ type PlatformQueue interface {
 	StatusByPlatform(ctx context.Context) (queuedByPlatform map[string]int, busy, dirty []string, err error)
 }
 
+// DirtyCleaner is an optional extension of Queue that clears a clean-isolation
+// runner's dirty mark in the scheduler once the pool has reverted or deleted it.
+type DirtyCleaner interface {
+	ClearDirty(ctx context.Context, botID string) error
+}
+
 // Workers is the WorkerPool the pool sizes: its desired number of workers,
 // which Kubernetes then starts or stops.
 type Workers interface {
@@ -435,6 +441,17 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 	keys = append([]string{""}, keys...)
 
 	revertActors, hasRevertActors := p.cfg.Actors.(RevertActors)
+	dirtyCleaner, hasDirtyCleaner := p.cfg.Queue.(DirtyCleaner)
+	clearDirty := func(name string) error {
+		if !hasDirtyCleaner || !dirty[name] {
+			return nil
+		}
+		if err := dirtyCleaner.ClearDirty(ctx, name); err != nil {
+			return fmt.Errorf("clearing dirty %s: %w", name, err)
+		}
+		delete(dirty, name)
+		return nil
+	}
 	revertedCrashed := 0
 	deletedDirty := 0
 	var errs []error
@@ -447,6 +464,10 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 					errs = append(errs, fmt.Errorf("reverting %s: %w", name, err))
 					continue
 				}
+				if err := clearDirty(name); err != nil {
+					errs = append(errs, err)
+					continue
+				}
 				g.suspended = append(g.suspended, name)
 				continue
 			}
@@ -454,6 +475,9 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 			if err := p.do(ctx, "delete", name, p.cfg.Actors.Delete); err != nil {
 				errs = append(errs, fmt.Errorf("deleting %s: %w", name, err))
 				continue
+			}
+			if err := clearDirty(name); err != nil {
+				errs = append(errs, err)
 			}
 			g.total--
 			deletedDirty++
@@ -465,14 +489,22 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 					errs = append(errs, fmt.Errorf("reverting %s: %w", name, err))
 					continue
 				}
-				g.suspended = append(g.suspended, name)
 				g.total++
 				revertedCrashed++
+				if err := clearDirty(name); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				g.suspended = append(g.suspended, name)
 				continue
 			}
 			slog.WarnContext(ctx, "deleting crashed actor", "actor", name)
 			if err := p.do(ctx, "delete", name, p.cfg.Actors.Delete); err != nil {
 				errs = append(errs, fmt.Errorf("deleting %s: %w", name, err))
+				continue
+			}
+			if err := clearDirty(name); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
@@ -521,6 +553,10 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 			p.lastBusy[name] = now
 		}
 		for _, name := range g.resumes {
+			if err := clearDirty(name); err != nil {
+				errs = append(errs, err)
+				continue
+			}
 			slog.InfoContext(ctx, "resuming actor for queued work", "actor", name, "platform", key, "queued", queued)
 			if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
 				errs = append(errs, fmt.Errorf("resuming %s: %w", name, err))

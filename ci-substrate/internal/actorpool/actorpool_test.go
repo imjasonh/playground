@@ -172,6 +172,13 @@ func (q *fakeQueue) StatusByPlatform(context.Context) (map[string]int, []string,
 	return out, q.busy, q.dirty, nil
 }
 
+func (q *fakeQueue) ClearDirty(_ context.Context, botID string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.dirty = slices.DeleteFunc(q.dirty, func(id string) bool { return id == botID })
+	return nil
+}
+
 func (q *fakeQueue) Watch(ctx context.Context, changed func()) error {
 	q.mu.Lock()
 	q.watches++
@@ -803,8 +810,15 @@ func TestCleanIsolationRevertsActorBetweenActions(t *testing.T) {
 		t.Fatalf("clean actor state = %v, want running", h.sub.actors[cleanActor])
 	}
 
+	// A second reconcile before the resumed actor has leased the queued action
+	// must NOT revert it again (the pool cleared dirty after reverting).
+	if got := h.reconcile(t); len(got) != 0 {
+		t.Fatalf("reconcile while resumed clean actor starts = %v, want no-op", got)
+	}
+
 	// Once it completes again with no more clean work queued, it is reverted
 	// and deleted as surplus (warm=0 for isolation=clean).
+	h.queue.dirty = []string{cleanActor}
 	h.queue.queuedByPlatform = nil
 	if got := h.reconcile(t); !slices.Equal(got, []string{"delete " + cleanActor, "revert " + cleanActor}) {
 		t.Fatalf("clean idle revert+delete = %v, want revert and delete %s", got, cleanActor)
