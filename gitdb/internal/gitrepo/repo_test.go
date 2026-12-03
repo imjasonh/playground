@@ -54,10 +54,8 @@ func TestClassifySpec(t *testing.T) {
 }
 
 func TestClassifySpecEmpty(t *testing.T) {
-	if _, _, _, err := classifySpec(""); err != nil {
-		// classifySpec itself doesn't reject empty; Resolve does. Just ensure no panic.
-		_ = err
-	}
+	// classifySpec itself doesn't reject empty; Resolve does. Just ensure no panic.
+	_, _, _, _ = classifySpec("")
 }
 
 func TestResolveEmpty(t *testing.T) {

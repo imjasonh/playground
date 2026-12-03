@@ -391,7 +391,7 @@ func loadPath(path string) (LoadResult, error) {
 // LoadDir consumes the dirs map — it auto-enrolls every analyzer
 // found under those dirs as a runnable rule, so a project can list
 // `imports` and have those rules just work without per-rule glue.
-func buildOverlay(userDir, userFile string) (map[string]load.Source, map[string]string, error) {
+func buildOverlay(userDir, _ string) (map[string]load.Source, map[string]string, error) {
 	overlay := map[string]load.Source{}
 
 	// Synthesize a minimal cue.mod/module.cue if the user's directory
@@ -436,11 +436,6 @@ language: version: "v0.13.0"
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// If the user's CUE file is anonymous (no package), the loader needs
-	// the file path explicitly to know what to load. The overlay already
-	// has the file on disk so no extra entry is needed.
-	_ = userFile
 
 	return overlay, remoteDirs, nil
 }

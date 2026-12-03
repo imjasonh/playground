@@ -205,9 +205,7 @@ func TestAttestedHandshakeAndMetricsForwarding(t *testing.T) {
 
 func TestUnattestedSimulatorMetricsFlowAndCloudMonitoringExport(t *testing.T) {
 	var receivedReq []byte
-	var receivedAuth string
 	cmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedAuth = r.Header.Get("Authorization")
 		var buf bytes.Buffer
 		_, _ = buf.ReadFrom(r.Body)
 		receivedReq = buf.Bytes()
@@ -248,7 +246,6 @@ func TestUnattestedSimulatorMetricsFlowAndCloudMonitoringExport(t *testing.T) {
 	if mResp.StatusCode != http.StatusOK {
 		t.Fatalf("metrics status=%d", mResp.StatusCode)
 	}
-	_ = receivedAuth
 	if !bytes.Contains(receivedReq, []byte(`"custom.googleapis.com/mcu_lab/mcu/phase/duration_us"`)) {
 		t.Fatalf("Cloud Monitoring request missing expected metric type: %s", string(receivedReq))
 	}

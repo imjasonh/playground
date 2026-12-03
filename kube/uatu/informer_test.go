@@ -64,11 +64,6 @@ func (r *counterReconciler) Reconcile(ctx context.Context, c *Counter) error {
 	if r.active[key] > 1 {
 		r.concurrent = true
 	}
-	if prev := r.seenCounts[c.UID]; len(prev) > 0 {
-		// Status.Count is only incremented when Target > Count, or decremented when Target < Count.
-		// Track observations for diagnostics.
-		_ = prev
-	}
 	r.seenCounts[c.UID] = append(r.seenCounts[c.UID], c.Status.Count)
 	r.mu.Unlock()
 	defer func() {
