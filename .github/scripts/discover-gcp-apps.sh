@@ -6,15 +6,18 @@
 # paths. A change to the deploy workflow or its scripts selects every app.
 #
 # Usage:
-#   discover-gcp-apps.sh --all
-#   discover-gcp-apps.sh --from-changes [path...]
+#   discover-gcp-apps.sh [--auto-only] --all
+#   discover-gcp-apps.sh [--auto-only] --from-changes [path...]
 #
+# --auto-only skips apps whose gcp-deploy.json sets "auto_deploy": false.
 # Prints a JSON array. GCP_DEPLOY_ROOT overrides the repo root.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=SCRIPTDIR/gcp-app.sh
 source "$script_dir/gcp-app.sh"
+
+auto_only=0
 
 emit_json() {
   if (("$#" == 0)); then
@@ -25,21 +28,26 @@ emit_json() {
 }
 
 collect_all() {
-  local apps=() app listed
+  local apps=() app listed root
+  root=$(gcp_repo_root)
   listed=$(gcp_list_apps)
   while IFS= read -r app; do
     [[ -z "$app" ]] && continue
     # Reject a broken manifest here so --all fails closed.
-    gcp_normalize_manifest "$(gcp_repo_root)/$app/gcp-deploy.json" "$app" >/dev/null
+    gcp_normalize_manifest "$root/$app/gcp-deploy.json" "$app" >/dev/null
+    if ((auto_only == 1)) && ! gcp_app_auto_deploy "$root/$app/gcp-deploy.json" "$app"; then
+      continue
+    fi
     apps+=("$app")
   done <<<"$listed"
   emit_json "${apps[@]+"${apps[@]}"}"
 }
 
 collect_from_changes() {
-  local paths=("$@") path app
+  local paths=("$@") path app root
   local deploy_all=0
   local apps=() listed
+  root=$(gcp_repo_root)
 
   for path in "${paths[@]+"${paths[@]}"}"; do
     if gcp_deploy_all_path "$path"; then
@@ -54,13 +62,28 @@ collect_from_changes() {
   listed=$(gcp_list_apps)
   while IFS= read -r app; do
     [[ -z "$app" ]] && continue
-    gcp_normalize_manifest "$(gcp_repo_root)/$app/gcp-deploy.json" "$app" >/dev/null
+    gcp_normalize_manifest "$root/$app/gcp-deploy.json" "$app" >/dev/null
+    if ((auto_only == 1)) && ! gcp_app_auto_deploy "$root/$app/gcp-deploy.json" "$app"; then
+      continue
+    fi
     if gcp_app_changed "$app" "${paths[@]+"${paths[@]}"}"; then
       apps+=("$app")
     fi
   done <<<"$listed"
   emit_json "${apps[@]+"${apps[@]}"}"
 }
+
+while (("$#" > 0)); do
+  case "$1" in
+    --auto-only)
+      auto_only=1
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 mode="${1:---from-changes}"
 case "$mode" in
@@ -80,7 +103,7 @@ case "$mode" in
     fi
     ;;
   *)
-    echo "usage: discover-gcp-apps.sh --all | --from-changes [path...]" >&2
+    echo "usage: discover-gcp-apps.sh [--auto-only] --all | --from-changes [path...]" >&2
     exit 2
     ;;
 esac

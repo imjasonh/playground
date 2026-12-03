@@ -9,10 +9,13 @@
 # shared by every app. The workflow selects the GitHub environment gcp.
 #
 # gcp-deploy.json fields:
-#   zig     optional bool. When true, CI installs Zig before apply so the
-#           ko provider can compile CGO. Default false.
-#   watch   optional path prefixes. A push that touches one of them
-#           deploys this app. Default is the app directory.
+#   zig          optional bool. When true, CI installs Zig before apply so the
+#                ko provider can compile CGO. Default false.
+#   watch        optional path prefixes. A push that touches one of them
+#                deploys this app. Default is the app directory.
+#   auto_deploy  optional bool. When false, deploy-gcp.yml skips automatic
+#                deploys on push and manual dispatch (pull request plans still
+#                run). Default true.
 #
 # Source this file. Do not execute it.
 # shellcheck shell=bash
@@ -66,7 +69,7 @@ gcp_list_apps() {
 # gcp_normalize_manifest FILE APP
 gcp_normalize_manifest() {
   local file="$1" app="$2"
-  local zig watch_json prefix unknown
+  local zig auto_deploy watch_json prefix unknown
 
   gcp_require_jq || return 1
   if [[ ! -f "$file" ]]; then
@@ -75,7 +78,7 @@ gcp_normalize_manifest() {
   if ! jq -e 'type == "object"' "$file" >/dev/null; then
     gcp_die "manifest must be a JSON object: ${file}" || return 1
   fi
-  unknown=$(jq -r '[keys[] | select(. != "zig" and . != "watch")] | join(", ")' "$file")
+  unknown=$(jq -r '[keys[] | select(. != "zig" and . != "watch" and . != "auto_deploy")] | join(", ")' "$file")
   if [[ -n "$unknown" ]]; then
     gcp_die "unknown manifest fields in ${file}: ${unknown}" || return 1
   fi
@@ -85,6 +88,14 @@ gcp_normalize_manifest() {
     false) zig=false ;;
     *)
       gcp_die "zig must be a boolean in ${file}" || return 1
+      ;;
+  esac
+
+  case "$(jq -r 'if .auto_deploy == null then "true" elif .auto_deploy == true then "true" elif .auto_deploy == false then "false" else "invalid" end' "$file")" in
+    true) auto_deploy=true ;;
+    false) auto_deploy=false ;;
+    *)
+      gcp_die "auto_deploy must be a boolean in ${file}" || return 1
       ;;
   esac
 
@@ -106,8 +117,17 @@ gcp_normalize_manifest() {
 
   jq -n \
     --argjson zig "$zig" \
+    --argjson auto_deploy "$auto_deploy" \
     --argjson watch "$watch_json" \
-    '{zig: $zig, watch: $watch}'
+    '{zig: $zig, auto_deploy: $auto_deploy, watch: $watch}'
+}
+
+# True when the app allows automatic deploys (auto_deploy != false).
+# gcp_app_auto_deploy FILE APP
+gcp_app_auto_deploy() {
+  local json
+  json=$(gcp_normalize_manifest "$1" "$2") || return 1
+  [[ "$(jq -r '.auto_deploy' <<<"$json")" == "true" ]]
 }
 
 # Print watch prefixes, one per line.

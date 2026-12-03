@@ -136,6 +136,30 @@ EVENT_NAME=push BEFORE_SHA=0000000000000000000000000000000000000000 HEAD_SHA="$h
   GCP_DEPLOY_ROOT="$git_root" GITHUB_OUTPUT="$out" bash "$changed" >/dev/null
 assert_eq "$(sed -n 's/^apps=//p' "$out")" '["alpha"]' "first push selects all"
 
+# auto_deploy: false skips push and workflow_dispatch, but pull_request still plans.
+echo '{"auto_deploy": false}' >"$git_root/alpha/gcp-deploy.json"
+git -C "$git_root" add alpha/gcp-deploy.json
+git -C "$git_root" commit -q -m freeze
+frozen=$(git -C "$git_root" rev-parse HEAD)
+
+: >"$out"
+EVENT_NAME=push BEFORE_SHA="$readme" HEAD_SHA="$frozen" GCP_DEPLOY_ROOT="$git_root" \
+  GITHUB_OUTPUT="$out" bash "$changed" >/dev/null
+assert_eq "$(sed -n 's/^apps=//p' "$out")" '[]' "push skips auto_deploy: false"
+
+: >"$out"
+EVENT_NAME=workflow_dispatch GCP_DEPLOY_ROOT="$git_root" \
+  GITHUB_OUTPUT="$out" bash "$changed" >/dev/null
+assert_eq "$(sed -n 's/^apps=//p' "$out")" '[]' "workflow_dispatch skips auto_deploy: false"
+
+: >"$out"
+EVENT_NAME=pull_request BEFORE_SHA="$readme" HEAD_SHA="$frozen" GCP_DEPLOY_ROOT="$git_root" \
+  GITHUB_OUTPUT="$out" bash "$changed" >/dev/null
+assert_eq "$(sed -n 's/^apps=//p' "$out")" '["alpha"]' "pull_request still plans auto_deploy: false"
+
+echo '{"auto_deploy": "no"}' >"$git_root/alpha/gcp-deploy.json"
+assert_fail "rejects non-boolean auto_deploy" env GCP_DEPLOY_ROOT="$git_root" bash "$discover" --all
+
 # The workflow environment name and the Terraform trust must stay the same.
 grep -F -q 'environment: gcp' "$repo_root/.github/workflows/deploy-gcp.yml" \
   || fail "workflow environment name"

@@ -16,32 +16,39 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo_root=${GCP_DEPLOY_ROOT:-$(cd "$script_dir/../.." && pwd)}
 cd "$repo_root"
 
-# diff_apps REV... prints the JSON array of apps touched by git diff.
+# diff_apps FLAGS... -- REV... prints the JSON array of apps touched by git diff.
 diff_apps() {
+  local discover_args=()
+  while (("$#" > 0)); do
+    case "$1" in
+      --) shift; break ;;
+      *) discover_args+=("$1"); shift ;;
+    esac
+  done
   local changed
   changed=$(git diff --name-only "$@")
   if [[ -z "$changed" ]]; then
     echo '[]'
     return
   fi
-  printf '%s\n' "$changed" | GCP_DEPLOY_ROOT="$repo_root" bash "$script_dir/discover-gcp-apps.sh" --from-changes
+  printf '%s\n' "$changed" | GCP_DEPLOY_ROOT="$repo_root" bash "$script_dir/discover-gcp-apps.sh" "${discover_args[@]+"${discover_args[@]}"}" --from-changes
 }
 
 if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-  echo "Manual dispatch; selecting every GCP app."
-  apps=$(GCP_DEPLOY_ROOT="$repo_root" bash "$script_dir/discover-gcp-apps.sh" --all)
+  echo "Manual dispatch; selecting every auto-deploy GCP app."
+  apps=$(GCP_DEPLOY_ROOT="$repo_root" bash "$script_dir/discover-gcp-apps.sh" --auto-only --all)
 elif [[ "$EVENT_NAME" == "pull_request" ]]; then
   : "${BEFORE_SHA:?BEFORE_SHA must be set for pull requests}"
   : "${HEAD_SHA:?HEAD_SHA must be set for pull requests}"
   echo "Pull request; selecting changed GCP apps. Apply runs on main."
-  apps=$(diff_apps "${BEFORE_SHA}...${HEAD_SHA}")
+  apps=$(diff_apps -- "${BEFORE_SHA}...${HEAD_SHA}")
 elif [[ "${BEFORE_SHA:-}" == "0000000000000000000000000000000000000000" ]]; then
-  echo "No prior commit; selecting every GCP app."
-  apps=$(GCP_DEPLOY_ROOT="$repo_root" bash "$script_dir/discover-gcp-apps.sh" --all)
+  echo "No prior commit; selecting every auto-deploy GCP app."
+  apps=$(GCP_DEPLOY_ROOT="$repo_root" bash "$script_dir/discover-gcp-apps.sh" --auto-only --all)
 else
   : "${BEFORE_SHA:?BEFORE_SHA must be set for pushes}"
   : "${HEAD_SHA:?HEAD_SHA must be set for pushes}"
-  apps=$(diff_apps "$BEFORE_SHA" "$HEAD_SHA")
+  apps=$(diff_apps --auto-only -- "$BEFORE_SHA" "$HEAD_SHA")
 fi
 
 echo "apps=${apps}" >>"$GITHUB_OUTPUT"

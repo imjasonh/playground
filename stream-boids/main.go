@@ -22,6 +22,7 @@ import (
 	"github.com/imjasonh/playground/stream-boids/internal/encoder"
 	"github.com/imjasonh/playground/stream-boids/internal/flock"
 	"github.com/imjasonh/playground/stream-boids/internal/frame"
+	"github.com/imjasonh/playground/stream-boids/internal/monitor"
 	"github.com/imjasonh/playground/stream-boids/internal/secret"
 	"github.com/imjasonh/playground/stream-boids/internal/show"
 	"github.com/imjasonh/playground/stream-boids/internal/youtube"
@@ -67,6 +68,9 @@ type config struct {
 	QuotaPause     time.Duration `env:"QUOTA_PAUSE, default=1h"`
 
 	MetricsInterval time.Duration `env:"METRICS_INTERVAL, default=60s"`
+	// CloudMonitoring writes a 1/0 streaming heartbeat gauge to Cloud
+	// Monitoring every MetricsInterval.
+	CloudMonitoring bool `env:"CLOUD_MONITORING"`
 }
 
 var env = envconfig.MustProcess(context.Background(), &config{})
@@ -202,6 +206,29 @@ func run(ctx context.Context, cfg config) error {
 		})
 	} else {
 		log.Info("no YouTube video or channel set; showing a fixed viewer count", "viewers", cfg.StaticViewers)
+	}
+	if cfg.CloudMonitoring {
+		rep := &monitor.Reporter{}
+		watchingYouTube := cfg.VideoID != "" || cfg.ChannelID != ""
+		wg.Go(func() {
+			tick := time.NewTicker(cfg.MetricsInterval)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					st := s.enc.Stats()
+					live := st.Running && st.Encoded > 0
+					if live && watchingYouTube {
+						live = s.audience().Live
+					}
+					if err := rep.Report(ctx, live); err != nil && ctx.Err() == nil {
+						log.Warn("Cloud Monitoring heartbeat failed", "error", err)
+					}
+				}
+			}
+		})
 	}
 
 	log.Info("streaming", "size", fmt.Sprintf("%dx%d", cfg.Width, cfg.Height), "fps", cfg.FPS,

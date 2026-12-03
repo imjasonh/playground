@@ -45,7 +45,7 @@ locals {
     "roles/compute.networkAdmin",
     "roles/iam.serviceAccountViewer",
     "roles/iam.workloadIdentityPoolViewer",
-    "roles/monitoring.dashboardEditor",
+    "roles/monitoring.editor",
     "roles/run.admin",
     "roles/serviceusage.serviceUsageAdmin",
     "roles/storage.admin",
