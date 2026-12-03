@@ -34,31 +34,34 @@ go_unused_blank: schema.#Analyzer & {
 			fields: {
 				left: {
 					capture: "lhs_list"
-					pattern: {
-						node: "expression_list"
-						children: [{capture: "lhs", pattern: {node: "identifier"}}]
-					}
+					pattern: {node: "expression_list"}
 				}
 				operator: {capture: "op"}
 				right: {
 					capture: "rhs_list"
-					pattern: {
-						node: "expression_list"
-						children: [{capture: "rhs", pattern: {node: "identifier"}}]
-					}
+					pattern: {node: "expression_list"}
 				}
 			}
 			where: [
 				{op: "token_eq", args: ["@op", "="]},
-				{op: "eq", args: ["@lhs", "_"]},
-				{op: "neq", args: ["@rhs", "_"]},
-				{op: "named_child_count", args: ["@lhs_list", "1"]},
-				{op: "named_child_count", args: ["@rhs_list", "1"]},
+				{op: "matches", args: ["@lhs_list", "^_(\\s*,\\s*_)*$"]},
+				{op: "not_matches", args: ["@rhs_list", "^_(\\s*,\\s*_)*$"]},
 			]
 		}
 
+		pre_conditions: [
+			{
+				check: "all_children_type"
+				args: {cap: "@lhs_list", type: "identifier"}
+			},
+			{
+				check: "all_children_type"
+				args: {cap: "@rhs_list", type: "identifier"}
+			},
+		]
+
 		diagnose: {
-			message:  "blank assignment `_ = @rhs` usually hides an unused or dead variable; remove the variable or use it"
+			message:  "blank assignment `@lhs_list = @rhs_list` usually hides an unused or dead variable; remove the variable or use it"
 			severity: "warning"
 		}
 	}
