@@ -165,55 +165,51 @@ func (s *apiServer) SetOnWrite(fn func(gvr schema.GroupVersionResource, subresou
 }
 
 func (s *apiServer) SetWatchLag(clientID string, lag bool) {
+	type update struct {
+		w   *watchStream
+		lag bool
+	}
 	s.mu.Lock()
 	if lag {
 		s.lagClients[clientID] = true
 	} else {
 		delete(s.lagClients, clientID)
 	}
-	var flush []*watchStream
+	var updates []update
 	for w := range s.watchers {
 		if w.clientID == clientID {
-			flush = append(flush, w)
+			updates = append(updates, update{w: w, lag: lag || s.lagGVRs[w.gvr]})
 		}
 	}
 	s.mu.Unlock()
-	if !lag {
-		for _, w := range flush {
-			w.setLag(false)
-		}
-	} else {
-		for _, w := range flush {
-			w.setLag(true)
-		}
+	for _, u := range updates {
+		u.w.setLag(u.lag)
 	}
 }
 
 // SetWatchLagGVR pauses or resumes watch delivery for a single GVR across all
 // clients, simulating per-resource watch cache lag in kube-apiserver.
 func (s *apiServer) SetWatchLagGVR(gvr schema.GroupVersionResource, lag bool) {
+	type update struct {
+		w   *watchStream
+		lag bool
+	}
 	s.mu.Lock()
 	if lag {
 		s.lagGVRs[gvr] = true
 	} else {
 		delete(s.lagGVRs, gvr)
 	}
-	var affected []*watchStream
+	var updates []update
 	for w := range s.watchers {
 		if w.gvr == gvr {
-			affected = append(affected, w)
+			updates = append(updates, update{w: w, lag: lag || s.lagClients[w.clientID]})
 		}
 	}
 	s.mu.Unlock()
-	for _, w := range affected {
-		w.setLag(lag || s.isClientLagged(w.clientID))
+	for _, u := range updates {
+		u.w.setLag(u.lag)
 	}
-}
-
-func (s *apiServer) isClientLagged(clientID string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lagClients[clientID]
 }
 
 // Compact advances the compaction watermark past the current resourceVersion,

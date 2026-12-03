@@ -468,6 +468,20 @@ func TestStoreShowsOwnWrites(t *testing.T) {
 		if len(changes) != 1 || changes[0].old == nil || changes[0].old.ResourceVersion != "2" || changes[0].new != nil {
 			t.Fatalf("create+delete+relist: got changes %+v, want 1 removal of rv2", changes)
 		}
+
+		// 5. Created via ownWrite with app=red (never in s.objs), then relabeled externally
+		//    to app=blue before relist -> must notify both nil->blue and red->blue so
+		//    list-watchers of app=red are notified too.
+		s = newStore()
+		red := cm("a", "one", "2", map[string]string{"app": "red"}, "a/parent")
+		red.UID = "u"
+		blue := cm("a", "one", "3", map[string]string{"app": "blue"}, "a/parent")
+		blue.UID = "u"
+		s.end(s.begin(k), &ownWrite[widget]{obj: red, rv: "2", uid: "u"})
+		changes, _ = s.replace(map[Key]*widget{k: blue}, nil)
+		if len(changes) != 2 || changes[0].old != nil || changes[1].old == nil || changes[1].old.Labels["app"] != "red" {
+			t.Fatalf("create+relabel+relist: got changes %+v, want nil->blue and red->blue", changes)
+		}
 	})
 
 	t.Run("a delete", func(t *testing.T) {

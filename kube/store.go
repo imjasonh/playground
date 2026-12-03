@@ -262,14 +262,17 @@ func (s *store[T, P]) beginList() {
 func (s *store[T, P]) replace(items map[Key]*T, bad map[Key]*decodeError) (changes []change[T], fresh []*decodeError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	prevWrites := make(map[Key]*ownWrite[T], len(s.writes))
-	for k, w := range s.writes {
-		if w.live(now) {
-			prevWrites[k] = w
+	var prevWrites map[Key]*ownWrite[T]
+	if len(s.writes) > 0 {
+		now := time.Now()
+		prevWrites = make(map[Key]*ownWrite[T], len(s.writes))
+		for k, w := range s.writes {
+			if w.live(now) {
+				prevWrites[k] = w
+			}
 		}
+		clear(s.writes)
 	}
-	clear(s.writes)
 	s.listing = false
 	for k, e := range bad {
 		if !e.same(s.skipped[k]) {
@@ -279,8 +282,8 @@ func (s *store[T, P]) replace(items map[Key]*T, bad map[Key]*decodeError) (chang
 	s.skipped = bad
 	var toRemove []Key
 	for _, byName := range s.objs {
-		for name, old := range byName {
-			k := Key{Namespace: metaOf[T, P](old).Namespace, Name: name}
+		for _, old := range byName {
+			k := metaOf[T, P](old).Key()
 			if _, ok := items[k]; !ok {
 				toRemove = append(toRemove, k)
 				// store.end never notifies handlers, so always notify removal
@@ -314,9 +317,9 @@ func (s *store[T, P]) replace(items map[Key]*T, bad map[Key]*decodeError) (chang
 		if old == nil || metaOf[T, P](old).ResourceVersion != metaOf[T, P](obj).ResourceVersion {
 			changes = append(changes, change[T]{old: old, new: obj})
 		}
-		if w, ok := prevWrites[k]; ok && w.obj != nil && old != nil {
+		if w, ok := prevWrites[k]; ok && w.obj != nil {
 			wl := metaOf[T, P](w.obj).Labels
-			if !maps.Equal(wl, metaOf[T, P](old).Labels) && !maps.Equal(wl, metaOf[T, P](obj).Labels) {
+			if (old == nil || !maps.Equal(wl, metaOf[T, P](old).Labels)) && !maps.Equal(wl, metaOf[T, P](obj).Labels) {
 				changes = append(changes, change[T]{old: w.obj, new: obj})
 			}
 		}

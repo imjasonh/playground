@@ -42,8 +42,8 @@ type precondition struct {
 // namespace, it must hold the same version, or the precondition wouldn't
 // cover what the reconcile read.
 func (c *controller[T, P]) precondition(key Key, cached *T) precondition {
-	tenure := c.sh.tenure(key)
-	p := precondition{tenure: tenure, held: c.sh != nil && c.sh.stillHolds(key, tenure)}
+	tenure, held := c.sh.hold(key)
+	p := precondition{tenure: tenure, held: held}
 	if c.sh == nil || c.hasCaughtUp(key, p.tenure) {
 		return p
 	}

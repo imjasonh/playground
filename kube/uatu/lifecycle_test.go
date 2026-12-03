@@ -48,16 +48,12 @@ var taskGVR = schema.GroupVersionResource{Group: "uatu.example.dev", Version: "v
 type taskReconciler struct {
 	mu      sync.Mutex
 	failed  map[string]bool
-	sawErr  bool
 	deleted bool
 }
 
 func (r *taskReconciler) Reconcile(ctx context.Context, task *Task) error {
 	if kube.LastError(ctx) != nil {
 		task.Status.SawLastError = true
-		r.mu.Lock()
-		r.sawErr = true
-		r.mu.Unlock()
 	}
 
 	if task.Spec.FailOnce {
@@ -295,10 +291,15 @@ func TestUatuPermanentRetryDeleteAndEvents(t *testing.T) {
 	cancel()
 	shutdownErr := <-done
 
+	rec.mu.Lock()
+	didDelete := rec.deleted
+	rec.mu.Unlock()
+
 	uatu.Always(t, "permanent_retry_delete_converged", converged,
 		"Task did not converge after Permanent error / RetryAfter / Delete: %s", diag)
 	uatu.Always(t, "clean_shutdown", shutdownErr == nil, "manager returned error on shutdown: %v", shutdownErr)
 	uatu.Sometimes("hit_permanent_error", hitPermanent)
+	uatu.Sometimes("deleted_original_victim", didDelete && !replacedVictim && converged)
 	uatu.Sometimes("replaced_victim_preserved", replacedVictim && converged)
 	uatu.Sometimes("faulted_events_recovered", faultedEvents && converged)
 }

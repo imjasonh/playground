@@ -48,10 +48,9 @@ func TestUatuPartitionAndSplitBrain(t *testing.T) {
 	})
 
 	var (
-		partMu      sync.Mutex
-		fullPart    = map[string]bool{} // replica -> all requests 503
-		leasePart   = map[string]bool{} // replica -> only Lease writes 503
-		partCounter int
+		partMu    sync.Mutex
+		fullPart  = map[string]bool{} // replica -> all requests 503
+		leasePart = map[string]bool{} // replica -> only Lease writes 503
 	)
 
 	srv.SetFault(func(clientID string, r *http.Request) *apierrors.StatusError {
@@ -208,7 +207,6 @@ func TestUatuPartitionAndSplitBrain(t *testing.T) {
 			if len(fullPart) < 2 {
 				fullPart[target] = true
 				hitFullPart = true
-				partCounter++
 			}
 			partMu.Unlock()
 			srv.DropWatches()
@@ -334,7 +332,6 @@ func TestUatuPartitionAndSplitBrain(t *testing.T) {
 		partMu.Unlock()
 		uatu.Sometimes("slow_reconcile_during_partition", slow)
 	}
-	_ = partCounter
 }
 
 type reconcilerFunc[T any] func(ctx context.Context, obj *T) error

@@ -849,6 +849,9 @@ func (c *controller[T, P]) reconcileKey(ctx context.Context, key Key) (time.Dura
 	obj := clone.Of(cached)
 	m := metaOf[T, P](obj)
 	pre := c.precondition(key, cached)
+	if pre.tenure > 0 && !pre.held {
+		return 0, nil
+	}
 	// A write to the object that required the cached resource version and
 	// succeeded shows that the cache had caught up, as a status write would,
 	// and the status may need no write.
