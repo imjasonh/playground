@@ -430,6 +430,60 @@ func TestStoreShowsOwnWrites(t *testing.T) {
 		shows(t, s, "5")
 	})
 
+	t.Run("a list reports changes for ownWrites", func(t *testing.T) {
+		// 1. Created via ownWrite (not in s.objs), then gone in relist -> notify removal.
+		s := newStore()
+		s.end(s.begin(k), wrote("2"))
+		changes, _ := s.replace(map[Key]*widget{}, nil)
+		if len(changes) != 1 || changes[0].old == nil || changes[0].new != nil {
+			t.Fatalf("create+vanish: got changes %+v, want 1 removal", changes)
+		}
+
+		// 2. Existing in s.objs at rv1, updated via ownWrite to rv2, relist has rv2 ->
+		//    must still notify rv1 -> rv2 because store.end never notifies handlers.
+		s = newStore()
+		s.put(obj("1", "u"))
+		s.end(s.begin(k), wrote("2"))
+		changes, _ = s.replace(map[Key]*widget{k: obj("2", "u")}, nil)
+		if len(changes) != 1 || changes[0].old == nil || changes[0].old.ResourceVersion != "1" || changes[0].new == nil || changes[0].new.ResourceVersion != "2" {
+			t.Fatalf("update+relist: got changes %+v, want 1->2", changes)
+		}
+
+		// 3. Existing in s.objs at rv1, deleted via ownWrite (obj==nil), relist omits it ->
+		//    must still notify removal of rv1.
+		s = newStore()
+		s.put(obj("1", "u"))
+		s.end(s.begin(k), deleted("u"))
+		changes, _ = s.replace(map[Key]*widget{}, nil)
+		if len(changes) != 1 || changes[0].old == nil || changes[0].old.ResourceVersion != "1" || changes[0].new != nil {
+			t.Fatalf("delete+relist: got changes %+v, want 1 removal of rv1", changes)
+		}
+
+		// 4. Created via ownWrite then deleted via ownWrite (never in s.objs), relist omits it ->
+		//    must still notify removal of the previously visible object.
+		s = newStore()
+		s.end(s.begin(k), wrote("2"))
+		s.end(s.begin(k), deleted("u"))
+		changes, _ = s.replace(map[Key]*widget{}, nil)
+		if len(changes) != 1 || changes[0].old == nil || changes[0].old.ResourceVersion != "2" || changes[0].new != nil {
+			t.Fatalf("create+delete+relist: got changes %+v, want 1 removal of rv2", changes)
+		}
+
+		// 5. Created via ownWrite with app=red (never in s.objs), then relabeled externally
+		//    to app=blue before relist -> must notify both nil->blue and red->blue so
+		//    list-watchers of app=red are notified too.
+		s = newStore()
+		red := cm("a", "one", "2", map[string]string{"app": "red"}, "a/parent")
+		red.UID = "u"
+		blue := cm("a", "one", "3", map[string]string{"app": "blue"}, "a/parent")
+		blue.UID = "u"
+		s.end(s.begin(k), &ownWrite[widget]{obj: red, rv: "2", uid: "u"})
+		changes, _ = s.replace(map[Key]*widget{k: blue}, nil)
+		if len(changes) != 2 || changes[0].old != nil || changes[1].old == nil || changes[1].old.Labels["app"] != "red" {
+			t.Fatalf("create+relabel+relist: got changes %+v, want nil->blue and red->blue", changes)
+		}
+	})
+
 	t.Run("a delete", func(t *testing.T) {
 		s := newStore()
 		s.put(obj("1", "u"))

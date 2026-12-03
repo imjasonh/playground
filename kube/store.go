@@ -47,6 +47,9 @@ type store[T any, P Resource[T]] struct {
 // the object is gone, or doesn't match the store's label selector.
 type ownWrite[T any] struct {
 	obj *T
+	// prev is the object that this write hid when obj is nil, so replace can
+	// notify handlers if the object never appeared in s.objs before a relist.
+	prev *T
 	// rv is the write's resource version. It's empty when the object is
 	// gone, because a delete's response doesn't always carry the version of
 	// the deletion, and then only the object's removal resolves the write.
@@ -259,7 +262,17 @@ func (s *store[T, P]) beginList() {
 func (s *store[T, P]) replace(items map[Key]*T, bad map[Key]*decodeError) (changes []change[T], fresh []*decodeError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	clear(s.writes)
+	var prevWrites map[Key]*ownWrite[T]
+	if len(s.writes) > 0 {
+		now := time.Now()
+		prevWrites = make(map[Key]*ownWrite[T], len(s.writes))
+		for k, w := range s.writes {
+			if w.live(now) {
+				prevWrites[k] = w
+			}
+		}
+		clear(s.writes)
+	}
 	s.listing = false
 	for k, e := range bad {
 		if !e.same(s.skipped[k]) {
@@ -267,21 +280,48 @@ func (s *store[T, P]) replace(items map[Key]*T, bad map[Key]*decodeError) (chang
 		}
 	}
 	s.skipped = bad
+	var toRemove []Key
 	for _, byName := range s.objs {
-		for name, old := range byName {
-			k := Key{Namespace: metaOf[T, P](old).Namespace, Name: name}
+		for _, old := range byName {
+			k := metaOf[T, P](old).Key()
 			if _, ok := items[k]; !ok {
+				toRemove = append(toRemove, k)
+				// store.end never notifies handlers, so always notify removal
+				// of s.objs entries even if an ownWrite hid the object.
 				changes = append(changes, change[T]{old: old})
+				if w, ok := prevWrites[k]; ok {
+					delete(prevWrites, k)
+					if w.obj != nil && !maps.Equal(metaOf[T, P](old).Labels, metaOf[T, P](w.obj).Labels) {
+						changes = append(changes, change[T]{old: w.obj})
+					}
+				}
 			}
 		}
 	}
-	for _, c := range changes {
-		s.removeLocked(metaOf[T, P](c.old).Key())
+	for _, k := range toRemove {
+		s.removeLocked(k)
 	}
-	for _, obj := range items {
+	for k, w := range prevWrites {
+		if _, ok := items[k]; !ok {
+			if w.obj != nil {
+				changes = append(changes, change[T]{old: w.obj})
+			} else if w.prev != nil {
+				changes = append(changes, change[T]{old: w.prev})
+			}
+		}
+	}
+	for k, obj := range items {
 		old := s.putLocked(obj)
+		// Always diff against s.objs (the last state handlers were notified of),
+		// never suppressing notifications when prevWrites already has obj's RV.
 		if old == nil || metaOf[T, P](old).ResourceVersion != metaOf[T, P](obj).ResourceVersion {
 			changes = append(changes, change[T]{old: old, new: obj})
+		}
+		if w, ok := prevWrites[k]; ok && w.obj != nil {
+			wl := metaOf[T, P](w.obj).Labels
+			if (old == nil || !maps.Equal(wl, metaOf[T, P](old).Labels)) && !maps.Equal(wl, metaOf[T, P](obj).Labels) {
+				changes = append(changes, change[T]{old: w.obj, new: obj})
+			}
 		}
 	}
 	return changes, fresh
@@ -339,9 +379,11 @@ func (s *store[T, P]) end(f *flight, w *ownWrite[T]) {
 	case w.obj == nil:
 		// If the store doesn't show the object, there's nothing to hide,
 		// and the event that would resolve the write might never come.
-		if o := s.getLocked(f.key); o == nil || metaOf[T, P](o).UID != w.uid {
+		o := s.getLocked(f.key)
+		if o == nil || metaOf[T, P](o).UID != w.uid {
 			return
 		}
+		w.prev = o
 	}
 	if s.writes == nil {
 		s.writes = map[Key]*ownWrite[T]{}

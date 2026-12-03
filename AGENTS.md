@@ -225,10 +225,13 @@ Rust apps that depend on it with a path dependency (`path =
 Any top-level directory can also hold a [Uatu](uatu/README.md) harness crate
 in its `uatu/` subdirectory. `git-server/uatu` and `rails-server/uatu` are
 two. Rust discovery skips them. A Go app writes its uatu tests in Go instead,
-with the SDK in `uatu/go` (`liquid` does). A Rust app can write them as
+with the SDK in `uatu/go` — either directly in the app's module (`liquid`
+does) or in a nested `uatu/` Go module (`kube/uatu` does, so `kube/go.mod`
+stays free of `k8s.io/*` test dependencies). A Rust app can write them as
 `#[test]` functions with the SDK in `uatu/rust` (`life-stl` does). The
 `uatu` job in `test.yml` tests each harness, runs each Go app whose `go.mod`
-requires the Go SDK with `GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'`,
+or `uatu/go.mod` requires the Go SDK with
+`GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'`,
 and runs each Rust app with a path dependency on the Rust SDK with
 `cargo test --target wasm32-wasip1` and `uatu exec` as the runner. A change
 under the app, `uatu/`, or `uatu-cf/` selects it.

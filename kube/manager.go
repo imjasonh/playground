@@ -139,6 +139,10 @@ type Manager struct {
 	// startup. The generate command doesn't run it. Run resolves the tags in
 	// image flags before it calls Setup, so Setup sees their images by digest.
 	Setup func(ctx context.Context) error
+	// Transport, if set, replaces the default net/http transport used to talk
+	// to the API server. When Kubeconfig is empty, setting Transport skips
+	// loading cluster configuration from disk or the environment.
+	Transport http.RoundTripper
 
 	client   *client.Client
 	logLevel slag.Level
@@ -271,9 +275,21 @@ func (m *Manager) init(ctx context.Context) error {
 		m.Name = filepath.Base(os.Args[0])
 	}
 	if m.client == nil {
-		cfg, err := client.Load(m.Kubeconfig)
-		if err != nil {
-			return err
+		var cfg *client.Config
+		var err error
+		if m.Transport != nil && m.Kubeconfig == "" {
+			cfg = &client.Config{
+				Host:      "http://kube.local",
+				Namespace: m.Namespace,
+				Source:    "custom transport",
+				Transport: m.Transport,
+			}
+		} else {
+			cfg, err = client.Load(m.Kubeconfig)
+			if err != nil {
+				return err
+			}
+			cfg.Transport = m.Transport
 		}
 		cfg.Compression = m.Compression
 		if m.client, err = client.New(cfg, m.Name+" (kube; github.com/imjasonh/playground/kube)"); err != nil {
