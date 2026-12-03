@@ -24,6 +24,7 @@ const (
 	WorkerService_Complete_FullMethodName    = "/worker.v1.WorkerService/Complete"
 	WorkerService_Status_FullMethodName      = "/worker.v1.WorkerService/Status"
 	WorkerService_WatchStatus_FullMethodName = "/worker.v1.WorkerService/WatchStatus"
+	WorkerService_ClearDirty_FullMethodName  = "/worker.v1.WorkerService/ClearDirty"
 )
 
 // WorkerServiceClient is the client API for WorkerService service.
@@ -52,6 +53,10 @@ type WorkerServiceClient interface {
 	// changes, until the caller cancels. The runner pool reconciles on each one
 	// instead of waiting for its next poll.
 	WatchStatus(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StatusResponse], error)
+	// ClearDirty removes a clean-isolation runner from dirty_bot_ids after the
+	// runner pool has reverted or deleted it, so subsequent reconciles do not
+	// revert the actor again while it is starting up.
+	ClearDirty(ctx context.Context, in *ClearDirtyRequest, opts ...grpc.CallOption) (*ClearDirtyResponse, error)
 }
 
 type workerServiceClient struct {
@@ -121,6 +126,16 @@ func (c *workerServiceClient) WatchStatus(ctx context.Context, in *StatusRequest
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type WorkerService_WatchStatusClient = grpc.ServerStreamingClient[StatusResponse]
 
+func (c *workerServiceClient) ClearDirty(ctx context.Context, in *ClearDirtyRequest, opts ...grpc.CallOption) (*ClearDirtyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ClearDirtyResponse)
+	err := c.cc.Invoke(ctx, WorkerService_ClearDirty_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WorkerServiceServer is the server API for WorkerService service.
 // All implementations must embed UnimplementedWorkerServiceServer
 // for forward compatibility.
@@ -147,6 +162,10 @@ type WorkerServiceServer interface {
 	// changes, until the caller cancels. The runner pool reconciles on each one
 	// instead of waiting for its next poll.
 	WatchStatus(*StatusRequest, grpc.ServerStreamingServer[StatusResponse]) error
+	// ClearDirty removes a clean-isolation runner from dirty_bot_ids after the
+	// runner pool has reverted or deleted it, so subsequent reconciles do not
+	// revert the actor again while it is starting up.
+	ClearDirty(context.Context, *ClearDirtyRequest) (*ClearDirtyResponse, error)
 	mustEmbedUnimplementedWorkerServiceServer()
 }
 
@@ -171,6 +190,9 @@ func (UnimplementedWorkerServiceServer) Status(context.Context, *StatusRequest) 
 }
 func (UnimplementedWorkerServiceServer) WatchStatus(*StatusRequest, grpc.ServerStreamingServer[StatusResponse]) error {
 	return status.Error(codes.Unimplemented, "method WatchStatus not implemented")
+}
+func (UnimplementedWorkerServiceServer) ClearDirty(context.Context, *ClearDirtyRequest) (*ClearDirtyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ClearDirty not implemented")
 }
 func (UnimplementedWorkerServiceServer) mustEmbedUnimplementedWorkerServiceServer() {}
 func (UnimplementedWorkerServiceServer) testEmbeddedByValue()                       {}
@@ -276,6 +298,24 @@ func _WorkerService_WatchStatus_Handler(srv interface{}, stream grpc.ServerStrea
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type WorkerService_WatchStatusServer = grpc.ServerStreamingServer[StatusResponse]
 
+func _WorkerService_ClearDirty_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ClearDirtyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).ClearDirty(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_ClearDirty_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).ClearDirty(ctx, req.(*ClearDirtyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // WorkerService_ServiceDesc is the grpc.ServiceDesc for WorkerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -298,6 +338,10 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Status",
 			Handler:    _WorkerService_Status_Handler,
+		},
+		{
+			MethodName: "ClearDirty",
+			Handler:    _WorkerService_ClearDirty_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

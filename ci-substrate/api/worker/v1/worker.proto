@@ -33,6 +33,11 @@ service WorkerService {
   // changes, until the caller cancels. The runner pool reconciles on each one
   // instead of waiting for its next poll.
   rpc WatchStatus(StatusRequest) returns (stream StatusResponse);
+
+  // ClearDirty removes a clean-isolation runner from dirty_bot_ids after the
+  // runner pool has reverted or deleted it, so subsequent reconciles do not
+  // revert the actor again while it is starting up.
+  rpc ClearDirty(ClearDirtyRequest) returns (ClearDirtyResponse);
 }
 
 // Digest names a blob in the CAS: lowercase hex SHA-256 and byte count.
@@ -132,3 +137,11 @@ message StatusResponse {
   // to their clean durable snapshot before leasing again.
   repeated string dirty_bot_ids = 5;
 }
+
+message ClearDirtyRequest {
+  string bot_id = 1;
+  // Instances the caller manages. Empty means every instance the token allows.
+  repeated string instance_names = 2;
+}
+
+message ClearDirtyResponse {}
