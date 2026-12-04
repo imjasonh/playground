@@ -729,6 +729,7 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                     return;
                 }
 
+                let t0 = std::time::Instant::now();
                 let mut cluster = Cluster::new(engine.clone(), seed);
 
                 if let Err(msg) = env.spawn_k8ssim(
@@ -742,6 +743,7 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                     *failure_msg.lock().unwrap() = Some(format!("seed {seed} {msg}"));
                     return;
                 }
+                let t_boot = t0.elapsed();
                 env.spawn_atecontroller(&mut cluster, "info");
 
                 let done = |c: &Cluster| {
@@ -818,7 +820,17 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                 }
 
                 // 3. Run through chaos, convergence, optional SandboxConfig swap, and cleanup.
+                let t_s12 = t0.elapsed();
                 let s3 = cluster.run_until(400_000, done);
+                if std::env::var_os("UATU_TIMING").is_some() {
+                    eprintln!(
+                        "timing seed={seed} k8ssim_boot={t_boot:?} through_phase2={t_s12:?} total={:?} steps={} | k8ssim {} | atecontroller {}",
+                        t0.elapsed(),
+                        s1 + s2 + s3,
+                        cluster.proc_state("k8ssim").unwrap().counters_summary(),
+                        cluster.proc_state("atecontroller").unwrap().counters_summary(),
+                    );
+                }
 
                 let k8s_out = cluster.proc_stdout("k8ssim");
                 let elapsed_ms = (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000;

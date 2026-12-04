@@ -1376,7 +1376,13 @@ fn link_wasi_and_uatu(linker: &mut Linker<ProcStoreData>, module: &Module) -> Re
                         let now = caller.data().shared.lock().unwrap().now_ns;
                         let mut st = caller.data().state.lock().unwrap();
                         st.sched_yields += 1;
-                        st.wake_at_ns = now.saturating_add(100_000);
+                        // Go's wasip1 runtime has no blocking primitive: an idle
+                        // goroutine parked in `notetsleepg` (e.g. os/signal's
+                        // watcher) spins on `sched_yield` + `Gosched`. Charge a full
+                        // millisecond per yield, the same granularity as the net
+                        // overlay's retry sleep, so an idle spinner costs ~1 step/ms
+                        // of virtual time instead of 10.
+                        st.wake_at_ns = now.saturating_add(1_000_000);
                     }
                     YieldOnce::new().await;
                     ERRNO_SUCCESS
