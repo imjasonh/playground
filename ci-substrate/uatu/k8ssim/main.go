@@ -611,7 +611,9 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 
 	// 2b. Scale ci-runner to a random target in [1..3] and mutate its labels.
 	targetReplicas := int32(1 + randIntn(3))
-	for i := 0; i < 5; i++ {
+	// Retry generously: injected faults would otherwise (rarely) leave the
+	// spec unchanged and make the Phase 3 check measure the harness, not atecontroller.
+	for i := 0; i < 50; i++ {
 		wp, err := ateK8s.AteV1().WorkerPools("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
 		if err != nil {
 			continue
