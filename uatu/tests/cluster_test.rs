@@ -710,30 +710,33 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
     std::fs::write(&wasi_modfile, go_mod_txt).unwrap();
     std::fs::copy(k8ssim_dir.join("go.sum"), tmp.join("go.wasip1.sum")).unwrap();
 
-    // Build real k8s.io/apiserver-backed k8ssim.wasm fresh and reuse cached atecontroller.cwasm.
+    // Build and cache real k8s.io/apiserver-backed k8ssim-real.wasm + .cwasm,
+    // and reuse cached atecontroller.cwasm.
     let cache_dir = std::env::temp_dir().join("uatu-atectrl-cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
-    let k8ssim_wasm = tmp.join("k8ssim-real.wasm");
-    let st = Command::new(&go_bin)
-        .current_dir(&k8ssim_dir)
-        .env("GOROOT", &goroot_overlay)
-        .env("GOTOOLCHAIN", "local")
-        .env("GOOS", "wasip1")
-        .env("GOARCH", "wasm")
-        .args([
-            "build",
-            &format!("-modfile={}", wasi_modfile.display()),
-            "-ldflags=-s -w",
-            "-o",
-            k8ssim_wasm.to_str().unwrap(),
-            ".",
-        ])
-        .status()
-        .unwrap();
-    assert!(
-        st.success(),
-        "building real k8s.io/apiserver k8ssim.wasm failed"
-    );
+    let k8ssim_wasm = cache_dir.join("k8ssim-real.wasm");
+    if !k8ssim_wasm.exists() {
+        let st = Command::new(&go_bin)
+            .current_dir(&k8ssim_dir)
+            .env("GOROOT", &goroot_overlay)
+            .env("GOTOOLCHAIN", "local")
+            .env("GOOS", "wasip1")
+            .env("GOARCH", "wasm")
+            .args([
+                "build",
+                &format!("-modfile={}", wasi_modfile.display()),
+                "-ldflags=-s -w",
+                "-o",
+                k8ssim_wasm.to_str().unwrap(),
+                ".",
+            ])
+            .status()
+            .unwrap();
+        assert!(
+            st.success(),
+            "building real k8s.io/apiserver k8ssim.wasm failed"
+        );
+    }
 
     let atectrl_wasm = cache_dir.join("atecontroller.wasm");
     if !atectrl_wasm.exists() {
@@ -760,7 +763,14 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
 
     // Compile modules once and reuse across all seeds.
     let engine = Cluster::new_engine().unwrap();
-    let k8ssim_mod = Cluster::compile_file(&engine, &k8ssim_wasm).unwrap();
+    let k8ssim_cwasm = cache_dir.join("k8ssim-real.cwasm");
+    let k8ssim_mod = if k8ssim_cwasm.exists() {
+        unsafe { wasmtime::Module::deserialize_file(&engine, &k8ssim_cwasm).unwrap() }
+    } else {
+        let m = Cluster::compile_file(&engine, &k8ssim_wasm).unwrap();
+        std::fs::write(&k8ssim_cwasm, m.serialize().unwrap()).unwrap();
+        m
+    };
     let atectrl_cwasm = cache_dir.join("atecontroller.cwasm");
     let atectrl_mod = if atectrl_cwasm.exists() {
         unsafe { wasmtime::Module::deserialize_file(&engine, &atectrl_cwasm).unwrap() }
@@ -799,6 +809,28 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                 vfs: k8s_vfs,
             })
             .unwrap();
+
+        // Wait for real k8s.io/apiserver + ateapi listeners to come up before
+        // booting atecontroller (so atecontroller's startup discovery doesn't
+        // race GenericAPIServer initialization).
+        cluster.run_until(5_000, |c| {
+            let out = c.proc_stdout("k8ssim");
+            (out.contains("K8SSIM_READY") && out.contains("ATEAPI_READY"))
+                || c.proc_trap("k8ssim").is_some()
+                || c.proc_exit("k8ssim").is_some()
+        });
+        assert_eq!(
+            cluster.proc_trap("k8ssim"),
+            None,
+            "k8ssim trapped during boot: {}",
+            cluster.proc_stderr("k8ssim")
+        );
+        assert!(
+            cluster.proc_stdout("k8ssim").contains("K8SSIM_READY"),
+            "k8ssim did not become ready; stdout={} stderr={}",
+            cluster.proc_stdout("k8ssim"),
+            cluster.proc_stderr("k8ssim")
+        );
 
         let mut ate_vfs = Vfs::new();
         ate_vfs.write_file(

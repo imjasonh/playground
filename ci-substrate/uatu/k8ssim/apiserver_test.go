@@ -59,6 +59,16 @@ func TestRealAPIServerSmoke(t *testing.T) {
 	if sa.Name != "ateworker" {
 		t.Fatalf("got SA %q", sa.Name)
 	}
+	sa2, err := k8s.CoreV1().ServiceAccounts("ate-system").Patch(ctx, "ateworker", types.ApplyPatchType, ssaBody, metav1.PatchOptions{
+		FieldManager: "workerpool-controller",
+		Force:        ptr.To(true),
+	})
+	if err != nil {
+		t.Fatalf("second SSA ServiceAccount: %v", err)
+	}
+	if sa2.ResourceVersion != sa.ResourceVersion || sa2.Generation != sa.Generation {
+		t.Fatalf("no-op SSA changed RV/Gen: got %s/%d want %s/%d", sa2.ResourceVersion, sa2.Generation, sa.ResourceVersion, sa.Generation)
+	}
 
 	// 3. Finalizer deletion semantics on SandboxConfig.
 	sc, err := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})

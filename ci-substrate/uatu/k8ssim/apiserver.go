@@ -78,13 +78,13 @@ func (s genericStrategy) PrepareForUpdate(_ context.Context, obj, old runtime.Ob
 	if newAcc.GetUID() == "" {
 		newAcc.SetUID(oldAcc.GetUID())
 	}
+	newRaw, _ := json.Marshal(obj)
+	oldRaw, _ := json.Marshal(old)
+	var newM, oldM map[string]any
+	_ = json.Unmarshal(newRaw, &newM)
+	_ = json.Unmarshal(oldRaw, &oldM)
 	if s.statusOnly {
 		// Preserve spec/metadata from old; keep only status from obj.
-		newRaw, _ := json.Marshal(obj)
-		oldRaw, _ := json.Marshal(old)
-		var newM, oldM map[string]any
-		_ = json.Unmarshal(newRaw, &newM)
-		_ = json.Unmarshal(oldRaw, &oldM)
 		if st, ok := newM["status"]; ok {
 			oldM["status"] = st
 		}
@@ -95,7 +95,13 @@ func (s genericStrategy) PrepareForUpdate(_ context.Context, obj, old runtime.Ob
 		}
 		return
 	}
-	newAcc.SetGeneration(oldAcc.GetGeneration() + 1)
+	newSpec, _ := json.Marshal(newM["spec"])
+	oldSpec, _ := json.Marshal(oldM["spec"])
+	if string(newSpec) != string(oldSpec) {
+		newAcc.SetGeneration(oldAcc.GetGeneration() + 1)
+	} else {
+		newAcc.SetGeneration(oldAcc.GetGeneration())
+	}
 }
 
 func (s genericStrategy) Validate(_ context.Context, _ runtime.Object) field.ErrorList {
