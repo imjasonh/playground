@@ -308,7 +308,7 @@ func TestDB_Sync(t *testing.T) {
 		// Insert into table multiple times to move past old offset
 		sqldb = testingutil.MustOpenSQLDB(t, db.Path())
 		defer testingutil.MustCloseSQLDB(t, sqldb)
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO foo (bar) VALUES ('baz');`); err != nil {
 				t.Fatal(err)
 			}
@@ -508,6 +508,47 @@ func TestDB_Compact(t *testing.T) {
 		}
 		if info.Size == 0 {
 			t.Fatalf("expected non-zero size")
+		}
+	})
+
+	// Ensure a TXID gap in remote L0 heals through replica re-upload so
+	// compaction can complete on the next pass. See issue #1151.
+	t.Run("L0GapHealsViaReplica", func(t *testing.T) {
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		gapTXID, maxTXID := setupRemoteL0Gap(t, db, sqldb)
+
+		// Compaction stops at the gap and compacts only the contiguous prefix.
+		info, err := db.Compact(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := info.MaxTXID, gapTXID-1; got != want {
+			t.Fatalf("compacted MaxTXID=%s, want %s", got, want)
+		}
+
+		// The gap must have invalidated the replica position so the next
+		// sync re-uploads the missing file from disk.
+		if err := db.Replica.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		rd, err := db.Replica.Client.OpenLTXFile(t.Context(), 0, gapTXID, gapTXID, 0, 0)
+		if err != nil {
+			t.Fatalf("missing L0 file was not re-uploaded: %v", err)
+		}
+		_ = rd.Close()
+
+		// The next compaction pass covers the remainder.
+		info, err = db.Compact(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := info.MinTXID, gapTXID; got != want {
+			t.Fatalf("compacted MinTXID=%s, want %s", got, want)
+		}
+		if got, want := info.MaxTXID, maxTXID; got != want {
+			t.Fatalf("compacted MaxTXID=%s, want %s", got, want)
 		}
 	})
 
@@ -748,7 +789,7 @@ func TestDB_EnforceRetention(t *testing.T) {
 	}
 
 	// Create multiple snapshots with delays to test retention
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
 			t.Fatal(err)
 		} else if err := db.Sync(t.Context()); err != nil {
@@ -840,7 +881,7 @@ func TestDB_EnforceSnapshotRetention_RetentionDisabled(t *testing.T) {
 	}
 
 	// Create multiple snapshots with delays.
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
 			t.Fatal(err)
 		} else if err := db.Sync(t.Context()); err != nil {
@@ -955,7 +996,7 @@ func TestDB_EnforceL0RetentionByTime_RetentionDisabled(t *testing.T) {
 	} else if err := db.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
 			t.Fatal(err)
 		} else if err := db.Sync(t.Context()); err != nil {
@@ -1035,7 +1076,7 @@ func TestDB_ConcurrentMapWrite(t *testing.T) {
 	// Channel to signal start
 	start := make(chan struct{})
 
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -1044,7 +1085,7 @@ func TestDB_ConcurrentMapWrite(t *testing.T) {
 			<-start
 
 			// Perform operations that trigger map access
-			for j := 0; j < 5; j++ {
+			for range 5 {
 				// This triggers sync() which had unprotected map access
 				if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (value) VALUES (?)`, "test"); err != nil {
 					t.Logf("Goroutine %d: insert error: %v", id, err)
@@ -1062,19 +1103,17 @@ func TestDB_ConcurrentMapWrite(t *testing.T) {
 	}
 
 	// Additional goroutine for snapshot operations
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		<-start
 
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			// This triggers Snapshot() which has protected map access
 			if _, err := db.Snapshot(t.Context()); err != nil {
 				t.Logf("Snapshot error: %v", err)
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-	}()
+	})
 
 	// Start all goroutines
 	close(start)
@@ -1107,7 +1146,7 @@ func TestCompaction_PreservesLastTimestamp(t *testing.T) {
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	// Create some transactions
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, val TEXT)`); err != nil {
 			t.Fatalf("create table: %v", err)
 		}
@@ -1231,7 +1270,7 @@ func TestDB_EnforceRetentionByTXID_LocalCleanup(t *testing.T) {
 	}
 	var firstBatchL0Files []localFile
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (val) VALUES (?)`, fmt.Sprintf("batch1-value-%d", i)); err != nil {
 			t.Fatalf("insert batch1 %d: %v", i, err)
 		}
@@ -1265,7 +1304,7 @@ func TestDB_EnforceRetentionByTXID_LocalCleanup(t *testing.T) {
 		t.Fatalf("compact batch1 to L1: %v", err)
 	}
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (val) VALUES (?)`, fmt.Sprintf("batch2-value-%d", i)); err != nil {
 			t.Fatalf("insert batch2 %d: %v", i, err)
 		}
@@ -1322,7 +1361,7 @@ func TestDB_EnforceL0RetentionByTime(t *testing.T) {
 		t.Fatalf("create table: %v", err)
 	}
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (val) VALUES (?)`, fmt.Sprintf("value-%d", i)); err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}
@@ -1418,7 +1457,7 @@ func TestDB_SyncAfterVacuum(t *testing.T) {
 	}
 
 	// Insert enough rows to create many pages
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (data) VALUES (?)`, strings.Repeat("x", 4000)); err != nil {
 			t.Fatal(err)
 		}
@@ -1516,7 +1555,7 @@ func TestDB_NoLTXFilesOnIdleSync(t *testing.T) {
 	// Now sync multiple times without any external database changes
 	// This is the key part of the test - with the bug, each sync would create
 	// a new LTX file because the time-based checkpoint would trigger
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := db.Sync(t.Context()); err != nil {
 			t.Fatalf("sync %d failed: %v", i, err)
 		}
