@@ -785,171 +785,222 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
     let fault_pct = std::env::var("K8SSIM_FAULT_PCT").unwrap_or_else(|_| "20".to_string());
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(num_seeds as usize)
+        .max(1);
 
-    for seed in 1..=num_seeds {
-        let mut cluster = Cluster::new(engine.clone(), seed);
+    let next_seed = std::sync::atomic::AtomicU64::new(1);
+    let passed = std::sync::atomic::AtomicU64::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let failure_msg = std::sync::Mutex::new(None::<String>);
 
-        let mut k8s_vfs = Vfs::new();
-        k8s_vfs.write_file("/certs/ca.crt", ca_pem.clone());
-        k8s_vfs.write_file("/certs/server.crt", srv_crt.clone());
-        k8s_vfs.write_file("/certs/server.key", srv_key.clone());
-        cluster
-            .spawn(ProcessSpec {
-                name: "k8ssim".to_string(),
-                module: k8ssim_mod.clone(),
-                args: vec!["k8ssim".to_string()],
-                env: vec![
-                    ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
-                    ("K8SSIM_FAULT_PCT".to_string(), fault_pct.clone()),
-                    (
-                        "GOLANG_PROTOBUF_REGISTRATION_CONFLICT".to_string(),
-                        "warn".to_string(),
-                    ),
-                ],
-                vfs: k8s_vfs,
-            })
-            .unwrap();
-
-        // Wait for real k8s.io/apiserver + ateapi listeners to come up before
-        // booting atecontroller (so atecontroller's startup discovery doesn't
-        // race GenericAPIServer initialization).
-        cluster.run_until(5_000, |c| {
-            let out = c.proc_stdout("k8ssim");
-            (out.contains("K8SSIM_READY") && out.contains("ATEAPI_READY"))
-                || c.proc_trap("k8ssim").is_some()
-                || c.proc_exit("k8ssim").is_some()
-        });
-        assert_eq!(
-            cluster.proc_trap("k8ssim"),
-            None,
-            "k8ssim trapped during boot: {}",
-            cluster.proc_stderr("k8ssim")
-        );
-        assert!(
-            cluster.proc_stdout("k8ssim").contains("K8SSIM_READY"),
-            "k8ssim did not become ready; stdout={} stderr={}",
-            cluster.proc_stdout("k8ssim"),
-            cluster.proc_stderr("k8ssim")
-        );
-
-        let mut ate_vfs = Vfs::new();
-        ate_vfs.write_file(
-            "/var/run/secrets/kubernetes.io/serviceaccount/token",
-            b"k8s-sa-token".to_vec(),
-        );
-        ate_vfs.write_file(
-            "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
-            ca_pem.clone(),
-        );
-        ate_vfs.write_file("/run/ate/ca.crt", ca_pem.clone());
-        ate_vfs.write_file("/run/ate/client-bundle.pem", cli_bundle.clone());
-        cluster
-            .spawn(ProcessSpec {
-                name: "atecontroller".to_string(),
-                module: atectrl_mod.clone(),
-                args: vec![
-                    "atecontroller".to_string(),
-                    "--ateapi-conn-spec=passthrough:///10.96.0.2:443".to_string(),
-                    "--ateapi-ca-file=/run/ate/ca.crt".to_string(),
-                    "--ateapi-client-cert=/run/ate/client-bundle.pem".to_string(),
-                    "--ateapi-server-name=api.ate-system.svc".to_string(),
-                    "--dns-egress-policy=enforce-in-atunnel".to_string(),
-                    "--log-level=info".to_string(),
-                ],
-                env: vec![
-                    (
-                        "KUBERNETES_SERVICE_HOST".to_string(),
-                        "10.96.0.1".to_string(),
-                    ),
-                    ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
-                    ("POD_NAMESPACE".to_string(), "ate-system".to_string()),
-                    ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
-                    ("OTEL_METRICS_EXPORTER".to_string(), "none".to_string()),
-                ],
-                vfs: ate_vfs,
-            })
-            .unwrap();
-
-        let done = |c: &Cluster| {
-            let out = c.proc_stdout("k8ssim");
-            out.contains("SCENARIO_PASS")
-                || out.contains("INVARIANT_VIOLATION")
-                || c.proc_exit("atecontroller").is_some()
-                || c.proc_trap("atecontroller").is_some()
-                || c.proc_trap("k8ssim").is_some()
-        };
-
-        // 1. Run through Phase 1 convergence.
-        let s1 = cluster.run_until(15_000, |c| {
-            c.proc_stdout("k8ssim").contains("CHAOS_PHASE1_CONVERGED") || done(c)
-        });
-
-        // 2. Inject VirtualNet partition + heal on odd seeds, or cold-restart
-        //    atecontroller mid-chaos on every 3rd seed.
-        let mut s2 = 0;
-        let mut fault_action = "none";
-        if !done(&cluster) {
-            if seed % 3 == 0 {
-                fault_action = "restart_atecontroller";
-                s2 += cluster.run_until(300, done);
-                if !done(&cluster) {
-                    cluster.restart("atecontroller", 1).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
                 }
-            } else if seed % 2 == 1 {
-                fault_action = "net_partition";
-                s2 += cluster.run_until(200, done);
-                if !done(&cluster) {
-                    cluster
-                        .shared()
-                        .lock()
-                        .unwrap()
-                        .net
-                        .partition("atecontroller", "k8ssim");
-                    s2 += cluster.run_until(250, done);
-                    cluster
-                        .shared()
-                        .lock()
-                        .unwrap()
-                        .net
-                        .heal("atecontroller", "k8ssim");
+                let seed = next_seed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seed > num_seeds {
+                    return;
                 }
-            }
+
+                let mut cluster = Cluster::new(engine.clone(), seed);
+
+                let mut k8s_vfs = Vfs::new();
+                k8s_vfs.write_file("/certs/ca.crt", ca_pem.clone());
+                k8s_vfs.write_file("/certs/server.crt", srv_crt.clone());
+                k8s_vfs.write_file("/certs/server.key", srv_key.clone());
+                cluster
+                    .spawn(ProcessSpec {
+                        name: "k8ssim".to_string(),
+                        module: k8ssim_mod.clone(),
+                        args: vec!["k8ssim".to_string()],
+                        env: vec![
+                            ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
+                            ("K8SSIM_FAULT_PCT".to_string(), fault_pct.clone()),
+                            (
+                                "GOLANG_PROTOBUF_REGISTRATION_CONFLICT".to_string(),
+                                "warn".to_string(),
+                            ),
+                        ],
+                        vfs: k8s_vfs,
+                    })
+                    .unwrap();
+
+                // Wait for real k8s.io/apiserver + ateapi listeners to come up before
+                // booting atecontroller.
+                cluster.run_until(5_000, |c| {
+                    let out = c.proc_stdout("k8ssim");
+                    (out.contains("K8SSIM_READY") && out.contains("ATEAPI_READY"))
+                        || c.proc_trap("k8ssim").is_some()
+                        || c.proc_exit("k8ssim").is_some()
+                });
+                if cluster.proc_trap("k8ssim").is_some()
+                    || !cluster.proc_stdout("k8ssim").contains("K8SSIM_READY")
+                {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    *failure_msg.lock().unwrap() = Some(format!(
+                        "seed {seed} k8ssim boot failed: trap={:?} stdout={} stderr={}",
+                        cluster.proc_trap("k8ssim"),
+                        cluster.proc_stdout("k8ssim"),
+                        cluster.proc_stderr("k8ssim"),
+                    ));
+                    return;
+                }
+
+                let mut ate_vfs = Vfs::new();
+                ate_vfs.write_file(
+                    "/var/run/secrets/kubernetes.io/serviceaccount/token",
+                    b"k8s-sa-token".to_vec(),
+                );
+                ate_vfs.write_file(
+                    "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+                    ca_pem.clone(),
+                );
+                ate_vfs.write_file("/run/ate/ca.crt", ca_pem.clone());
+                ate_vfs.write_file("/run/ate/client-bundle.pem", cli_bundle.clone());
+                cluster
+                    .spawn(ProcessSpec {
+                        name: "atecontroller".to_string(),
+                        module: atectrl_mod.clone(),
+                        args: vec![
+                            "atecontroller".to_string(),
+                            "--ateapi-conn-spec=passthrough:///10.96.0.2:443".to_string(),
+                            "--ateapi-ca-file=/run/ate/ca.crt".to_string(),
+                            "--ateapi-client-cert=/run/ate/client-bundle.pem".to_string(),
+                            "--ateapi-server-name=api.ate-system.svc".to_string(),
+                            "--dns-egress-policy=enforce-in-atunnel".to_string(),
+                            "--log-level=info".to_string(),
+                        ],
+                        env: vec![
+                            (
+                                "KUBERNETES_SERVICE_HOST".to_string(),
+                                "10.96.0.1".to_string(),
+                            ),
+                            ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
+                            ("POD_NAMESPACE".to_string(), "ate-system".to_string()),
+                            ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
+                            ("OTEL_METRICS_EXPORTER".to_string(), "none".to_string()),
+                        ],
+                        vfs: ate_vfs,
+                    })
+                    .unwrap();
+
+                let done = |c: &Cluster| {
+                    let out = c.proc_stdout("k8ssim");
+                    out.contains("SCENARIO_PASS")
+                        || out.contains("INVARIANT_VIOLATION")
+                        || c.proc_exit("atecontroller").is_some()
+                        || c.proc_trap("atecontroller").is_some()
+                        || c.proc_trap("k8ssim").is_some()
+                };
+
+                // 1. Run through Phase 1 convergence (2 pools + ghost orphan cleanup).
+                let s1 = cluster.run_until(25_000, |c| {
+                    c.proc_stdout("k8ssim").contains("CHAOS_PHASE1_CONVERGED") || done(c)
+                });
+
+                // 2. Inject varied network partitions, cold restarts, and combined faults.
+                let mut s2 = 0;
+                let mut fault_action = "none";
+                let delay = 100 + ((seed * 73) % 400) as usize;
+                if !done(&cluster) {
+                    match seed % 5 {
+                        0 => {
+                            fault_action = "partition+restart";
+                            s2 += cluster.run_until(delay, done);
+                            if !done(&cluster) {
+                                cluster
+                                    .shared()
+                                    .lock()
+                                    .unwrap()
+                                    .net
+                                    .partition("atecontroller", "k8ssim");
+                                s2 += cluster.run_until(200, done);
+                                cluster
+                                    .shared()
+                                    .lock()
+                                    .unwrap()
+                                    .net
+                                    .heal("atecontroller", "k8ssim");
+                                s2 += cluster.run_until(200, done);
+                                if !done(&cluster) {
+                                    cluster.restart("atecontroller", 1).unwrap();
+                                }
+                            }
+                        }
+                        3 => {
+                            fault_action = "restart_atecontroller";
+                            s2 += cluster.run_until(delay, done);
+                            if !done(&cluster) {
+                                cluster.restart("atecontroller", 1).unwrap();
+                            }
+                        }
+                        1 | 4 => {
+                            fault_action = "net_partition";
+                            s2 += cluster.run_until(delay, done);
+                            if !done(&cluster) {
+                                cluster
+                                    .shared()
+                                    .lock()
+                                    .unwrap()
+                                    .net
+                                    .partition("atecontroller", "k8ssim");
+                                s2 += cluster.run_until(250, done);
+                                cluster
+                                    .shared()
+                                    .lock()
+                                    .unwrap()
+                                    .net
+                                    .heal("atecontroller", "k8ssim");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 3. Run through chaos, convergence, optional SandboxConfig swap, and cleanup.
+                let s3 = cluster.run_until(120_000, done);
+
+                let k8s_out = cluster.proc_stdout("k8ssim");
+                let elapsed_ms = (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000;
+                let ok = k8s_out.contains("SCENARIO_PASS")
+                    && cluster.proc_trap("k8ssim").is_none()
+                    && cluster.proc_trap("atecontroller").is_none()
+                    && cluster.proc_exit("atecontroller").is_none();
+
+                if ok {
+                    let done_cnt = passed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if num_seeds <= 20 || done_cnt % 10 == 0 || done_cnt == num_seeds {
+                        eprintln!(
+                            "progress={done_cnt}/{num_seeds} seed={seed} fault={fault_action} steps={} virtual_ms={elapsed_ms} pass=true",
+                            s1 + s2 + s3,
+                        );
+                    }
+                } else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let msg = format!(
+                        "=== SEED {seed} FAILED (fault={fault_action} steps={} virtual_ms={elapsed_ms}) ===\n=== k8ssim stdout ===\n{k8s_out}\n=== k8ssim stderr ===\n{}\n=== atecontroller exit={:?} trap={:?} ===\n=== atecontroller stdout ===\n{}\n=== atecontroller stderr ===\n{}",
+                        s1 + s2 + s3,
+                        cluster.proc_stderr("k8ssim"),
+                        cluster.proc_exit("atecontroller"),
+                        cluster.proc_trap("atecontroller"),
+                        cluster.proc_stdout("atecontroller"),
+                        cluster.proc_stderr("atecontroller"),
+                    );
+                    *failure_msg.lock().unwrap() = Some(msg);
+                    return;
+                }
+            });
         }
+    });
 
-        // 3. Run through chaos, convergence, pool deletion, and final cleanup.
-        let s3 = cluster.run_until(80_000, done);
-
-        let k8s_out = cluster.proc_stdout("k8ssim");
-        let elapsed_ms = (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000;
-        eprintln!(
-            "seed={seed}/{num_seeds} fault={fault_action} steps={} virtual_ms={elapsed_ms} pass={}",
-            s1 + s2 + s3,
-            k8s_out.contains("SCENARIO_PASS"),
-        );
-
-        if !k8s_out.contains("SCENARIO_PASS")
-            || cluster.proc_trap("k8ssim").is_some()
-            || cluster.proc_trap("atecontroller").is_some()
-            || cluster.proc_exit("atecontroller").is_some()
-        {
-            eprintln!("=== SEED {seed} FAILED ===");
-            eprintln!("=== k8ssim stdout ===\n{k8s_out}");
-            eprintln!("=== k8ssim stderr ===\n{}", cluster.proc_stderr("k8ssim"));
-            eprintln!(
-                "=== atecontroller exit={:?} trap={:?} ===",
-                cluster.proc_exit("atecontroller"),
-                cluster.proc_trap("atecontroller")
-            );
-            eprintln!(
-                "=== atecontroller stdout ===\n{}",
-                cluster.proc_stdout("atecontroller")
-            );
-            eprintln!(
-                "=== atecontroller stderr ===\n{}",
-                cluster.proc_stderr("atecontroller")
-            );
-            panic!("seed {seed} failed chaos invariants");
-        }
+    if let Some(msg) = failure_msg.into_inner().unwrap() {
+        eprintln!("{msg}");
+        panic!("chaos invariants failed");
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

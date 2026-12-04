@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/conversion"
@@ -74,16 +75,17 @@ func (w *memWatcher) ResultChan() <-chan watch.Event { return w.ch }
 // k8s.io/apiserver/pkg/storage.Interface with fault injection at the storage
 // layer (transient internal errors and watch drops).
 type memStorage struct {
-	mu       sync.Mutex
-	rv       uint64
-	records  map[string]storedRecord
-	history  []historyEvent
-	watchers map[int64]*memWatcher
-	watchSeq int64
-	codec    runtime.Codec
-	newFunc  func() runtime.Object
-	ver      storage.APIObjectVersioner
-	faultPct *atomic.Int32
+	mu        sync.Mutex
+	rv        uint64
+	compactRV uint64
+	records   map[string]storedRecord
+	history   []historyEvent
+	watchers  map[int64]*memWatcher
+	watchSeq  int64
+	codec     runtime.Codec
+	newFunc   func() runtime.Object
+	ver       storage.APIObjectVersioner
+	faultPct  *atomic.Int32
 }
 
 // memStorageHub shares a single revision counter, fault knob, and watch-drop
@@ -113,6 +115,26 @@ func (h *memStorageHub) newStore(codec runtime.Codec, newFunc func() runtime.Obj
 	}
 	h.stores = append(h.stores, s)
 	return s
+}
+
+func (h *memStorageHub) CompactAll() {
+	h.mu.Lock()
+	stores := append([]*memStorage(nil), h.stores...)
+	h.mu.Unlock()
+
+	for _, s := range stores {
+		s.mu.Lock()
+		s.compactRV = s.rv
+		s.history = nil
+		var toStop []*memWatcher
+		for _, w := range s.watchers {
+			toStop = append(toStop, w)
+		}
+		s.mu.Unlock()
+		for _, w := range toStop {
+			w.Stop()
+		}
+	}
 }
 
 func (h *memStorageHub) DropRandomWatch() {
@@ -444,6 +466,10 @@ func (s *memStorage) Watch(ctx context.Context, key string, opts storage.ListOpt
 			startRV = parsed
 		}
 	}
+	sendInit := (opts.SendInitialEvents != nil && *opts.SendInitialEvents) || opts.ResourceVersion == "0"
+	if !sendInit && startRV > 0 && s.compactRV > 0 && startRV < s.compactRV {
+		return nil, apierrors.NewResourceExpired(fmt.Sprintf("too old resource version: %d (%d)", startRV, s.compactRV))
+	}
 
 	s.watchSeq++
 	id := s.watchSeq
@@ -463,7 +489,6 @@ func (s *memStorage) Watch(ctx context.Context, key string, opts storage.ListOpt
 	}
 
 	// Send initial events if requested (WatchList / SendInitialEvents) or RV == "0".
-	sendInit := (opts.SendInitialEvents != nil && *opts.SendInitialEvents) || opts.ResourceVersion == "0"
 	if sendInit {
 		keys := make([]string, 0, len(s.records))
 		for k := range s.records {
@@ -521,7 +546,11 @@ func (s *memStorage) GetCurrentResourceVersion(_ context.Context) (uint64, error
 
 func (s *memStorage) EnableResourceSizeEstimation(_ storage.KeysFunc) error { return nil }
 
-func (s *memStorage) CompactRevision() int64 { return 0 }
+func (s *memStorage) CompactRevision() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return int64(s.compactRV)
+}
 
 var _ storage.Interface = (*memStorage)(nil)
 
