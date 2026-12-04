@@ -1,0 +1,783 @@
+// Command k8ssim runs a real k8s.io/apiserver GenericAPIServer backed by a
+// deterministic, fault-injectable in-memory storage.Interface (HTTPS on
+// 10.96.0.1:443) alongside a stateful ateapi Control gRPC server (mTLS on
+// 10.96.0.2:443) inside uatu's deterministic multi-process Wasm cluster.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	ateapi "go.ate.dev/substrate/api/ateapi/v1"
+	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
+	ateversioned "go.ate.dev/substrate/pkg/client/clientset/versioned"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+)
+
+// inProcessRoundTripper invokes the real GenericAPIServer http.Handler directly
+// in-memory so the simulator's own K8s controller (Deployment/GC) and chaos
+// driver bypass VirtualNet partitions.
+type inProcessRoundTripper struct {
+	handler http.Handler
+}
+
+func (rt inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	rt.handler.ServeHTTP(rec, req)
+	return rec.Result(), nil
+}
+
+// --- Stateful ateapi.ControlServer ---
+
+type fakeAteAPI struct {
+	ateapi.UnimplementedControlServer
+	mu       sync.Mutex
+	ver      int64
+	workers  map[string]*ateapi.Worker
+	faultPct atomic.Int32
+}
+
+func (f *fakeAteAPI) maybeFault() error {
+	pct := int(f.faultPct.Load())
+	if pct <= 0 || randIntn(100) >= pct {
+		return nil
+	}
+	if randIntn(2) == 0 {
+		return status.Error(codes.Unavailable, "simulated ateapi unavailable")
+	}
+	return status.Error(codes.Aborted, "simulated ateapi version conflict")
+}
+
+func (f *fakeAteAPI) cloneWorker(w *ateapi.Worker) *ateapi.Worker {
+	return proto.Clone(w).(*ateapi.Worker)
+}
+
+func (f *fakeAteAPI) ListWorkers(_ context.Context, _ *ateapi.ListWorkersRequest) (*ateapi.ListWorkersResponse, error) {
+	if err := f.maybeFault(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fmt.Println("ATEAPI_RPC method=ListWorkers")
+	var out []*ateapi.Worker
+	for _, w := range f.workers {
+		out = append(out, f.cloneWorker(w))
+	}
+	return &ateapi.ListWorkersResponse{Workers: out}, nil
+}
+
+func (f *fakeAteAPI) GetWorker(_ context.Context, req *ateapi.GetWorkerRequest) (*ateapi.Worker, error) {
+	if err := f.maybeFault(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := req.GetWorker().GetName()
+	w, ok := f.workers[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "worker not found")
+	}
+	return f.cloneWorker(w), nil
+}
+
+func (f *fakeAteAPI) CreateWorker(_ context.Context, req *ateapi.CreateWorkerRequest) (*ateapi.Worker, error) {
+	if err := f.maybeFault(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w := f.cloneWorker(req.GetWorker())
+	name := w.GetMetadata().GetName()
+	if _, exists := f.workers[name]; exists {
+		return nil, status.Error(codes.AlreadyExists, "worker already exists")
+	}
+	f.ver++
+	if w.Metadata == nil {
+		w.Metadata = &ateapi.ResourceMetadata{Name: name}
+	}
+	w.Metadata.Version = f.ver
+	w.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_UNAVAILABLE}
+	f.workers[name] = w
+	fmt.Printf("ATEAPI_RPC method=CreateWorker name=%s\n", name)
+	return f.cloneWorker(w), nil
+}
+
+func (f *fakeAteAPI) UpdateWorker(_ context.Context, req *ateapi.UpdateWorkerRequest) (*ateapi.Worker, error) {
+	if err := f.maybeFault(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	in := req.GetWorker()
+	name := in.GetMetadata().GetName()
+	cur, ok := f.workers[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "worker not found")
+	}
+	if in.GetMetadata().GetVersion() != 0 && in.GetMetadata().GetVersion() != cur.GetMetadata().GetVersion() {
+		return nil, status.Error(codes.Aborted, "worker version mismatch")
+	}
+	f.ver++
+	cur.Labels = maps.Clone(in.GetLabels())
+	cur.Metadata.Version = f.ver
+	fmt.Printf("ATEAPI_RPC method=UpdateWorker name=%s\n", name)
+	return f.cloneWorker(cur), nil
+}
+
+func (f *fakeAteAPI) MarkWorkerAvailable(_ context.Context, req *ateapi.MarkWorkerAvailableRequest) (*ateapi.MarkWorkerAvailableResponse, error) {
+	if err := f.maybeFault(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := req.GetWorker().GetName()
+	cur, ok := f.workers[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "worker not found")
+	}
+	f.ver++
+	cur.Metadata.Version = f.ver
+	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_ACTIVE}
+	fmt.Printf("ATEAPI_RPC method=MarkWorkerAvailable name=%s\n", name)
+	return &ateapi.MarkWorkerAvailableResponse{Worker: f.cloneWorker(cur)}, nil
+}
+
+func (f *fakeAteAPI) MarkWorkerUnavailable(_ context.Context, req *ateapi.MarkWorkerUnavailableRequest) (*ateapi.MarkWorkerUnavailableResponse, error) {
+	if err := f.maybeFault(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := req.GetWorker().GetName()
+	cur, ok := f.workers[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "worker not found")
+	}
+	f.ver++
+	cur.Metadata.Version = f.ver
+	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_UNAVAILABLE}
+	fmt.Printf("ATEAPI_RPC method=MarkWorkerUnavailable name=%s\n", name)
+	return &ateapi.MarkWorkerUnavailableResponse{Worker: f.cloneWorker(cur)}, nil
+}
+
+func (f *fakeAteAPI) DrainWorker(_ context.Context, req *ateapi.DrainWorkerRequest) (*ateapi.DrainWorkerResponse, error) {
+	if err := f.maybeFault(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := req.GetWorker().GetName()
+	cur, ok := f.workers[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "worker not found")
+	}
+	f.ver++
+	cur.Metadata.Version = f.ver
+	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_DRAINING}
+	fmt.Printf("ATEAPI_RPC method=DrainWorker name=%s\n", name)
+	return &ateapi.DrainWorkerResponse{Worker: f.cloneWorker(cur)}, nil
+}
+
+func (f *fakeAteAPI) DeleteWorker(_ context.Context, req *ateapi.DeleteWorkerRequest) (*ateapi.Worker, error) {
+	if err := f.maybeFault(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := req.GetWorker().GetName()
+	w, ok := f.workers[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "worker not found")
+	}
+	delete(f.workers, name)
+	fmt.Printf("ATEAPI_RPC method=DeleteWorker name=%s\n", name)
+	return f.cloneWorker(w), nil
+}
+
+// --- Simulated kube-controller-manager (Deployment/RS/Pod + GC) ---
+
+type kubeControllerSim struct {
+	k8s    kubernetes.Interface
+	ateK8s ateversioned.Interface
+	podSeq atomic.Int64
+	ipSeq  atomic.Int64
+}
+
+func (c *kubeControllerSim) makePod(ns, name, rsName string, rsUID types.UID, saName string, labels map[string]string, ready bool) *corev1.Pod {
+	ip := fmt.Sprintf("10.244.0.%d", c.ipSeq.Add(1))
+	condStatus := corev1.ConditionTrue
+	if !ready {
+		condStatus = corev1.ConditionFalse
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+			Labels:    maps.Clone(labels),
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       rsName,
+					UID:        rsUID,
+					Controller: ptr.To(true),
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:           "node-1",
+			ServiceAccountName: saName,
+		},
+		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			PodIP:  ip,
+			PodIPs: []corev1.PodIP{{IP: ip}},
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: condStatus},
+			},
+		},
+	}
+}
+
+func (c *kubeControllerSim) runLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+			c.reconcileOnce(ctx)
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+}
+
+func (c *kubeControllerSim) reconcileOnce(ctx context.Context) {
+	const ns = "ate-system"
+
+	// 1. Collect live WorkerPool UIDs for GC.
+	wpList, err := c.ateK8s.AteV1().WorkerPools(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	liveWPs := map[types.UID]bool{}
+	for _, wp := range wpList.Items {
+		liveWPs[wp.UID] = true
+	}
+
+	// 2. GC Deployments whose controller WorkerPool is gone; reconcile live Deployments -> RS -> Pods.
+	depList, err := c.k8s.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	liveDeps := map[types.UID]bool{}
+	for _, dep := range depList.Items {
+		if ref := metav1.GetControllerOf(&dep); ref != nil && ref.Kind == "WorkerPool" && !liveWPs[ref.UID] {
+			_ = c.k8s.AppsV1().Deployments(ns).Delete(ctx, dep.Name, metav1.DeleteOptions{})
+			continue
+		}
+		liveDeps[dep.UID] = true
+		c.reconcileDeployment(ctx, &dep)
+	}
+
+	// 3. GC NetworkPolicies whose controller WorkerPool is gone.
+	if npList, err := c.k8s.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{}); err == nil {
+		for _, np := range npList.Items {
+			if ref := metav1.GetControllerOf(&np); ref != nil && ref.Kind == "WorkerPool" && !liveWPs[ref.UID] {
+				_ = c.k8s.NetworkingV1().NetworkPolicies(ns).Delete(ctx, np.Name, metav1.DeleteOptions{})
+			}
+		}
+	}
+
+	// 4. GC ReplicaSets whose controller Deployment is gone.
+	rsList, err := c.k8s.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	liveRSs := map[types.UID]bool{}
+	for _, rs := range rsList.Items {
+		if ref := metav1.GetControllerOf(&rs); ref != nil && ref.Kind == "Deployment" && !liveDeps[ref.UID] {
+			_ = c.k8s.AppsV1().ReplicaSets(ns).Delete(ctx, rs.Name, metav1.DeleteOptions{})
+			continue
+		}
+		liveRSs[rs.UID] = true
+	}
+
+	// 5. GC Pods whose controller ReplicaSet is gone (except synthetic failed pods with rs-orphan).
+	if podList, err := c.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{}); err == nil {
+		for _, pod := range podList.Items {
+			ref := metav1.GetControllerOf(&pod)
+			if ref != nil && ref.Kind == "ReplicaSet" && ref.UID != "rs-orphan" && !liveRSs[ref.UID] {
+				_ = c.k8s.CoreV1().Pods(ns).Delete(ctx, pod.Name, metav1.DeleteOptions{})
+			}
+		}
+	}
+}
+
+func (c *kubeControllerSim) reconcileDeployment(ctx context.Context, dep *appsv1.Deployment) {
+	ns := dep.Namespace
+	replicas := int32(1)
+	if dep.Spec.Replicas != nil {
+		replicas = *dep.Spec.Replicas
+	}
+	rsName := dep.Name + "-rs"
+	rs, err := c.k8s.AppsV1().ReplicaSets(ns).Get(ctx, rsName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		rs, err = c.k8s.AppsV1().ReplicaSets(ns).Create(ctx, &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      rsName,
+				Namespace: ns,
+				Labels:    maps.Clone(dep.Spec.Template.Labels),
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						APIVersion: "apps/v1",
+						Kind:       "Deployment",
+						Name:       dep.Name,
+						UID:        dep.UID,
+						Controller: ptr.To(true),
+					},
+				},
+			},
+			Spec: appsv1.ReplicaSetSpec{Replicas: ptr.To(replicas)},
+		}, metav1.CreateOptions{})
+	}
+	if err != nil || rs == nil {
+		return
+	}
+
+	podList, err := c.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	var livePods []corev1.Pod
+	for _, p := range podList.Items {
+		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+			continue
+		}
+		if ref := metav1.GetControllerOf(&p); ref != nil && ref.UID == rs.UID {
+			livePods = append(livePods, p)
+		}
+	}
+	sort.Slice(livePods, func(i, j int) bool { return livePods[i].Name < livePods[j].Name })
+
+	saName := dep.Spec.Template.Spec.ServiceAccountName
+	if saName == "" {
+		saName = "ateworker"
+	}
+	for int32(len(livePods)) < replicas {
+		podName := fmt.Sprintf("%s-pod-%d", dep.Name, c.podSeq.Add(1))
+		p := c.makePod(ns, podName, rs.Name, rs.UID, saName, dep.Spec.Template.Labels, true)
+		created, err := c.k8s.CoreV1().Pods(ns).Create(ctx, p, metav1.CreateOptions{})
+		if err != nil {
+			return
+		}
+		livePods = append(livePods, *created)
+	}
+	for int32(len(livePods)) > replicas {
+		victim := livePods[len(livePods)-1]
+		livePods = livePods[:len(livePods)-1]
+		_ = c.k8s.CoreV1().Pods(ns).Delete(ctx, victim.Name, metav1.DeleteOptions{})
+	}
+}
+
+// --- Seed & Chaos + Invariant Scenario ---
+
+func seedInitialObjects(ctx context.Context, k8s kubernetes.Interface, ateK8s ateversioned.Interface) error {
+	if _, err := k8s.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ate-system"},
+	}, metav1.CreateOptions{}); err != nil {
+		return fmt.Errorf("seed namespace: %w", err)
+	}
+	if _, err := ateK8s.AteV1().SandboxConfigs().Create(ctx, &atev1.SandboxConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "default",
+			Annotations: map[string]string{
+				atev1.SandboxConfigClassDefaultAnnotation: "true",
+			},
+		},
+		Spec: atev1.SandboxConfigSpec{
+			SandboxClass: atev1.SandboxClassGvisor,
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		return fmt.Errorf("seed sandboxconfig: %w", err)
+	}
+	if _, err := ateK8s.AteV1().WorkerPools("ate-system").Create(ctx, &atev1.WorkerPool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ci-runner",
+			Namespace: "ate-system",
+			Labels:    map[string]string{"env": "sim"},
+		},
+		Spec: atev1.WorkerPoolSpec{
+			Replicas: 2,
+			SandboxClasses: []atev1.WorkerPoolSandboxClass{
+				{
+					Name:      atev1.SandboxClassGvisor,
+					ConfigRef: &atev1.SandboxConfigReference{Name: "default"},
+				},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		return fmt.Errorf("seed workerpool: %w", err)
+	}
+	return nil
+}
+
+func waitUntil(timeout time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return cond()
+}
+
+func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s ateversioned.Interface, ate *fakeAteAPI, expectedReplicas int32, expectedLabelVal string) string {
+	dep, err := k8s.AppsV1().Deployments("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
+	if err != nil {
+		return fmt.Sprintf("missing Deployment ate-system/ci-runner: %v", err)
+	}
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != expectedReplicas {
+		return fmt.Sprintf("Deployment replicas=%v want=%d", dep.Spec.Replicas, expectedReplicas)
+	}
+	if _, err := k8s.CoreV1().ServiceAccounts("ate-system").Get(ctx, "ateworker", metav1.GetOptions{}); err != nil {
+		return fmt.Sprintf("missing ServiceAccount ate-system/ateworker: %v", err)
+	}
+	nps, err := k8s.NetworkingV1().NetworkPolicies("ate-system").List(ctx, metav1.ListOptions{})
+	if err != nil || len(nps.Items) == 0 {
+		return "missing NetworkPolicy for WorkerPool"
+	}
+
+	sc, err := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
+	if err != nil {
+		return "SandboxConfig/default was deleted while still in use by WorkerPool/ci-runner"
+	}
+	if len(sc.Finalizers) == 0 {
+		return "SandboxConfig/default lost its protection finalizer while still in use"
+	}
+
+	pods, err := k8s.CoreV1().Pods("ate-system").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Sprintf("list pods: %v", err)
+	}
+	expectedWorkers := map[string]ateapi.WorkerState{}
+	for _, pod := range pods.Items {
+		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+			return fmt.Sprintf("terminal pod %s (phase=%s) was not deleted by workersync", pod.Name, pod.Status.Phase)
+		}
+		wantState := ateapi.WorkerState_WORKER_STATE_UNAVAILABLE
+		if pod.DeletionTimestamp != nil {
+			wantState = ateapi.WorkerState_WORKER_STATE_DRAINING
+		} else {
+			for _, cond := range pod.Status.Conditions {
+				if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+					wantState = ateapi.WorkerState_WORKER_STATE_ACTIVE
+				}
+			}
+		}
+		expectedWorkers[string(pod.UID)] = wantState
+	}
+
+	ate.mu.Lock()
+	defer ate.mu.Unlock()
+	if len(ate.workers) != len(expectedWorkers) {
+		return fmt.Sprintf("worker count mismatch: ateapi=%d pods=%d", len(ate.workers), len(expectedWorkers))
+	}
+	for uid, wantState := range expectedWorkers {
+		w, exists := ate.workers[uid]
+		if !exists {
+			return fmt.Sprintf("missing worker in ateapi for pod uid=%s", uid)
+		}
+		if w.GetStatus().GetState() != wantState {
+			return fmt.Sprintf("worker %s state=%v want=%v", uid, w.GetStatus().GetState(), wantState)
+		}
+		if expectedLabelVal != "" && w.GetLabels()["chaos-gen"] != expectedLabelVal {
+			return fmt.Sprintf("worker %s label chaos-gen=%q want=%q", uid, w.GetLabels()["chaos-gen"], expectedLabelVal)
+		}
+	}
+	return ""
+}
+
+func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.Interface, ateK8s ateversioned.Interface, kc *kubeControllerSim, ate *fakeAteAPI, faultPct int32) {
+	// Phase 1: Initial convergence (2 ACTIVE workers + SandboxConfig protection finalizer).
+	ok := waitUntil(15*time.Second, func() bool {
+		ate.mu.Lock()
+		n := len(ate.workers)
+		allActive := n == 2
+		for _, w := range ate.workers {
+			if w.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_ACTIVE {
+				allActive = false
+			}
+		}
+		ate.mu.Unlock()
+		if !allActive {
+			return false
+		}
+		sc, err := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
+		return err == nil && len(sc.Finalizers) > 0
+	})
+	if !ok {
+		fmt.Println("INVARIANT_VIOLATION: timed out waiting for Phase 1 initial convergence")
+		return
+	}
+	fmt.Println("CHAOS_PHASE1_CONVERGED")
+
+	// Phase 2: Enable storage & ateapi fault injection and drive random chaos.
+	hub.faultPct.Store(faultPct)
+	ate.faultPct.Store(faultPct)
+
+	// 2a. Attempt to delete SandboxConfig/default while WorkerPool uses it (real K8s finalizer keeps it Terminating).
+	for i := 0; i < 5; i++ {
+		if err := ateK8s.AteV1().SandboxConfigs().Delete(ctx, "default", metav1.DeleteOptions{}); err == nil {
+			break
+		}
+	}
+
+	// 2b. Scale WorkerPool to a random target in [1..3] and mutate its labels.
+	targetReplicas := int32(1 + randIntn(3))
+	for i := 0; i < 5; i++ {
+		wp, err := ateK8s.AteV1().WorkerPools("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
+		if err != nil {
+			continue
+		}
+		wp.Spec.Replicas = targetReplicas
+		if wp.Labels == nil {
+			wp.Labels = map[string]string{}
+		}
+		wp.Labels["chaos-gen"] = "v2"
+		if _, err := ateK8s.AteV1().WorkerPools("ate-system").Update(ctx, wp, metav1.UpdateOptions{}); err == nil {
+			break
+		}
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	hub.DropRandomWatch()
+
+	// 2c. Pick a live pod and replace it with the same name and a new UID.
+	if podList, err := k8s.CoreV1().Pods("ate-system").List(ctx, metav1.ListOptions{}); err == nil && len(podList.Items) > 0 {
+		pods := podList.Items
+		sort.Slice(pods, func(i, j int) bool { return pods[i].Name < pods[j].Name })
+		victim := pods[randIntn(len(pods))]
+		if err := k8s.CoreV1().Pods("ate-system").Delete(ctx, victim.Name, metav1.DeleteOptions{}); err == nil {
+			ref := metav1.GetControllerOf(&victim)
+			var rsName string
+			var rsUID types.UID
+			if ref != nil {
+				rsName = ref.Name
+				rsUID = ref.UID
+			}
+			repl := kc.makePod(victim.Namespace, victim.Name, rsName, rsUID, victim.Spec.ServiceAccountName, victim.Labels, true)
+			_, _ = k8s.CoreV1().Pods("ate-system").Create(ctx, repl, metav1.CreateOptions{})
+		}
+	}
+
+	time.Sleep(50 * time.Millisecond)
+
+	// 2d. Inject a terminal (Failed) worker pod.
+	failedPod := kc.makePod("ate-system", fmt.Sprintf("ci-runner-failed-%d", kc.podSeq.Add(1)), "ci-runner-rs", "rs-orphan", "ateworker", map[string]string{"ate.dev/worker-pool": "ci-runner"}, false)
+	failedPod.Status.Phase = corev1.PodFailed
+	for i := 0; i < 5; i++ {
+		if _, err := k8s.CoreV1().Pods("ate-system").Create(ctx, failedPod, metav1.CreateOptions{}); err == nil {
+			break
+		}
+	}
+
+	time.Sleep(50 * time.Millisecond)
+
+	// 2e. Flip a live pod Ready=False -> drop a watch -> Ready=True.
+	var toggledName string
+	if podList, err := k8s.CoreV1().Pods("ate-system").List(ctx, metav1.ListOptions{}); err == nil {
+		var running []corev1.Pod
+		for _, p := range podList.Items {
+			if p.Status.Phase == corev1.PodRunning {
+				running = append(running, p)
+			}
+		}
+		sort.Slice(running, func(i, j int) bool { return running[i].Name < running[j].Name })
+		if len(running) > 0 {
+			p := running[randIntn(len(running))]
+			toggledName = p.Name
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+			_, _ = k8s.CoreV1().Pods("ate-system").UpdateStatus(ctx, &p, metav1.UpdateOptions{})
+		}
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	hub.DropRandomWatch()
+
+	if toggledName != "" {
+		if p, err := k8s.CoreV1().Pods("ate-system").Get(ctx, toggledName, metav1.GetOptions{}); err == nil {
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			_, _ = k8s.CoreV1().Pods("ate-system").UpdateStatus(ctx, p, metav1.UpdateOptions{})
+		}
+	}
+
+	fmt.Println("CHAOS_PHASE2_DONE")
+
+	// Phase 3: Heal faults and wait for full convergence of all live invariants.
+	hub.faultPct.Store(0)
+	ate.faultPct.Store(0)
+
+	var lastViolation string
+	converged := waitUntil(25*time.Second, func() bool {
+		lastViolation = checkLiveInvariants(ctx, k8s, ateK8s, ate, targetReplicas, "v2")
+		return lastViolation == ""
+	})
+	if !converged {
+		fmt.Printf("INVARIANT_VIOLATION: Phase 3 live convergence failed: %s\n", lastViolation)
+		return
+	}
+	fmt.Printf("CHAOS_PHASE3_INVARIANTS_OK replicas=%d\n", targetReplicas)
+
+	// Phase 4: Delete WorkerPool/ci-runner -> GC deletes Deployment/RS/Pods ->
+	// verify zero leaked workers in ateapi AND SandboxConfig/default finalizer released & deleted.
+	_ = ateK8s.AteV1().WorkerPools("ate-system").Delete(ctx, "ci-runner", metav1.DeleteOptions{})
+
+	cleaned := waitUntil(25*time.Second, func() bool {
+		ate.mu.Lock()
+		nWorkers := len(ate.workers)
+		ate.mu.Unlock()
+		if nWorkers != 0 {
+			return false
+		}
+		_, err := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	})
+	if !cleaned {
+		ate.mu.Lock()
+		nWorkers := len(ate.workers)
+		ate.mu.Unlock()
+		_, scErr := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
+		pods, _ := k8s.CoreV1().Pods("ate-system").List(ctx, metav1.ListOptions{})
+		podCount := 0
+		if pods != nil {
+			podCount = len(pods.Items)
+		}
+		fmt.Printf("INVARIANT_VIOLATION: Phase 4 cleanup failed: workers=%d pods=%d scErr=%v\n", nWorkers, podCount, scErr)
+		return
+	}
+	fmt.Println("SCENARIO_PASS")
+}
+
+func main() {
+	ctx := context.Background()
+	caPEM, err := os.ReadFile("/certs/ca.crt")
+	if err != nil {
+		panic(err)
+	}
+	srvCert, err := tls.LoadX509KeyPair("/certs/server.crt", "/certs/server.key")
+	if err != nil {
+		panic(err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caPEM)
+
+	scenario := os.Getenv("K8SSIM_SCENARIO")
+	faultPct := int32(0)
+	if v := os.Getenv("K8SSIM_FAULT_PCT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			faultPct = int32(n)
+		}
+	}
+
+	// 1. Build real k8s.io/apiserver GenericAPIServer over memStorageHub.
+	hub := newMemStorageHub()
+	apiHandler, _, err := buildRealK8sAPIServer(hub)
+	if err != nil {
+		panic(err)
+	}
+
+	// Build in-process client-go clients against the real GenericAPIServer.
+	inProcCfg := &rest.Config{
+		Host:      "https://10.96.0.1:443",
+		Transport: inProcessRoundTripper{handler: apiHandler},
+	}
+	k8sClient, err := kubernetes.NewForConfig(inProcCfg)
+	if err != nil {
+		panic(err)
+	}
+	ateK8sClient, err := ateversioned.NewForConfig(inProcCfg)
+	if err != nil {
+		panic(err)
+	}
+	if err := seedInitialObjects(ctx, k8sClient, ateK8sClient); err != nil {
+		panic(err)
+	}
+
+	// Wrap apiHandler to log external writes for test observability.
+	loggedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHandler.ServeHTTP(w, r)
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+			fmt.Printf("K8S_WRITE method=%s path=%s\n", r.Method, r.URL.Path)
+		}
+	})
+
+	k8sLn, err := net.Listen("tcp", "10.96.0.1:443")
+	if err != nil {
+		panic(err)
+	}
+	k8sTLS := tls.NewListener(k8sLn, &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{srvCert},
+	})
+	go func() {
+		fmt.Println("K8SSIM_READY addr=10.96.0.1:443")
+		if err := http.Serve(k8sTLS, loggedHandler); err != nil {
+			fmt.Fprintf(os.Stderr, "k8s serve: %v\n", err)
+		}
+	}()
+
+	// 2. Start stateful fake ateapi gRPC server on 10.96.0.2:443.
+	ateLn, err := net.Listen("tcp", "10.96.0.2:443")
+	if err != nil {
+		panic(err)
+	}
+	ateSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{srvCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	})))
+	ate := &fakeAteAPI{workers: map[string]*ateapi.Worker{}}
+	ateapi.RegisterControlServer(ateSrv, ate)
+	go func() {
+		fmt.Println("ATEAPI_READY addr=10.96.0.2:443")
+		if err := ateSrv.Serve(ateLn); err != nil {
+			fmt.Fprintf(os.Stderr, "ateapi serve: %v\n", err)
+		}
+	}()
+
+	// 3. Start simulated kube-controller-manager (Deployment/RS/Pod + GC).
+	kc := &kubeControllerSim{k8s: k8sClient, ateK8s: ateK8sClient}
+	go kc.runLoop(ctx)
+
+	if scenario == "chaos" {
+		go runChaosScenario(ctx, hub, k8sClient, ateK8sClient, kc, ate, faultPct)
+	}
+
+	select {}
+}

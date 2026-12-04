@@ -508,7 +508,7 @@ cat client.crt client.key > client-bundle.pem
 fn unmodified_atecontroller_chaos_invariants_multi_seed() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap();
-    let k8ssim_dir = repo_root.join("ci-substrate/uatu");
+    let k8ssim_dir = repo_root.join("ci-substrate/uatu/k8ssim");
 
     let mod_cache = String::from_utf8(
         Command::new("go")
@@ -518,7 +518,8 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
             .stdout,
     )
     .unwrap();
-    let substrate_dir = PathBuf::from(mod_cache.trim()).join("go.ate.dev/substrate@v1.0.1");
+    let mod_cache_path = PathBuf::from(mod_cache.trim());
+    let substrate_dir = mod_cache_path.join("go.ate.dev/substrate@v1.0.1");
     assert!(
         substrate_dir.exists(),
         "expected go.ate.dev/substrate@v1.0.1 at {}",
@@ -663,10 +664,56 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
     cli_bundle.push(b'\n');
     cli_bundle.extend_from_slice(&std::fs::read(certs.join("client.key")).unwrap());
 
-    // Build k8ssim.wasm fresh and reuse cached atecontroller.cwasm.
+    // Prepare temporary wasip1 stubs for the 2 Linux-only files in k8s.io/apiserver's
+    // transitive deps (go-systemd/v22/journal and etcd/client/pkg/v3/fileutil) via -modfile.
+    let stubs_dir = tmp.join("wasistubs");
+    std::fs::create_dir_all(&stubs_dir).unwrap();
+    let go_systemd_dst = stubs_dir.join("go-systemd");
+    let etcd_pkg_dst = stubs_dir.join("etcd-client-pkg");
+    let cp_mod = |src: PathBuf, dst: &std::path::Path| {
+        let st = Command::new("cp")
+            .args(["-r", src.to_str().unwrap(), dst.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success(), "copying {} failed", src.display());
+        let st = Command::new("chmod")
+            .args(["-R", "u+w", dst.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    cp_mod(
+        mod_cache_path.join("github.com/coreos/go-systemd/v22@v22.7.0"),
+        &go_systemd_dst,
+    );
+    std::fs::write(
+        go_systemd_dst.join("journal/journal_unix.go"),
+        "package journal\nimport \"errors\"\nfunc Enabled() bool { return false }\nfunc Send(message string, priority Priority, vars map[string]string) error { return errors.New(\"unsupported\") }\n",
+    )
+    .unwrap();
+    cp_mod(
+        mod_cache_path.join("go.etcd.io/etcd/client/pkg/v3@v3.7.0"),
+        &etcd_pkg_dst,
+    );
+    std::fs::write(
+        etcd_pkg_dst.join("fileutil/lock_flock.go"),
+        "package fileutil\nimport \"os\"\nfunc flockTryLockFile(path string, flag int, perm os.FileMode) (*LockedFile, error) {\n\tf, err := os.OpenFile(path, flag, perm)\n\tif err != nil { return nil, err }\n\treturn &LockedFile{f}, nil\n}\nfunc flockLockFile(path string, flag int, perm os.FileMode) (*LockedFile, error) { return flockTryLockFile(path, flag, perm) }\n",
+    )
+    .unwrap();
+    let wasi_modfile = tmp.join("go.wasip1.mod");
+    let mut go_mod_txt = std::fs::read_to_string(k8ssim_dir.join("go.mod")).unwrap();
+    go_mod_txt.push_str(&format!(
+        "\nreplace (\n\tgithub.com/coreos/go-systemd/v22 => {}\n\tgo.etcd.io/etcd/client/pkg/v3 => {}\n)\n",
+        go_systemd_dst.display(),
+        etcd_pkg_dst.display(),
+    ));
+    std::fs::write(&wasi_modfile, go_mod_txt).unwrap();
+    std::fs::copy(k8ssim_dir.join("go.sum"), tmp.join("go.wasip1.sum")).unwrap();
+
+    // Build real k8s.io/apiserver-backed k8ssim.wasm fresh and reuse cached atecontroller.cwasm.
     let cache_dir = std::env::temp_dir().join("uatu-atectrl-cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
-    let k8ssim_wasm = tmp.join("k8ssim.wasm");
+    let k8ssim_wasm = tmp.join("k8ssim-real.wasm");
     let st = Command::new(&go_bin)
         .current_dir(&k8ssim_dir)
         .env("GOROOT", &goroot_overlay)
@@ -675,14 +722,18 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
         .env("GOARCH", "wasm")
         .args([
             "build",
+            &format!("-modfile={}", wasi_modfile.display()),
             "-ldflags=-s -w",
             "-o",
             k8ssim_wasm.to_str().unwrap(),
-            "./cmd/k8ssim",
+            ".",
         ])
         .status()
         .unwrap();
-    assert!(st.success(), "building k8ssim.wasm failed");
+    assert!(
+        st.success(),
+        "building real k8s.io/apiserver k8ssim.wasm failed"
+    );
 
     let atectrl_wasm = cache_dir.join("atecontroller.wasm");
     if !atectrl_wasm.exists() {
@@ -740,6 +791,10 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                 env: vec![
                     ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
                     ("K8SSIM_FAULT_PCT".to_string(), fault_pct.clone()),
+                    (
+                        "GOLANG_PROTOBUF_REGISTRATION_CONFLICT".to_string(),
+                        "warn".to_string(),
+                    ),
                 ],
                 vfs: k8s_vfs,
             })
