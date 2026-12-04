@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "attrs.go",
         "disk.go",
+        "disk_wasip1.go",
         "grpc.go",
         "invocation.go",
         "log.go",

@@ -367,7 +367,6 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 
 	names := map[string]bool{}
 	totalRunning := 0
-	totalCrashed := 0
 	byState := map[State]int{}
 	for _, a := range owned {
 		names[a.Name] = true
@@ -386,7 +385,6 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 			}
 		case StateCrashed:
 			g.crashed = append(g.crashed, a.Name)
-			totalCrashed++
 		case StateRunning, StateResuming:
 			if a.State == StateRunning && spec.Isolation == platform.IsolationClean && dirty[a.Name] && !busy[a.Name] {
 				g.dirty = append(g.dirty, a.Name)
@@ -452,7 +450,7 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		delete(dirty, name)
 		return nil
 	}
-	revertedCrashed := 0
+	deletedCrashed := 0
 	deletedDirty := 0
 	var errs []error
 	for _, key := range keys {
@@ -490,7 +488,6 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 					continue
 				}
 				g.total++
-				revertedCrashed++
 				if err := clearDirty(name); err != nil {
 					errs = append(errs, err)
 					continue
@@ -503,13 +500,14 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 				errs = append(errs, fmt.Errorf("deleting %s: %w", name, err))
 				continue
 			}
+			deletedCrashed++
 			if err := clearDirty(name); err != nil {
 				errs = append(errs, err)
 			}
 		}
 	}
 
-	total := len(owned) - totalCrashed + revertedCrashed - deletedDirty
+	total := len(owned) - deletedCrashed - deletedDirty
 	plannedTotal := total
 	totalWaking := 0
 	tagActors, hasTagActors := p.cfg.Actors.(TagActors)
