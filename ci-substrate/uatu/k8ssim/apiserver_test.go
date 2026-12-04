@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"net/http/httptest"
 	"testing"
 
@@ -15,7 +14,7 @@ import (
 )
 
 func TestRealAPIServerSmoke(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	hub := newMemStorageHub()
 	h, _, err := buildRealK8sAPIServer(hub)
 	if err != nil {

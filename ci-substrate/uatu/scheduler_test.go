@@ -118,7 +118,7 @@ func TestUatuSchedulerMultiTenant(t *testing.T) {
 	// Queue a low-priority job then an urgent-priority job for tenant-a, plus
 	// a job for tenant-b with the same digest as tenant-a's shared action.
 	hLow := startExec(instA, tokA, dLow, 10, false)
-	hUrgent := startExec(instA, tokA, dUrgent, -5, false)
+	startExec(instA, tokA, dUrgent, -5, false)
 	hSharedA1 := startExec(instA, tokA, dShared, 0, false)
 	hSharedA2 := startExec(instA, tokA, dShared, 0, false) // must merge with hSharedA1
 	hSharedB := startExec(instB, tokB, dShared, 0, false)  // different tenant: must NOT merge
@@ -418,6 +418,4 @@ func TestUatuSchedulerMultiTenant(t *testing.T) {
 	for _, h := range handles {
 		<-h.errCh
 	}
-	_ = hUrgent
-	_ = hEvicted
 }

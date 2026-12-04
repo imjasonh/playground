@@ -46,7 +46,7 @@ rules:
 // in-process without TCP sockets.
 type inProcExecuteStream struct {
 	grpc.ServerStream
-	ctx  context.Context
+	ctx  context.Context // pasta:ignore
 	mu   sync.Mutex
 	ops  []*longrunning.Operation
 	done chan struct{}
@@ -260,7 +260,6 @@ func TestUatuPoolSubstrateLifecycle(t *testing.T) {
 		return p
 	}
 	pool := newPool()
-	_ = actors
 
 	type trackedExec struct {
 		salt   string

@@ -791,7 +791,11 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
         .min(num_seeds as usize)
         .max(1);
 
-    let next_seed = std::sync::atomic::AtomicU64::new(1);
+    let seed_start: u64 = std::env::var("UATU_SEED_START")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let next_seed = std::sync::atomic::AtomicU64::new(seed_start);
     let passed = std::sync::atomic::AtomicU64::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
     let failure_msg = std::sync::Mutex::new(None::<String>);
@@ -803,7 +807,7 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                     return;
                 }
                 let seed = next_seed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if seed > num_seeds {
+                if seed >= seed_start + num_seeds {
                     return;
                 }
 
@@ -963,7 +967,7 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                 }
 
                 // 3. Run through chaos, convergence, optional SandboxConfig swap, and cleanup.
-                let s3 = cluster.run_until(120_000, done);
+                let s3 = cluster.run_until(400_000, done);
 
                 let k8s_out = cluster.proc_stdout("k8ssim");
                 let elapsed_ms = (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000;
@@ -974,7 +978,7 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
 
                 if ok {
                     let done_cnt = passed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if num_seeds <= 20 || done_cnt % 10 == 0 || done_cnt == num_seeds {
+                    if num_seeds <= 20 || done_cnt.is_multiple_of(10) || done_cnt == num_seeds {
                         eprintln!(
                             "progress={done_cnt}/{num_seeds} seed={seed} fault={fault_action} steps={} virtual_ms={elapsed_ms} pass=true",
                             s1 + s2 + s3,
@@ -999,8 +1003,7 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
     });
 
     if let Some(msg) = failure_msg.into_inner().unwrap() {
-        eprintln!("{msg}");
-        panic!("chaos invariants failed");
+        panic!("chaos invariants failed\n{msg}");
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

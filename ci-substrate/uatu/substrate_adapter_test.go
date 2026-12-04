@@ -45,7 +45,6 @@ func TestUatuSubstrateAdapterAndDirectory(t *testing.T) {
 	actors.SetEnvTemplate(envTmpl)
 	dir := substrate.NewDirectory(ctrl)
 
-	var created []string
 	var retriedEgress bool
 	var deletedMissing bool
 
@@ -72,7 +71,6 @@ func TestUatuSubstrateAdapterAndDirectory(t *testing.T) {
 			cluster.faults.egressFailChance = 50
 			retriedEgress = true
 		}
-		created = append(created, name)
 
 		// Verify Directory.InAtespace finds the actor's UID across pages.
 		cluster.mu.Lock()
@@ -119,5 +117,4 @@ func TestUatuSubstrateAdapterAndDirectory(t *testing.T) {
 	uatu.Sometimes("retried_interrupted_create", retriedEgress)
 	uatu.Sometimes("deleted_missing_idempotently", deletedMissing)
 	uatu.Sometimes("adapter_list_paginated", cluster.listPaginated)
-	_ = created
 }

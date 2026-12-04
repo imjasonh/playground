@@ -495,7 +495,7 @@ func (s *k8sStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p = "/"
 	}
 	if s.verbose {
-		fmt.Printf("K8S_REQ %s %s?%s accept=%s\n", r.Method, p, r.URL.RawQuery, r.Header.Get("Accept"))
+		outf("K8S_REQ %s %s?%s accept=%s\n", r.Method, p, r.URL.RawQuery, r.Header.Get("Accept"))
 	}
 	w.Header().Set("Content-Type", "application/json")
 
@@ -654,7 +654,7 @@ func (s *k8sStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		saved := s.putLocked(gvr, key, obj)
 		s.mu.Unlock()
-		fmt.Printf("K8S_WRITE method=POST gvr=%s key=%s\n", gvr, key)
+		outf("K8S_WRITE method=POST gvr=%s key=%s\n", gvr, key)
 		w.WriteHeader(http.StatusCreated)
 		writeJSON(w, saved)
 		return
@@ -727,7 +727,7 @@ func (s *k8sStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		saved := s.putLocked(gvr, key, merged)
 		s.mu.Unlock()
-		fmt.Printf("K8S_WRITE method=%s gvr=%s key=%s sub=%s\n", r.Method, gvr, key, sub)
+		outf("K8S_WRITE method=%s gvr=%s key=%s sub=%s\n", r.Method, gvr, key, sub)
 		writeJSON(w, saved)
 		return
 
@@ -764,7 +764,7 @@ func (s *k8sStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		deleted, _ := s.deleteLocked(gvr, key)
 		s.mu.Unlock()
-		fmt.Printf("K8S_WRITE method=DELETE gvr=%s key=%s\n", gvr, key)
+		outf("K8S_WRITE method=DELETE gvr=%s key=%s\n", gvr, key)
 		writeJSON(w, deleted)
 		return
 	}
@@ -1020,7 +1020,7 @@ func (f *fakeAteAPI) ListWorkers(_ context.Context, _ *ateapi.ListWorkersRequest
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	fmt.Println("ATEAPI_RPC method=ListWorkers")
+	outln("ATEAPI_RPC method=ListWorkers")
 	var out []*ateapi.Worker
 	for _, w := range f.workers {
 		out = append(out, f.cloneWorker(w))
@@ -1060,7 +1060,7 @@ func (f *fakeAteAPI) CreateWorker(_ context.Context, req *ateapi.CreateWorkerReq
 	w.Metadata.Version = f.ver
 	w.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_UNAVAILABLE}
 	f.workers[name] = w
-	fmt.Printf("ATEAPI_RPC method=CreateWorker name=%s\n", name)
+	outf("ATEAPI_RPC method=CreateWorker name=%s\n", name)
 	return f.cloneWorker(w), nil
 }
 
@@ -1082,7 +1082,7 @@ func (f *fakeAteAPI) UpdateWorker(_ context.Context, req *ateapi.UpdateWorkerReq
 	f.ver++
 	cur.Labels = maps.Clone(in.GetLabels())
 	cur.Metadata.Version = f.ver
-	fmt.Printf("ATEAPI_RPC method=UpdateWorker name=%s\n", name)
+	outf("ATEAPI_RPC method=UpdateWorker name=%s\n", name)
 	return f.cloneWorker(cur), nil
 }
 
@@ -1100,7 +1100,7 @@ func (f *fakeAteAPI) MarkWorkerAvailable(_ context.Context, req *ateapi.MarkWork
 	f.ver++
 	cur.Metadata.Version = f.ver
 	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_ACTIVE}
-	fmt.Printf("ATEAPI_RPC method=MarkWorkerAvailable name=%s\n", name)
+	outf("ATEAPI_RPC method=MarkWorkerAvailable name=%s\n", name)
 	return &ateapi.MarkWorkerAvailableResponse{Worker: f.cloneWorker(cur)}, nil
 }
 
@@ -1118,7 +1118,7 @@ func (f *fakeAteAPI) MarkWorkerUnavailable(_ context.Context, req *ateapi.MarkWo
 	f.ver++
 	cur.Metadata.Version = f.ver
 	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_UNAVAILABLE}
-	fmt.Printf("ATEAPI_RPC method=MarkWorkerUnavailable name=%s\n", name)
+	outf("ATEAPI_RPC method=MarkWorkerUnavailable name=%s\n", name)
 	return &ateapi.MarkWorkerUnavailableResponse{Worker: f.cloneWorker(cur)}, nil
 }
 
@@ -1136,7 +1136,7 @@ func (f *fakeAteAPI) DrainWorker(_ context.Context, req *ateapi.DrainWorkerReque
 	f.ver++
 	cur.Metadata.Version = f.ver
 	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_DRAINING}
-	fmt.Printf("ATEAPI_RPC method=DrainWorker name=%s\n", name)
+	outf("ATEAPI_RPC method=DrainWorker name=%s\n", name)
 	return &ateapi.DrainWorkerResponse{Worker: f.cloneWorker(cur)}, nil
 }
 
@@ -1152,7 +1152,7 @@ func (f *fakeAteAPI) DeleteWorker(_ context.Context, req *ateapi.DeleteWorkerReq
 		return nil, status.Error(codes.NotFound, "worker not found")
 	}
 	delete(f.workers, name)
-	fmt.Printf("ATEAPI_RPC method=DeleteWorker name=%s\n", name)
+	outf("ATEAPI_RPC method=DeleteWorker name=%s\n", name)
 	return f.cloneWorker(w), nil
 }
 
@@ -1263,10 +1263,10 @@ func runChaosScenario(store *k8sStore, ate *fakeAteAPI, faultPct int32) {
 		return sc != nil && hasFinalizers(sc)
 	})
 	if !ok {
-		fmt.Println("INVARIANT_VIOLATION: timed out waiting for Phase 1 initial convergence")
+		outln("INVARIANT_VIOLATION: timed out waiting for Phase 1 initial convergence")
 		return
 	}
-	fmt.Println("CHAOS_PHASE1_CONVERGED")
+	outln("CHAOS_PHASE1_CONVERGED")
 
 	// Phase 2: Enable fault injection and drive random K8s + pod + SandboxConfig chaos.
 	store.faultPct.Store(faultPct)
@@ -1395,7 +1395,7 @@ func runChaosScenario(store *k8sStore, ate *fakeAteAPI, faultPct int32) {
 	}
 	store.mu.Unlock()
 
-	fmt.Println("CHAOS_PHASE2_DONE")
+	outln("CHAOS_PHASE2_DONE")
 
 	// Phase 3: Heal faults and wait for full convergence of all live invariants.
 	store.faultPct.Store(0)
@@ -1407,10 +1407,10 @@ func runChaosScenario(store *k8sStore, ate *fakeAteAPI, faultPct int32) {
 		return lastViolation == ""
 	})
 	if !converged {
-		fmt.Printf("INVARIANT_VIOLATION: Phase 3 live convergence failed: %s\n", lastViolation)
+		outf("INVARIANT_VIOLATION: Phase 3 live convergence failed: %s\n", lastViolation)
 		return
 	}
-	fmt.Printf("CHAOS_PHASE3_INVARIANTS_OK replicas=%d\n", targetReplicas)
+	outf("CHAOS_PHASE3_INVARIANTS_OK replicas=%d\n", targetReplicas)
 
 	// Phase 4: Delete WorkerPool/ci-runner -> cascading delete of Deployment & Pods ->
 	// verify zero leaked workers in ateapi AND SandboxConfig/default finalizer released & deleted.
@@ -1439,10 +1439,10 @@ func runChaosScenario(store *k8sStore, ate *fakeAteAPI, faultPct int32) {
 		ate.mu.Lock()
 		workerCount := len(ate.workers)
 		ate.mu.Unlock()
-		fmt.Printf("INVARIANT_VIOLATION: Phase 4 cleanup failed: workers=%d pods=%d sandboxConfigStillExists=%v\n", workerCount, podCount, scExists)
+		outf("INVARIANT_VIOLATION: Phase 4 cleanup failed: workers=%d pods=%d sandboxConfigStillExists=%v\n", workerCount, podCount, scExists)
 		return
 	}
-	fmt.Println("SCENARIO_PASS")
+	outln("SCENARIO_PASS")
 }
 
 func main() {
@@ -1477,7 +1477,7 @@ func main() {
 		Certificates: []tls.Certificate{srvCert},
 	})
 	go func() {
-		fmt.Println("K8SSIM_READY addr=10.96.0.1:443")
+		outln("K8SSIM_READY addr=10.96.0.1:443")
 		if err := http.Serve(k8sTLS, store); err != nil {
 			fmt.Fprintf(os.Stderr, "k8s serve: %v\n", err)
 		}
@@ -1497,7 +1497,7 @@ func main() {
 	ate := &fakeAteAPI{workers: map[string]*ateapi.Worker{}}
 	ateapi.RegisterControlServer(ateSrv, ate)
 	go func() {
-		fmt.Println("ATEAPI_READY addr=10.96.0.2:443")
+		outln("ATEAPI_READY addr=10.96.0.2:443")
 		if err := ateSrv.Serve(ateLn); err != nil {
 			fmt.Fprintf(os.Stderr, "ateapi serve: %v\n", err)
 		}
@@ -1509,3 +1509,9 @@ func main() {
 
 	select {}
 }
+
+// outln and outf write the simulator's protocol lines (ATEAPI_RPC, CHAOS_*,
+// INVARIANT_VIOLATION, ...) to stdout, which the uatu harness scans.
+func outln(a ...any) { fmt.Println(a...) } // pasta:ignore
+
+func outf(format string, a ...any) { fmt.Printf(format, a...) } // pasta:ignore

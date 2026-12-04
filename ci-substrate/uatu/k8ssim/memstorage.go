@@ -224,8 +224,7 @@ func (w *memWatcher) sendEvent(ev historyEvent) {
 		curObj = obj
 	}
 	if len(ev.prev) > 0 {
-		obj, _, err := w.codec.Decode(ev.prev, nil, w.newFunc())
-		if err == nil {
+		if obj, _, err := w.codec.Decode(ev.prev, nil, w.newFunc()); err == nil {
 			prevObj = obj
 		}
 	}
