@@ -554,11 +554,11 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
         assert!(st.success(), "openssl {:?} failed", args);
     };
     run_ssl(&[
-        "ecparam",
-        "-name",
-        "prime256v1",
-        "-genkey",
-        "-noout",
+        "genpkey",
+        "-algorithm",
+        "EC",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
         "-out",
         "ca.key",
     ]);
@@ -583,11 +583,11 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
     )
     .unwrap();
     run_ssl(&[
-        "ecparam",
-        "-name",
-        "prime256v1",
-        "-genkey",
-        "-noout",
+        "genpkey",
+        "-algorithm",
+        "EC",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
         "-out",
         "server.key",
     ]);
@@ -620,11 +620,11 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
     ]);
     std::fs::write(certs.join("cli.ext"), "extendedKeyUsage=clientAuth\n").unwrap();
     run_ssl(&[
-        "ecparam",
-        "-name",
-        "prime256v1",
-        "-genkey",
-        "-noout",
+        "genpkey",
+        "-algorithm",
+        "EC",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
         "-out",
         "client.key",
     ]);

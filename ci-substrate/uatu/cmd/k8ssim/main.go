@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -165,18 +166,36 @@ func (s *k8sStore) putLocked(gvr, key string, obj map[string]any) map[string]any
 		md = map[string]any{}
 		cp["metadata"] = md
 	}
-	rv := s.nextRVLocked()
-	md["resourceVersion"] = rv
-	if md["uid"] == nil || md["uid"] == "" {
-		md["uid"] = "uid-" + rv
-	}
 
 	// K8s finalizer completion: if deletionTimestamp is set and all finalizers
 	// are now gone, remove the object and emit DELETED.
 	if isDeleting(cp) && !hasFinalizers(cp) {
+		rv := s.nextRVLocked()
+		md["resourceVersion"] = rv
 		delete(s.objects[gvr], key)
 		s.broadcastLocked(gvr, watchEvent{Type: "DELETED", Object: cloneMap(cp)})
 		return cloneMap(cp)
+	}
+
+	if existing, existed := s.objects[gvr][key]; existed {
+		emd, _ := existing["metadata"].(map[string]any)
+		if (md["uid"] == nil || md["uid"] == "") && emd != nil && emd["uid"] != nil {
+			md["uid"] = emd["uid"]
+		}
+		if emd != nil && emd["resourceVersion"] != nil {
+			md["resourceVersion"] = emd["resourceVersion"]
+		}
+		bOld, _ := json.Marshal(existing)
+		bNew, _ := json.Marshal(cp)
+		if bytes.Equal(bOld, bNew) {
+			return cloneMap(existing)
+		}
+	}
+
+	rv := s.nextRVLocked()
+	md["resourceVersion"] = rv
+	if md["uid"] == nil || md["uid"] == "" {
+		md["uid"] = "uid-" + rv
 	}
 
 	_, existed := s.objects[gvr][key]
