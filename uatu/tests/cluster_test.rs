@@ -241,271 +241,21 @@ func main() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[test]
-#[ignore = "compiles unmodified go.ate.dev/substrate/cmd/atecontroller (~30s)"]
-fn unmodified_atecontroller_runs_against_simulated_k8s_in_uatu_cluster() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let k8ssim_mod_dir = repo_root.join("ci-substrate/uatu");
-    let substrate_dir = PathBuf::from(
-        String::from_utf8(
-            Command::new("go")
-                .current_dir(&k8ssim_mod_dir)
-                .args(["list", "-m", "-f", "{{.Dir}}", "go.ate.dev/substrate"])
-                .output()
-                .expect("go list go.ate.dev/substrate")
-                .stdout,
-        )
-        .unwrap()
-        .trim(),
-    );
-    assert!(
-        substrate_dir.exists(),
-        "go.ate.dev/substrate module dir not found at {}",
-        substrate_dir.display()
-    );
-
-    let tmp = std::env::temp_dir().join(format!("uatu-atectrl-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-
-    // 1. Generate self-signed CA, server cert (10.96.0.1 / 10.96.0.2 / api.ate-system.svc),
-    //    and client cert+key bundle using openssl.
-    let cert_script = r#"
-set -euo pipefail
-cd "$1"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key -out ca.crt -days 3650 -subj "/CN=uatu-ca" 2>/dev/null
-cat > srv.ext <<EOF
-subjectAltName=IP:10.96.0.1,IP:10.96.0.2,DNS:api.ate-system.svc,DNS:kubernetes.default.svc
-extendedKeyUsage=serverAuth
-EOF
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout server.key -out server.csr -subj "/CN=api.ate-system.svc" 2>/dev/null
-openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 3650 -extfile srv.ext 2>/dev/null
-cat > cli.ext <<EOF
-extendedKeyUsage=clientAuth
-EOF
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout client.key -out client.csr -subj "/CN=atecontroller" 2>/dev/null
-openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out client.crt -days 3650 -extfile cli.ext 2>/dev/null
-cat client.crt client.key > client-bundle.pem
-"#;
-    let st = Command::new("bash")
-        .args(["-c", cert_script, "--", tmp.to_str().unwrap()])
-        .status()
-        .expect("openssl cert gen");
-    assert!(st.success(), "openssl cert generation failed");
-
-    let ca_pem = std::fs::read(tmp.join("ca.crt")).unwrap();
-    let srv_crt = std::fs::read(tmp.join("server.crt")).unwrap();
-    let srv_key = std::fs::read(tmp.join("server.key")).unwrap();
-    let cli_bundle = std::fs::read(tmp.join("client-bundle.pem")).unwrap();
-
-    let cache_dir = std::env::temp_dir().join("uatu-atectrl-cache");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    let k8ssim_wasm = cache_dir.join("k8ssim.wasm");
-    let atectrl_wasm = cache_dir.join("atecontroller.wasm");
-    let atectrl_cwasm = cache_dir.join("atecontroller.cwasm");
-
-    // 2. Build k8ssim and UNMODIFIED cmd/atecontroller with the uatu GOROOT netoverlay.
-    let k8s_goroot = PathBuf::from(
-        String::from_utf8(
-            Command::new("go")
-                .current_dir(&k8ssim_mod_dir)
-                .args(["env", "GOROOT"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim(),
-    );
-    let k8s_overlay = tmp.join("goroot-k8s");
-    prepare_net_overlay_goroot(&k8s_goroot, &k8s_overlay);
-    let st = Command::new(k8s_overlay.join("bin/go"))
-        .current_dir(&k8ssim_mod_dir)
-        .env("GOROOT", &k8s_overlay)
-        .env("GOTOOLCHAIN", "local")
-        .env("GOOS", "wasip1")
-        .env("GOARCH", "wasm")
-        .args([
-            "build",
-            "-ldflags=-s -w",
-            "-o",
-            k8ssim_wasm.to_str().unwrap(),
-            "./cmd/k8ssim",
-        ])
-        .status()
-        .unwrap();
-    assert!(st.success(), "building k8ssim.wasm failed");
-
-    if !atectrl_wasm.exists() {
-        let sub_goroot = PathBuf::from(
-            String::from_utf8(
-                Command::new("go")
-                    .current_dir(&substrate_dir)
-                    .args(["env", "GOROOT"])
-                    .output()
-                    .unwrap()
-                    .stdout,
-            )
-            .unwrap()
-            .trim(),
-        );
-        let sub_overlay = tmp.join("goroot-sub");
-        prepare_net_overlay_goroot(&sub_goroot, &sub_overlay);
-        let st = Command::new(sub_overlay.join("bin/go"))
-            .current_dir(&substrate_dir)
-            .env("GOROOT", &sub_overlay)
-            .env("GOTOOLCHAIN", "local")
-            .env("GOOS", "wasip1")
-            .env("GOARCH", "wasm")
-            .args([
-                "build",
-                "-ldflags=-s -w",
-                "-o",
-                atectrl_wasm.to_str().unwrap(),
-                "./cmd/atecontroller",
-            ])
-            .status()
-            .unwrap();
-        assert!(
-            st.success(),
-            "building unmodified atecontroller.wasm failed"
-        );
-    }
-
-    // 3. Boot both Wasm processes inside uatu::Cluster.
-    let engine = Cluster::new_engine().unwrap();
-    let k8s_mod = Cluster::compile_file(&engine, &k8ssim_wasm).unwrap();
-    let ate_mod = if atectrl_cwasm.exists() {
-        unsafe { wasmtime::Module::deserialize_file(&engine, &atectrl_cwasm).unwrap() }
-    } else {
-        let m = Cluster::compile_file(&engine, &atectrl_wasm).unwrap();
-        let _ = std::fs::write(&atectrl_cwasm, m.serialize().unwrap());
-        m
-    };
-
-    let mut cluster = Cluster::new(engine, 1);
-
-    let mut k8s_vfs = Vfs::new();
-    k8s_vfs.write_file("/certs/ca.crt", ca_pem.clone());
-    k8s_vfs.write_file("/certs/server.crt", srv_crt);
-    k8s_vfs.write_file("/certs/server.key", srv_key);
-    cluster
-        .spawn(ProcessSpec {
-            name: "k8ssim".to_string(),
-            module: k8s_mod,
-            args: vec!["k8ssim".to_string()],
-            env: vec![],
-            vfs: k8s_vfs,
-        })
-        .unwrap();
-
-    let mut ate_vfs = Vfs::new();
-    ate_vfs.write_file(
-        "/var/run/secrets/kubernetes.io/serviceaccount/token",
-        b"k8s-sa-token".to_vec(),
-    );
-    ate_vfs.write_file(
-        "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
-        ca_pem.clone(),
-    );
-    ate_vfs.write_file("/run/ate/ca.crt", ca_pem);
-    ate_vfs.write_file("/run/ate/client-bundle.pem", cli_bundle);
-    cluster
-        .spawn(ProcessSpec {
-            name: "atecontroller".to_string(),
-            module: ate_mod,
-            args: vec![
-                "atecontroller".to_string(),
-                "--ateapi-conn-spec=passthrough:///10.96.0.2:443".to_string(),
-                "--ateapi-ca-file=/run/ate/ca.crt".to_string(),
-                "--ateapi-client-cert=/run/ate/client-bundle.pem".to_string(),
-                "--ateapi-server-name=api.ate-system.svc".to_string(),
-                "--dns-egress-policy=enforce-in-atunnel".to_string(),
-                "--log-level=debug".to_string(),
-            ],
-            env: vec![
-                (
-                    "KUBERNETES_SERVICE_HOST".to_string(),
-                    "10.96.0.1".to_string(),
-                ),
-                ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
-                ("POD_NAMESPACE".to_string(), "ate-system".to_string()),
-                ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
-                ("OTEL_METRICS_EXPORTER".to_string(), "none".to_string()),
-            ],
-            vfs: ate_vfs,
-        })
-        .unwrap();
-
-    let steps = cluster.run_until(10_000, |c| {
-        c.proc_stdout("k8ssim").contains("gvr=apps/v1/deployments")
-            || c.proc_exit("atecontroller").is_some()
-            || c.proc_trap("atecontroller").is_some()
-            || c.proc_trap("k8ssim").is_some()
-    });
-
-    let k8s_out = cluster.proc_stdout("k8ssim");
-    let k8s_err = cluster.proc_stderr("k8ssim");
-    let ate_out = cluster.proc_stdout("atecontroller");
-    let ate_err = cluster.proc_stderr("atecontroller");
-    let ks = cluster.proc_state("k8ssim").unwrap();
-    let as_ = cluster.proc_state("atecontroller").unwrap();
-    eprintln!(
-        "=== steps={steps} virtual_elapsed_ms={} ===",
-        (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000,
-    );
-    eprintln!(
-        "k8ssim: polls={} sleep={} now={} fd={} sched_yield={} reads={} (again={}) writes={}",
-        ks.polls,
-        ks.poll_oneoff_sleep,
-        ks.poll_oneoff_now,
-        ks.poll_oneoff_fd,
-        ks.sched_yields,
-        ks.net_reads,
-        ks.net_read_again,
-        ks.net_writes
-    );
-    eprintln!(
-        "atectrl: polls={} sleep={} now={} fd={} sched_yield={} reads={} (again={}) writes={}",
-        as_.polls,
-        as_.poll_oneoff_sleep,
-        as_.poll_oneoff_now,
-        as_.poll_oneoff_fd,
-        as_.sched_yields,
-        as_.net_reads,
-        as_.net_read_again,
-        as_.net_writes
-    );
-    eprintln!("=== k8ssim stdout ===\n{k8s_out}");
-    eprintln!("=== k8ssim stderr ===\n{k8s_err}");
-    eprintln!(
-        "=== atecontroller exit={:?} trap={:?} ===",
-        cluster.proc_exit("atecontroller"),
-        cluster.proc_trap("atecontroller")
-    );
-    eprintln!("=== atecontroller stdout ===\n{ate_out}");
-    eprintln!("=== atecontroller stderr ===\n{ate_err}");
-
-    assert_eq!(cluster.proc_trap("k8ssim"), None);
-    assert_eq!(cluster.proc_trap("atecontroller"), None);
-    assert!(
-        k8s_out.contains("ATEAPI_RPC method=ListWorkers"),
-        "expected unmodified atecontroller to call ListWorkers over mTLS gRPC to simulated ateapi"
-    );
-    assert!(
-        k8s_out.contains("gvr=apps/v1/deployments"),
-        "expected unmodified atecontroller to reconcile WorkerPool into an apps/v1 Deployment"
-    );
-
-    let _ = std::fs::remove_dir_all(&tmp);
+/// Everything the real-`k8s.io/apiserver` simulator tests share: one PKI, the
+/// `k8ssim` and unmodified `atecontroller` Wasm modules (built once and cached
+/// under the temp dir), and the helpers that boot them into a `Cluster`.
+struct SimEnv {
+    engine: wasmtime::Engine,
+    k8ssim_mod: wasmtime::Module,
+    atectrl_mod: wasmtime::Module,
+    ca_pem: Vec<u8>,
+    srv_crt: Vec<u8>,
+    srv_key: Vec<u8>,
+    cli_bundle: Vec<u8>,
+    tmp: PathBuf,
 }
 
-#[test]
-#[ignore = "compiles unmodified atecontroller from module cache and runs multi-seed chaos fuzzing"]
-fn unmodified_atecontroller_chaos_invariants_multi_seed() {
+fn setup_sim_env(tag: &str) -> SimEnv {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap();
     let k8ssim_dir = repo_root.join("ci-substrate/uatu/k8ssim");
@@ -526,7 +276,7 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
         substrate_dir.display()
     );
 
-    let tmp = std::env::temp_dir().join(format!("uatu-atectrl-chaos-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("uatu-atectrl-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
@@ -779,6 +529,174 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
         std::fs::write(&atectrl_cwasm, m.serialize().unwrap()).unwrap();
         m
     };
+    SimEnv {
+        engine,
+        k8ssim_mod,
+        atectrl_mod,
+        ca_pem,
+        srv_crt,
+        srv_key,
+        cli_bundle,
+        tmp,
+    }
+}
+
+impl SimEnv {
+    /// Boots `k8ssim` and waits until both its Kubernetes API (`K8SSIM_READY`)
+    /// and ateapi (`ATEAPI_READY`) listeners are up. Returns an error message
+    /// if it trapped or exited first.
+    fn spawn_k8ssim(
+        &self,
+        cluster: &mut Cluster,
+        env: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let mut vfs = Vfs::new();
+        vfs.write_file("/certs/ca.crt", self.ca_pem.clone());
+        vfs.write_file("/certs/server.crt", self.srv_crt.clone());
+        vfs.write_file("/certs/server.key", self.srv_key.clone());
+        let mut env = env;
+        // etcd's versionpb and ateapi/v1 both register extension 50000 on
+        // google.protobuf.MessageOptions while sharing one binary.
+        env.push((
+            "GOLANG_PROTOBUF_REGISTRATION_CONFLICT".to_string(),
+            "warn".to_string(),
+        ));
+        cluster
+            .spawn(ProcessSpec {
+                name: "k8ssim".to_string(),
+                module: self.k8ssim_mod.clone(),
+                args: vec!["k8ssim".to_string()],
+                env,
+                vfs,
+            })
+            .unwrap();
+        cluster.run_until(5_000, |c| {
+            let out = c.proc_stdout("k8ssim");
+            (out.contains("K8SSIM_READY") && out.contains("ATEAPI_READY"))
+                || c.proc_trap("k8ssim").is_some()
+                || c.proc_exit("k8ssim").is_some()
+        });
+        if cluster.proc_trap("k8ssim").is_some()
+            || !cluster.proc_stdout("k8ssim").contains("K8SSIM_READY")
+        {
+            return Err(format!(
+                "k8ssim boot failed: trap={:?} stdout={} stderr={}",
+                cluster.proc_trap("k8ssim"),
+                cluster.proc_stdout("k8ssim"),
+                cluster.proc_stderr("k8ssim"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Boots the unmodified `cmd/atecontroller` pointed at `k8ssim`.
+    fn spawn_atecontroller(&self, cluster: &mut Cluster, log_level: &str) {
+        let mut vfs = Vfs::new();
+        vfs.write_file(
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            b"k8s-sa-token".to_vec(),
+        );
+        vfs.write_file(
+            "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+            self.ca_pem.clone(),
+        );
+        vfs.write_file("/run/ate/ca.crt", self.ca_pem.clone());
+        vfs.write_file("/run/ate/client-bundle.pem", self.cli_bundle.clone());
+        cluster
+            .spawn(ProcessSpec {
+                name: "atecontroller".to_string(),
+                module: self.atectrl_mod.clone(),
+                args: vec![
+                    "atecontroller".to_string(),
+                    "--ateapi-conn-spec=passthrough:///10.96.0.2:443".to_string(),
+                    "--ateapi-ca-file=/run/ate/ca.crt".to_string(),
+                    "--ateapi-client-cert=/run/ate/client-bundle.pem".to_string(),
+                    "--ateapi-server-name=api.ate-system.svc".to_string(),
+                    "--dns-egress-policy=enforce-in-atunnel".to_string(),
+                    format!("--log-level={log_level}"),
+                ],
+                env: vec![
+                    (
+                        "KUBERNETES_SERVICE_HOST".to_string(),
+                        "10.96.0.1".to_string(),
+                    ),
+                    ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
+                    ("POD_NAMESPACE".to_string(), "ate-system".to_string()),
+                    ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
+                    ("OTEL_METRICS_EXPORTER".to_string(), "none".to_string()),
+                ],
+                vfs,
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "compiles unmodified go.ate.dev/substrate/cmd/atecontroller (~30s)"]
+fn unmodified_atecontroller_runs_against_simulated_k8s_in_uatu_cluster() {
+    // Smoke test: the chaos scenario with fault injection off, up to Phase 1
+    // convergence (WorkerPools reconciled to Deployments, workers registered
+    // with ateapi, the pre-seeded orphan worker deleted).
+    let env = setup_sim_env("smoke");
+    let mut cluster = Cluster::new(env.engine.clone(), 1);
+    env.spawn_k8ssim(
+        &mut cluster,
+        vec![
+            ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
+            ("K8SSIM_FAULT_PCT".to_string(), "0".to_string()),
+        ],
+    )
+    .unwrap();
+    env.spawn_atecontroller(&mut cluster, "debug");
+
+    let steps = cluster.run_until(40_000, |c| {
+        c.proc_stdout("k8ssim").contains("CHAOS_PHASE1_CONVERGED")
+            || c.proc_stdout("k8ssim").contains("INVARIANT_VIOLATION")
+            || c.proc_exit("atecontroller").is_some()
+            || c.proc_trap("atecontroller").is_some()
+            || c.proc_trap("k8ssim").is_some()
+    });
+
+    let k8s_out = cluster.proc_stdout("k8ssim");
+    eprintln!(
+        "=== steps={steps} virtual_elapsed_ms={} ===",
+        (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000,
+    );
+    for name in ["k8ssim", "atecontroller"] {
+        eprintln!(
+            "{name}: {}",
+            cluster.proc_state(name).unwrap().counters_summary()
+        );
+    }
+    let ok = k8s_out.contains("CHAOS_PHASE1_CONVERGED")
+        && k8s_out.contains("ATEAPI_RPC method=ListWorkers")
+        && cluster.proc_trap("k8ssim").is_none()
+        && cluster.proc_trap("atecontroller").is_none()
+        && cluster.proc_exit("atecontroller").is_none();
+    if !ok {
+        eprintln!("=== k8ssim stdout ===\n{k8s_out}");
+        eprintln!("=== k8ssim stderr ===\n{}", cluster.proc_stderr("k8ssim"));
+        eprintln!(
+            "=== atecontroller exit={:?} trap={:?} ===\n{}\n{}",
+            cluster.proc_exit("atecontroller"),
+            cluster.proc_trap("atecontroller"),
+            cluster.proc_stdout("atecontroller"),
+            cluster.proc_stderr("atecontroller"),
+        );
+    }
+    assert!(
+        ok,
+        "unmodified atecontroller did not converge against k8ssim"
+    );
+
+    let _ = std::fs::remove_dir_all(&env.tmp);
+}
+
+#[test]
+#[ignore = "compiles unmodified atecontroller from module cache and runs multi-seed chaos fuzzing"]
+fn unmodified_atecontroller_chaos_invariants_multi_seed() {
+    let env = setup_sim_env("chaos");
+    let engine = env.engine.clone();
 
     let num_seeds: u64 = std::env::var("UATU_SEEDS")
         .ok()
@@ -813,85 +731,18 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
 
                 let mut cluster = Cluster::new(engine.clone(), seed);
 
-                let mut k8s_vfs = Vfs::new();
-                k8s_vfs.write_file("/certs/ca.crt", ca_pem.clone());
-                k8s_vfs.write_file("/certs/server.crt", srv_crt.clone());
-                k8s_vfs.write_file("/certs/server.key", srv_key.clone());
-                cluster
-                    .spawn(ProcessSpec {
-                        name: "k8ssim".to_string(),
-                        module: k8ssim_mod.clone(),
-                        args: vec!["k8ssim".to_string()],
-                        env: vec![
-                            ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
-                            ("K8SSIM_FAULT_PCT".to_string(), fault_pct.clone()),
-                            (
-                                "GOLANG_PROTOBUF_REGISTRATION_CONFLICT".to_string(),
-                                "warn".to_string(),
-                            ),
-                        ],
-                        vfs: k8s_vfs,
-                    })
-                    .unwrap();
-
-                // Wait for real k8s.io/apiserver + ateapi listeners to come up before
-                // booting atecontroller.
-                cluster.run_until(5_000, |c| {
-                    let out = c.proc_stdout("k8ssim");
-                    (out.contains("K8SSIM_READY") && out.contains("ATEAPI_READY"))
-                        || c.proc_trap("k8ssim").is_some()
-                        || c.proc_exit("k8ssim").is_some()
-                });
-                if cluster.proc_trap("k8ssim").is_some()
-                    || !cluster.proc_stdout("k8ssim").contains("K8SSIM_READY")
-                {
+                if let Err(msg) = env.spawn_k8ssim(
+                    &mut cluster,
+                    vec![
+                        ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
+                        ("K8SSIM_FAULT_PCT".to_string(), fault_pct.clone()),
+                    ],
+                ) {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                    *failure_msg.lock().unwrap() = Some(format!(
-                        "seed {seed} k8ssim boot failed: trap={:?} stdout={} stderr={}",
-                        cluster.proc_trap("k8ssim"),
-                        cluster.proc_stdout("k8ssim"),
-                        cluster.proc_stderr("k8ssim"),
-                    ));
+                    *failure_msg.lock().unwrap() = Some(format!("seed {seed} {msg}"));
                     return;
                 }
-
-                let mut ate_vfs = Vfs::new();
-                ate_vfs.write_file(
-                    "/var/run/secrets/kubernetes.io/serviceaccount/token",
-                    b"k8s-sa-token".to_vec(),
-                );
-                ate_vfs.write_file(
-                    "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
-                    ca_pem.clone(),
-                );
-                ate_vfs.write_file("/run/ate/ca.crt", ca_pem.clone());
-                ate_vfs.write_file("/run/ate/client-bundle.pem", cli_bundle.clone());
-                cluster
-                    .spawn(ProcessSpec {
-                        name: "atecontroller".to_string(),
-                        module: atectrl_mod.clone(),
-                        args: vec![
-                            "atecontroller".to_string(),
-                            "--ateapi-conn-spec=passthrough:///10.96.0.2:443".to_string(),
-                            "--ateapi-ca-file=/run/ate/ca.crt".to_string(),
-                            "--ateapi-client-cert=/run/ate/client-bundle.pem".to_string(),
-                            "--ateapi-server-name=api.ate-system.svc".to_string(),
-                            "--dns-egress-policy=enforce-in-atunnel".to_string(),
-                            "--log-level=info".to_string(),
-                        ],
-                        env: vec![
-                            (
-                                "KUBERNETES_SERVICE_HOST".to_string(),
-                                "10.96.0.1".to_string(),
-                            ),
-                            ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
-                            ("POD_NAMESPACE".to_string(), "ate-system".to_string()),
-                            ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
-                            ("OTEL_METRICS_EXPORTER".to_string(), "none".to_string()),
-                        ],
-                        vfs: ate_vfs,
-                    })
-                    .unwrap();
+                env.spawn_atecontroller(&mut cluster, "info");
 
                 let done = |c: &Cluster| {
                     let out = c.proc_stdout("k8ssim");
@@ -1006,5 +857,5 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
         panic!("chaos invariants failed\n{msg}");
     }
 
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&env.tmp);
 }

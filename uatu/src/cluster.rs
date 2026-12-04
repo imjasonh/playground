@@ -57,21 +57,52 @@ pub struct SharedState {
 }
 
 /// Live observable state of one process (accessible while its fiber is suspended).
+///
+/// The counters are cheap scheduler diagnostics. They answer "is this process
+/// making progress, and how": a process stuck in `sched_yield` or zero-timeout
+/// `poll_oneoff` loops while its peers sleep shows up as high `sched_yields` /
+/// `poll_oneoff_now` with flat `net_reads`. See [`ProcState::counters_summary`].
 #[derive(Debug, Default, Clone)]
 pub struct ProcState {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Virtual time at which the process next becomes runnable.
     pub wake_at_ns: u64,
+    /// Total `poll_oneoff` calls.
     pub polls: usize,
+    /// `poll_oneoff` calls that waited on a clock subscription only (sleeps).
     pub poll_oneoff_sleep: usize,
+    /// `poll_oneoff` calls with a zero timeout (non-blocking readiness checks).
     pub poll_oneoff_now: usize,
+    /// `poll_oneoff` calls that waited on at least one socket fd.
     pub poll_oneoff_fd: usize,
+    /// `sched_yield` calls (advance virtual time slightly; see `sched_yield`).
     pub sched_yields: usize,
+    /// Virtual socket reads that returned data or EOF.
     pub net_reads: usize,
+    /// Virtual socket reads that returned EAGAIN.
     pub net_read_again: usize,
+    /// Virtual socket writes.
     pub net_writes: usize,
     pub exited: Option<i32>,
     pub trapped: Option<String>,
+}
+
+impl ProcState {
+    /// One-line summary of the scheduler counters, for failure diagnostics.
+    pub fn counters_summary(&self) -> String {
+        format!(
+            "polls={} sleep={} now={} fd={} sched_yield={} reads={} (again={}) writes={}",
+            self.polls,
+            self.poll_oneoff_sleep,
+            self.poll_oneoff_now,
+            self.poll_oneoff_fd,
+            self.sched_yields,
+            self.net_reads,
+            self.net_read_again,
+            self.net_writes,
+        )
+    }
 }
 
 struct ProcStoreData {
