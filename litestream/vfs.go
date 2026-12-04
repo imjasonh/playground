@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package litestream
 
@@ -11,6 +10,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1366,8 +1366,7 @@ func (f *VFSFile) Open() error {
 	}
 
 	// Continuously monitor the replica client for new LTX files.
-	f.wg.Add(1)
-	go func() { defer f.wg.Done(); f.monitorReplicaClient(f.ctx) }()
+	f.wg.Go(func() { ; f.monitorReplicaClient(f.ctx) })
 
 	// Start periodic sync goroutine if write support is enabled
 	if f.writeEnabled && f.syncInterval > 0 {
@@ -1375,8 +1374,7 @@ func (f *VFSFile) Open() error {
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Add(1)
-		go func() { defer f.wg.Done(); f.syncLoop(stopCh, tickerCh) }()
+		f.wg.Go(func() { ; f.syncLoop(stopCh, tickerCh) })
 	}
 
 	// Start compaction monitors if enabled
@@ -1422,8 +1420,7 @@ func (f *VFSFile) openNewDatabase() error {
 	}
 
 	// Start monitoring for new LTX files (in case another writer creates the database)
-	f.wg.Add(1)
-	go func() { defer f.wg.Done(); f.monitorReplicaClient(f.ctx) }()
+	f.wg.Go(func() { ; f.monitorReplicaClient(f.ctx) })
 
 	// Start periodic sync goroutine
 	if f.syncInterval > 0 {
@@ -1431,8 +1428,7 @@ func (f *VFSFile) openNewDatabase() error {
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Add(1)
-		go func() { defer f.wg.Done(); f.syncLoop(stopCh, tickerCh) }()
+		f.wg.Go(func() { ; f.syncLoop(stopCh, tickerCh) })
 	}
 
 	// Start compaction monitors if enabled
@@ -1848,7 +1844,7 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 	var data []byte
 	var lastErr error
 	ctx := f.ctx
-	for attempt := 0; attempt < pageFetchRetryAttempts; attempt++ {
+	for attempt := range pageFetchRetryAttempts {
 		_, data, lastErr = FetchPage(ctx, f.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
 		if lastErr == nil {
 			break
@@ -2299,8 +2295,7 @@ func (f *VFSFile) SetWriteEnabledWithTimeout(enabled bool, timeout time.Duration
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Add(1)
-		go func() { defer f.wg.Done(); f.syncLoop(stopCh, tickerCh) }()
+		f.wg.Go(func() { ; f.syncLoop(stopCh, tickerCh) })
 	}
 
 	f.writeEnabled = true
@@ -2503,9 +2498,7 @@ func (f *VFSFile) createLTXFromDirty() (*io.PipeReader, <-chan encodedLTXResult)
 
 	// Copy dirty map offsets for goroutine access
 	dirtyOffsets := make(map[uint32]int64, len(f.dirty))
-	for pgno, off := range f.dirty {
-		dirtyOffsets[pgno] = off
-	}
+	maps.Copy(dirtyOffsets, f.dirty)
 
 	// Capture values for goroutine
 	pageSize := f.pageSize
@@ -3426,8 +3419,8 @@ func (f *VFSFile) pageSizeBytes() (uint32, error) {
 
 func detectPageSizeFromInfos(ctx context.Context, client ReplicaClient, infos []*ltx.FileInfo) (uint32, error) {
 	var lastErr error
-	for i := len(infos) - 1; i >= 0; i-- {
-		pageSize, err := readPageSizeFromInfo(ctx, client, infos[i])
+	for _, info := range slices.Backward(infos) {
+		pageSize, err := readPageSizeFromInfo(ctx, client, info)
 		if err != nil {
 			lastErr = err
 			continue
@@ -3616,20 +3609,16 @@ func (f *VFSFile) startCompactionMonitors() {
 
 	// Start snapshot monitor if configured
 	if f.vfs.SnapshotInterval > 0 {
-		f.compactionWg.Add(1)
-		go func() {
-			defer f.compactionWg.Done()
+		f.compactionWg.Go(func() {
 			f.monitorSnapshots(f.compactionCtx)
-		}()
+		})
 	}
 
 	// Start L0 retention monitor if configured
 	if f.vfs.L0Retention > 0 {
-		f.compactionWg.Add(1)
-		go func() {
-			defer f.compactionWg.Done()
+		f.compactionWg.Go(func() {
 			f.monitorL0Retention(f.compactionCtx)
-		}()
+		})
 	}
 
 	f.logger.Info("compaction monitors started",
@@ -3659,9 +3648,7 @@ func (f *VFSFile) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	commit := f.commit
 	pos := f.pos
 	pages := make(map[uint32]ltx.PageIndexElem, len(f.index))
-	for pgno, elem := range f.index {
-		pages[pgno] = elem
-	}
+	maps.Copy(pages, f.index)
 	f.mu.Unlock()
 
 	if pageSize == 0 {
@@ -3792,10 +3779,7 @@ func (f *VFSFile) monitorL0Retention(ctx context.Context) {
 	f.logger.Info("starting VFS L0 retention monitor", "retention", f.vfs.L0Retention)
 
 	// Check more frequently than the retention period
-	checkInterval := f.vfs.L0Retention / 4
-	if checkInterval < time.Minute {
-		checkInterval = time.Minute
-	}
+	checkInterval := max(f.vfs.L0Retention/4, time.Minute)
 
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()

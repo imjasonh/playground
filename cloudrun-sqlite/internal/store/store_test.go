@@ -103,15 +103,17 @@ func integrity(t *testing.T, s *Store) {
 
 func TestDurableWritesSurviveReopen(t *testing.T) {
 	replica := t.TempDir()
-	s := mustOpen(t, testConfig(t, replica))
+	cfg := testConfig(t, replica)
+	cfg.SyncInterval = time.Hour
+	cfg.CompactionLevels = nil
+	s := mustOpen(t, cfg)
+	defer s.Close()
 	mustWrite(t, s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
 	for i := range 50 {
 		mustWrite(t, s, "INSERT INTO t (v) VALUES (?)", fmt.Sprint(i))
 	}
-	// Simulate a crash: drop the instance without Close. Durable writes
-	// must already be in the replica.
-	s.closed.Store(true)
 
+	// Reopen before closing the writer: durable writes must already be in the replica.
 	s2 := mustOpen(t, testConfig(t, replica))
 	defer s2.Close()
 	if got := count(t, s2, "t"); got != 50 {
