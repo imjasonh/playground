@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/protobuf/proto"
@@ -22,9 +23,12 @@ import (
 // ErrNotFound is returned by Get for an action the cache does not hold.
 var ErrNotFound = errors.New("action result not found")
 
-// Store holds action results under a root directory.
+// Store holds action results under a root directory, or in memory when created
+// with NewMemoryStore.
 type Store struct {
-	root string
+	root  string
+	memMu sync.RWMutex
+	mem   map[string][]byte
 }
 
 // NewStore creates the root directory if needed and returns a store rooted
@@ -34,6 +38,12 @@ func NewStore(root string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{root: root}, nil
+}
+
+// NewMemoryStore returns an in-memory action cache store for tests that run
+// without a filesystem (such as under uatu WASI).
+func NewMemoryStore() *Store {
+	return &Store{mem: map[string][]byte{}}
 }
 
 // path maps an instance and a validated action digest to a file. Instance
@@ -52,12 +62,23 @@ func (s *Store) Get(instance string, action *repb.Digest) (*repb.ActionResult, e
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
+	var b []byte
+	if s.mem != nil {
+		s.memMu.RLock()
+		raw, ok := s.mem[p]
+		s.memMu.RUnlock()
+		if !ok {
+			return nil, ErrNotFound
+		}
+		b = raw
+	} else {
+		b, err = os.ReadFile(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	ar := &repb.ActionResult{}
 	if err := proto.Unmarshal(b, ar); err != nil {
@@ -76,6 +97,12 @@ func (s *Store) Put(instance string, action *repb.Digest, ar *repb.ActionResult)
 	b, err := proto.Marshal(ar)
 	if err != nil {
 		return err
+	}
+	if s.mem != nil {
+		s.memMu.Lock()
+		s.mem[p] = b
+		s.memMu.Unlock()
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err

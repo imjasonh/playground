@@ -28,7 +28,13 @@ import (
 // ErrNotFound is returned by Get and Open for a digest the store does not hold.
 var ErrNotFound = errors.New("blob not found")
 
-// Store holds blobs under a root directory. When maxBytes is positive, Store
+type memBlob struct {
+	data    []byte
+	modTime time.Time
+}
+
+// Store holds blobs under a root directory, or in memory when created with
+// NewMemoryStore / NewMemoryStoreWithLimit. When maxBytes is positive, Store
 // evicts the least-recently-used blobs whenever stored bytes exceed the limit.
 type Store struct {
 	root     string
@@ -37,6 +43,9 @@ type Store struct {
 	usage     atomic.Int64
 	evictions atomic.Int64
 	evictMu   sync.Mutex
+
+	memMu sync.Mutex
+	mem   map[string]*memBlob
 }
 
 // NewStore creates the root directory if needed and returns an unbounded store
@@ -60,6 +69,18 @@ func NewStoreWithLimit(root string, maxBytes int64) (*Store, error) {
 		}
 	}
 	return s, nil
+}
+
+// NewMemoryStore returns an unbounded in-memory blob store for tests that run
+// without a filesystem (such as under uatu WASI).
+func NewMemoryStore() *Store {
+	return NewMemoryStoreWithLimit(0)
+}
+
+// NewMemoryStoreWithLimit returns an in-memory blob store that evicts
+// least-recently-used blobs once stored bytes exceed maxBytes.
+func NewMemoryStoreWithLimit(maxBytes int64) *Store {
+	return &Store{maxBytes: maxBytes, mem: map[string]*memBlob{}}
 }
 
 func (s *Store) scanUsage() {
@@ -108,6 +129,18 @@ func (s *Store) Has(d *repb.Digest) bool {
 	if err != nil {
 		return false
 	}
+	if s.mem != nil {
+		s.memMu.Lock()
+		defer s.memMu.Unlock()
+		e, ok := s.mem[p]
+		if !ok || int64(len(e.data)) != d.GetSizeBytes() {
+			return false
+		}
+		if s.maxBytes > 0 {
+			e.modTime = time.Now()
+		}
+		return true
+	}
 	fi, err := os.Stat(p)
 	if err != nil || fi.Size() != d.GetSizeBytes() {
 		return false
@@ -126,6 +159,17 @@ func (s *Store) Put(d *repb.Digest, b []byte) error {
 	}
 	if err := digest.Verify(d, b); err != nil {
 		return err
+	}
+	if s.mem != nil {
+		cp := append([]byte(nil), b...)
+		s.memMu.Lock()
+		_, existed := s.mem[p]
+		s.mem[p] = &memBlob{data: cp, modTime: time.Now()}
+		s.memMu.Unlock()
+		if !existed && s.maxBytes > 0 {
+			s.noteAdded(int64(len(cp)))
+		}
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -153,6 +197,31 @@ func (s *Store) Put(d *repb.Digest, b []byte) error {
 	return nil
 }
 
+// OverwriteRaw writes unverified bytes for d in an in-memory store, to
+// simulate on-disk bitrot or cache poisoning in tests.
+func (s *Store) OverwriteRaw(d *repb.Digest, b []byte) error {
+	if s.mem == nil {
+		return errors.New("OverwriteRaw is only supported on in-memory stores")
+	}
+	p, err := s.path(d)
+	if err != nil {
+		return err
+	}
+	cp := append([]byte(nil), b...)
+	s.memMu.Lock()
+	old, existed := s.mem[p]
+	s.mem[p] = &memBlob{data: cp, modTime: time.Now()}
+	s.memMu.Unlock()
+	if s.maxBytes > 0 {
+		delta := int64(len(cp))
+		if existed {
+			delta -= int64(len(old.data))
+		}
+		s.usage.Add(delta)
+	}
+	return nil
+}
+
 // PutReader streams r to disk while computing its SHA-256 digest and commits
 // the blob atomically only if both size and hash match d. It never buffers the
 // entire blob in memory.
@@ -160,6 +229,16 @@ func (s *Store) PutReader(d *repb.Digest, r io.Reader) error {
 	p, err := s.path(d)
 	if err != nil {
 		return err
+	}
+	if d.GetSizeBytes() == math.MaxInt64 {
+		return fmt.Errorf("size %d exceeds limit", d.GetSizeBytes())
+	}
+	if s.mem != nil {
+		b, err := io.ReadAll(io.LimitReader(r, d.GetSizeBytes()+1))
+		if err != nil {
+			return err
+		}
+		return s.Put(d, b)
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -172,9 +251,6 @@ func (s *Store) PutReader(d *repb.Digest, r io.Reader) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
-	if d.GetSizeBytes() == math.MaxInt64 {
-		return fmt.Errorf("size %d exceeds limit", d.GetSizeBytes())
-	}
 	h := sha256.New()
 	limited := io.LimitReader(r, d.GetSizeBytes()+1)
 	n, err := io.Copy(io.MultiWriter(tmp, h), limited)
@@ -247,6 +323,18 @@ func (s *Store) Get(d *repb.Digest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.mem != nil {
+		s.memMu.Lock()
+		defer s.memMu.Unlock()
+		e, ok := s.mem[p]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		if s.maxBytes > 0 {
+			e.modTime = time.Now()
+		}
+		return append([]byte(nil), e.data...), nil
+	}
 	b, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
@@ -262,6 +350,18 @@ func (s *Store) Delete(d *repb.Digest) error {
 	p, err := s.path(d)
 	if err != nil {
 		return err
+	}
+	if s.mem != nil {
+		s.memMu.Lock()
+		e, ok := s.mem[p]
+		if ok {
+			delete(s.mem, p)
+		}
+		s.memMu.Unlock()
+		if ok && s.maxBytes > 0 {
+			s.usage.Add(-int64(len(e.data)))
+		}
+		return nil
 	}
 	var size int64
 	if s.maxBytes > 0 {
@@ -296,6 +396,41 @@ func (s *Store) Evict() (int, int64, error) {
 	}
 	var entries []entry
 	var total int64
+	if s.mem != nil {
+		s.memMu.Lock()
+		for p, e := range s.mem {
+			sz := int64(len(e.data))
+			total += sz
+			entries = append(entries, entry{path: p, size: sz, modTime: e.modTime})
+		}
+		s.usage.Store(total)
+		if total <= s.maxBytes {
+			s.memMu.Unlock()
+			return 0, 0, nil
+		}
+		target := (s.maxBytes * 85) / 100
+		slices.SortFunc(entries, func(a, b entry) int {
+			if c := a.modTime.Compare(b.modTime); c != 0 {
+				return c
+			}
+			return strings.Compare(a.path, b.path)
+		})
+		var evicted int
+		var freed int64
+		for _, e := range entries {
+			if total <= target {
+				break
+			}
+			delete(s.mem, e.path)
+			total -= e.size
+			freed += e.size
+			evicted++
+		}
+		s.usage.Store(total)
+		s.evictions.Add(int64(evicted))
+		s.memMu.Unlock()
+		return evicted, freed, nil
+	}
 	err := filepath.WalkDir(s.root, func(path string, de fs.DirEntry, err error) error {
 		if err != nil || de.IsDir() || strings.HasPrefix(de.Name(), ".") {
 			return nil
