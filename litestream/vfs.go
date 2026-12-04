@@ -1325,11 +1325,7 @@ func (f *VFSFile) Open() error {
 	f.pageSize = pageSize
 
 	// Initialize page cache. Convert byte size to number of pages.
-<<<<<<< HEAD
 	cacheEntries := cacheEntryCount(f.CacheSize, pageSize)
-=======
-	cacheEntries := max(f.CacheSize/int(pageSize), 1)
->>>>>>> 8181af3fda7602daa936229b7d5d59aa43fb2b73
 	cache, err := lru.New[uint32, []byte](cacheEntries)
 	if err != nil {
 		return fmt.Errorf("create page cache: %w", err)
@@ -1398,11 +1394,7 @@ func (f *VFSFile) openNewDatabase() error {
 	f.pageSize = DefaultPageSize
 
 	// Initialize page cache
-<<<<<<< HEAD
 	cacheEntries := cacheEntryCount(f.CacheSize, f.pageSize)
-=======
-	cacheEntries := max(f.CacheSize/int(f.pageSize), 1)
->>>>>>> 8181af3fda7602daa936229b7d5d59aa43fb2b73
 	cache, err := lru.New[uint32, []byte](cacheEntries)
 	if err != nil {
 		return fmt.Errorf("create page cache: %w", err)
