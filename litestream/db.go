@@ -377,6 +377,14 @@ func NewDB(path string) *DB {
 		defer db.maxLTXFileInfos.Unlock()
 		db.maxLTXFileInfos.m[level] = info
 	}
+	db.compactor.SourceGapHandler = func(srcLevel int, expectedMinTXID, actualMinTXID ltx.TXID) {
+		// Only L0 gaps are recoverable: the replica re-uploads the missing
+		// files from disk once its position is invalidated.
+		if srcLevel != 0 || db.Replica == nil {
+			return
+		}
+		db.Replica.InvalidatePos()
+	}
 
 	return db
 }
@@ -886,8 +894,7 @@ func (db *DB) Open() (err error) {
 
 	// Start monitoring SQLite database in a separate goroutine.
 	if db.MonitorInterval > 0 {
-		db.wg.Add(1)
-		go func() { defer db.wg.Done(); db.monitor() }()
+		db.wg.Go(func() { ; db.monitor() })
 	}
 
 	// Mark as opened only after successful initialization.
@@ -1095,7 +1102,7 @@ func (db *DB) setPersistWAL(ctx context.Context) error {
 	}
 	defer conn.Close()
 
-	return conn.Raw(func(driverConn interface{}) error {
+	return conn.Raw(func(driverConn any) error {
 		fc, ok := driverConn.(sqlite.FileControl)
 		if !ok {
 			return fmt.Errorf("driver does not implement FileControl")
@@ -3473,6 +3480,12 @@ const DefaultRestoreParallelism = 8
 // DefaultFollowInterval is the default polling interval for follow mode.
 const DefaultFollowInterval = 1 * time.Second
 
+// DefaultFollowLockTimeout is the default maximum duration follow mode waits
+// to acquire an exclusive SQLite lock before returning an error.
+// Five seconds lets short readers drain while bounding PENDING_BYTE
+// starvation to match typical SQLite busy_timeout values.
+const DefaultFollowLockTimeout = 5 * time.Second
+
 // IntegrityCheckMode specifies the level of integrity checking after restore.
 type IntegrityCheckMode int
 
@@ -3506,6 +3519,11 @@ type RestoreOptions struct {
 	// FollowInterval specifies how often to poll for new LTX files in follow mode.
 	FollowInterval time.Duration
 
+	// FollowLockTimeout specifies how long follow mode waits to acquire an
+	// exclusive SQLite lock before returning an error.
+	// If zero or negative, defaults to DefaultFollowLockTimeout.
+	FollowLockTimeout time.Duration
+
 	// IntegrityCheck specifies the level of integrity checking after restore.
 	// Zero value (IntegrityCheckNone) skips the check for backward compatibility.
 	IntegrityCheck IntegrityCheckMode
@@ -3514,8 +3532,9 @@ type RestoreOptions struct {
 // NewRestoreOptions returns a new instance of RestoreOptions with defaults.
 func NewRestoreOptions() RestoreOptions {
 	return RestoreOptions{
-		Parallelism:    DefaultRestoreParallelism,
-		FollowInterval: DefaultFollowInterval,
+		Parallelism:       DefaultRestoreParallelism,
+		FollowInterval:    DefaultFollowInterval,
+		FollowLockTimeout: DefaultFollowLockTimeout,
 	}
 }
 
