@@ -206,12 +206,53 @@ func (s *k8sStore) putLocked(gvr, key string, obj map[string]any) map[string]any
 	}
 	s.broadcastLocked(gvr, watchEvent{Type: evType, Object: cloneMap(cp)})
 
+	// Simulate K8s garbage collector: if an object is created with a controller
+	// ownerReference whose owner UID no longer exists (e.g. an in-flight SSA
+	// arriving just after the parent WorkerPool was deleted), GC immediately
+	// reaps it.
+	if s.hasMissingControllerOwnerLocked(cp) {
+		s.deleteLocked(gvr, key)
+		return cloneMap(cp)
+	}
+
 	// Simulate K8s Deployment controller: reconcile ReplicaSet & Pods to match
 	// Deployment spec.replicas.
 	if gvr == "apps/v1/deployments" {
 		s.reconcileDeploymentPodsLocked(key, cp)
 	}
 	return cloneMap(cp)
+}
+
+func (s *k8sStore) hasMissingControllerOwnerLocked(obj map[string]any) bool {
+	md, _ := obj["metadata"].(map[string]any)
+	if md == nil {
+		return false
+	}
+	refs, _ := md["ownerReferences"].([]any)
+	for _, raw := range refs {
+		ref, _ := raw.(map[string]any)
+		isCtrl, _ := ref["controller"].(bool)
+		ownerUID, _ := ref["uid"].(string)
+		if !isCtrl || ownerUID == "" {
+			continue
+		}
+		if !s.uidExistsLocked(ownerUID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *k8sStore) uidExistsLocked(uid string) bool {
+	for _, m := range s.objects {
+		for _, obj := range m {
+			md, _ := obj["metadata"].(map[string]any)
+			if md != nil && md["uid"] == uid {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *k8sStore) deleteLocked(gvr, key string) (map[string]any, bool) {
@@ -633,6 +674,12 @@ func (s *k8sStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		isSSA := r.Header.Get("Content-Type") == "application/apply-patch+yaml"
 		s.mu.Lock()
 		existing := s.objects[gvr][key]
+		if existing == nil && (r.Method == http.MethodPut || !isSSA || sub != "") {
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			writeJSON(w, statusError(http.StatusNotFound, "NotFound", res+" "+name+" not found"))
+			return
+		}
 		// Optimistic concurrency check for non-SSA writes specifying resourceVersion.
 		if !isSSA && existing != nil {
 			if pmd, _ := patch["metadata"].(map[string]any); pmd != nil {
@@ -649,7 +696,12 @@ func (s *k8sStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		var merged map[string]any
-		if r.Method == http.MethodPatch {
+		if sub == "status" {
+			merged = cloneMap(existing)
+			if st, ok := patch["status"]; ok {
+				merged["status"] = st
+			}
+		} else if r.Method == http.MethodPatch {
 			if existing != nil {
 				merged = deepMerge(cloneMap(existing), patch)
 			} else {
