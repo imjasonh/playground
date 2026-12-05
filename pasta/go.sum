@@ -49,6 +49,8 @@ github.com/protocolbuffers/txtpbfmt v0.0.0-20261013103202-7c8a61a7a736 h1:hlnzWm
 github.com/protocolbuffers/txtpbfmt v0.0.0-20261013103202-7c8a61a7a736/go.mod h1:JSbkp0BviKovYYt9XunS95M3mLPibE9bGg+Y95DsEEY=
 github.com/protocolbuffers/txtpbfmt v0.0.0-20261116065023-f6f26894e769 h1:fYa4fQKC5qTwoD6Yv8/WZqdSWcipIjrYK+k57mrr6hI=
 github.com/protocolbuffers/txtpbfmt v0.0.0-20261116065023-f6f26894e769/go.mod h1:JSbkp0BviKovYYt9XunS95M3mLPibE9bGg+Y95DsEEY=
+github.com/protocolbuffers/txtpbfmt v0.0.0-20261204212908-c14cacc311d3 h1:257z1lEJU9e5OLDXTZZTXif1QuYOgqTThxITf9I6puE=
+github.com/protocolbuffers/txtpbfmt v0.0.0-20261204212908-c14cacc311d3/go.mod h1:JSbkp0BviKovYYt9XunS95M3mLPibE9bGg+Y95DsEEY=
 github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
 github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
