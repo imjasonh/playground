@@ -1641,3 +1641,283 @@ fn link_wasi_and_uatu(linker: &mut Linker<ProcStoreData>, module: &Module) -> Re
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::{ERR_CONNRESET, ERR_HOSTUNREACH};
+
+    fn compile_wat(engine: &Engine, src: &str) -> Module {
+        let wasm = wat::parse_str(src).expect("parse wat");
+        Module::new(engine, &wasm).expect("compile wat")
+    }
+
+    #[test]
+    fn sched_yield_advances_virtual_clock() {
+        let engine = Cluster::new_engine().unwrap();
+        let module = compile_wat(
+            &engine,
+            r#"(module
+                (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (local $i i32)
+                    (loop $l
+                        (drop (call $yield))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $l (i32.lt_u (local.get $i) (i32.const 5)))
+                    )
+                )
+            )"#,
+        );
+        let mut cluster = Cluster::new(engine, 1);
+        let t0 = cluster.now_ns();
+        cluster
+            .spawn(ProcessSpec {
+                name: "spinner".to_string(),
+                module,
+                args: vec!["spinner".to_string()],
+                env: vec![],
+                vfs: Vfs::new(),
+            })
+            .unwrap();
+        cluster.run_until(100, |c| c.proc_exit("spinner").is_some());
+        assert_eq!(cluster.proc_exit("spinner"), Some(0));
+        assert_eq!(cluster.proc_trap("spinner"), None);
+        // Each sched_yield charges 1ms (1_000_000 ns).
+        assert_eq!(cluster.now_ns() - t0, 5_000_000);
+        let st = cluster.proc_state("spinner").unwrap();
+        assert_eq!(st.sched_yields, 5);
+        assert!(st.counters_summary().contains("yield=5"));
+    }
+
+    #[test]
+    fn restart_drops_listeners_resets_connections_and_restarts_process() {
+        let engine = Cluster::new_engine().unwrap();
+        // Server listens on 10.0.0.1:80, accepts one connection, then loops yielding.
+        let srv_mod = compile_wat(
+            &engine,
+            r#"(module
+                (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+                (import "uatu" "net_listen" (func $listen (param i32 i32) (result i32)))
+                (import "uatu" "net_accept" (func $accept (param i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "10.0.0.1:80")
+                (func (export "_start")
+                    (local $lid i32)
+                    (local $cid i32)
+                    (local.set $lid (call $listen (i32.const 0) (i32.const 11)))
+                    ;; Trap if bind failed (e.g. EADDRINUSE after restart).
+                    (if (i32.lt_s (local.get $lid) (i32.const 0)) (then unreachable))
+                    (loop $wait
+                        (local.set $cid (call $accept (local.get $lid)))
+                        (if (i32.lt_s (local.get $cid) (i32.const 0))
+                            (then
+                                (drop (call $yield))
+                                (br $wait)
+                            )
+                        )
+                    )
+                    (loop $idle
+                        (drop (call $yield))
+                        (br $idle)
+                    )
+                )
+            )"#,
+        );
+        // Client connects to 10.0.0.1:80, reads until ERR_CONNRESET, then exits with
+        // the negated errno (104) once reset is observed.
+        let cli_mod = compile_wat(
+            &engine,
+            r#"(module
+                (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (import "uatu" "net_connect" (func $connect (param i32 i32) (result i32)))
+                (import "uatu" "net_read" (func $read (param i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "10.0.0.1:80")
+                (func (export "_start")
+                    (local $cid i32)
+                    (local $n i32)
+                    (loop $dial
+                        (local.set $cid (call $connect (i32.const 0) (i32.const 11)))
+                        (if (i32.lt_s (local.get $cid) (i32.const 0))
+                            (then
+                                (drop (call $yield))
+                                (br $dial)
+                            )
+                        )
+                    )
+                    (loop $rd
+                        (local.set $n (call $read (local.get $cid) (i32.const 64) (i32.const 16)))
+                        (if (i32.eq (local.get $n) (i32.const -11))
+                            (then
+                                (drop (call $yield))
+                                (br $rd)
+                            )
+                        )
+                        (call $exit (i32.sub (i32.const 0) (local.get $n)))
+                    )
+                )
+            )"#,
+        );
+
+        let mut cluster = Cluster::new(engine, 7);
+        cluster
+            .spawn(ProcessSpec {
+                name: "server".to_string(),
+                module: srv_mod,
+                args: vec!["server".to_string()],
+                env: vec![],
+                vfs: Vfs::new(),
+            })
+            .unwrap();
+        cluster
+            .spawn(ProcessSpec {
+                name: "client".to_string(),
+                module: cli_mod,
+                args: vec!["client".to_string()],
+                env: vec![],
+                vfs: Vfs::new(),
+            })
+            .unwrap();
+
+        // Let client connect and block reading while server idles.
+        cluster.run_until(20, |c| {
+            c.proc_exit("client").is_some() || c.proc_trap("server").is_some()
+        });
+        assert_eq!(cluster.proc_exit("client"), None);
+        assert_eq!(cluster.proc_trap("server"), None);
+
+        // Restarting server must drop its listener (so it can re-bind without
+        // EADDRINUSE) and reset client's active connection with ERR_CONNRESET.
+        cluster.restart("server", 1).unwrap();
+        cluster.run_until(20, |c| {
+            c.proc_exit("client").is_some() || c.proc_trap("server").is_some()
+        });
+        assert_eq!(cluster.proc_trap("server"), None);
+        assert_eq!(cluster.proc_exit("client"), Some(-ERR_CONNRESET));
+    }
+
+    #[test]
+    fn partition_and_heal_mid_connection() {
+        let engine = Cluster::new_engine().unwrap();
+        // Server listens on 10.0.0.2:80 and accepts connections forever.
+        let srv_mod = compile_wat(
+            &engine,
+            r#"(module
+                (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+                (import "uatu" "net_listen" (func $listen (param i32 i32) (result i32)))
+                (import "uatu" "net_accept" (func $accept (param i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "10.0.0.2:80")
+                (func (export "_start")
+                    (local $lid i32)
+                    (local.set $lid (call $listen (i32.const 0) (i32.const 11)))
+                    (if (i32.lt_s (local.get $lid) (i32.const 0)) (then unreachable))
+                    (loop $l
+                        (drop (call $accept (local.get $lid)))
+                        (drop (call $yield))
+                        (br $l)
+                    )
+                )
+            )"#,
+        );
+        // Client:
+        // 1. Connects to server and reads until ERR_CONNRESET (-104).
+        // 2. Retries connect; asserts it sees ERR_HOSTUNREACH (-113) while partitioned.
+        // 3. Keeps retrying until heal lets connect succeed, then exits 0.
+        let cli_mod = compile_wat(
+            &engine,
+            r#"(module
+                (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (import "uatu" "net_connect" (func $connect (param i32 i32) (result i32)))
+                (import "uatu" "net_read" (func $read (param i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "10.0.0.2:80")
+                (func (export "_start")
+                    (local $cid i32)
+                    (local $n i32)
+                    (local $saw_unreach i32)
+                    (loop $dial1
+                        (local.set $cid (call $connect (i32.const 0) (i32.const 11)))
+                        (if (i32.lt_s (local.get $cid) (i32.const 0))
+                            (then (drop (call $yield)) (br $dial1))
+                        )
+                    )
+                    (loop $rd
+                        (local.set $n (call $read (local.get $cid) (i32.const 64) (i32.const 16)))
+                        (if (i32.eq (local.get $n) (i32.const -11))
+                            (then (drop (call $yield)) (br $rd))
+                        )
+                    )
+                    ;; Must have seen ERR_CONNRESET (-104).
+                    (if (i32.ne (local.get $n) (i32.const -104)) (then (call $exit (i32.const 1))))
+                    (loop $dial2
+                        (local.set $cid (call $connect (i32.const 0) (i32.const 11)))
+                        (if (i32.eq (local.get $cid) (i32.const -113))
+                            (then
+                                (local.set $saw_unreach (i32.const 1))
+                                (drop (call $yield))
+                                (br $dial2)
+                            )
+                        )
+                        (if (i32.lt_s (local.get $cid) (i32.const 0))
+                            (then (drop (call $yield)) (br $dial2))
+                        )
+                    )
+                    (if (i32.eqz (local.get $saw_unreach)) (then (call $exit (i32.const 2))))
+                    (call $exit (i32.const 0))
+                )
+            )"#,
+        );
+
+        let mut cluster = Cluster::new(engine, 11);
+        cluster
+            .spawn(ProcessSpec {
+                name: "server".to_string(),
+                module: srv_mod,
+                args: vec!["server".to_string()],
+                env: vec![],
+                vfs: Vfs::new(),
+            })
+            .unwrap();
+        cluster
+            .spawn(ProcessSpec {
+                name: "client".to_string(),
+                module: cli_mod,
+                args: vec!["client".to_string()],
+                env: vec![],
+                vfs: Vfs::new(),
+            })
+            .unwrap();
+
+        // Establish initial connection.
+        cluster.run_until(10, |c| c.proc_exit("client").is_some());
+        assert_eq!(cluster.proc_exit("client"), None);
+
+        // Partition: resets active connection and causes reconnects to see ERR_HOSTUNREACH.
+        cluster
+            .shared()
+            .lock()
+            .unwrap()
+            .net
+            .partition("client", "server");
+        cluster.run_until(10, |c| c.proc_exit("client").is_some());
+        assert_eq!(cluster.proc_exit("client"), None);
+
+        // Heal: reconnect succeeds and client exits 0.
+        cluster
+            .shared()
+            .lock()
+            .unwrap()
+            .net
+            .heal("client", "server");
+        cluster.run_until(20, |c| c.proc_exit("client").is_some());
+        assert_eq!(cluster.proc_exit("client"), Some(0));
+        assert_eq!(cluster.proc_trap("server"), None);
+        assert_eq!(cluster.proc_trap("client"), None);
+        let _ = ERR_HOSTUNREACH;
+    }
+}

@@ -70,3 +70,45 @@ Natively with the Go race detector:
 ```bash
 go test -race -v ./...
 ```
+
+## Multi-process Wasm cluster (`k8ssim` + `ateapisim` + unmodified binaries)
+
+In addition to the in-process `uatu exec` tests above, `ci-substrate/uatu`
+provides two simulator processes designed to run inside
+[`uatu::cluster::Cluster`](../../uatu/README.md#multi-process-clusters)
+alongside unmodified Go binaries compiled with `uatu/go/netoverlay/net_fake.go`:
+
+- [`k8ssim/`](k8ssim): a real `k8s.io/apiserver` `GenericAPIServer` over a
+  fault-injectable in-memory `storage.Interface` (HTTPS on `10.96.0.1:443`),
+  including `workerpools/scale`, Server-Side Apply, WatchList bookmarks,
+  finalizers, storage compaction (`410 Gone`), and a simulated
+  `kube-controller-manager` (Deployment → ReplicaSet → Pod + GC).
+- [`cmd/ateapisim/`](cmd/ateapisim): a standalone TLS/mTLS `ateapi.ControlServer`
+  (gRPC on `10.96.0.2:443`), lightweight `workerv1.WorkerService` queue server
+  (`10.96.0.2:8980`), and internal admin HTTP API (`10.96.0.2:8080`). Running
+  `ateapisim` in its own Wasm process eliminates etcd/ateapi protobuf extension
+  conflicts and enables independent `atecontroller ↔ k8ssim` vs.
+  `atecontroller ↔ ateapisim` network partitions.
+
+Run the `k8ssim` Go tests natively:
+
+```bash
+(cd k8ssim && go test -v ./...)
+```
+
+Run the multi-process cluster suites from `uatu/`:
+
+```bash
+# Smoke + byte-for-byte deterministic replay (k8ssim + ateapisim + unmodified atecontroller):
+cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_atecontroller_runs_against_simulated_k8s_in_uatu_cluster -- --ignored --nocapture
+
+# End-to-end 4-process cluster (k8ssim + ateapisim + unmodified atecontroller + unmodified ci-substrate/cmd/pool):
+cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_pool_and_atecontroller_end_to_end_in_uatu_cluster -- --ignored --nocapture
+
+# Multi-seed chaos fuzzing (storage faults, 410 Gone, watch drops, k8s/ateapi partitions, cold restarts):
+UATU_SEEDS=10 K8SSIM_FAULT_PCT=20 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_atecontroller_chaos_invariants_multi_seed -- --ignored --nocapture
+```
+

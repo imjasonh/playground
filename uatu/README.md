@@ -45,8 +45,10 @@ this way (see [Go tests](#go-tests) and [Rust tests](#rust-tests)). Each instanc
 The WASI shim (`src/wasi.rs`) is deterministic. The clocks read the
 virtual clock, `random_get` draws from a generator saved in snapshots, and
 `poll_oneoff` on clocks alone moves the guest's clock to the earliest
-deadline and returns at once. There are no files, preopens, or environment variables.
-Other WASI calls return `ENOSYS`.
+deadline and returns at once. Single-guest `uatu exec` runs start with no
+files or environment variables; multi-process [`Cluster`](#multi-process-clusters)
+runs attach an in-memory `Vfs` (`src/vfs.rs`) and per-process environment
+variables. Other WASI calls return `ENOSYS`.
 
 A command guest can also draw values and report properties without
 Asyncify. `uatu.draw(bound: i64) -> i64` returns a recorded choice below
@@ -261,6 +263,34 @@ short `explore`. For a Go app, it builds `uatu` and runs
 For a Rust app, it runs `cargo test --target wasm32-wasip1` with
 `uatu exec` as the runner, also with `UATU_SEED=1`.
 
+## Multi-process clusters
+
+`uatu::cluster::Cluster` (`src/cluster.rs`) runs multiple unmodified WASI
+preview1 processes cooperatively on a single shared virtual clock with
+deterministic scheduling, an in-memory per-process filesystem (`src/vfs.rs`),
+and a shared virtual TCP/Unix socket switchboard (`src/net.rs`):
+
+- **`VirtualNet`** (`src/net.rs`): non-blocking in-memory socket router
+  supporting `listen`/`accept`/`connect`/`read`/`write`/`shutdown`/`close`,
+  symmetric process-pair network partitions (`partition(a, b)` / `heal(a, b)`),
+  and abrupt crash cleanup (`drop_owner(name)`).
+- **`Vfs`** (`src/vfs.rs`): deterministic in-memory filesystem exposed via
+  WASI preview1 preopen `/` (`path_open`, `fd_read`, `fd_write`, `fd_readdir`,
+  `fd_filestat_get`, `path_filestat_get`, etc.) for mounting TLS certs,
+  ServiceAccount tokens, and config files into each process.
+- **Process lifecycle**: `Cluster::spawn` starts each Wasm module on a
+  Wasmtime async fiber; `Cluster::restart` drops its listeners, resets peer
+  connections, and re-instantiates it from its `ProcessSpec`; `sched_yield`
+  charges 1ms of virtual time so Go's idle `notetsleepg` spinners make
+  deterministic clock progress.
+- **Go `wasip1` `net` overlay** (`go/netoverlay/net_fake.go`): drop-in
+  replacement for `$GOROOT/src/net/net_fake.go` that routes unmodified Go
+  `net`, `net/http`, `crypto/tls`, and `google.golang.org/grpc` binaries over
+  `VirtualNet` with no application code changes. See
+  [`tests/cluster_test.rs`](tests/cluster_test.rs) for examples running
+  unmodified `go.ate.dev/substrate/cmd/atecontroller` and
+  `ci-substrate/cmd/pool` against a real `k8s.io/apiserver` inside `Cluster`.
+
 ## Source layout
 
 | File | Contents |
@@ -268,6 +298,9 @@ For a Rust app, it runs `cargo test --target wasm32-wasip1` with
 | `src/abi.rs` | The poll ABI's payloads |
 | `src/vm.rs` | `GuestVm`: fuel, the virtual clock, coverage, snapshots, and both ABIs |
 | `src/wasi.rs` | The deterministic WASI preview1 shim |
+| `src/vfs.rs` | Deterministic in-memory WASI filesystem for `Cluster` |
+| `src/net.rs` | `VirtualNet`: deterministic in-memory TCP/Unix socket switchboard + partitions |
+| `src/cluster.rs` | `Cluster`: multi-process cooperative Wasm runner with restarts and faults |
 | `src/instrument.rs` | Coverage instrumentation and the `uatu.cov` section |
 | `src/choices.rs` | Recorded and replayed choice streams |
 | `src/target.rs` | The `Target` trait and VM fault settings |
@@ -279,7 +312,7 @@ For a Rust app, it runs `cargo test --target wasm32-wasip1` with
 | `src/command.rs` | `CommandTarget`, the target behind `fuzz` and `exec` |
 | `src/exec.rs` | `uatu exec`, which runs Go and Rust tests and other WASI programs |
 | `src/cli.rs` | `run_target`, the CLI for harness binaries |
-| `go/` | The Go SDK |
+| `go/` | The Go SDK and `go/netoverlay/net_fake.go` |
 | `rust/` | The Rust SDK |
 | `src/main.rs` | The `uatu` command |
 

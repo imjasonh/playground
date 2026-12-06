@@ -242,12 +242,15 @@ func main() {
 }
 
 /// Everything the real-`k8s.io/apiserver` simulator tests share: one PKI, the
-/// `k8ssim` and unmodified `atecontroller` Wasm modules (built once and cached
-/// under the temp dir), and the helpers that boot them into a `Cluster`.
+/// `k8ssim`, `ateapisim`, unmodified `atecontroller`, and (optionally)
+/// unmodified `ci-substrate/cmd/pool` Wasm modules, and the helpers that boot
+/// them into a `Cluster`.
 struct SimEnv {
     engine: wasmtime::Engine,
     k8ssim_mod: wasmtime::Module,
+    ateapisim_mod: wasmtime::Module,
     atectrl_mod: wasmtime::Module,
+    pool_mod: Option<wasmtime::Module>,
     ca_pem: Vec<u8>,
     srv_crt: Vec<u8>,
     srv_key: Vec<u8>,
@@ -255,10 +258,57 @@ struct SimEnv {
     tmp: PathBuf,
 }
 
-fn setup_sim_env(tag: &str) -> SimEnv {
+/// Builds a Go Wasm binary into `wasm_path` and compiles/caches a Wasmtime
+/// `.cwasm` at `cwasm_path`. Uses Go's build cache on every invocation and
+/// only recompiles `.cwasm` when the `.wasm` bytes actually change, so cached
+/// modules are never stale after edits.
+fn build_and_cache_module(
+    engine: &wasmtime::Engine,
+    goroot_overlay: &std::path::Path,
+    dir: &std::path::Path,
+    extra_args: &[&str],
+    pkg: &str,
+    cache_dir: &std::path::Path,
+    stem: &str,
+) -> wasmtime::Module {
+    let go_bin = goroot_overlay.join("bin/go");
+    let wasm_path = cache_dir.join(format!("{stem}.wasm"));
+    let cwasm_path = cache_dir.join(format!("{stem}.cwasm"));
+    let staging = cache_dir.join(format!("{stem}.wasm.tmp"));
+    let mut cmd = Command::new(&go_bin);
+    cmd.current_dir(dir)
+        .env("GOROOT", goroot_overlay)
+        .env("GOTOOLCHAIN", "local")
+        .env("GOOS", "wasip1")
+        .env("GOARCH", "wasm")
+        .arg("build")
+        .arg("-trimpath")
+        .args(extra_args)
+        .args(["-ldflags=-s -w", "-o", staging.to_str().unwrap(), pkg]);
+    let st = cmd.status().expect("go build");
+    assert!(st.success(), "go build {pkg} failed in {}", dir.display());
+
+    let new_bytes = std::fs::read(&staging).unwrap();
+    let unchanged = wasm_path.exists()
+        && cwasm_path.exists()
+        && std::fs::read(&wasm_path).ok().as_deref() == Some(new_bytes.as_slice());
+    if unchanged {
+        let _ = std::fs::remove_file(&staging);
+        unsafe { wasmtime::Module::deserialize_file(engine, &cwasm_path).unwrap() }
+    } else {
+        std::fs::rename(&staging, &wasm_path).unwrap();
+        let m = Cluster::compile_file(engine, &wasm_path).unwrap();
+        std::fs::write(&cwasm_path, m.serialize().unwrap()).unwrap();
+        m
+    }
+}
+
+fn setup_sim_env(tag: &str, include_pool: bool) -> SimEnv {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap();
-    let k8ssim_dir = repo_root.join("ci-substrate/uatu/k8ssim");
+    let ci_substrate_dir = repo_root.join("ci-substrate");
+    let uatu_go_dir = ci_substrate_dir.join("uatu");
+    let k8ssim_dir = uatu_go_dir.join("k8ssim");
 
     let mod_cache = String::from_utf8(
         Command::new("go")
@@ -270,6 +320,16 @@ fn setup_sim_env(tag: &str) -> SimEnv {
     .unwrap();
     let mod_cache_path = PathBuf::from(mod_cache.trim());
     let substrate_dir = mod_cache_path.join("go.ate.dev/substrate@v1.0.1");
+    let go_systemd_src = mod_cache_path.join("github.com/coreos/go-systemd/v22@v22.7.0");
+    let etcd_pkg_src = mod_cache_path.join("go.etcd.io/etcd/client/pkg/v3@v3.7.0");
+    if !substrate_dir.exists() || !go_systemd_src.exists() || !etcd_pkg_src.exists() {
+        let st = Command::new("go")
+            .current_dir(&k8ssim_dir)
+            .args(["mod", "download"])
+            .status()
+            .unwrap();
+        assert!(st.success(), "go mod download in k8ssim failed");
+    }
     assert!(
         substrate_dir.exists(),
         "expected go.ate.dev/substrate@v1.0.1 at {}",
@@ -280,6 +340,9 @@ fn setup_sim_env(tag: &str) -> SimEnv {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
+    let cache_dir = std::env::temp_dir().join("uatu-atectrl-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
     let base_goroot = String::from_utf8(
         Command::new("go")
             .current_dir(&k8ssim_dir)
@@ -289,9 +352,8 @@ fn setup_sim_env(tag: &str) -> SimEnv {
             .stdout,
     )
     .unwrap();
-    let goroot_overlay = tmp.join("goroot-overlay");
+    let goroot_overlay = cache_dir.join("goroot-overlay");
     prepare_net_overlay_goroot(std::path::Path::new(base_goroot.trim()), &goroot_overlay);
-    let go_bin = goroot_overlay.join("bin/go");
 
     // Generate shared test PKI once.
     let certs = tmp.join("certs");
@@ -414,43 +476,40 @@ fn setup_sim_env(tag: &str) -> SimEnv {
     cli_bundle.push(b'\n');
     cli_bundle.extend_from_slice(&std::fs::read(certs.join("client.key")).unwrap());
 
-    // Prepare temporary wasip1 stubs for the 2 Linux-only files in k8s.io/apiserver's
+    // Prepare stable wasip1 stubs for the 2 Linux-only files in k8s.io/apiserver's
     // transitive deps (go-systemd/v22/journal and etcd/client/pkg/v3/fileutil) via -modfile.
-    let stubs_dir = tmp.join("wasistubs");
-    std::fs::create_dir_all(&stubs_dir).unwrap();
+    let stubs_dir = cache_dir.join("wasistubs");
     let go_systemd_dst = stubs_dir.join("go-systemd");
     let etcd_pkg_dst = stubs_dir.join("etcd-client-pkg");
-    let cp_mod = |src: PathBuf, dst: &std::path::Path| {
-        let st = Command::new("cp")
-            .args(["-r", src.to_str().unwrap(), dst.to_str().unwrap()])
-            .status()
-            .unwrap();
-        assert!(st.success(), "copying {} failed", src.display());
-        let st = Command::new("chmod")
-            .args(["-R", "u+w", dst.to_str().unwrap()])
-            .status()
-            .unwrap();
-        assert!(st.success());
-    };
-    cp_mod(
-        mod_cache_path.join("github.com/coreos/go-systemd/v22@v22.7.0"),
-        &go_systemd_dst,
-    );
-    std::fs::write(
-        go_systemd_dst.join("journal/journal_unix.go"),
-        "package journal\nimport \"errors\"\nfunc Enabled() bool { return false }\nfunc Send(message string, priority Priority, vars map[string]string) error { return errors.New(\"unsupported\") }\n",
-    )
-    .unwrap();
-    cp_mod(
-        mod_cache_path.join("go.etcd.io/etcd/client/pkg/v3@v3.7.0"),
-        &etcd_pkg_dst,
-    );
-    std::fs::write(
-        etcd_pkg_dst.join("fileutil/lock_flock.go"),
-        "package fileutil\nimport \"os\"\nfunc flockTryLockFile(path string, flag int, perm os.FileMode) (*LockedFile, error) {\n\tf, err := os.OpenFile(path, flag, perm)\n\tif err != nil { return nil, err }\n\treturn &LockedFile{f}, nil\n}\nfunc flockLockFile(path string, flag int, perm os.FileMode) (*LockedFile, error) { return flockTryLockFile(path, flag, perm) }\n",
-    )
-    .unwrap();
-    let wasi_modfile = tmp.join("go.wasip1.mod");
+    if !go_systemd_dst.exists() || !etcd_pkg_dst.exists() {
+        let _ = std::fs::remove_dir_all(&stubs_dir);
+        std::fs::create_dir_all(&stubs_dir).unwrap();
+        let cp_mod = |src: &std::path::Path, dst: &std::path::Path| {
+            let st = Command::new("cp")
+                .args(["-r", src.to_str().unwrap(), dst.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(st.success(), "copying {} failed", src.display());
+            let st = Command::new("chmod")
+                .args(["-R", "u+w", dst.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        cp_mod(&go_systemd_src, &go_systemd_dst);
+        std::fs::write(
+            go_systemd_dst.join("journal/journal_unix.go"),
+            "package journal\nimport \"errors\"\nfunc Enabled() bool { return false }\nfunc Send(message string, priority Priority, vars map[string]string) error { return errors.New(\"unsupported\") }\n",
+        )
+        .unwrap();
+        cp_mod(&etcd_pkg_src, &etcd_pkg_dst);
+        std::fs::write(
+            etcd_pkg_dst.join("fileutil/lock_flock.go"),
+            "package fileutil\nimport \"os\"\nfunc flockTryLockFile(path string, flag int, perm os.FileMode) (*LockedFile, error) {\n\tf, err := os.OpenFile(path, flag, perm)\n\tif err != nil { return nil, err }\n\treturn &LockedFile{f}, nil\n}\nfunc flockLockFile(path string, flag int, perm os.FileMode) (*LockedFile, error) { return flockTryLockFile(path, flag, perm) }\n",
+        )
+        .unwrap();
+    }
+    let wasi_modfile = cache_dir.join("go.wasip1.mod");
     let mut go_mod_txt = std::fs::read_to_string(k8ssim_dir.join("go.mod")).unwrap();
     go_mod_txt.push_str(&format!(
         "\nreplace (\n\tgithub.com/coreos/go-systemd/v22 => {}\n\tgo.etcd.io/etcd/client/pkg/v3 => {}\n)\n",
@@ -458,81 +517,56 @@ fn setup_sim_env(tag: &str) -> SimEnv {
         etcd_pkg_dst.display(),
     ));
     std::fs::write(&wasi_modfile, go_mod_txt).unwrap();
-    std::fs::copy(k8ssim_dir.join("go.sum"), tmp.join("go.wasip1.sum")).unwrap();
+    std::fs::copy(k8ssim_dir.join("go.sum"), cache_dir.join("go.wasip1.sum")).unwrap();
 
-    // Build and cache real k8s.io/apiserver-backed k8ssim-real.wasm + .cwasm,
-    // and reuse cached atecontroller.cwasm.
-    let cache_dir = std::env::temp_dir().join("uatu-atectrl-cache");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    let k8ssim_wasm = cache_dir.join("k8ssim-real.wasm");
-    if !k8ssim_wasm.exists() {
-        let st = Command::new(&go_bin)
-            .current_dir(&k8ssim_dir)
-            .env("GOROOT", &goroot_overlay)
-            .env("GOTOOLCHAIN", "local")
-            .env("GOOS", "wasip1")
-            .env("GOARCH", "wasm")
-            .args([
-                "build",
-                &format!("-modfile={}", wasi_modfile.display()),
-                "-ldflags=-s -w",
-                "-o",
-                k8ssim_wasm.to_str().unwrap(),
-                ".",
-            ])
-            .status()
-            .unwrap();
-        assert!(
-            st.success(),
-            "building real k8s.io/apiserver k8ssim.wasm failed"
-        );
-    }
-
-    let atectrl_wasm = cache_dir.join("atecontroller.wasm");
-    if !atectrl_wasm.exists() {
-        let st = Command::new(&go_bin)
-            .current_dir(&substrate_dir)
-            .env("GOROOT", &goroot_overlay)
-            .env("GOTOOLCHAIN", "local")
-            .env("GOOS", "wasip1")
-            .env("GOARCH", "wasm")
-            .args([
-                "build",
-                "-ldflags=-s -w",
-                "-o",
-                atectrl_wasm.to_str().unwrap(),
-                "./cmd/atecontroller",
-            ])
-            .status()
-            .unwrap();
-        assert!(
-            st.success(),
-            "building unmodified atecontroller.wasm failed"
-        );
-    }
-
-    // Compile modules once and reuse across all seeds.
     let engine = Cluster::new_engine().unwrap();
-    let k8ssim_cwasm = cache_dir.join("k8ssim-real.cwasm");
-    let k8ssim_mod = if k8ssim_cwasm.exists() {
-        unsafe { wasmtime::Module::deserialize_file(&engine, &k8ssim_cwasm).unwrap() }
-    } else {
-        let m = Cluster::compile_file(&engine, &k8ssim_wasm).unwrap();
-        std::fs::write(&k8ssim_cwasm, m.serialize().unwrap()).unwrap();
-        m
-    };
-    let atectrl_cwasm = cache_dir.join("atecontroller.cwasm");
-    let atectrl_mod = if atectrl_cwasm.exists() {
-        unsafe { wasmtime::Module::deserialize_file(&engine, &atectrl_cwasm).unwrap() }
-    } else {
-        let m = Cluster::compile_file(&engine, &atectrl_wasm).unwrap();
-        std::fs::write(&atectrl_cwasm, m.serialize().unwrap()).unwrap();
-        m
-    };
+
+    let modfile_flag = format!("-modfile={}", wasi_modfile.display());
+    let k8ssim_mod = build_and_cache_module(
+        &engine,
+        &goroot_overlay,
+        &k8ssim_dir,
+        &[modfile_flag.as_str()],
+        ".",
+        &cache_dir,
+        "k8ssim-real",
+    );
+    let ateapisim_mod = build_and_cache_module(
+        &engine,
+        &goroot_overlay,
+        &uatu_go_dir,
+        &[],
+        "./cmd/ateapisim",
+        &cache_dir,
+        "ateapisim",
+    );
+    let atectrl_mod = build_and_cache_module(
+        &engine,
+        &goroot_overlay,
+        &substrate_dir,
+        &[],
+        "./cmd/atecontroller",
+        &cache_dir,
+        "atecontroller",
+    );
+    let pool_mod = include_pool.then(|| {
+        build_and_cache_module(
+            &engine,
+            &goroot_overlay,
+            &ci_substrate_dir,
+            &[],
+            "./cmd/pool",
+            &cache_dir,
+            "ci-substrate-pool",
+        )
+    });
+
     SimEnv {
         engine,
         k8ssim_mod,
+        ateapisim_mod,
         atectrl_mod,
+        pool_mod,
         ca_pem,
         srv_crt,
         srv_key,
@@ -542,9 +576,44 @@ fn setup_sim_env(tag: &str) -> SimEnv {
 }
 
 impl SimEnv {
-    /// Boots `k8ssim` and waits until both its Kubernetes API (`K8SSIM_READY`)
-    /// and ateapi (`ATEAPI_READY`) listeners are up. Returns an error message
-    /// if it trapped or exited first.
+    /// Boots the standalone `ateapisim` process and waits until `ATEAPI_READY`.
+    fn spawn_ateapisim(
+        &self,
+        cluster: &mut Cluster,
+        env: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let mut vfs = Vfs::new();
+        vfs.write_file("/certs/ca.crt", self.ca_pem.clone());
+        vfs.write_file("/certs/server.crt", self.srv_crt.clone());
+        vfs.write_file("/certs/server.key", self.srv_key.clone());
+        cluster
+            .spawn(ProcessSpec {
+                name: "ateapisim".to_string(),
+                module: self.ateapisim_mod.clone(),
+                args: vec!["ateapisim".to_string()],
+                env,
+                vfs,
+            })
+            .unwrap();
+        cluster.run_until(5_000, |c| {
+            c.proc_stdout("ateapisim").contains("ATEAPI_READY")
+                || c.proc_trap("ateapisim").is_some()
+                || c.proc_exit("ateapisim").is_some()
+        });
+        if cluster.proc_trap("ateapisim").is_some()
+            || !cluster.proc_stdout("ateapisim").contains("ATEAPI_READY")
+        {
+            return Err(format!(
+                "ateapisim boot failed: trap={:?} stdout={} stderr={}",
+                cluster.proc_trap("ateapisim"),
+                cluster.proc_stdout("ateapisim"),
+                cluster.proc_stderr("ateapisim"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Boots `k8ssim` and waits until its Kubernetes API (`K8SSIM_READY`) is up.
     fn spawn_k8ssim(
         &self,
         cluster: &mut Cluster,
@@ -554,13 +623,6 @@ impl SimEnv {
         vfs.write_file("/certs/ca.crt", self.ca_pem.clone());
         vfs.write_file("/certs/server.crt", self.srv_crt.clone());
         vfs.write_file("/certs/server.key", self.srv_key.clone());
-        let mut env = env;
-        // etcd's versionpb and ateapi/v1 both register extension 50000 on
-        // google.protobuf.MessageOptions while sharing one binary.
-        env.push((
-            "GOLANG_PROTOBUF_REGISTRATION_CONFLICT".to_string(),
-            "warn".to_string(),
-        ));
         cluster
             .spawn(ProcessSpec {
                 name: "k8ssim".to_string(),
@@ -571,8 +633,7 @@ impl SimEnv {
             })
             .unwrap();
         cluster.run_until(5_000, |c| {
-            let out = c.proc_stdout("k8ssim");
-            (out.contains("K8SSIM_READY") && out.contains("ATEAPI_READY"))
+            c.proc_stdout("k8ssim").contains("K8SSIM_READY")
                 || c.proc_trap("k8ssim").is_some()
                 || c.proc_exit("k8ssim").is_some()
         });
@@ -589,7 +650,7 @@ impl SimEnv {
         Ok(())
     }
 
-    /// Boots the unmodified `cmd/atecontroller` pointed at `k8ssim`.
+    /// Boots the unmodified `cmd/atecontroller` pointed at `k8ssim` and `ateapisim`.
     fn spawn_atecontroller(&self, cluster: &mut Cluster, log_level: &str) {
         let mut vfs = Vfs::new();
         vfs.write_file(
@@ -629,64 +690,157 @@ impl SimEnv {
             })
             .unwrap();
     }
+
+    /// Boots unmodified `ci-substrate/cmd/pool` pointed at `k8ssim` and `ateapisim`.
+    fn spawn_pool(&self, cluster: &mut Cluster) {
+        let mut vfs = Vfs::new();
+        vfs.write_file(
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            b"k8s-sa-token".to_vec(),
+        );
+        vfs.write_file(
+            "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+            self.ca_pem.clone(),
+        );
+        vfs.write_file("/run/ate/trust-bundle.pem", self.ca_pem.clone());
+        vfs.write_file("/run/ate/token", b"ate-sa-token".to_vec());
+        vfs.write_file(
+            "/etc/egress.yaml",
+            b"rules:\n  - http:\n      hostnames:\n        - cas.ci-substrate.svc.cluster.local\n      ports:\n        all: {}\n"
+                .to_vec(),
+        );
+        cluster
+            .spawn(ProcessSpec {
+                name: "pool".to_string(),
+                module: self.pool_mod.clone().expect("pool_mod not built"),
+                args: vec!["pool".to_string()],
+                env: vec![
+                    (
+                        "ATE_ADDR".to_string(),
+                        "passthrough:///10.96.0.2:443".to_string(),
+                    ),
+                    (
+                        "ATE_SERVER_NAME".to_string(),
+                        "api.ate-system.svc".to_string(),
+                    ),
+                    (
+                        "CAS_ADDR".to_string(),
+                        "passthrough:///10.96.0.2:8980".to_string(),
+                    ),
+                    ("ATESPACE".to_string(), "tenant-a".to_string()),
+                    ("TEMPLATE".to_string(), "ci-runner".to_string()),
+                    (
+                        "EGRESS_POLICY_FILE".to_string(),
+                        "/etc/egress.yaml".to_string(),
+                    ),
+                    ("TENANT_TOKEN".to_string(), "tok-a".to_string()),
+                    ("WARM".to_string(), "1".to_string()),
+                    ("MAX".to_string(), "4".to_string()),
+                    ("IDLE_AFTER".to_string(), "1500ms".to_string()),
+                    ("INTERVAL".to_string(), "300ms".to_string()),
+                    ("MIN_INTERVAL".to_string(), "50ms".to_string()),
+                    (
+                        "WORKER_POOL".to_string(),
+                        "ate-system/ci-runner".to_string(),
+                    ),
+                    ("BASE_SLOTS".to_string(), "1".to_string()),
+                    ("ACTORS_PER_WORKER".to_string(), "1".to_string()),
+                    ("MAX_WORKERS".to_string(), "3".to_string()),
+                    (
+                        "KUBERNETES_SERVICE_HOST".to_string(),
+                        "10.96.0.1".to_string(),
+                    ),
+                    ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
+                    ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
+                    ("OTEL_METRICS_EXPORTER".to_string(), "none".to_string()),
+                ],
+                vfs,
+            })
+            .unwrap();
+    }
 }
 
 #[test]
 #[ignore = "compiles unmodified go.ate.dev/substrate/cmd/atecontroller (~30s)"]
 fn unmodified_atecontroller_runs_against_simulated_k8s_in_uatu_cluster() {
-    // Smoke test: the chaos scenario with fault injection off, up to Phase 1
-    // convergence (WorkerPools reconciled to Deployments, workers registered
-    // with ateapi, the pre-seeded orphan worker deleted).
-    let env = setup_sim_env("smoke");
-    let mut cluster = Cluster::new(env.engine.clone(), 1);
-    env.spawn_k8ssim(
-        &mut cluster,
-        vec![
-            ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
-            ("K8SSIM_FAULT_PCT".to_string(), "0".to_string()),
-        ],
-    )
-    .unwrap();
-    env.spawn_atecontroller(&mut cluster, "debug");
+    // Smoke + replay-determinism test: runs k8ssim + ateapisim + unmodified
+    // atecontroller twice with seed=1 (fault injection off) up to Phase 1
+    // convergence and asserts identical virtual clock and simulator output.
+    let env = setup_sim_env("smoke", false);
+    let run_once = || -> (u64, String, String) {
+        let mut cluster = Cluster::new(env.engine.clone(), 1);
+        env.spawn_ateapisim(
+            &mut cluster,
+            vec![("ATEAPISIM_SEED_GHOST".to_string(), "1".to_string())],
+        )
+        .unwrap();
+        env.spawn_k8ssim(
+            &mut cluster,
+            vec![
+                ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
+                ("K8SSIM_FAULT_PCT".to_string(), "0".to_string()),
+            ],
+        )
+        .unwrap();
+        env.spawn_atecontroller(&mut cluster, "info");
 
-    let steps = cluster.run_until(40_000, |c| {
-        c.proc_stdout("k8ssim").contains("CHAOS_PHASE1_CONVERGED")
-            || c.proc_stdout("k8ssim").contains("INVARIANT_VIOLATION")
-            || c.proc_exit("atecontroller").is_some()
-            || c.proc_trap("atecontroller").is_some()
-            || c.proc_trap("k8ssim").is_some()
-    });
+        let steps = cluster.run_until(40_000, |c| {
+            c.proc_stdout("k8ssim").contains("CHAOS_PHASE1_CONVERGED")
+                || c.proc_stdout("k8ssim").contains("INVARIANT_VIOLATION")
+                || c.proc_exit("atecontroller").is_some()
+                || c.proc_trap("atecontroller").is_some()
+                || c.proc_trap("k8ssim").is_some()
+                || c.proc_trap("ateapisim").is_some()
+        });
 
-    let k8s_out = cluster.proc_stdout("k8ssim");
-    eprintln!(
-        "=== steps={steps} virtual_elapsed_ms={} ===",
-        (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000,
-    );
-    for name in ["k8ssim", "atecontroller"] {
+        let k8s_out = cluster.proc_stdout("k8ssim");
+        let ate_out = cluster.proc_stdout("ateapisim");
         eprintln!(
-            "{name}: {}",
-            cluster.proc_state(name).unwrap().counters_summary()
+            "=== steps={steps} virtual_elapsed_ms={} ===",
+            (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000,
         );
-    }
-    let ok = k8s_out.contains("CHAOS_PHASE1_CONVERGED")
-        && k8s_out.contains("ATEAPI_RPC method=ListWorkers")
-        && cluster.proc_trap("k8ssim").is_none()
-        && cluster.proc_trap("atecontroller").is_none()
-        && cluster.proc_exit("atecontroller").is_none();
-    if !ok {
-        eprintln!("=== k8ssim stdout ===\n{k8s_out}");
-        eprintln!("=== k8ssim stderr ===\n{}", cluster.proc_stderr("k8ssim"));
-        eprintln!(
-            "=== atecontroller exit={:?} trap={:?} ===\n{}\n{}",
-            cluster.proc_exit("atecontroller"),
-            cluster.proc_trap("atecontroller"),
-            cluster.proc_stdout("atecontroller"),
-            cluster.proc_stderr("atecontroller"),
+        for name in ["k8ssim", "ateapisim", "atecontroller"] {
+            eprintln!(
+                "{name}: {}",
+                cluster.proc_state(name).unwrap().counters_summary()
+            );
+        }
+        let ok = k8s_out.contains("CHAOS_PHASE1_CONVERGED")
+            && ate_out.contains("ATEAPI_RPC method=ListWorkers")
+            && cluster.proc_trap("k8ssim").is_none()
+            && cluster.proc_trap("ateapisim").is_none()
+            && cluster.proc_trap("atecontroller").is_none()
+            && cluster.proc_exit("atecontroller").is_none();
+        if !ok {
+            eprintln!("=== k8ssim stdout ===\n{k8s_out}");
+            eprintln!("=== k8ssim stderr ===\n{}", cluster.proc_stderr("k8ssim"));
+            eprintln!("=== ateapisim stdout ===\n{ate_out}");
+            eprintln!(
+                "=== ateapisim stderr ===\n{}",
+                cluster.proc_stderr("ateapisim")
+            );
+            eprintln!(
+                "=== atecontroller exit={:?} trap={:?} ===\n{}\n{}",
+                cluster.proc_exit("atecontroller"),
+                cluster.proc_trap("atecontroller"),
+                cluster.proc_stdout("atecontroller"),
+                cluster.proc_stderr("atecontroller"),
+            );
+        }
+        assert!(
+            ok,
+            "unmodified atecontroller did not converge against k8ssim + ateapisim"
         );
-    }
-    assert!(
-        ok,
-        "unmodified atecontroller did not converge against k8ssim"
+        (cluster.now_ns(), k8s_out, ate_out)
+    };
+
+    let (t1, k1, a1) = run_once();
+    let (t2, k2, a2) = run_once();
+    assert_eq!(t1, t2, "virtual clock diverged across deterministic replay");
+    assert_eq!(k1, k2, "k8ssim stdout diverged across deterministic replay");
+    assert_eq!(
+        a1, a2,
+        "ateapisim stdout diverged across deterministic replay"
     );
 
     let _ = std::fs::remove_dir_all(&env.tmp);
@@ -695,7 +849,7 @@ fn unmodified_atecontroller_runs_against_simulated_k8s_in_uatu_cluster() {
 #[test]
 #[ignore = "compiles unmodified atecontroller from module cache and runs multi-seed chaos fuzzing"]
 fn unmodified_atecontroller_chaos_invariants_multi_seed() {
-    let env = setup_sim_env("chaos");
+    let env = setup_sim_env("chaos", false);
     let engine = env.engine.clone();
 
     let num_seeds: u64 = std::env::var("UATU_SEEDS")
@@ -732,6 +886,14 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                 let t0 = std::time::Instant::now();
                 let mut cluster = Cluster::new(engine.clone(), seed);
 
+                if let Err(msg) = env.spawn_ateapisim(
+                    &mut cluster,
+                    vec![("ATEAPISIM_SEED_GHOST".to_string(), "1".to_string())],
+                ) {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    *failure_msg.lock().unwrap() = Some(format!("seed {seed} {msg}"));
+                    return;
+                }
                 if let Err(msg) = env.spawn_k8ssim(
                     &mut cluster,
                     vec![
@@ -753,51 +915,46 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                         || c.proc_exit("atecontroller").is_some()
                         || c.proc_trap("atecontroller").is_some()
                         || c.proc_trap("k8ssim").is_some()
+                        || c.proc_trap("ateapisim").is_some()
                 };
 
                 // 1. Run through Phase 1 convergence (2 pools + ghost orphan cleanup).
-                let s1 = cluster.run_until(25_000, |c| {
+                let s1 = cluster.run_until(30_000, |c| {
                     c.proc_stdout("k8ssim").contains("CHAOS_PHASE1_CONVERGED") || done(c)
                 });
 
-                // 2. Inject varied network partitions, cold restarts, and combined faults.
+                // 2. Inject varied independent network partitions (k8s vs ateapi),
+                // cold restarts, and combined faults.
                 let mut s2 = 0;
                 let mut fault_action = "none";
                 let delay = 100 + ((seed * 73) % 400) as usize;
                 if !done(&cluster) {
-                    match seed % 5 {
+                    match seed % 6 {
                         0 => {
-                            fault_action = "partition+restart";
+                            fault_action = "partition_both+restart";
                             s2 += cluster.run_until(delay, done);
                             if !done(&cluster) {
-                                cluster
-                                    .shared()
-                                    .lock()
-                                    .unwrap()
-                                    .net
-                                    .partition("atecontroller", "k8ssim");
+                                {
+                                    let shared = cluster.shared();
+                                    let mut sh = shared.lock().unwrap();
+                                    sh.net.partition("atecontroller", "k8ssim");
+                                    sh.net.partition("atecontroller", "ateapisim");
+                                }
                                 s2 += cluster.run_until(200, done);
-                                cluster
-                                    .shared()
-                                    .lock()
-                                    .unwrap()
-                                    .net
-                                    .heal("atecontroller", "k8ssim");
+                                {
+                                    let shared = cluster.shared();
+                                    let mut sh = shared.lock().unwrap();
+                                    sh.net.heal("atecontroller", "k8ssim");
+                                    sh.net.heal("atecontroller", "ateapisim");
+                                }
                                 s2 += cluster.run_until(200, done);
                                 if !done(&cluster) {
                                     cluster.restart("atecontroller", 1).unwrap();
                                 }
                             }
                         }
-                        3 => {
-                            fault_action = "restart_atecontroller";
-                            s2 += cluster.run_until(delay, done);
-                            if !done(&cluster) {
-                                cluster.restart("atecontroller", 1).unwrap();
-                            }
-                        }
-                        1 | 4 => {
-                            fault_action = "net_partition";
+                        1 => {
+                            fault_action = "partition_k8s";
                             s2 += cluster.run_until(delay, done);
                             if !done(&cluster) {
                                 cluster
@@ -815,6 +972,54 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                                     .heal("atecontroller", "k8ssim");
                             }
                         }
+                        2 => {
+                            fault_action = "partition_ateapi";
+                            s2 += cluster.run_until(delay, done);
+                            if !done(&cluster) {
+                                cluster
+                                    .shared()
+                                    .lock()
+                                    .unwrap()
+                                    .net
+                                    .partition("atecontroller", "ateapisim");
+                                s2 += cluster.run_until(250, done);
+                                cluster
+                                    .shared()
+                                    .lock()
+                                    .unwrap()
+                                    .net
+                                    .heal("atecontroller", "ateapisim");
+                            }
+                        }
+                        3 => {
+                            fault_action = "restart_atecontroller";
+                            s2 += cluster.run_until(delay, done);
+                            if !done(&cluster) {
+                                cluster.restart("atecontroller", 1).unwrap();
+                            }
+                        }
+                        4 => {
+                            fault_action = "partition_ateapi+restart";
+                            s2 += cluster.run_until(delay, done);
+                            if !done(&cluster) {
+                                cluster
+                                    .shared()
+                                    .lock()
+                                    .unwrap()
+                                    .net
+                                    .partition("atecontroller", "ateapisim");
+                                s2 += cluster.run_until(200, done);
+                                cluster
+                                    .shared()
+                                    .lock()
+                                    .unwrap()
+                                    .net
+                                    .heal("atecontroller", "ateapisim");
+                                if !done(&cluster) {
+                                    cluster.restart("atecontroller", 1).unwrap();
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -824,10 +1029,11 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                 let s3 = cluster.run_until(400_000, done);
                 if std::env::var_os("UATU_TIMING").is_some() {
                     eprintln!(
-                        "timing seed={seed} k8ssim_boot={t_boot:?} through_phase2={t_s12:?} total={:?} steps={} | k8ssim {} | atecontroller {}",
+                        "timing seed={seed} k8ssim_boot={t_boot:?} through_phase2={t_s12:?} total={:?} steps={} | k8ssim {} | ateapisim {} | atecontroller {}",
                         t0.elapsed(),
                         s1 + s2 + s3,
                         cluster.proc_state("k8ssim").unwrap().counters_summary(),
+                        cluster.proc_state("ateapisim").unwrap().counters_summary(),
                         cluster.proc_state("atecontroller").unwrap().counters_summary(),
                     );
                 }
@@ -836,6 +1042,7 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                 let elapsed_ms = (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000;
                 let ok = k8s_out.contains("SCENARIO_PASS")
                     && cluster.proc_trap("k8ssim").is_none()
+                    && cluster.proc_trap("ateapisim").is_none()
                     && cluster.proc_trap("atecontroller").is_none()
                     && cluster.proc_exit("atecontroller").is_none();
 
@@ -850,9 +1057,11 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
                 } else {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     let msg = format!(
-                        "=== SEED {seed} FAILED (fault={fault_action} steps={} virtual_ms={elapsed_ms}) ===\n=== k8ssim stdout ===\n{k8s_out}\n=== k8ssim stderr ===\n{}\n=== atecontroller exit={:?} trap={:?} ===\n=== atecontroller stdout ===\n{}\n=== atecontroller stderr ===\n{}",
+                        "=== SEED {seed} FAILED (fault={fault_action} steps={} virtual_ms={elapsed_ms}) ===\n=== k8ssim stdout ===\n{k8s_out}\n=== k8ssim stderr ===\n{}\n=== ateapisim stdout ===\n{}\n=== ateapisim stderr ===\n{}\n=== atecontroller exit={:?} trap={:?} ===\n=== atecontroller stdout ===\n{}\n=== atecontroller stderr ===\n{}",
                         s1 + s2 + s3,
                         cluster.proc_stderr("k8ssim"),
+                        cluster.proc_stdout("ateapisim"),
+                        cluster.proc_stderr("ateapisim"),
                         cluster.proc_exit("atecontroller"),
                         cluster.proc_trap("atecontroller"),
                         cluster.proc_stdout("atecontroller"),
@@ -868,6 +1077,76 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
     if let Some(msg) = failure_msg.into_inner().unwrap() {
         panic!("chaos invariants failed\n{msg}");
     }
+
+    let _ = std::fs::remove_dir_all(&env.tmp);
+}
+
+#[test]
+#[ignore = "compiles unmodified ci-substrate/cmd/pool and atecontroller and runs 4-process cluster"]
+fn unmodified_pool_and_atecontroller_end_to_end_in_uatu_cluster() {
+    // End-to-end 4-process deterministic cluster:
+    //   1. k8ssim (real k8s.io/apiserver + workerpools/scale + kubeControllerSim)
+    //   2. ateapisim (standalone TLS/mTLS ateapi.ControlServer + workerv1.WorkerService)
+    //   3. unmodified go.ate.dev/substrate/cmd/atecontroller
+    //   4. unmodified ci-substrate/cmd/pool
+    let env = setup_sim_env("pool-e2e", true);
+    let mut cluster = Cluster::new(env.engine.clone(), 1);
+    env.spawn_ateapisim(
+        &mut cluster,
+        vec![
+            ("ATEAPISIM_BASE_SLOTS".to_string(), "1".to_string()),
+            ("ATEAPISIM_ACTORS_PER_WORKER".to_string(), "1".to_string()),
+        ],
+    )
+    .unwrap();
+    env.spawn_k8ssim(
+        &mut cluster,
+        vec![("K8SSIM_SCENARIO".to_string(), "pool".to_string())],
+    )
+    .unwrap();
+    env.spawn_atecontroller(&mut cluster, "info");
+    env.spawn_pool(&mut cluster);
+
+    let steps = cluster.run_until(200_000, |c| {
+        let out = c.proc_stdout("k8ssim");
+        out.contains("POOL_SCENARIO_PASS")
+            || out.contains("INVARIANT_VIOLATION")
+            || c.proc_exit("atecontroller").is_some()
+            || c.proc_trap("atecontroller").is_some()
+            || c.proc_exit("pool").is_some()
+            || c.proc_trap("pool").is_some()
+            || c.proc_trap("k8ssim").is_some()
+            || c.proc_trap("ateapisim").is_some()
+    });
+
+    let k8s_out = cluster.proc_stdout("k8ssim");
+    let ok = k8s_out.contains("POOL_SCENARIO_PASS")
+        && cluster.proc_trap("k8ssim").is_none()
+        && cluster.proc_trap("ateapisim").is_none()
+        && cluster.proc_trap("atecontroller").is_none()
+        && cluster.proc_exit("atecontroller").is_none()
+        && cluster.proc_trap("pool").is_none()
+        && cluster.proc_exit("pool").is_none();
+    if !ok {
+        eprintln!(
+            "=== FAILED steps={steps} virtual_ms={} ===",
+            (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000
+        );
+        for name in ["k8ssim", "ateapisim", "atecontroller", "pool"] {
+            eprintln!(
+                "=== {name} exit={:?} trap={:?} {} ===\nstdout:\n{}\nstderr:\n{}",
+                cluster.proc_exit(name),
+                cluster.proc_trap(name),
+                cluster.proc_state(name).unwrap().counters_summary(),
+                cluster.proc_stdout(name),
+                cluster.proc_stderr(name),
+            );
+        }
+    }
+    assert!(
+        ok,
+        "4-process pool + atecontroller end-to-end cluster did not converge"
+    );
 
     let _ = std::fs::remove_dir_all(&env.tmp);
 }

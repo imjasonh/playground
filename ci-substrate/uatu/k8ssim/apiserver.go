@@ -11,6 +11,7 @@ import (
 
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	certificatesv1 "k8s.io/api/certificates/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -229,10 +230,73 @@ func (r *statusREST) Update(ctx context.Context, name string, objInfo rest.Updat
 	return r.store.Update(ctx, name, objInfo, createValidation, updateValidation, false, options)
 }
 
+type workerPoolScaleREST struct {
+	store *genericregistry.Store
+}
+
+func (r *workerPoolScaleREST) New() runtime.Object   { return &autoscalingv1.Scale{} }
+func (r *workerPoolScaleREST) Destroy()              {}
+func (r *workerPoolScaleREST) NamespaceScoped() bool { return true }
+func (r *workerPoolScaleREST) GroupVersionKind(_ schema.GroupVersion) schema.GroupVersionKind {
+	return autoscalingv1.SchemeGroupVersion.WithKind("Scale")
+}
+
+func scaleFromWorkerPool(wp *atev1.WorkerPool) *autoscalingv1.Scale {
+	return &autoscalingv1.Scale{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              wp.Name,
+			Namespace:         wp.Namespace,
+			UID:               wp.UID,
+			ResourceVersion:   wp.ResourceVersion,
+			CreationTimestamp: wp.CreationTimestamp,
+		},
+		Spec: autoscalingv1.ScaleSpec{
+			Replicas: wp.Spec.Replicas,
+		},
+		Status: autoscalingv1.ScaleStatus{
+			Replicas: wp.Spec.Replicas,
+		},
+	}
+}
+
+func (r *workerPoolScaleREST) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
+	obj, err := r.store.Get(ctx, name, options)
+	if err != nil {
+		return nil, err
+	}
+	return scaleFromWorkerPool(obj.(*atev1.WorkerPool)), nil
+}
+
+func (r *workerPoolScaleREST) Update(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, _ rest.ValidateObjectFunc, _ rest.ValidateObjectUpdateFunc, _ bool, options *metav1.UpdateOptions) (runtime.Object, bool, error) {
+	wpObj, err := r.store.Get(ctx, name, &metav1.GetOptions{})
+	if err != nil {
+		return nil, false, err
+	}
+	wp := wpObj.(*atev1.WorkerPool)
+	newScaleObj, err := objInfo.UpdatedObject(ctx, scaleFromWorkerPool(wp))
+	if err != nil {
+		return nil, false, err
+	}
+	newScale, ok := newScaleObj.(*autoscalingv1.Scale)
+	if !ok {
+		return nil, false, fmt.Errorf("expected *autoscalingv1.Scale, got %T", newScaleObj)
+	}
+	updatedObj, created, err := r.store.Update(ctx, name, rest.DefaultUpdatedObjectInfo(wp, func(_ context.Context, newObj, _ runtime.Object) (runtime.Object, error) {
+		cp := newObj.(*atev1.WorkerPool).DeepCopy()
+		cp.Spec.Replicas = newScale.Spec.Replicas
+		return cp, nil
+	}), rest.ValidateAllObjectFunc, rest.ValidateAllObjectUpdateFunc, false, options)
+	if err != nil {
+		return nil, false, err
+	}
+	return scaleFromWorkerPool(updatedObj.(*atev1.WorkerPool)), created, nil
+}
+
 func newK8sScheme() (*runtime.Scheme, serializer.CodecFactory) {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	_ = appsv1.AddToScheme(scheme)
+	_ = autoscalingv1.AddToScheme(scheme)
 	_ = networkingv1.AddToScheme(scheme)
 	_ = certificatesv1.AddToScheme(scheme)
 	_ = coordinationv1.AddToScheme(scheme)
@@ -341,6 +405,9 @@ func buildRealK8sAPIServer(hub *memStorageHub) (http.Handler, *runtime.Scheme, e
 			storageMap[d.plural] = st
 			if d.hasStatus {
 				storageMap[d.plural+"/status"] = statusSt
+			}
+			if gv == atev1.SchemeGroupVersion && d.plural == "workerpools" {
+				storageMap[d.plural+"/scale"] = &workerPoolScaleREST{store: st}
 			}
 		}
 		info := genericapiserver.NewDefaultAPIGroupInfo(gv.Group, scheme, metav1.ParameterCodec, codecs)

@@ -1,13 +1,16 @@
 // Command k8ssim runs a real k8s.io/apiserver GenericAPIServer backed by a
 // deterministic, fault-injectable in-memory storage.Interface (HTTPS on
-// 10.96.0.1:443) alongside a stateful ateapi Control gRPC server (mTLS on
-// 10.96.0.2:443) inside uatu's deterministic multi-process Wasm cluster.
+// 10.96.0.1:443) inside uatu's deterministic multi-process Wasm cluster.
+// The ateapi Control gRPC server runs in a separate Wasm process (ateapisim)
+// so that k8ssim has no etcd/ateapi protobuf conflict and the cluster can
+// inject independent atecontroller <-> k8s vs. atecontroller <-> ateapi
+// network partitions.
 package main
 
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net"
@@ -16,18 +19,11 @@ import (
 	"os"
 	"sort"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 
-	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	ateversioned "go.ate.dev/substrate/pkg/client/clientset/versioned"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -51,171 +47,99 @@ func (rt inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	return rec.Result(), nil
 }
 
-// --- Stateful ateapi.ControlServer ---
+// --- Admin HTTP client for the standalone ateapisim process ---
 
-type fakeAteAPI struct {
-	ateapi.UnimplementedControlServer
-	mu       sync.Mutex
-	ver      int64
-	workers  map[string]*ateapi.Worker
-	faultPct atomic.Int32
+type workerSummary struct {
+	Name   string            `json:"name"`
+	State  string            `json:"state"`
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
-func (f *fakeAteAPI) maybeFault() error {
-	pct := int(f.faultPct.Load())
-	if pct <= 0 || randIntn(100) >= pct {
-		return nil
+type ateAdminClient struct {
+	baseURL string
+	http    *http.Client
+}
+
+func newAteAdminClient(baseURL string) *ateAdminClient {
+	return &ateAdminClient{
+		baseURL: baseURL,
+		http:    &http.Client{Timeout: 5 * time.Second},
 	}
-	if randIntn(2) == 0 {
-		return status.Error(codes.Unavailable, "simulated ateapi unavailable")
-	}
-	return status.Error(codes.Aborted, "simulated ateapi version conflict")
 }
 
-func (f *fakeAteAPI) cloneWorker(w *ateapi.Worker) *ateapi.Worker {
-	return proto.Clone(w).(*ateapi.Worker)
-}
-
-func (f *fakeAteAPI) ListWorkers(_ context.Context, _ *ateapi.ListWorkersRequest) (*ateapi.ListWorkersResponse, error) {
-	if err := f.maybeFault(); err != nil {
+func (c *ateAdminClient) listWorkers(ctx context.Context) (map[string]workerSummary, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/admin/workers", nil)
+	if err != nil {
 		return nil, err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	outln("ATEAPI_RPC method=ListWorkers")
-	var out []*ateapi.Worker
-	for _, w := range f.workers {
-		out = append(out, f.cloneWorker(w))
-	}
-	return &ateapi.ListWorkersResponse{Workers: out}, nil
-}
-
-func (f *fakeAteAPI) GetWorker(_ context.Context, req *ateapi.GetWorkerRequest) (*ateapi.Worker, error) {
-	if err := f.maybeFault(); err != nil {
+	resp, err := c.http.Do(req)
+	if err != nil {
 		return nil, err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	name := req.GetWorker().GetName()
-	w, ok := f.workers[name]
-	if !ok {
-		return nil, status.Error(codes.NotFound, "worker not found")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("admin/workers status %d", resp.StatusCode)
 	}
-	return f.cloneWorker(w), nil
-}
-
-func (f *fakeAteAPI) CreateWorker(_ context.Context, req *ateapi.CreateWorkerRequest) (*ateapi.Worker, error) {
-	if err := f.maybeFault(); err != nil {
+	var out map[string]workerSummary
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	w := f.cloneWorker(req.GetWorker())
-	name := w.GetMetadata().GetName()
-	if _, exists := f.workers[name]; exists {
-		return nil, status.Error(codes.AlreadyExists, "worker already exists")
-	}
-	f.ver++
-	if w.Metadata == nil {
-		w.Metadata = &ateapi.ResourceMetadata{Name: name}
-	}
-	w.Metadata.Version = f.ver
-	w.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_UNAVAILABLE}
-	f.workers[name] = w
-	outf("ATEAPI_RPC method=CreateWorker name=%s\n", name)
-	return f.cloneWorker(w), nil
+	return out, nil
 }
 
-func (f *fakeAteAPI) UpdateWorker(_ context.Context, req *ateapi.UpdateWorkerRequest) (*ateapi.Worker, error) {
-	if err := f.maybeFault(); err != nil {
-		return nil, err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	in := req.GetWorker()
-	name := in.GetMetadata().GetName()
-	cur, ok := f.workers[name]
-	if !ok {
-		return nil, status.Error(codes.NotFound, "worker not found")
-	}
-	if in.GetMetadata().GetVersion() != 0 && in.GetMetadata().GetVersion() != cur.GetMetadata().GetVersion() {
-		return nil, status.Error(codes.Aborted, "worker version mismatch")
-	}
-	f.ver++
-	cur.Labels = maps.Clone(in.GetLabels())
-	cur.Metadata.Version = f.ver
-	outf("ATEAPI_RPC method=UpdateWorker name=%s\n", name)
-	return f.cloneWorker(cur), nil
+type actorSummary struct {
+	Name      string `json:"name"`
+	Atespace  string `json:"atespace"`
+	State     string `json:"state"`
+	HasPolicy bool   `json:"has_policy"`
+	Worker    string `json:"worker,omitempty"`
 }
 
-func (f *fakeAteAPI) MarkWorkerAvailable(_ context.Context, req *ateapi.MarkWorkerAvailableRequest) (*ateapi.MarkWorkerAvailableResponse, error) {
-	if err := f.maybeFault(); err != nil {
+func (c *ateAdminClient) listActors(ctx context.Context) (map[string]actorSummary, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/admin/actors", nil)
+	if err != nil {
 		return nil, err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	name := req.GetWorker().GetName()
-	cur, ok := f.workers[name]
-	if !ok {
-		return nil, status.Error(codes.NotFound, "worker not found")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
 	}
-	f.ver++
-	cur.Metadata.Version = f.ver
-	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_ACTIVE}
-	outf("ATEAPI_RPC method=MarkWorkerAvailable name=%s\n", name)
-	return &ateapi.MarkWorkerAvailableResponse{Worker: f.cloneWorker(cur)}, nil
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("admin/actors status %d", resp.StatusCode)
+	}
+	var out map[string]actorSummary
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func (f *fakeAteAPI) MarkWorkerUnavailable(_ context.Context, req *ateapi.MarkWorkerUnavailableRequest) (*ateapi.MarkWorkerUnavailableResponse, error) {
-	if err := f.maybeFault(); err != nil {
-		return nil, err
+func (c *ateAdminClient) setFaultPct(ctx context.Context, pct int32) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/admin/fault?pct=%d", c.baseURL, pct), nil)
+	if err != nil {
+		return
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	name := req.GetWorker().GetName()
-	cur, ok := f.workers[name]
-	if !ok {
-		return nil, status.Error(codes.NotFound, "worker not found")
+	resp, err := c.http.Do(req)
+	if err == nil {
+		resp.Body.Close()
 	}
-	f.ver++
-	cur.Metadata.Version = f.ver
-	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_UNAVAILABLE}
-	outf("ATEAPI_RPC method=MarkWorkerUnavailable name=%s\n", name)
-	return &ateapi.MarkWorkerUnavailableResponse{Worker: f.cloneWorker(cur)}, nil
 }
 
-func (f *fakeAteAPI) DrainWorker(_ context.Context, req *ateapi.DrainWorkerRequest) (*ateapi.DrainWorkerResponse, error) {
-	if err := f.maybeFault(); err != nil {
-		return nil, err
+func (c *ateAdminClient) setQueued(ctx context.Context, queued int) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/admin/queue?queued=%d", c.baseURL, queued), nil)
+	if err != nil {
+		return err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	name := req.GetWorker().GetName()
-	cur, ok := f.workers[name]
-	if !ok {
-		return nil, status.Error(codes.NotFound, "worker not found")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
 	}
-	f.ver++
-	cur.Metadata.Version = f.ver
-	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_DRAINING}
-	outf("ATEAPI_RPC method=DrainWorker name=%s\n", name)
-	return &ateapi.DrainWorkerResponse{Worker: f.cloneWorker(cur)}, nil
-}
-
-func (f *fakeAteAPI) DeleteWorker(_ context.Context, req *ateapi.DeleteWorkerRequest) (*ateapi.Worker, error) {
-	if err := f.maybeFault(); err != nil {
-		return nil, err
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("admin/queue status %d", resp.StatusCode)
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	name := req.GetWorker().GetName()
-	w, ok := f.workers[name]
-	if !ok {
-		return nil, status.Error(codes.NotFound, "worker not found")
-	}
-	delete(f.workers, name)
-	outf("ATEAPI_RPC method=DeleteWorker name=%s\n", name)
-	return f.cloneWorker(w), nil
+	return nil
 }
 
 // --- Simulated kube-controller-manager (Deployment/RS/Pod + GC) ---
@@ -484,7 +408,7 @@ func waitUntil(timeout time.Duration, cond func() bool) bool {
 	return cond()
 }
 
-func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s ateversioned.Interface, ate *fakeAteAPI, expectedReplicas int32, expectedLabelVal string) string {
+func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s ateversioned.Interface, ate *ateAdminClient, expectedReplicas int32, expectedLabelVal string) string {
 	dep, err := k8s.AppsV1().Deployments("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
 	if err != nil {
 		return fmt.Sprintf("missing Deployment ate-system/ci-runner: %v", err)
@@ -522,7 +446,7 @@ func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s a
 	if err != nil {
 		return fmt.Sprintf("list pods: %v", err)
 	}
-	expectedWorkers := map[string]ateapi.WorkerState{}
+	expectedWorkers := map[string]string{}
 	for _, pod := range pods.Items {
 		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 			return fmt.Sprintf("terminal pod %s (phase=%s) was not deleted by workersync", pod.Name, pod.Status.Phase)
@@ -530,58 +454,60 @@ func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s a
 		if pod.Labels["ate.dev/worker-pool"] == "ci-runner-b" {
 			return fmt.Sprintf("orphaned pod %s from deleted pool ci-runner-b still exists", pod.Name)
 		}
-		wantState := ateapi.WorkerState_WORKER_STATE_UNAVAILABLE
+		wantState := "WORKER_STATE_UNAVAILABLE"
 		if pod.DeletionTimestamp != nil {
-			wantState = ateapi.WorkerState_WORKER_STATE_DRAINING
+			wantState = "WORKER_STATE_DRAINING"
 		} else {
 			for _, cond := range pod.Status.Conditions {
 				if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-					wantState = ateapi.WorkerState_WORKER_STATE_ACTIVE
+					wantState = "WORKER_STATE_ACTIVE"
 				}
 			}
 		}
 		expectedWorkers[string(pod.UID)] = wantState
 	}
 
-	ate.mu.Lock()
-	defer ate.mu.Unlock()
-	if _, ghostExists := ate.workers["ghost-worker-orphan"]; ghostExists {
+	workers, err := ate.listWorkers(ctx)
+	if err != nil {
+		return fmt.Sprintf("list ateapi workers: %v", err)
+	}
+	if _, ghostExists := workers["ghost-worker-orphan"]; ghostExists {
 		return "startup ghost-worker-orphan was never deregistered by workersync"
 	}
-	if len(ate.workers) != len(expectedWorkers) {
-		return fmt.Sprintf("worker count mismatch: ateapi=%d pods=%d", len(ate.workers), len(expectedWorkers))
+	if len(workers) != len(expectedWorkers) {
+		return fmt.Sprintf("worker count mismatch: ateapi=%d pods=%d", len(workers), len(expectedWorkers))
 	}
 	for uid, wantState := range expectedWorkers {
-		w, exists := ate.workers[uid]
+		w, exists := workers[uid]
 		if !exists {
 			return fmt.Sprintf("missing worker in ateapi for pod uid=%s", uid)
 		}
-		if w.GetStatus().GetState() != wantState {
-			return fmt.Sprintf("worker %s state=%v want=%v", uid, w.GetStatus().GetState(), wantState)
+		if w.State != wantState {
+			return fmt.Sprintf("worker %s state=%v want=%v", uid, w.State, wantState)
 		}
-		if expectedLabelVal != "" && w.GetLabels()["chaos-gen"] != expectedLabelVal {
-			return fmt.Sprintf("worker %s label chaos-gen=%q want=%q", uid, w.GetLabels()["chaos-gen"], expectedLabelVal)
+		if expectedLabelVal != "" && w.Labels["chaos-gen"] != expectedLabelVal {
+			return fmt.Sprintf("worker %s label chaos-gen=%q want=%q", uid, w.Labels["chaos-gen"], expectedLabelVal)
 		}
 	}
 	return ""
 }
 
-func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.Interface, ateK8s ateversioned.Interface, kc *kubeControllerSim, ate *fakeAteAPI, faultPct int32) {
+func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.Interface, ateK8s ateversioned.Interface, kc *kubeControllerSim, ate *ateAdminClient, faultPct int32) {
 	// Phase 1: Initial convergence (3 ACTIVE workers across ci-runner + ci-runner-b,
 	// ghost-worker-orphan cleaned up, SandboxConfig/default protected by finalizer).
 	ok := waitUntil(20*time.Second, func() bool {
-		ate.mu.Lock()
-		_, ghost := ate.workers["ghost-worker-orphan"]
-		n := len(ate.workers)
-		allActive := !ghost && n == 3
-		for _, w := range ate.workers {
-			if w.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_ACTIVE {
-				allActive = false
-			}
-		}
-		ate.mu.Unlock()
-		if !allActive {
+		workers, err := ate.listWorkers(ctx)
+		if err != nil {
 			return false
+		}
+		_, ghost := workers["ghost-worker-orphan"]
+		if ghost || len(workers) != 3 {
+			return false
+		}
+		for _, w := range workers {
+			if w.State != "WORKER_STATE_ACTIVE" {
+				return false
+			}
 		}
 		sc, err := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
 		return err == nil && len(sc.Finalizers) > 0
@@ -594,7 +520,7 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 
 	// Phase 2: Enable storage & ateapi fault injection and drive random chaos.
 	hub.faultPct.Store(faultPct)
-	ate.faultPct.Store(faultPct)
+	ate.setFaultPct(ctx, faultPct)
 
 	// 2a. Attempt to delete SandboxConfig/default while BOTH WorkerPools use it,
 	// then delete ci-runner-b (leaving ci-runner as sole remaining user).
@@ -739,7 +665,7 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 
 	// Phase 3: Heal faults and wait for full convergence of all live invariants.
 	hub.faultPct.Store(0)
-	ate.faultPct.Store(0)
+	ate.setFaultPct(ctx, 0)
 
 	// Ensure any drain-hold finalizer left over by injected faults is cleared so
 	// Phase 3 checks steady-state convergence.
@@ -810,10 +736,8 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 	_ = ateK8s.AteV1().WorkerPools("ate-system").Delete(ctx, "ci-runner", metav1.DeleteOptions{})
 
 	cleaned := waitUntil(25*time.Second, func() bool {
-		ate.mu.Lock()
-		nWorkers := len(ate.workers)
-		ate.mu.Unlock()
-		if nWorkers != 0 {
+		workers, err := ate.listWorkers(ctx)
+		if err != nil || len(workers) != 0 {
 			return false
 		}
 		if _, err := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -827,9 +751,10 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 		return true
 	})
 	if !cleaned {
-		ate.mu.Lock()
-		nWorkers := len(ate.workers)
-		ate.mu.Unlock()
+		nWorkers := -1
+		if workers, err := ate.listWorkers(ctx); err == nil {
+			nWorkers = len(workers)
+		}
 		_, scDefErr := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
 		_, scAltErr := ateK8s.AteV1().SandboxConfigs().Get(ctx, "alt", metav1.GetOptions{})
 		pods, _ := k8s.CoreV1().Pods("ate-system").List(ctx, metav1.ListOptions{})
@@ -843,18 +768,133 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 	outln("SCENARIO_PASS")
 }
 
+// runPoolScenario drives an end-to-end scale-up and scale-down cycle across
+// four real Wasm processes: k8ssim + ateapisim + unmodified atecontroller +
+// unmodified ci-substrate/cmd/pool.
+func runPoolScenario(ctx context.Context, ateK8s ateversioned.Interface, ate *ateAdminClient) {
+	// 1. Scale WorkerPool/ci-runner down to 0 and delete ci-runner-b so cmd/pool
+	// starts from 0 burst workers.
+	_ = ateK8s.AteV1().WorkerPools("ate-system").Delete(ctx, "ci-runner-b", metav1.DeleteOptions{})
+	if wp, err := ateK8s.AteV1().WorkerPools("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{}); err == nil {
+		wp.Spec.Replicas = 0
+		_, _ = ateK8s.AteV1().WorkerPools("ate-system").Update(ctx, wp, metav1.UpdateOptions{})
+	}
+
+	// Wait for warm suspended actor to be created with egress policy before queueing burst work.
+	warmOK := waitUntil(20*time.Second, func() bool {
+		actors, err := ate.listActors(ctx)
+		if err != nil || len(actors) < 1 {
+			return false
+		}
+		for _, a := range actors {
+			if a.HasPolicy {
+				return true
+			}
+		}
+		return false
+	})
+	if !warmOK {
+		outln("INVARIANT_VIOLATION: pool did not create initial warm actor")
+		return
+	}
+	outln("POOL_WARM_READY")
+
+	// 2. Enqueue 3 jobs -> cmd/pool must scale WorkerPool/ci-runner up (>= 2 burst workers
+	// with BASE_SLOTS=1, ACTORS_PER_WORKER=1), atecontroller registers ACTIVE workers,
+	// and cmd/pool resumes 3 RUNNING actors with egress policies.
+	if err := ate.setQueued(ctx, 3); err != nil {
+		outf("INVARIANT_VIOLATION: setQueued(3): %v\n", err)
+		return
+	}
+	scaleUpOK := waitUntil(25*time.Second, func() bool {
+		wp, err := ateK8s.AteV1().WorkerPools("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
+		if err != nil || wp.Spec.Replicas < 2 {
+			return false
+		}
+		workers, err := ate.listWorkers(ctx)
+		if err != nil || len(workers) < 2 {
+			return false
+		}
+		activeWorkers := 0
+		for _, w := range workers {
+			if w.State == "WORKER_STATE_ACTIVE" {
+				activeWorkers++
+			}
+		}
+		if activeWorkers < 2 {
+			return false
+		}
+		actors, err := ate.listActors(ctx)
+		if err != nil {
+			return false
+		}
+		runningWithPolicy := 0
+		for _, a := range actors {
+			if a.State == "ACTOR_STATE_RUNNING" && a.HasPolicy {
+				runningWithPolicy++
+			}
+		}
+		return runningWithPolicy >= 3
+	})
+	if !scaleUpOK {
+		wp, _ := ateK8s.AteV1().WorkerPools("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
+		workers, _ := ate.listWorkers(ctx)
+		actors, _ := ate.listActors(ctx)
+		reps := int32(-1)
+		if wp != nil {
+			reps = wp.Spec.Replicas
+		}
+		outf("INVARIANT_VIOLATION: pool scale-up failed: wpReplicas=%d workers=%d actors=%d\n", reps, len(workers), len(actors))
+		return
+	}
+	outln("POOL_SCALED_UP")
+
+	// 3. Drain queue to 0 -> cmd/pool suspends idle actors and scales WorkerPool/ci-runner
+	// back to 0 -> atecontroller deregisters all burst workers.
+	if err := ate.setQueued(ctx, 0); err != nil {
+		outf("INVARIANT_VIOLATION: setQueued(0): %v\n", err)
+		return
+	}
+	scaleDownOK := waitUntil(30*time.Second, func() bool {
+		wp, err := ateK8s.AteV1().WorkerPools("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
+		if err != nil || wp.Spec.Replicas != 0 {
+			return false
+		}
+		workers, err := ate.listWorkers(ctx)
+		if err != nil || len(workers) != 0 {
+			return false
+		}
+		actors, err := ate.listActors(ctx)
+		if err != nil || len(actors) != 1 {
+			return false
+		}
+		for _, a := range actors {
+			if a.State != "ACTOR_STATE_SUSPENDED" || !a.HasPolicy {
+				return false
+			}
+		}
+		return true
+	})
+	if !scaleDownOK {
+		wp, _ := ateK8s.AteV1().WorkerPools("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
+		workers, _ := ate.listWorkers(ctx)
+		actors, _ := ate.listActors(ctx)
+		reps := int32(-1)
+		if wp != nil {
+			reps = wp.Spec.Replicas
+		}
+		outf("INVARIANT_VIOLATION: pool scale-down failed: wpReplicas=%d workers=%d actors=%+v\n", reps, len(workers), actors)
+		return
+	}
+	outln("POOL_SCENARIO_PASS")
+}
+
 func main() {
 	ctx := context.Background()
-	caPEM, err := os.ReadFile("/certs/ca.crt")
-	if err != nil {
-		panic(err)
-	}
 	srvCert, err := tls.LoadX509KeyPair("/certs/server.crt", "/certs/server.key")
 	if err != nil {
 		panic(err)
 	}
-	caPool := x509.NewCertPool()
-	caPool.AppendCertsFromPEM(caPEM)
 
 	scenario := os.Getenv("K8SSIM_SCENARIO")
 	faultPct := int32(0)
@@ -911,49 +951,23 @@ func main() {
 		}
 	}()
 
-	// 2. Start stateful fake ateapi gRPC server on 10.96.0.2:443.
-	ateLn, err := net.Listen("tcp", "10.96.0.2:443")
-	if err != nil {
-		panic(err)
-	}
-	ateSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{srvCert},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    caPool,
-	})))
-	ate := &fakeAteAPI{workers: map[string]*ateapi.Worker{}}
-	if scenario == "chaos" {
-		ate.workers["ghost-worker-orphan"] = &ateapi.Worker{
-			Metadata:        &ateapi.ResourceMetadata{Name: "ghost-worker-orphan", Version: 1},
-			WorkerNamespace: "ate-system",
-			WorkerPool:      "ci-runner",
-			WorkerPod:       "ci-runner-ghost-0",
-			WorkerPodUid:    "ghost-worker-orphan",
-			NodeName:        "node-1",
-			Status:          &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_ACTIVE},
-		}
-	}
-	ateapi.RegisterControlServer(ateSrv, ate)
-	go func() {
-		outln("ATEAPI_READY addr=10.96.0.2:443")
-		if err := ateSrv.Serve(ateLn); err != nil {
-			fmt.Fprintf(os.Stderr, "ateapi serve: %v\n", err)
-		}
-	}()
-
-	// 3. Start simulated kube-controller-manager (Deployment/RS/Pod + GC).
+	// 2. Start simulated kube-controller-manager (Deployment/RS/Pod + GC).
 	kc := &kubeControllerSim{k8s: k8sClient, ateK8s: ateK8sClient}
 	go kc.runLoop(ctx)
 
-	if scenario == "chaos" {
-		go runChaosScenario(ctx, hub, k8sClient, ateK8sClient, kc, ate, faultPct)
+	// 3. Start requested scenario against the standalone ateapisim process.
+	ateAdmin := newAteAdminClient("http://10.96.0.2:8080")
+	switch scenario {
+	case "chaos":
+		go runChaosScenario(ctx, hub, k8sClient, ateK8sClient, kc, ateAdmin, faultPct)
+	case "pool":
+		go runPoolScenario(ctx, ateK8sClient, ateAdmin)
 	}
 
 	select {}
 }
 
-// outln and outf write the simulator's protocol lines (ATEAPI_RPC, CHAOS_*,
+// outln and outf write the simulator's protocol lines (CHAOS_*, POOL_*,
 // INVARIANT_VIOLATION, ...) to stdout, which the uatu harness scans.
 func outln(a ...any) { fmt.Println(a...) } // pasta:ignore
 

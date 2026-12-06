@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -115,5 +118,47 @@ func TestRealAPIServerSmoke(t *testing.T) {
 	}
 	if !gotSA {
 		t.Fatal("did not receive initial ServiceAccount ADDED event")
+	}
+
+	// 5. WorkerPool/scale subresource GET + merge-patch PATCH (used by ci-substrate/cmd/pool).
+	scaleURL := srv.URL + "/apis/ate.dev/v1/namespaces/ate-system/workerpools/ci-runner/scale"
+	get0Resp, err := srv.Client().Get(scaleURL)
+	if err != nil {
+		t.Fatalf("initial GET workerpools/scale: %v", err)
+	}
+	get0Body, _ := io.ReadAll(get0Resp.Body)
+	get0Resp.Body.Close()
+	if get0Resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial GET workerpools/scale status=%d body=%s", get0Resp.StatusCode, string(get0Body))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, scaleURL, bytes.NewReader([]byte(`{"spec":{"replicas":4}}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/merge-patch+json")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("PATCH workerpools/scale: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH workerpools/scale status=%d want=200: %s", resp.StatusCode, string(body))
+	}
+	getResp, err := srv.Client().Get(scaleURL)
+	if err != nil {
+		t.Fatalf("GET workerpools/scale: %v", err)
+	}
+	getBody, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !bytes.Contains(getBody, []byte(`"replicas":4`)) {
+		t.Fatalf("GET workerpools/scale status=%d body=%s", getResp.StatusCode, string(getBody))
+	}
+	wp, err := ateK8s.AteV1().WorkerPools("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get WorkerPool after scale: %v", err)
+	}
+	if wp.Spec.Replicas != 4 {
+		t.Fatalf("WorkerPool replicas=%d want=4", wp.Spec.Replicas)
 	}
 }
