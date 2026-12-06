@@ -1,10 +1,13 @@
-const CACHE = 'queens-v1';
+const CACHE = 'queens-v2';
 const PREFIX = 'queens-';
 const SHELL = [
   './',
   'index.html',
   'styles.css',
   'favicon.svg',
+  'favicon-tnt.svg',
+  'icon-queens.png',
+  'icon-tnt.png',
   'src/app.js',
   'src/game.js',
   'src/puzzle.js',

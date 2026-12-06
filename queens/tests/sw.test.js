@@ -74,9 +74,14 @@ describe('service worker', () => {
       throw new Error('offline');
     }});
     await dispatch(handlers.install).waited;
-    const cached = [...stores.get('queens-v1').keys()];
+    const cached = [...stores.get('queens-v2').keys()];
     for (const name of ['app', 'game', 'puzzle', 'worker']) {
       assert.ok(cached.includes(`/queens/src/${name}.js`), name);
+    }
+    for (const icon of [
+      'favicon.svg', 'favicon-tnt.svg', 'icon-queens.png', 'icon-tnt.png',
+    ]) {
+      assert.ok(cached.includes(`/queens/${icon}`), icon);
     }
     assert.ok(cached.includes('/queens/'));
     assert.ok(cached.includes('/queens/index.html'));
@@ -86,11 +91,11 @@ describe('service worker', () => {
     const {handlers, stores, bucket} = await loadWorker({
       network: async () => {},
     });
-    bucket('queens-v0');
     bucket('queens-v1');
+    bucket('queens-v2');
     bucket('other');
     await dispatch(handlers.activate).waited;
-    assert.deepEqual([...stores.keys()].sort(), ['other', 'queens-v1']);
+    assert.deepEqual([...stores.keys()].sort(), ['other', 'queens-v2']);
   });
 
   test('serves a cached file while offline, ignoring the query string',
@@ -114,7 +119,7 @@ describe('service worker', () => {
     });
     assert.equal(await event.responded, 'precached');
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(stores.get('queens-v1').get('/queens/styles.css'), 'clone');
+    assert.equal(stores.get('queens-v2').get('/queens/styles.css'), 'clone');
   });
 
   test('falls back to the app page for an uncached navigation offline',
