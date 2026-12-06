@@ -91,13 +91,19 @@ alongside unmodified Go binaries compiled with `uatu/go/netoverlay/net_fake.go`:
   `atecontroller ↔ ateapisim` network partitions.
 - [`cmd/objstoresim/`](cmd/objstoresim): a minimal Unix-socket gRPC server
   (`/run/objectstore-plugin/control.sock`) implementing `grpc.health.v1.Health`
-  and `objectstore.ControlProviderServer` so unmodified `cmd/ateapi` boots cleanly.
+  and `objectstore.ControlProviderServer` (plus optional `OBJSTORESIM_GCS_ADDR`
+  HTTP stub) so unmodified `cmd/ateapi` boots cleanly.
+- [`cmd/ateletsim/`](cmd/ateletsim): a lightweight mTLS Atelet (`:21998`) +
+  `WorkerService` relay (`:8086`) simulator that registers its `Node`/`Pod` in
+  `k8ssim`, mints a leaf certificate carrying the assigned Pod UID in the
+  `substratex509` `PodIdentity` X.509 extension (`1.3.6.1.4.1.11129.2.12.1`),
+  and serves `Run`, `Restore`, `Checkpoint`, `PromoteSnapshot`, and `Terminate`
+  so unmodified `cmd/ateapi` exercises the full actor lifecycle.
 - [`cmd/atefuzz/`](cmd/atefuzz): a deterministic mTLS gRPC workload driver that
-  exercises concurrent multi-replica races (`CreateAtespace`, `CreateActorTemplate`,
-  `CreateActor`, `CreateActorEgressPolicy`, `DrainWorker` vs
-  `MarkWorkerUnavailable`, worker churn, `DeleteActor`/`DeleteActorTemplate`)
-  and includes a `--mode=workercache-bug` live reproducer against unmodified
-  `cmd/ateapi`.
+  exercises concurrent multi-replica races, a `--mode=workercache-bug` live
+  reproducer, an unscripted `--mode=dst` worker fuzzer, and a full
+  `--mode=actor-dst` concurrent actor-lifecycle fuzzer against unmodified
+  `cmd/ateapi` + `ateletsim`.
 - [`../../uatu/tests/pgsim.rs`](../../uatu/tests/pgsim.rs) (`PgSim`): a
   deterministic, shared-cache in-memory SQLite-backed PostgreSQL v3 wire-protocol
   server listening on `VirtualNet` (`10.96.0.3:5432`) with virtual-clock
@@ -144,6 +150,10 @@ cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
 # Unscripted seed-driven DST against unmodified cmd/ateapi (generic MVCC xmin stalls + cache==DB oracle):
 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
   unmodified_ateapi_dst_organically_finds_bug -- --ignored --nocapture
+
+# Full actor-lifecycle DST: unmodified cmd/ateapi + unmodified fake-atelet + k8ssim + objstoresim + PgSim:
+cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_ateapi_fake_atelet_actor_dst -- --ignored --nocapture
 
 # Multi-seed chaos fuzzing (storage faults, 410 Gone, watch drops, k8s/ateapi partitions, cold restarts):
 UATU_SEEDS=10 K8SSIM_FAULT_PCT=20 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \

@@ -7,8 +7,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
+	"time"
 
 	objectstore "go.ate.dev/substrate/api/objectstore/v1"
 	"google.golang.org/grpc"
@@ -31,6 +34,28 @@ func (s *simControlProvider) CopySnapshot(_ context.Context, req *objectstore.Co
 }
 
 func main() {
+	if gcsAddr := os.Getenv("OBJSTORESIM_GCS_ADDR"); gcsAddr != "" {
+		gcsLn, err := net.Listen("tcp", gcsAddr)
+		if err != nil {
+			panic(err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"bucket":"sim-bucket","name":"placeholder","size":"0"}`))
+		})
+		httpSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if err := httpSrv.Serve(gcsLn); err != nil && err != http.ErrServerClosed {
+				fmt.Fprintf(os.Stderr, "objstoresim gcs serve: %v\n", err)
+			}
+		}()
+		outf("OBJSTORESIM_GCS_READY addr=%s\n", gcsAddr)
+	}
+
 	sock := os.Getenv("OBJSTORESIM_SOCK")
 	if sock == "" {
 		sock = "/run/objectstore-plugin/control.sock"
