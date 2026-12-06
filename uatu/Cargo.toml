@@ -7,7 +7,7 @@ description = "General-purpose deterministic multi-VM Wasm hypervisor and covera
 publish = false
 
 [dependencies]
-wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "29", default-features = false, features = ["async", "cranelift", "runtime", "std"] }
 wasmparser = "0.224"
 wasm-encoder = { version = "0.224", features = ["wasmparser"] }
 serde = { version = "1", features = ["derive"] }
