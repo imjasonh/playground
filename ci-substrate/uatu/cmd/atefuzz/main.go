@@ -774,6 +774,9 @@ func runActorDSTFuzzer(ctx context.Context, clients []ateapi.ControlClient, rela
 				}
 				mu.Lock()
 				history = append(history, fmt.Sprintf("step=%d r=%d %s -> %s", step, co.cliIdx, desc, status.Code(err)))
+				if status.Code(err) == codes.Internal {
+					reportActorViolation("internal_error", seed, step, fmt.Sprintf("op=%s err=%v", desc, err), history)
+				}
 				mu.Unlock()
 			}(co)
 		}
@@ -784,22 +787,39 @@ func runActorDSTFuzzer(ctx context.Context, clients []ateapi.ControlClient, rela
 		}
 
 		// Generic safety invariant check on every step.
-		checkActorInvariants(ctx, c0, ns, pool, seed, step, history)
+		checkActorInvariants(ctx, clients[step%len(clients)], ns, pool, seed, step, history)
 	}
 
-	// 6. Quiescence check: delete all remaining actors and verify zero leaked worker capacity!
+	// 6. Quiescence check: advance virtual clock past the 30s PostgreSQL lease TTL
+	// so any lease orphaned by a cold ateapi restart expires naturally, then delete
+	// all remaining actors and verify zero leaked worker capacity!
+	time.Sleep(32 * time.Second)
 	for _, a := range actorNames {
-		for attempt := 0; attempt < 5; attempt++ {
-			_, err := c0.DeleteActor(ctx, &ateapi.DeleteActorRequest{
+		var lastErr error
+		for attempt := 0; attempt < 20; attempt++ {
+			cli := clients[attempt%len(clients)]
+			_, lastErr = cli.DeleteActor(ctx, &ateapi.DeleteActorRequest{
 				Actor: &ateapi.ObjectRef{Atespace: ns, Name: a},
 			})
-			if err == nil || status.Code(err) == codes.NotFound {
+			if lastErr == nil || status.Code(lastErr) == codes.NotFound {
+				lastErr = nil
 				break
 			}
-			time.Sleep(30 * time.Millisecond)
+			time.Sleep(50 * time.Millisecond)
+		}
+		if lastErr != nil {
+			reportActorViolation("undeletable_actor", seed, maxOps, fmt.Sprintf("actor=%s err=%v", a, lastErr), history)
 		}
 	}
-	wList, err := c0.ListWorkers(ctx, &ateapi.ListWorkersRequest{Options: &ateapi.ListOptions{PageSize: 50}})
+	var wList *ateapi.ListWorkersResponse
+	for attempt := 0; attempt < 10; attempt++ {
+		cli := clients[attempt%len(clients)]
+		wList, err = cli.ListWorkers(ctx, &ateapi.ListWorkersRequest{Options: &ateapi.ListOptions{PageSize: 50}})
+		if err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	if err != nil {
 		fatalf("final ListWorkers: %v", err)
 	}
@@ -809,10 +829,7 @@ func runActorDSTFuzzer(ctx context.Context, clients []ateapi.ControlClient, rela
 		}
 		alloc := w.GetStatus().GetAllocated()
 		if alloc.GetActors() != 0 || alloc.GetCpuMillicores() != 0 || alloc.GetMemoryBytes() != 0 {
-			_, _ = fmt.Fprintf(os.Stdout,
-				"ACTOR_DST_INVARIANT_VIOLATION kind=leaked_capacity seed=%d worker=%s alloc=%s\n",
-				seed, w.GetMetadata().GetName(), alloc.String())
-			os.Exit(2)
+			reportActorViolation("leaked_capacity", seed, maxOps, fmt.Sprintf("worker=%s alloc=%s", w.GetMetadata().GetName(), alloc.String()), history)
 		}
 	}
 

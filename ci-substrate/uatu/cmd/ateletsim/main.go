@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	mathrand "math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -274,7 +275,13 @@ func main() {
 	podIP := flag.String("pod-ip", "10.96.0.5", "atelet pod IP advertised in k8ssim")
 	ateapiAddr := flag.String("ateapi-addr", "10.96.0.2:443", "ateapi gRPC address")
 	delay := flag.Duration("delay", 15*time.Millisecond, "simulated per-RPC latency")
+	faultPct := flag.Int("fault-pct", 0, "percentage of Atelet RPCs returning Unavailable")
+	slowPct := flag.Int("slow-pct", 0, "percentage of Atelet RPCs with extra 100..500ms delay")
+	seed := flag.Int64("seed", 1, "PRNG seed for fault/delay injection")
 	flag.Parse()
+
+	var rngMu sync.Mutex
+	rng := mathrand.New(mathrand.NewSource(*seed))
 
 	caPEM, err := os.ReadFile(*caPath)
 	if err != nil {
@@ -327,14 +334,29 @@ func main() {
 			if err := stream.RecvMsg(&req); err != nil {
 				return err
 			}
-			if *delay > 0 {
-				t := time.NewTimer(*delay)
+			rpcDelay := *delay
+			var fail bool
+			if *faultPct > 0 || *slowPct > 0 {
+				rngMu.Lock()
+				if *faultPct > 0 && rng.Intn(100) < *faultPct {
+					fail = true
+				}
+				if *slowPct > 0 && rng.Intn(100) < *slowPct {
+					rpcDelay += time.Duration(100+rng.Intn(400)) * time.Millisecond
+				}
+				rngMu.Unlock()
+			}
+			if rpcDelay > 0 {
+				t := time.NewTimer(rpcDelay)
 				select {
 				case <-stream.Context().Done():
 					t.Stop()
 					return status.FromContextError(stream.Context().Err()).Err()
 				case <-t.C:
 				}
+			}
+			if fail {
+				return status.Errorf(codes.Unavailable, "ateletsim injected transient error on %s", method)
 			}
 			var resp rawBytes
 			switch {
