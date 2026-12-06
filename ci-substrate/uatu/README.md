@@ -141,6 +141,10 @@ cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
   unmodified_ateapi_workercache_bug_repro -- --ignored --nocapture
 
+# Unscripted seed-driven DST against unmodified cmd/ateapi (generic MVCC xmin stalls + cache==DB oracle):
+cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_ateapi_dst_organically_finds_bug -- --ignored --nocapture
+
 # Multi-seed chaos fuzzing (storage faults, 410 Gone, watch drops, k8s/ateapi partitions, cold restarts):
 UATU_SEEDS=10 K8SSIM_FAULT_PCT=20 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
   unmodified_atecontroller_chaos_invariants_multi_seed -- --ignored --nocapture

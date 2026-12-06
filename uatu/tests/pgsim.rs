@@ -83,8 +83,12 @@ pub struct PgSim {
     xact_locks: Arc<Mutex<HashMap<i64, i32>>>,
     session_locks: Arc<Mutex<HashMap<i64, i32>>>,
     fault_pct: u32,
+    xmin_stall_pct: u32,
+    xmin_stall_until_ns: u64,
+    last_observed_xid: u64,
     pub queries_executed: u64,
     pub faults_injected: u64,
+    pub xmin_stalls_injected: u64,
     pub last_errors: Vec<String>,
     pub recent_queries: Vec<String>,
 }
@@ -136,8 +140,12 @@ impl PgSim {
             xact_locks,
             session_locks,
             fault_pct: 0,
+            xmin_stall_pct: 0,
+            xmin_stall_until_ns: 0,
+            last_observed_xid: 100,
             queries_executed: 0,
             faults_injected: 0,
+            xmin_stalls_injected: 0,
             last_errors: Vec::new(),
             recent_queries: Vec::new(),
         })
@@ -145,6 +153,15 @@ impl PgSim {
 
     pub fn set_fault_pct(&mut self, pct: u32) {
         self.fault_pct = pct;
+    }
+
+    /// Enables generic Postgres MVCC snapshot-horizon (`pg_snapshot_xmin`) stalls:
+    /// whenever a transaction advances `next_xid`, with probability `pct%` a
+    /// simulated concurrent transaction holds `pg_snapshot_xmin` at that xid for
+    /// 60..240ms of virtual time before committing.
+    #[allow(dead_code)]
+    pub fn set_xmin_stall_pct(&mut self, pct: u32) {
+        self.xmin_stall_pct = pct;
     }
 
     /// Simulates a concurrent in-flight Postgres transaction holding
@@ -180,6 +197,29 @@ impl PgSim {
         // Sync virtual clock.
         let cur_now = shared.lock().unwrap().now_ns;
         self.now_ns.store(cur_now, Ordering::Relaxed);
+
+        // Generic MVCC xmin-stall fault model: release expired stalls and
+        // probabilistically start a new concurrent-tx xmin hold whenever a
+        // transaction advances next_xid.
+        if self.xmin_stall_pct > 0 {
+            if self.xmin_stall_until_ns > 0 && cur_now >= self.xmin_stall_until_ns {
+                self.xmin_pin.store(0, Ordering::Relaxed);
+                self.xmin_stall_until_ns = 0;
+            }
+            let cur_xid = self.next_xid.load(Ordering::Relaxed);
+            if cur_xid > self.last_observed_xid {
+                self.last_observed_xid = cur_xid;
+                if self.xmin_stall_until_ns == 0 {
+                    let mut sh = shared.lock().unwrap();
+                    if (sh.choices.gen_range(100) as u32) < self.xmin_stall_pct {
+                        let dur_ms = (60 + sh.choices.gen_range(180)) as u64;
+                        self.xmin_pin.store(cur_xid, Ordering::Relaxed);
+                        self.xmin_stall_until_ns = cur_now + dur_ms * 1_000_000;
+                        self.xmin_stalls_injected += 1;
+                    }
+                }
+            }
+        }
 
         // Accept any pending client connections.
         loop {

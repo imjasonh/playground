@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"os"
 	"strings"
@@ -24,9 +25,11 @@ import (
 
 func main() {
 	addrsFlag := flag.String("addrs", "10.96.0.2:443,10.96.0.4:443", "comma-separated ateapi gRPC addresses")
-	modeFlag := flag.String("mode", "default", "workload mode: default or workercache-bug")
+	modeFlag := flag.String("mode", "default", "workload mode: default, workercache-bug, or dst")
+	seedFlag := flag.Int64("seed", 1, "PRNG seed for dst mode")
+	opsFlag := flag.Int("ops", 40, "number of random ops for dst mode")
 	caPath := flag.String("ca", "/certs/ca.crt", "CA cert PEM")
-	certPath := flag.String("cert", "/certs/client.crt", "client cert PEM")
+	certPath := flag.String("cert", "/certs/client.crt", "client key PEM")
 	keyPath := flag.String("key", "/certs/client.key", "client key PEM")
 	flag.Parse()
 
@@ -87,8 +90,12 @@ func main() {
 		}
 	}
 
-	if *modeFlag == "workercache-bug" {
+	switch *modeFlag {
+	case "workercache-bug":
 		runWorkerCacheBugRepro(ctx, clients[0])
+		return
+	case "dst":
+		runDSTFuzzer(ctx, clients[0], *seedFlag, *opsFlag)
 		return
 	}
 
@@ -489,4 +496,95 @@ func scrapeCachedWorkers(metricsURL, pool string) int {
 		}
 	}
 	return total
+}
+
+// runDSTFuzzer executes an unscripted, seed-driven random stream of worker
+// lifecycle RPCs against unmodified cmd/ateapi while checking the generic
+// single-replica invariant: workercache count (from /metrics) == ListWorkers()
+// DB count. It has zero knowledge of workercache internals or outbox counts.
+func runDSTFuzzer(ctx context.Context, c ateapi.ControlClient, seed int64, maxOps int) {
+	rng := rand.New(rand.NewSource(seed))
+	metricsURL := "http://10.96.0.2:9090/metrics"
+	const pool = "dst-pool"
+	workers := []string{"dst-w-0", "dst-w-1"}
+	var history []string
+
+	for step := 0; step < maxOps; step++ {
+		name := workers[rng.Intn(len(workers))]
+		op := rng.Intn(5)
+		var opDesc string
+		var err error
+		switch op {
+		case 0:
+			opDesc = fmt.Sprintf("CreateWorker(%s)", name)
+			_, err = c.CreateWorker(ctx, &ateapi.CreateWorkerRequest{
+				Worker: &ateapi.Worker{
+					Metadata:        &ateapi.ResourceMetadata{Name: name},
+					WorkerNamespace: "ate-system",
+					WorkerPool:      pool,
+					WorkerPod:       fmt.Sprintf("%s-pod-%d", name, step),
+					WorkerPodUid:    fmt.Sprintf("00000000-0000-4000-8000-%012x", step+1),
+					NodeName:        "sim-node-1",
+					WorkerSpiffeId:  "spiffe://cluster.local/ns/ate-system/sa/ateworker",
+				},
+			})
+		case 1:
+			opDesc = fmt.Sprintf("MarkWorkerAvailable(%s)", name)
+			_, err = c.MarkWorkerAvailable(ctx, &ateapi.MarkWorkerAvailableRequest{
+				Worker: &ateapi.ObjectRef{Name: name},
+			})
+		case 2:
+			opDesc = fmt.Sprintf("MarkWorkerUnavailable(%s)", name)
+			_, err = c.MarkWorkerUnavailable(ctx, &ateapi.MarkWorkerUnavailableRequest{
+				Worker: &ateapi.ObjectRef{Name: name},
+			})
+		case 3:
+			opDesc = fmt.Sprintf("DrainWorker(%s)", name)
+			_, err = c.DrainWorker(ctx, &ateapi.DrainWorkerRequest{
+				Worker: &ateapi.ObjectRef{Name: name},
+			})
+		case 4:
+			opDesc = fmt.Sprintf("DeleteWorker(%s)", name)
+			_, err = c.DeleteWorker(ctx, &ateapi.DeleteWorkerRequest{
+				Worker: &ateapi.ObjectRef{Name: name},
+			})
+		}
+		history = append(history, fmt.Sprintf("step=%d %s -> %s", step, opDesc, status.Code(err)))
+
+		// Random inter-operation virtual delay (0..90ms).
+		if d := rng.Intn(90); d > 0 {
+			time.Sleep(time.Duration(d) * time.Millisecond)
+		}
+
+		// Generic invariant check: on a single ateapi replica, workercache
+		// (published locally on commit + polled via outbox) must agree with
+		// the authoritative DB worker list.
+		listResp, listErr := c.ListWorkers(ctx, &ateapi.ListWorkersRequest{
+			Options: &ateapi.ListOptions{PageSize: 50},
+		})
+		if listErr != nil {
+			continue
+		}
+		dbCount := 0
+		for _, w := range listResp.GetWorkers() {
+			if w.GetWorkerPool() == pool {
+				dbCount++
+			}
+		}
+		cachedCount := scrapeCachedWorkers(metricsURL, pool)
+		if cachedCount != dbCount {
+			_, _ = fmt.Fprintf(os.Stdout,
+				"DST_INVARIANT_VIOLATION seed=%d step=%d db_count=%d cached_count=%d\n",
+				seed, step, dbCount, cachedCount)
+			start := len(history) - 10
+			if start < 0 {
+				start = 0
+			}
+			for _, h := range history[start:] {
+				_, _ = fmt.Fprintf(os.Stdout, "  %s\n", h)
+			}
+			os.Exit(2)
+		}
+	}
+	_, _ = fmt.Fprintf(os.Stdout, "DST_OK seed=%d ops=%d\n", seed, maxOps)
 }
