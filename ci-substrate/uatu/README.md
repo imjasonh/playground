@@ -92,13 +92,20 @@ alongside unmodified Go binaries compiled with `uatu/go/netoverlay/net_fake.go`:
 - [`cmd/objstoresim/`](cmd/objstoresim): a minimal Unix-socket gRPC server
   (`/run/objectstore-plugin/control.sock`) implementing `grpc.health.v1.Health`
   and `objectstore.ControlProviderServer` so unmodified `cmd/ateapi` boots cleanly.
+- [`cmd/atefuzz/`](cmd/atefuzz): a deterministic mTLS gRPC workload driver that
+  exercises concurrent multi-replica races (`CreateAtespace`, `CreateActorTemplate`,
+  `CreateActor`, `CreateActorEgressPolicy`, `DrainWorker` vs
+  `MarkWorkerUnavailable`, worker churn, `DeleteActor`/`DeleteActorTemplate`)
+  and includes a `--mode=workercache-bug` live reproducer against unmodified
+  `cmd/ateapi`.
 - [`../../uatu/tests/pgsim.rs`](../../uatu/tests/pgsim.rs) (`PgSim`): a
   deterministic, shared-cache in-memory SQLite-backed PostgreSQL v3 wire-protocol
   server listening on `VirtualNet` (`10.96.0.3:5432`) with virtual-clock
-  `clock_timestamp()`/`now()`, `xid8` outbox functions, advisory locks, Postgres
-  catalog views, and deterministic `40001` serialization-failure injection. This
-  lets unmodified `go.ate.dev/substrate/cmd/ateapi` (including Goose v3 migrations,
-  embedded OpenFGA, `atepg`, and `workercache`) run inside `uatu::cluster::Cluster`
+  `clock_timestamp()`/`now()`, `xid8` outbox functions (including `pin_xmin` for
+  MVCC snapshot-horizon simulation), advisory locks, Postgres catalog views, and
+  deterministic `40001` serialization-failure injection. This lets unmodified
+  `go.ate.dev/substrate/cmd/ateapi` (including Goose v3 migrations, embedded
+  OpenFGA, `atepg`, and `workercache`) run inside `uatu::cluster::Cluster`
   alongside `k8ssim`, `objstoresim`, and unmodified `cmd/atecontroller`.
 
 Run the `k8ssim` Go tests natively:
@@ -126,6 +133,14 @@ cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
   unmodified_ateapi_and_atecontroller_pgsim_chaos -- --ignored --nocapture
 
+# 2 concurrent unmodified cmd/ateapi replicas + atefuzz against shared PgSim:
+cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_two_replica_ateapi_and_atefuzz_with_pgsim -- --ignored --nocapture
+
+# Live reproducer for workercache.applyEvent UID-confusion erasure & zombie resurrection:
+cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_ateapi_workercache_bug_repro -- --ignored --nocapture
+
 # Multi-seed chaos fuzzing (storage faults, 410 Gone, watch drops, k8s/ateapi partitions, cold restarts):
 UATU_SEEDS=10 K8SSIM_FAULT_PCT=20 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
   unmodified_atecontroller_chaos_invariants_multi_seed -- --ignored --nocapture
@@ -134,4 +149,5 @@ UATU_SEEDS=10 K8SSIM_FAULT_PCT=20 cargo test --release --manifest-path ../../uat
 UATU_SEEDS=10 K8SSIM_FAULT_PCT=25 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
   unmodified_atecontroller_ha_rolling_update_chaos -- --ignored --nocapture
 ```
+
 

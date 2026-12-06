@@ -79,6 +79,7 @@ pub struct PgSim {
     boot_ns: u64,
     now_ns: Arc<AtomicU64>,
     next_xid: Arc<AtomicU64>,
+    xmin_pin: Arc<AtomicU64>,
     xact_locks: Arc<Mutex<HashMap<i64, i32>>>,
     session_locks: Arc<Mutex<HashMap<i64, i32>>>,
     fault_pct: u32,
@@ -106,6 +107,7 @@ impl PgSim {
         let boot_ns = shared.lock().unwrap().now_ns;
         let now_ns = Arc::new(AtomicU64::new(boot_ns));
         let next_xid = Arc::new(AtomicU64::new(100));
+        let xmin_pin = Arc::new(AtomicU64::new(0));
         let xact_locks = Arc::new(Mutex::new(HashMap::new()));
         let session_locks = Arc::new(Mutex::new(HashMap::new()));
 
@@ -115,6 +117,7 @@ impl PgSim {
             boot_ns,
             &now_ns,
             &next_xid,
+            &xmin_pin,
             &xact_locks,
             &session_locks,
         )?;
@@ -129,6 +132,7 @@ impl PgSim {
             boot_ns,
             now_ns,
             next_xid,
+            xmin_pin,
             xact_locks,
             session_locks,
             fault_pct: 0,
@@ -141,6 +145,25 @@ impl PgSim {
 
     pub fn set_fault_pct(&mut self, pct: u32) {
         self.fault_pct = pct;
+    }
+
+    /// Simulates a concurrent in-flight Postgres transaction holding
+    /// `pg_snapshot_xmin(pg_current_snapshot())` at `xid` (while `xid > 0`).
+    #[allow(dead_code)]
+    pub fn pin_xmin(&self, xid: u64) {
+        self.xmin_pin.store(xid, Ordering::Relaxed);
+    }
+
+    /// Releases any simulated concurrent transaction pinning `pg_snapshot_xmin`.
+    #[allow(dead_code)]
+    pub fn unpin_xmin(&self) {
+        self.xmin_pin.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns the next transaction ID to be allocated.
+    #[allow(dead_code)]
+    pub fn current_xid(&self) -> u64 {
+        self.next_xid.load(Ordering::Relaxed)
     }
 
     /// Executes a read-only SQL query returning a single `i64` against the
@@ -174,6 +197,7 @@ impl PgSim {
                 self.boot_ns,
                 &self.now_ns,
                 &self.next_xid,
+                &self.xmin_pin,
                 &self.xact_locks,
                 &self.session_locks,
             ) {
@@ -217,6 +241,7 @@ impl PgSim {
             }
 
             // Process complete Postgres wire messages.
+            let other_in_tx = self.conns.iter().any(|(&k, v)| k != cid && v.in_tx);
             if let Some(c) = self.conns.get_mut(&cid) {
                 let inject_fault = self.fault_pct > 0
                     && (shared.lock().unwrap().choices.gen_range(100) as u32) < self.fault_pct;
@@ -225,6 +250,7 @@ impl PgSim {
                     &self.next_xid,
                     &self.xact_locks,
                     inject_fault,
+                    other_in_tx,
                     &mut self.queries_executed,
                     &mut self.faults_injected,
                     &mut self.last_errors,
@@ -284,12 +310,14 @@ fn init_pg_catalog(db: &Connection) -> Result<(), String> {
     .map_err(|e| format!("init pg catalog: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_sqlite_conn(
     uri: &str,
     cid: i32,
     boot_ns: u64,
     now_ns: &Arc<AtomicU64>,
     next_xid: &Arc<AtomicU64>,
+    xmin_pin: &Arc<AtomicU64>,
     xact_locks: &Arc<Mutex<HashMap<i64, i32>>>,
     session_locks: &Arc<Mutex<HashMap<i64, i32>>>,
 ) -> Result<Connection, String> {
@@ -361,11 +389,17 @@ fn open_sqlite_conn(
     .map_err(|e| format!("register pg_current_xact_id: {e}"))?;
 
     let xid_for_snap = Arc::clone(next_xid);
+    let pin_for_snap = Arc::clone(xmin_pin);
     db.create_scalar_function(
         "pg_current_snapshot",
         0,
         rusqlite::functions::FunctionFlags::empty(),
-        move |_| Ok(xid_for_snap.load(Ordering::Relaxed).to_string()),
+        move |_| {
+            let next = xid_for_snap.load(Ordering::Relaxed);
+            let pin = pin_for_snap.load(Ordering::Relaxed);
+            let xmin = if pin > 0 && pin < next { pin } else { next };
+            Ok(xmin.to_string())
+        },
     )
     .map_err(|e| format!("register pg_current_snapshot: {e}"))?;
 
@@ -730,6 +764,7 @@ fn process_conn_messages(
     next_xid: &Arc<AtomicU64>,
     advisory_locks: &Arc<Mutex<HashMap<i64, i32>>>,
     mut inject_fault: bool,
+    other_in_tx: bool,
     queries_executed: &mut u64,
     faults_injected: &mut u64,
     last_errors: &mut Vec<String>,
@@ -776,6 +811,14 @@ fn process_conn_messages(
         let tag = c.rx_buf[0];
         let len = u32::from_be_bytes(c.rx_buf[1..5].try_into().unwrap()) as usize;
         if len < 4 || c.rx_buf.len() < 1 + len {
+            return false;
+        }
+        // In SQLite shared-cache mode, only one connection can hold a write
+        // transaction at a time. Defer executing queries/transactions on other
+        // connections until the active transaction commits or rolls back,
+        // matching PostgreSQL's blocking lock semantics instead of returning
+        // spurious SQLITE_LOCKED errors.
+        if other_in_tx && !c.in_tx && matches!(tag, b'Q' | b'E') {
             return false;
         }
         let body: Vec<u8> = c.rx_buf.drain(..1 + len).skip(5).collect();
@@ -1538,10 +1581,72 @@ fn translate_pg_to_sqlite(raw: &str) -> TranslatedSql {
     s = replace_ci(&s, "= false", "= 0");
     // Strip Postgres `::type` casts outside string literals.
     s = strip_pg_casts(&s);
+    // SQLite rejects table-alias prefixes inside RETURNING (e.g. `DELETE FROM t AS a ... RETURNING a.col`).
+    s = strip_returning_table_alias(&s);
     // Replace `$1`, `$2`, ... with `?1`, `?2`, ... outside string literals.
     s = replace_dollar_params(&s);
 
     TranslatedSql::Sql(s)
+}
+
+/// SQLite's `RETURNING` clause on `DELETE`/`UPDATE` does not accept a table alias
+/// qualifier (`RETURNING t.proto` -> `RETURNING proto`).
+fn strip_returning_table_alias(s: &str) -> String {
+    let upper = s.to_ascii_uppercase();
+    if !(upper.starts_with("DELETE ") || upper.starts_with("UPDATE ")) {
+        return s.to_string();
+    }
+    let Some(ret_pos) = upper.rfind("RETURNING ") else {
+        return s.to_string();
+    };
+    let (head, tail) = s.split_at(ret_pos + "RETURNING ".len());
+    let mut out = String::with_capacity(s.len());
+    out.push_str(head);
+    let bytes = tail.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            out.push(b as char);
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        // Check for `<ident>.` where the char before `<ident>` is not ident/dot.
+        if (b.is_ascii_alphabetic() || b == b'_')
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'.'))
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'.' {
+                // Skip `<alias>.`
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
 }
 
 fn strip_schema_prefix(ident: &str) -> &str {
@@ -1717,6 +1822,44 @@ fn strip_pg_casts(s: &str) -> String {
             in_str = !in_str;
             out.push('\'');
             i += 1;
+        } else if !in_str
+            && bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            let param_start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let param = &s[param_start..i];
+            if i + 1 < bytes.len() && bytes[i] == b':' && bytes[i + 1] == b':' {
+                let type_start = i + 2;
+                let mut type_end = type_start;
+                while type_end < bytes.len()
+                    && (bytes[type_end].is_ascii_alphanumeric()
+                        || bytes[type_end] == b'_'
+                        || bytes[type_end] == b'"'
+                        || bytes[type_end] == b'['
+                        || bytes[type_end] == b']')
+                {
+                    type_end += 1;
+                }
+                let ty = s[type_start..type_end].to_ascii_lowercase();
+                if matches!(
+                    ty.as_str(),
+                    "bigint" | "int" | "integer" | "int4" | "int8" | "xid8" | "smallint" | "int2"
+                ) {
+                    out.push_str("CAST(");
+                    out.push_str(param);
+                    out.push_str(" AS INTEGER)");
+                } else {
+                    out.push_str(param);
+                }
+                i = type_end;
+            } else {
+                out.push_str(param);
+            }
         } else if !in_str && i + 1 < bytes.len() && bytes[i] == b':' && bytes[i + 1] == b':' {
             i += 2;
             while i < bytes.len()
@@ -1892,6 +2035,7 @@ mod tests {
         let boot_ns = 1_798_761_600_000_000_000u64;
         let now_ns = Arc::new(AtomicU64::new(boot_ns));
         let next_xid = Arc::new(AtomicU64::new(100));
+        let xmin_pin = Arc::new(AtomicU64::new(0));
         let xact_locks = Arc::new(Mutex::new(HashMap::new()));
         let session_locks = Arc::new(Mutex::new(HashMap::new()));
         let uri = "file:pgsim_unit_migration_test?mode=memory&cache=shared";
@@ -1901,6 +2045,7 @@ mod tests {
             boot_ns,
             &now_ns,
             &next_xid,
+            &xmin_pin,
             &xact_locks,
             &session_locks,
         )

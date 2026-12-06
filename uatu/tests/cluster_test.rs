@@ -394,7 +394,7 @@ fn setup_sim_env(tag: &str, include_pool: bool) -> SimEnv {
     ]);
     std::fs::write(
         certs.join("srv.ext"),
-        "subjectAltName=IP:10.96.0.1,IP:10.96.0.2,DNS:api.ate-system.svc,DNS:kubernetes.default.svc\nextendedKeyUsage=serverAuth\n",
+        "subjectAltName=IP:10.96.0.1,IP:10.96.0.2,IP:10.96.0.4,DNS:api.ate-system.svc,DNS:kubernetes.default.svc\nextendedKeyUsage=serverAuth\n",
     )
     .unwrap();
     run_ssl(&[
@@ -1741,4 +1741,600 @@ fn unmodified_ateapi_and_atecontroller_with_pgsim_in_uatu_cluster() {
 #[ignore = "chaos-tests unmodified cmd/ateapi + cmd/atecontroller against PgSim 40001 serialization failures and ateapi<->pgsim network partitions"]
 fn unmodified_ateapi_and_atecontroller_pgsim_chaos() {
     run_ateapi_pgsim_scenario("ateapi-pgsim-chaos", 1337, true);
+}
+
+#[test]
+#[ignore = "runs 2 concurrent unmodified cmd/ateapi replicas + atecontroller + atefuzz against shared PgSim"]
+fn unmodified_two_replica_ateapi_and_atefuzz_with_pgsim() {
+    let env = setup_sim_env("ateapi-2rep-fuzz", false);
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap();
+    let uatu_go_dir = repo_root.join("ci-substrate/uatu");
+    let cache_dir = std::env::temp_dir().join("uatu-atectrl-cache");
+    let goroot_overlay = cache_dir.join("goroot-overlay");
+    let mod_cache = String::from_utf8(
+        Command::new("go")
+            .args(["env", "GOMODCACHE"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let substrate_dir = PathBuf::from(mod_cache.trim()).join("go.ate.dev/substrate@v1.0.1");
+    let ateapi_modfile = cache_dir.join("go.ateapi.wasip1.mod");
+    assert!(
+        ateapi_modfile.exists(),
+        "run unmodified_ateapi_and_atecontroller_with_pgsim_in_uatu_cluster first to populate {}",
+        ateapi_modfile.display()
+    );
+
+    let objstore_mod = build_and_cache_module(
+        &env.engine,
+        &goroot_overlay,
+        &uatu_go_dir,
+        &[],
+        "./cmd/objstoresim",
+        &cache_dir,
+        "objstoresim",
+    );
+    let atefuzz_mod = build_and_cache_module(
+        &env.engine,
+        &goroot_overlay,
+        &uatu_go_dir,
+        &[],
+        "./cmd/atefuzz",
+        &cache_dir,
+        "atefuzz",
+    );
+    let ateapi_modflag = format!("-modfile={}", ateapi_modfile.display());
+    let ateapi_mod = build_and_cache_module(
+        &env.engine,
+        &goroot_overlay,
+        &substrate_dir,
+        &[ateapi_modflag.as_str()],
+        "./cmd/ateapi",
+        &cache_dir,
+        "ateapi-real-v2",
+    );
+
+    // Build PEM bundles and JSON CA/JWT pools for ateapi.
+    let mut srv_bundle = env.srv_crt.clone();
+    srv_bundle.push(b'\n');
+    srv_bundle.extend_from_slice(&env.srv_key);
+    let certs = env.tmp.join("certs");
+    let run_ssl = |args: &[&str]| {
+        let st = Command::new("openssl")
+            .current_dir(&certs)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "openssl {:?} failed", args);
+    };
+    run_ssl(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        "ca.key",
+        "-outform",
+        "DER",
+        "-out",
+        "ca.key.der",
+    ]);
+    run_ssl(&[
+        "x509",
+        "-in",
+        "ca.crt",
+        "-outform",
+        "DER",
+        "-out",
+        "ca.crt.der",
+    ]);
+    let ca_key_der = std::fs::read(certs.join("ca.key.der")).unwrap();
+    let ca_crt_der = std::fs::read(certs.join("ca.crt.der")).unwrap();
+    let b64 = |bytes: &[u8]| -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    let ca_key_b64 = b64(&ca_key_der);
+    let ca_crt_b64 = b64(&ca_crt_der);
+    let actor_id_ca_pool = format!(
+        r#"{{"CAs":[{{"ID":"ca1","SigningKeyPKCS8":"{ca_key_b64}","RootCertificateDER":"{ca_crt_b64}"}}],"ActiveForSigning":"ca1"}}"#
+    );
+    let actor_id_jwt_pool = format!(
+        r#"{{"Authorities":[{{"ID":"jwt1","Algorithm":"ES256","SigningKeyPKCS8":"{ca_key_b64}"}}],"ActiveForSigning":"jwt1"}}"#
+    );
+
+    let mut cluster = Cluster::new(env.engine.clone(), 42);
+    let shared = cluster.shared();
+    let mut pg = pgsim::PgSim::new(&shared, "10.96.0.3:5432").unwrap();
+
+    env.spawn_k8ssim(&mut cluster, vec![]).unwrap();
+
+    cluster
+        .spawn(ProcessSpec {
+            name: "objstoresim".to_string(),
+            module: objstore_mod,
+            args: vec!["objstoresim".to_string()],
+            env: vec![],
+            vfs: Vfs::new(),
+        })
+        .unwrap();
+    cluster.run_until(5_000, |c| {
+        pg.poll(&shared);
+        c.proc_stdout("objstoresim").contains("OBJSTORESIM_READY")
+            || c.proc_trap("objstoresim").is_some()
+            || c.proc_exit("objstoresim").is_some()
+    });
+    assert!(cluster
+        .proc_stdout("objstoresim")
+        .contains("OBJSTORESIM_READY"));
+
+    let pg_dsn = "postgres://substrate@10.96.0.3:5432/substrate?sslmode=disable";
+    let spawn_ateapi = |cluster: &mut Cluster, name: &str, ip: &str| {
+        let mut api_vfs = Vfs::new();
+        api_vfs.write_file(
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            b"k8s-sa-token".to_vec(),
+        );
+        api_vfs.write_file(
+            "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+            env.ca_pem.clone(),
+        );
+        api_vfs.write_file(
+            "/etc/ateapi/config.textproto",
+            b"logging { level: \"info\" }\n".to_vec(),
+        );
+        api_vfs.write_file(
+            "/etc/ateapi/auth.yaml",
+            b"jwtProviders:\n- name: kubernetes\n  issuer: https://kubernetes.default.svc\n  audiences: [api.ate-system.svc]\n"
+                .to_vec(),
+        );
+        api_vfs.write_file("/certs/ca.crt", env.ca_pem.clone());
+        api_vfs.write_file("/certs/server-bundle.pem", srv_bundle.clone());
+        api_vfs.write_file("/certs/client-bundle.pem", env.cli_bundle.clone());
+        api_vfs.write_file(
+            "/certs/actor-id-ca-pool.json",
+            actor_id_ca_pool.as_bytes().to_vec(),
+        );
+        api_vfs.write_file(
+            "/certs/actor-id-jwt-pool.json",
+            actor_id_jwt_pool.as_bytes().to_vec(),
+        );
+        cluster
+            .spawn(ProcessSpec {
+                name: name.to_string(),
+                module: ateapi_mod.clone(),
+                args: vec![
+                    "ateapi".to_string(),
+                    "--config-file=/etc/ateapi/config.textproto".to_string(),
+                    "--authentication-config=/etc/ateapi/auth.yaml".to_string(),
+                    format!("--grpc-listen-addr={ip}:443"),
+                    format!("--metrics-listen-addr={ip}:9090"),
+                    format!("--health-listen-addr={ip}:9091"),
+                    "--grpc-server-cred-bundle=/certs/server-bundle.pem".to_string(),
+                    "--pod-identity-ca-certs=/certs/ca.crt".to_string(),
+                    "--atelet-client-cred-bundle=/certs/client-bundle.pem".to_string(),
+                    "--actor-id-ca-pool=/certs/actor-id-ca-pool.json".to_string(),
+                    "--actor-id-jwt-pool=/certs/actor-id-jwt-pool.json".to_string(),
+                    "--actor-jwt-issuer=https://issuer.ate.local".to_string(),
+                    "--snapshot-location=gs://sim-bucket/snaps/".to_string(),
+                    "--objectstore-plugin-socket=/run/objectstore-plugin/control.sock".to_string(),
+                    "--authz-bootstrap-owners=spiffe://cluster.local/ns/ate-system/sa/atecontroller"
+                        .to_string(),
+                    "--controller-spiffe-id=spiffe://cluster.local/ns/ate-system/sa/atecontroller"
+                        .to_string(),
+                    format!("--postgres-read-write-connection-string={pg_dsn}"),
+                    format!("--postgres-owner-connection-string={pg_dsn}"),
+                    "--postgres-read-write-role=substrate".to_string(),
+                    "--postgres-owner-role=substrate".to_string(),
+                ],
+                env: vec![
+                    (
+                        "KUBERNETES_SERVICE_HOST".to_string(),
+                        "10.96.0.1".to_string(),
+                    ),
+                    ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
+                    ("POD_NAMESPACE".to_string(), "ate-system".to_string()),
+                    ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
+                    ("OTEL_METRICS_EXPORTER".to_string(), "none".to_string()),
+                ],
+                vfs: api_vfs,
+            })
+            .unwrap();
+    };
+
+    // Spawn BOTH unmodified cmd/ateapi replicas concurrently against the SAME PgSim!
+    spawn_ateapi(&mut cluster, "ateapi-1", "10.96.0.2");
+    spawn_ateapi(&mut cluster, "ateapi-2", "10.96.0.4");
+
+    // Spawn atefuzz pointing at BOTH replicas!
+    let mut fuzz_vfs = Vfs::new();
+    fuzz_vfs.write_file("/certs/ca.crt", env.ca_pem.clone());
+    fuzz_vfs.write_file("/certs/client.crt", env.cli_bundle.clone());
+    fuzz_vfs.write_file("/certs/client.key", env.cli_bundle.clone());
+    cluster
+        .spawn(ProcessSpec {
+            name: "atefuzz".to_string(),
+            module: atefuzz_mod,
+            args: vec![
+                "atefuzz".to_string(),
+                "--addrs=10.96.0.2:443,10.96.0.4:443".to_string(),
+            ],
+            env: vec![],
+            vfs: fuzz_vfs,
+        })
+        .unwrap();
+
+    let steps = cluster.run_until(60_000, |c| {
+        pg.poll(&shared);
+        c.proc_exit("atefuzz").is_some()
+            || c.proc_trap("atefuzz").is_some()
+            || c.proc_exit("ateapi-1").is_some()
+            || c.proc_trap("ateapi-1").is_some()
+            || c.proc_exit("ateapi-2").is_some()
+            || c.proc_trap("ateapi-2").is_some()
+            || c.proc_trap("k8ssim").is_some()
+    });
+
+    let fuzz_out = cluster.proc_stdout("atefuzz");
+    let fuzz_err = cluster.proc_stderr("atefuzz");
+    eprintln!(
+        "=== 2-replica ateapi+atefuzz steps={steps} pg_queries={} fuzz_exit={:?} virtual_ms={} ===\nfuzz stdout:\n{fuzz_out}\nfuzz stderr:\n{fuzz_err}",
+        pg.queries_executed,
+        cluster.proc_exit("atefuzz"),
+        (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000,
+    );
+    let ok = cluster.proc_exit("atefuzz") == Some(0)
+        && fuzz_out.contains("ATEFUZZ_DONE")
+        && cluster.proc_exit("ateapi-1").is_none()
+        && cluster.proc_trap("ateapi-1").is_none()
+        && cluster.proc_exit("ateapi-2").is_none()
+        && cluster.proc_trap("ateapi-2").is_none()
+        && cluster.proc_trap("k8ssim").is_none();
+    if !ok {
+        eprintln!("=== pgsim last_errors ({}) ===", pg.last_errors.len());
+        for err in &pg.last_errors {
+            eprintln!("  {err}");
+        }
+        for name in ["ateapi-1", "ateapi-2"] {
+            eprintln!(
+                "=== {name} exit={:?} trap={:?} ===\nstdout:\n{}",
+                cluster.proc_exit(name),
+                cluster.proc_trap(name),
+                cluster.proc_stdout(name),
+            );
+        }
+    }
+    assert!(ok, "2-replica ateapi + atefuzz failed");
+
+    let _ = std::fs::remove_dir_all(&env.tmp);
+}
+
+/// Live reproducer against unmodified `go.ate.dev/substrate@v1.0.1/cmd/ateapi`
+/// for two bugs in `cmd/ateapi/internal/workercache/workercache.go` (`applyEvent`):
+///
+/// 1. **Live worker erasure (UID confusion)**: `WorkerEventDeleted` calls
+///    `delete(c.workers, key)` without checking `Metadata.Uid`. Under a normal
+///    concurrent Postgres transaction holding `pg_snapshot_xmin` between
+///    `DeleteWorker(W, uid=A)` and `CreateWorker(W, uid=B)`, the delayed
+///    `Deleted(W, uid=A)` outbox poll erases the live recreated `W(uid=B)`
+///    that `publishLocally` already inserted!
+/// 2. **Zombie resurrection (no delete tombstone)**: `Created`/`Updated` check
+///    `!ok || event.Version >= existing.Version` with no tombstone. When
+///    `pg_snapshot_xmin` is held between `MarkWorkerAvailable(W)` and
+///    `DeleteWorker(W)`, the delayed outbox poll replays `Created`/`Updated`
+///    after `publishLocally(Deleted)` and resurrects the deleted worker!
+#[test]
+#[ignore = "live reproducer for workercache.applyEvent UID-confusion erasure and zombie resurrection in unmodified cmd/ateapi"]
+fn unmodified_ateapi_workercache_bug_repro() {
+    let env = setup_sim_env("ateapi-wc-bug", false);
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap();
+    let uatu_go_dir = repo_root.join("ci-substrate/uatu");
+    let cache_dir = std::env::temp_dir().join("uatu-atectrl-cache");
+    let goroot_overlay = cache_dir.join("goroot-overlay");
+    let mod_cache = String::from_utf8(
+        Command::new("go")
+            .args(["env", "GOMODCACHE"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let substrate_dir = PathBuf::from(mod_cache.trim()).join("go.ate.dev/substrate@v1.0.1");
+    let ateapi_modfile = cache_dir.join("go.ateapi.wasip1.mod");
+    assert!(
+        ateapi_modfile.exists(),
+        "run unmodified_ateapi_and_atecontroller_with_pgsim_in_uatu_cluster first to populate {}",
+        ateapi_modfile.display()
+    );
+
+    let objstore_mod = build_and_cache_module(
+        &env.engine,
+        &goroot_overlay,
+        &uatu_go_dir,
+        &[],
+        "./cmd/objstoresim",
+        &cache_dir,
+        "objstoresim",
+    );
+    let atefuzz_mod = build_and_cache_module(
+        &env.engine,
+        &goroot_overlay,
+        &uatu_go_dir,
+        &[],
+        "./cmd/atefuzz",
+        &cache_dir,
+        "atefuzz",
+    );
+    let ateapi_modflag = format!("-modfile={}", ateapi_modfile.display());
+    let ateapi_mod = build_and_cache_module(
+        &env.engine,
+        &goroot_overlay,
+        &substrate_dir,
+        &[ateapi_modflag.as_str()],
+        "./cmd/ateapi",
+        &cache_dir,
+        "ateapi-real-v2",
+    );
+
+    let mut srv_bundle = env.srv_crt.clone();
+    srv_bundle.push(b'\n');
+    srv_bundle.extend_from_slice(&env.srv_key);
+    let certs = env.tmp.join("certs");
+    let run_ssl = |args: &[&str]| {
+        let st = Command::new("openssl")
+            .current_dir(&certs)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "openssl {:?} failed", args);
+    };
+    run_ssl(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        "ca.key",
+        "-outform",
+        "DER",
+        "-out",
+        "ca.key.der",
+    ]);
+    run_ssl(&[
+        "x509",
+        "-in",
+        "ca.crt",
+        "-outform",
+        "DER",
+        "-out",
+        "ca.crt.der",
+    ]);
+    let ca_key_der = std::fs::read(certs.join("ca.key.der")).unwrap();
+    let ca_crt_der = std::fs::read(certs.join("ca.crt.der")).unwrap();
+    let b64 = |bytes: &[u8]| -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    let ca_key_b64 = b64(&ca_key_der);
+    let ca_crt_b64 = b64(&ca_crt_der);
+    let actor_id_ca_pool = format!(
+        r#"{{"CAs":[{{"ID":"ca1","SigningKeyPKCS8":"{ca_key_b64}","RootCertificateDER":"{ca_crt_b64}"}}],"ActiveForSigning":"ca1"}}"#
+    );
+    let actor_id_jwt_pool = format!(
+        r#"{{"Authorities":[{{"ID":"jwt1","Algorithm":"ES256","SigningKeyPKCS8":"{ca_key_b64}"}}],"ActiveForSigning":"jwt1"}}"#
+    );
+
+    let mut cluster = Cluster::new(env.engine.clone(), 0xC0DE_00B2);
+    let shared = cluster.shared();
+    let mut pg = pgsim::PgSim::new(&shared, "10.96.0.3:5432").unwrap();
+
+    env.spawn_k8ssim(&mut cluster, vec![]).unwrap();
+
+    cluster
+        .spawn(ProcessSpec {
+            name: "objstoresim".to_string(),
+            module: objstore_mod,
+            args: vec!["objstoresim".to_string()],
+            env: vec![],
+            vfs: Vfs::new(),
+        })
+        .unwrap();
+    cluster.run_until(5_000, |c| {
+        pg.poll(&shared);
+        c.proc_stdout("objstoresim").contains("OBJSTORESIM_READY")
+            || c.proc_trap("objstoresim").is_some()
+            || c.proc_exit("objstoresim").is_some()
+    });
+    assert!(cluster
+        .proc_stdout("objstoresim")
+        .contains("OBJSTORESIM_READY"));
+
+    let pg_dsn = "postgres://substrate@10.96.0.3:5432/substrate?sslmode=disable";
+    let mut api_vfs = Vfs::new();
+    api_vfs.write_file(
+        "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        b"k8s-sa-token".to_vec(),
+    );
+    api_vfs.write_file(
+        "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+        env.ca_pem.clone(),
+    );
+    api_vfs.write_file(
+        "/etc/ateapi/config.textproto",
+        b"logging { level: \"info\" }\n".to_vec(),
+    );
+    api_vfs.write_file(
+        "/etc/ateapi/auth.yaml",
+        b"jwtProviders:\n- name: kubernetes\n  issuer: https://kubernetes.default.svc\n  audiences: [api.ate-system.svc]\n"
+            .to_vec(),
+    );
+    api_vfs.write_file("/certs/ca.crt", env.ca_pem.clone());
+    api_vfs.write_file("/certs/server-bundle.pem", srv_bundle);
+    api_vfs.write_file("/certs/client-bundle.pem", env.cli_bundle.clone());
+    api_vfs.write_file(
+        "/certs/actor-id-ca-pool.json",
+        actor_id_ca_pool.as_bytes().to_vec(),
+    );
+    api_vfs.write_file(
+        "/certs/actor-id-jwt-pool.json",
+        actor_id_jwt_pool.as_bytes().to_vec(),
+    );
+    cluster
+        .spawn(ProcessSpec {
+            name: "ateapi".to_string(),
+            module: ateapi_mod,
+            args: vec![
+                "ateapi".to_string(),
+                "--config-file=/etc/ateapi/config.textproto".to_string(),
+                "--authentication-config=/etc/ateapi/auth.yaml".to_string(),
+                "--grpc-listen-addr=10.96.0.2:443".to_string(),
+                "--metrics-listen-addr=10.96.0.2:9090".to_string(),
+                "--health-listen-addr=10.96.0.2:9091".to_string(),
+                "--grpc-server-cred-bundle=/certs/server-bundle.pem".to_string(),
+                "--pod-identity-ca-certs=/certs/ca.crt".to_string(),
+                "--atelet-client-cred-bundle=/certs/client-bundle.pem".to_string(),
+                "--actor-id-ca-pool=/certs/actor-id-ca-pool.json".to_string(),
+                "--actor-id-jwt-pool=/certs/actor-id-jwt-pool.json".to_string(),
+                "--actor-jwt-issuer=https://issuer.ate.local".to_string(),
+                "--snapshot-location=gs://sim-bucket/snaps/".to_string(),
+                "--objectstore-plugin-socket=/run/objectstore-plugin/control.sock".to_string(),
+                "--authz-bootstrap-owners=spiffe://cluster.local/ns/ate-system/sa/atecontroller"
+                    .to_string(),
+                "--controller-spiffe-id=spiffe://cluster.local/ns/ate-system/sa/atecontroller"
+                    .to_string(),
+                format!("--postgres-read-write-connection-string={pg_dsn}"),
+                format!("--postgres-owner-connection-string={pg_dsn}"),
+                "--postgres-read-write-role=substrate".to_string(),
+                "--postgres-owner-role=substrate".to_string(),
+            ],
+            env: vec![
+                (
+                    "KUBERNETES_SERVICE_HOST".to_string(),
+                    "10.96.0.1".to_string(),
+                ),
+                ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
+                ("POD_NAMESPACE".to_string(), "ate-system".to_string()),
+                (
+                    "OTEL_METRICS_EXPORTER".to_string(),
+                    "prometheus".to_string(),
+                ),
+                ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
+            ],
+            vfs: api_vfs,
+        })
+        .unwrap();
+
+    let mut fuzz_vfs = Vfs::new();
+    fuzz_vfs.write_file("/certs/ca.crt", env.ca_pem.clone());
+    fuzz_vfs.write_file("/certs/client.crt", env.cli_bundle.clone());
+    fuzz_vfs.write_file("/certs/client.key", env.cli_bundle.clone());
+    cluster
+        .spawn(ProcessSpec {
+            name: "atefuzz".to_string(),
+            module: atefuzz_mod,
+            args: vec![
+                "atefuzz".to_string(),
+                "--addrs=10.96.0.2:443".to_string(),
+                "--mode=workercache-bug".to_string(),
+            ],
+            env: vec![],
+            vfs: fuzz_vfs,
+        })
+        .unwrap();
+
+    let mut phase = 0u8;
+    let steps = cluster.run_until(40_000, |c| {
+        pg.poll(&shared);
+        if let Ok(outbox_n) = pg.query_i64("SELECT COUNT(*) FROM worker_outbox") {
+            if phase == 0 && outbox_n == 4 {
+                // Proof A: DeleteWorker(wc-worker vA) writes 2 outbox events
+                // (MarkDeleting=3, FinalizeDelete=4); pin xmin = max_xid + 1 right after Deleted!
+                if let Ok(max_xid) = pg.query_i64("SELECT MAX(xid) FROM worker_outbox") {
+                    pg.pin_xmin((max_xid + 1) as u64);
+                    eprintln!("=== phase=1 pinned xmin={} (outbox_n=4) ===", max_xid + 1);
+                }
+                phase = 1;
+            } else if phase == 1 && outbox_n >= 7 {
+                // Cleanup between Proof A and Proof B: release xmin pin.
+                pg.unpin_xmin();
+                eprintln!("=== phase=2 unpinned xmin (outbox_n={outbox_n}) ===");
+                phase = 2;
+            } else if phase == 2 && outbox_n == 10 {
+                // Proof B: Create(9)+MarkAvailable(10) for zombie-w committed; pin xmin before Delete(11,12)!
+                if let Ok(max_xid) = pg.query_i64("SELECT MAX(xid) FROM worker_outbox") {
+                    pg.pin_xmin((max_xid + 1) as u64);
+                    eprintln!("=== phase=3 pinned xmin={} (outbox_n=10) ===", max_xid + 1);
+                }
+                phase = 3;
+            }
+        }
+        c.proc_exit("atefuzz").is_some()
+            || c.proc_trap("atefuzz").is_some()
+            || c.proc_exit("ateapi").is_some()
+            || c.proc_trap("ateapi").is_some()
+    });
+
+    let fuzz_out = cluster.proc_stdout("atefuzz");
+    let fuzz_err = cluster.proc_stderr("atefuzz");
+    eprintln!(
+        "=== workercache bug repro steps={steps} pg_queries={} phase={phase} fuzz_exit={:?} ===\nstdout:\n{fuzz_out}\nstderr:\n{fuzz_err}",
+        pg.queries_executed,
+        cluster.proc_exit("atefuzz"),
+    );
+    let ok = cluster.proc_exit("atefuzz") == Some(0)
+        && fuzz_out.contains("ATEFUZZ_WORKERCACHE_DONE")
+        && fuzz_out.contains("WORKERCACHE_A_BEFORE")
+        && fuzz_out.contains("metrics_cached=1")
+        && fuzz_out.contains("db_state=WORKER_STATE_ACTIVE metrics_cached=0")
+        && fuzz_out.contains("db_err_code=NotFound metrics_cached=1");
+    if !ok {
+        eprintln!("=== pgsim last_errors ({}) ===", pg.last_errors.len());
+        for err in &pg.last_errors {
+            eprintln!("  {err}");
+        }
+        eprintln!("=== ateapi stdout ===\n{}", cluster.proc_stdout("ateapi"));
+    }
+    assert!(ok, "workercache bug repro assertions failed");
+
+    let _ = std::fs::remove_dir_all(&env.tmp);
 }
