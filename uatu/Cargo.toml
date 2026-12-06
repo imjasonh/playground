@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive", "env"] }
 
 [dev-dependencies]
 wat = "1"
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 
 [lints.rust]
 unused = "deny"

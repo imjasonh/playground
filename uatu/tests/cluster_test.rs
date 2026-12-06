@@ -1,3 +1,5 @@
+mod pgsim;
+
 use std::path::PathBuf;
 use std::process::Command;
 use uatu::cluster::{Cluster, ProcessSpec};
@@ -431,7 +433,11 @@ fn setup_sim_env(tag: &str, include_pool: bool) -> SimEnv {
         "-extfile",
         "srv.ext",
     ]);
-    std::fs::write(certs.join("cli.ext"), "extendedKeyUsage=clientAuth\n").unwrap();
+    std::fs::write(
+        certs.join("cli.ext"),
+        "subjectAltName=URI:spiffe://cluster.local/ns/ate-system/sa/atecontroller\nextendedKeyUsage=clientAuth\n",
+    )
+    .unwrap();
     run_ssl(&[
         "genpkey",
         "-algorithm",
@@ -1287,4 +1293,452 @@ fn unmodified_atecontroller_ha_rolling_update_chaos() {
     }
 
     let _ = std::fs::remove_dir_all(&env.tmp);
+}
+
+fn run_ateapi_pgsim_scenario(tag: &str, seed: u64, chaos: bool) -> (usize, u64, u64) {
+    // Boots unmodified go.ate.dev/substrate/cmd/ateapi + unmodified cmd/atecontroller
+    // against real k8s.io/apiserver (k8ssim), Unix-socket objstoresim, and our
+    // deterministic SQLite-backed PostgreSQL v3 simulator (PgSim).
+    let env = setup_sim_env(tag, false);
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap();
+    let uatu_go_dir = repo_root.join("ci-substrate/uatu");
+    let cache_dir = std::env::temp_dir().join("uatu-atectrl-cache");
+    let goroot_overlay = cache_dir.join("goroot-overlay");
+
+    let mod_cache = String::from_utf8(
+        Command::new("go")
+            .args(["env", "GOMODCACHE"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let mod_cache_path = PathBuf::from(mod_cache.trim());
+    let substrate_dir = mod_cache_path.join("go.ate.dev/substrate@v1.0.1");
+
+    // Prepare the 1-line wasip1 stub for github.com/Yiling-J/theine-go (CacheLineSize = 64).
+    let theine_dst = cache_dir.join("wasistubs/theine-go");
+    if !theine_dst.exists() {
+        let theine_src = mod_cache_path.join("github.com/!yiling-!j/theine-go@v0.6.2");
+        if !theine_src.exists() {
+            let st = Command::new("go")
+                .current_dir(&substrate_dir)
+                .args(["mod", "download", "github.com/Yiling-J/theine-go"])
+                .status()
+                .unwrap();
+            assert!(st.success(), "go mod download theine-go failed");
+        }
+        let st = Command::new("cp")
+            .args([
+                "-r",
+                theine_src.to_str().unwrap(),
+                theine_dst.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "copying theine-go failed");
+        let st = Command::new("chmod")
+            .args(["-R", "u+w", theine_dst.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let xr_path = theine_dst.join("internal/xruntime/xruntime.go");
+        let xr = std::fs::read_to_string(&xr_path).unwrap();
+        let patched = xr
+            .lines()
+            .map(|l| {
+                if l.contains("CacheLineSize = ") {
+                    "\tCacheLineSize = 64 + 0*unsafe.Sizeof(cpu.CacheLinePad{})"
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&xr_path, patched).unwrap();
+    }
+    // Work around an upstream OpenFGA v1.20.0 busy-spin/livelock bug discovered by
+    // this harness in internal/graph/weight_two_resolver.go: ConsumerLoop sets
+    // `leftOpen = false` / `rightOpen = false` when a channel closes without setting
+    // `leftChan = nil` / `rightChan = nil`, causing `select` to spin forever on the
+    // closed channel (burning 100% CPU on multi-core and livelocking single-threaded
+    // wasip1 where Go has no SIGURG preemption).
+    let openfga_dst = cache_dir.join("wasistubs/openfga");
+    if !openfga_dst.exists() {
+        let openfga_src = mod_cache_path.join("github.com/openfga/openfga@v1.20.0");
+        if !openfga_src.exists() {
+            let st = Command::new("go")
+                .current_dir(&substrate_dir)
+                .args(["mod", "download", "github.com/openfga/openfga"])
+                .status()
+                .unwrap();
+            assert!(st.success(), "go mod download openfga failed");
+        }
+        let st = Command::new("cp")
+            .args([
+                "-r",
+                openfga_src.to_str().unwrap(),
+                openfga_dst.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "copying openfga failed");
+        let st = Command::new("chmod")
+            .args(["-R", "u+w", openfga_dst.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let w2_path = openfga_dst.join("internal/graph/weight_two_resolver.go");
+        let w2 = std::fs::read_to_string(&w2_path).unwrap();
+        let patched = w2
+            .replacen(
+                "leftOpen = false\n",
+                "leftOpen = false\n\t\t\t\tleftChan = nil\n",
+                1,
+            )
+            .replacen(
+                "rightOpen = false\n",
+                "rightOpen = false\n\t\t\t\trightChan = nil\n",
+                1,
+            );
+        assert!(
+            patched.contains("leftChan = nil") && patched.contains("rightChan = nil"),
+            "openfga weight_two_resolver.go patch did not match"
+        );
+        std::fs::write(&w2_path, patched).unwrap();
+    }
+
+    let ateapi_modfile = cache_dir.join("go.ateapi.wasip1.mod");
+    let mut sub_mod = std::fs::read_to_string(substrate_dir.join("go.mod")).unwrap();
+    sub_mod.push_str(&format!(
+        "\nreplace github.com/Yiling-J/theine-go => {}\nreplace github.com/openfga/openfga => {}\n",
+        theine_dst.display(),
+        openfga_dst.display(),
+    ));
+    std::fs::write(&ateapi_modfile, sub_mod).unwrap();
+    let ateapi_sum = cache_dir.join("go.ateapi.wasip1.sum");
+    std::fs::copy(substrate_dir.join("go.sum"), &ateapi_sum).unwrap();
+    let _ = Command::new("chmod")
+        .args(["u+w", ateapi_sum.to_str().unwrap()])
+        .status();
+
+    let objstore_mod = build_and_cache_module(
+        &env.engine,
+        &goroot_overlay,
+        &uatu_go_dir,
+        &[],
+        "./cmd/objstoresim",
+        &cache_dir,
+        "objstoresim",
+    );
+    let ateapi_modflag = format!("-modfile={}", ateapi_modfile.display());
+    let ateapi_mod = build_and_cache_module(
+        &env.engine,
+        &goroot_overlay,
+        &substrate_dir,
+        &[ateapi_modflag.as_str()],
+        "./cmd/ateapi",
+        &cache_dir,
+        "ateapi-real-v2",
+    );
+
+    // Build PEM bundles and JSON CA/JWT pools for ateapi from the generated PKI.
+    let mut srv_bundle = env.srv_crt.clone();
+    srv_bundle.push(b'\n');
+    srv_bundle.extend_from_slice(&env.srv_key);
+
+    let certs = env.tmp.join("certs");
+    let run_ssl = |args: &[&str]| {
+        let st = Command::new("openssl")
+            .current_dir(&certs)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "openssl {:?} failed", args);
+    };
+    run_ssl(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        "ca.key",
+        "-outform",
+        "DER",
+        "-out",
+        "ca.key.der",
+    ]);
+    run_ssl(&[
+        "x509",
+        "-in",
+        "ca.crt",
+        "-outform",
+        "DER",
+        "-out",
+        "ca.crt.der",
+    ]);
+    let ca_key_der = std::fs::read(certs.join("ca.key.der")).unwrap();
+    let ca_crt_der = std::fs::read(certs.join("ca.crt.der")).unwrap();
+    let b64 = |bytes: &[u8]| -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    let ca_key_b64 = b64(&ca_key_der);
+    let ca_crt_b64 = b64(&ca_crt_der);
+    let actor_id_ca_pool = format!(
+        r#"{{"CAs":[{{"ID":"ca1","SigningKeyPKCS8":"{ca_key_b64}","RootCertificateDER":"{ca_crt_b64}"}}],"ActiveForSigning":"ca1"}}"#
+    );
+    let actor_id_jwt_pool = format!(
+        r#"{{"Authorities":[{{"ID":"jwt1","Algorithm":"ES256","SigningKeyPKCS8":"{ca_key_b64}"}}],"ActiveForSigning":"jwt1"}}"#
+    );
+
+    let mut cluster = Cluster::new(env.engine.clone(), seed);
+    let shared = cluster.shared();
+    let mut pg = pgsim::PgSim::new(&shared, "10.96.0.3:5432").unwrap();
+
+    // 1. Spawn k8ssim (no chaos script — just K8s API + Deployment/Pod controller).
+    env.spawn_k8ssim(&mut cluster, vec![]).unwrap();
+
+    // 2. Spawn objstoresim on /run/objectstore-plugin/control.sock.
+    cluster
+        .spawn(ProcessSpec {
+            name: "objstoresim".to_string(),
+            module: objstore_mod,
+            args: vec!["objstoresim".to_string()],
+            env: vec![],
+            vfs: Vfs::new(),
+        })
+        .unwrap();
+    cluster.run_until(5_000, |c| {
+        pg.poll(&shared);
+        c.proc_stdout("objstoresim").contains("OBJSTORESIM_READY")
+            || c.proc_trap("objstoresim").is_some()
+            || c.proc_exit("objstoresim").is_some()
+    });
+    assert!(
+        cluster
+            .proc_stdout("objstoresim")
+            .contains("OBJSTORESIM_READY"),
+        "objstoresim failed: {}",
+        cluster.proc_stderr("objstoresim")
+    );
+
+    // 3. Spawn unmodified go.ate.dev/substrate/cmd/ateapi connected to PgSim + k8ssim + objstoresim.
+    let mut api_vfs = Vfs::new();
+    api_vfs.write_file(
+        "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        b"k8s-sa-token".to_vec(),
+    );
+    api_vfs.write_file(
+        "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+        env.ca_pem.clone(),
+    );
+    api_vfs.write_file(
+        "/etc/ateapi/config.textproto",
+        b"logging { level: \"info\" }\n".to_vec(),
+    );
+    api_vfs.write_file(
+        "/etc/ateapi/auth.yaml",
+        b"jwtProviders:\n- name: kubernetes\n  issuer: https://kubernetes.default.svc\n  audiences: [api.ate-system.svc]\n"
+            .to_vec(),
+    );
+    api_vfs.write_file("/certs/ca.crt", env.ca_pem.clone());
+    api_vfs.write_file("/certs/server-bundle.pem", srv_bundle);
+    api_vfs.write_file("/certs/client-bundle.pem", env.cli_bundle.clone());
+    api_vfs.write_file(
+        "/certs/actor-id-ca-pool.json",
+        actor_id_ca_pool.into_bytes(),
+    );
+    api_vfs.write_file(
+        "/certs/actor-id-jwt-pool.json",
+        actor_id_jwt_pool.into_bytes(),
+    );
+
+    let pg_dsn = "postgres://substrate@10.96.0.3:5432/substrate?sslmode=disable";
+    cluster
+        .spawn(ProcessSpec {
+            name: "ateapi".to_string(),
+            module: ateapi_mod,
+            args: vec![
+                "ateapi".to_string(),
+                "--config-file=/etc/ateapi/config.textproto".to_string(),
+                "--authentication-config=/etc/ateapi/auth.yaml".to_string(),
+                "--grpc-listen-addr=10.96.0.2:443".to_string(),
+                "--metrics-listen-addr=10.96.0.2:9090".to_string(),
+                "--health-listen-addr=10.96.0.2:9091".to_string(),
+                "--grpc-server-cred-bundle=/certs/server-bundle.pem".to_string(),
+                "--pod-identity-ca-certs=/certs/ca.crt".to_string(),
+                "--atelet-client-cred-bundle=/certs/client-bundle.pem".to_string(),
+                "--actor-id-ca-pool=/certs/actor-id-ca-pool.json".to_string(),
+                "--actor-id-jwt-pool=/certs/actor-id-jwt-pool.json".to_string(),
+                "--actor-jwt-issuer=https://issuer.ate.local".to_string(),
+                "--snapshot-location=gs://sim-bucket/snaps/".to_string(),
+                "--objectstore-plugin-socket=/run/objectstore-plugin/control.sock".to_string(),
+                "--authz-bootstrap-owners=spiffe://cluster.local/ns/ate-system/sa/atecontroller"
+                    .to_string(),
+                "--controller-spiffe-id=spiffe://cluster.local/ns/ate-system/sa/atecontroller"
+                    .to_string(),
+                format!("--postgres-read-write-connection-string={pg_dsn}"),
+                format!("--postgres-owner-connection-string={pg_dsn}"),
+                "--postgres-read-write-role=substrate".to_string(),
+                "--postgres-owner-role=substrate".to_string(),
+            ],
+            env: vec![
+                (
+                    "KUBERNETES_SERVICE_HOST".to_string(),
+                    "10.96.0.1".to_string(),
+                ),
+                ("KUBERNETES_SERVICE_PORT".to_string(), "443".to_string()),
+                ("POD_NAMESPACE".to_string(), "ate-system".to_string()),
+                ("OTEL_TRACES_EXPORTER".to_string(), "none".to_string()),
+                ("OTEL_METRICS_EXPORTER".to_string(), "none".to_string()),
+            ],
+            vfs: api_vfs,
+        })
+        .unwrap();
+
+    // 4. Spawn unmodified cmd/atecontroller pointed at real cmd/ateapi on 10.96.0.2:443!
+    env.spawn_atecontroller(&mut cluster, "info");
+
+    let mut chaos_phase = 0u8;
+    let mut chaos_start_step = 0usize;
+    let mut step_counter = 0usize;
+    let max_steps = if chaos { 50_000 } else { 40_000 };
+    let steps = cluster.run_until(max_steps, |c| {
+        step_counter += 1;
+        pg.poll(&shared);
+        let ctrl_out = c.proc_stdout("atecontroller");
+        if chaos {
+            let api_out = c.proc_stdout("ateapi");
+            // Phase 1: once ateapi is serving, turn on 20% 40001 serialization failures.
+            if chaos_phase == 0 && api_out.contains("Starting health HTTP server") {
+                pg.set_fault_pct(20);
+                chaos_phase = 1;
+                chaos_start_step = step_counter;
+            }
+            // Phase 2: once at least 1 worker is registered, partition ateapi <-> pgsim.
+            if chaos_phase == 1
+                && (ctrl_out.contains("marking worker available")
+                    || step_counter > chaos_start_step + 1500)
+            {
+                shared.lock().unwrap().net.partition("ateapi", "pgsim");
+                chaos_phase = 2;
+                chaos_start_step = step_counter;
+            }
+            // Phase 3: heal partition and drop faults back to 0 so cluster must converge.
+            if chaos_phase == 2 && step_counter > chaos_start_step + 400 {
+                shared.lock().unwrap().net.heal("ateapi", "pgsim");
+                pg.set_fault_pct(0);
+                chaos_phase = 3;
+            }
+        }
+        let active_count = ctrl_out.matches("marking worker available").count();
+        let db_outbox = if active_count >= 3 {
+            pg.query_i64("SELECT count(*) FROM worker_outbox")
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let converged = active_count >= 3 && db_outbox >= 6 && (!chaos || chaos_phase == 3);
+        converged
+            || c.proc_exit("ateapi").is_some()
+            || c.proc_trap("ateapi").is_some()
+            || c.proc_exit("atecontroller").is_some()
+            || c.proc_trap("atecontroller").is_some()
+            || c.proc_trap("k8ssim").is_some()
+    });
+
+    let ctrl_out = cluster.proc_stdout("atecontroller");
+    let active_count = ctrl_out.matches("marking worker available").count();
+    let workers_rows = pg.query_i64("SELECT count(*) FROM workers").unwrap_or(-1);
+    let outbox_rows = pg
+        .query_i64("SELECT count(*) FROM worker_outbox")
+        .unwrap_or(-1);
+    let now_ns = cluster.now_ns();
+    eprintln!(
+        "=== ateapi+pgsim({tag}, seed={seed}, chaos={chaos}) steps={steps} phase={chaos_phase} pg_queries={} faults_injected={} active_workers={active_count} db_workers={workers_rows} db_outbox={outbox_rows} virtual_ms={} polls(ateapi={}, ctrl={}, k8s={}, obj={}) ===",
+        pg.queries_executed,
+        pg.faults_injected,
+        (now_ns - 1_798_761_600_000_000_000) / 1_000_000,
+        cluster.proc_polls("ateapi"),
+        cluster.proc_polls("atecontroller"),
+        cluster.proc_polls("k8ssim"),
+        cluster.proc_polls("objstoresim"),
+    );
+    let ok = (!chaos || (chaos_phase == 3 && pg.faults_injected > 0))
+        && active_count >= 3
+        && workers_rows == 3
+        && outbox_rows >= 6
+        && cluster.proc_exit("ateapi").is_none()
+        && cluster.proc_trap("ateapi").is_none()
+        && cluster.proc_exit("atecontroller").is_none()
+        && cluster.proc_trap("atecontroller").is_none()
+        && cluster.proc_trap("k8ssim").is_none();
+    if !ok {
+        if let Some(st) = cluster.proc_state("ateapi") {
+            eprintln!("=== ateapi counters: {} ===", st.counters_summary());
+        }
+        eprintln!("=== pgsim last_errors ({}) ===", pg.last_errors.len());
+        for err in &pg.last_errors {
+            eprintln!("  {err}");
+        }
+        eprintln!("=== pgsim recent_queries ({}) ===", pg.recent_queries.len());
+        for q in &pg.recent_queries {
+            eprintln!("  {q}");
+        }
+        for name in ["ateapi", "atecontroller", "k8ssim", "objstoresim"] {
+            eprintln!(
+                "=== {name} exit={:?} trap={:?} ===\nstdout:\n{}\nstderr:\n{}",
+                cluster.proc_exit(name),
+                cluster.proc_trap(name),
+                cluster.proc_stdout(name),
+                cluster.proc_stderr(name),
+            );
+        }
+    }
+    assert!(
+        ok,
+        "unmodified cmd/ateapi + cmd/atecontroller did not converge against PgSim (tag={tag}, chaos={chaos})"
+    );
+
+    let _ = std::fs::remove_dir_all(&env.tmp);
+    (steps, pg.queries_executed, now_ns)
+}
+
+#[test]
+#[ignore = "compiles unmodified go.ate.dev/substrate/cmd/ateapi and runs it against PgSim + k8ssim + atecontroller"]
+fn unmodified_ateapi_and_atecontroller_with_pgsim_in_uatu_cluster() {
+    let r1 = run_ateapi_pgsim_scenario("ateapi-pgsim-1", 1, false);
+    let r2 = run_ateapi_pgsim_scenario("ateapi-pgsim-2", 1, false);
+    assert_eq!(
+        r1, r2,
+        "ateapi + atecontroller + PgSim replay must be deterministic for the same seed"
+    );
+}
+
+#[test]
+#[ignore = "chaos-tests unmodified cmd/ateapi + cmd/atecontroller against PgSim 40001 serialization failures and ateapi<->pgsim network partitions"]
+fn unmodified_ateapi_and_atecontroller_pgsim_chaos() {
+    run_ateapi_pgsim_scenario("ateapi-pgsim-chaos", 1337, true);
 }

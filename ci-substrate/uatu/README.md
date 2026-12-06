@@ -89,6 +89,17 @@ alongside unmodified Go binaries compiled with `uatu/go/netoverlay/net_fake.go`:
   `ateapisim` in its own Wasm process eliminates etcd/ateapi protobuf extension
   conflicts and enables independent `atecontroller ↔ k8ssim` vs.
   `atecontroller ↔ ateapisim` network partitions.
+- [`cmd/objstoresim/`](cmd/objstoresim): a minimal Unix-socket gRPC server
+  (`/run/objectstore-plugin/control.sock`) implementing `grpc.health.v1.Health`
+  and `objectstore.ControlProviderServer` so unmodified `cmd/ateapi` boots cleanly.
+- [`../../uatu/tests/pgsim.rs`](../../uatu/tests/pgsim.rs) (`PgSim`): a
+  deterministic, shared-cache in-memory SQLite-backed PostgreSQL v3 wire-protocol
+  server listening on `VirtualNet` (`10.96.0.3:5432`) with virtual-clock
+  `clock_timestamp()`/`now()`, `xid8` outbox functions, advisory locks, Postgres
+  catalog views, and deterministic `40001` serialization-failure injection. This
+  lets unmodified `go.ate.dev/substrate/cmd/ateapi` (including Goose v3 migrations,
+  embedded OpenFGA, `atepg`, and `workercache`) run inside `uatu::cluster::Cluster`
+  alongside `k8ssim`, `objstoresim`, and unmodified `cmd/atecontroller`.
 
 Run the `k8ssim` Go tests natively:
 
@@ -106,6 +117,14 @@ cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
 # End-to-end 4-process cluster (k8ssim + ateapisim + unmodified atecontroller + unmodified ci-substrate/cmd/pool):
 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
   unmodified_pool_and_atecontroller_end_to_end_in_uatu_cluster -- --ignored --nocapture
+
+# Unmodified cmd/ateapi + cmd/atecontroller + k8ssim + objstoresim + PgSim (deterministic replay):
+cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_ateapi_and_atecontroller_with_pgsim_in_uatu_cluster -- --ignored --nocapture
+
+# Unmodified cmd/ateapi + cmd/atecontroller under PgSim 40001 + ateapi<->pgsim partition chaos:
+cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_ateapi_and_atecontroller_pgsim_chaos -- --ignored --nocapture
 
 # Multi-seed chaos fuzzing (storage faults, 410 Gone, watch drops, k8s/ateapi partitions, cold restarts):
 UATU_SEEDS=10 K8SSIM_FAULT_PCT=20 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \

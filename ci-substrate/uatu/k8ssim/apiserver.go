@@ -18,6 +18,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -302,6 +303,7 @@ func newK8sScheme() (*runtime.Scheme, serializer.CodecFactory) {
 	_ = coordinationv1.AddToScheme(scheme)
 	_ = discoveryv1.AddToScheme(scheme)
 	_ = eventsv1.AddToScheme(scheme)
+	_ = storagev1.AddToScheme(scheme)
 	_ = atev1.AddToScheme(scheme)
 	metav1.AddToGroupVersion(scheme, schema.GroupVersion{Version: "v1"})
 	// Register internal-version aliases pointing to the same Go types so
@@ -426,6 +428,7 @@ func buildRealK8sAPIServer(hub *memStorageHub) (http.Handler, *runtime.Scheme, e
 		{"serviceaccounts", "serviceaccount", true, false, func() runtime.Object { return &corev1.ServiceAccount{} }, func() runtime.Object { return &corev1.ServiceAccountList{} }},
 		{"events", "event", true, false, func() runtime.Object { return &corev1.Event{} }, func() runtime.Object { return &corev1.EventList{} }},
 		{"namespaces", "namespace", false, true, func() runtime.Object { return &corev1.Namespace{} }, func() runtime.Object { return &corev1.NamespaceList{} }},
+		{"nodes", "node", false, true, func() runtime.Object { return &corev1.Node{} }, func() runtime.Object { return &corev1.NodeList{} }},
 	}, true); err != nil {
 		return nil, nil, err
 	}
@@ -465,6 +468,12 @@ func buildRealK8sAPIServer(hub *memStorageHub) (http.Handler, *runtime.Scheme, e
 
 	if err := installGroup(eventsv1.SchemeGroupVersion, []resDef{
 		{"events", "event", true, false, func() runtime.Object { return &eventsv1.Event{} }, func() runtime.Object { return &eventsv1.EventList{} }},
+	}, false); err != nil {
+		return nil, nil, err
+	}
+
+	if err := installGroup(storagev1.SchemeGroupVersion, []resDef{
+		{"storageclasses", "storageclass", false, false, func() runtime.Object { return &storagev1.StorageClass{} }, func() runtime.Object { return &storagev1.StorageClassList{} }},
 	}, false); err != nil {
 		return nil, nil, err
 	}
