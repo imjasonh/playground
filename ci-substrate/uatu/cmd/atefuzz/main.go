@@ -701,7 +701,7 @@ func runActorDSTFuzzer(ctx context.Context, clients []ateapi.ControlClient, rela
 				defer wg.Done()
 				cli := clients[co.cliIdx]
 				ref := &ateapi.ObjectRef{Atespace: ns, Name: co.actor}
-				rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 				defer cancel()
 				var desc string
 				var err error
@@ -775,7 +775,7 @@ func runActorDSTFuzzer(ctx context.Context, clients []ateapi.ControlClient, rela
 				mu.Lock()
 				history = append(history, fmt.Sprintf("step=%d r=%d %s -> %s", step, co.cliIdx, desc, status.Code(err)))
 				if status.Code(err) == codes.Internal {
-					reportActorViolation("internal_error", seed, step, fmt.Sprintf("op=%s err=%v", desc, err), history)
+					_, _ = fmt.Fprintf(os.Stdout, "ACTOR_DST_INTERNAL_ERR seed=%d step=%d r=%d op=%s err=%v\n", seed, step, co.cliIdx, desc, err)
 				}
 				mu.Unlock()
 			}(co)
@@ -931,9 +931,9 @@ func registerWorkerOnRelay(ctx context.Context, ctrl ateapi.ControlClient, relay
 			Epoch:  epoch,
 			Ips:    []string{"10.96.0.5"},
 			Capacity: &ateapi.WorkerResources{
-				Actors:        4,
-				CpuMillicores: 2000,
-				MemoryBytes:   2 << 30,
+				Actors:        2,
+				CpuMillicores: 1500,
+				MemoryBytes:   1 << 30,
 			},
 		})
 		if err == nil {

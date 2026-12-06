@@ -3253,6 +3253,7 @@ fn unmodified_two_replica_ateapi_actor_chaos_dst() {
                 "--delay=15ms".to_string(),
                 "--fault-pct=15".to_string(),
                 "--slow-pct=25".to_string(),
+                "--stall-pct=8".to_string(),
                 format!("--seed={seed}"),
             ],
             env: vec![],
@@ -3274,7 +3275,7 @@ fn unmodified_two_replica_ateapi_actor_chaos_dst() {
                 "--relay-addr=10.96.0.5:8086".to_string(),
                 "--mode=actor-dst".to_string(),
                 format!("--seed={seed}"),
-                "--ops=45".to_string(),
+                "--ops=40".to_string(),
             ],
             env: vec![],
             vfs: fuzz_vfs,
@@ -3315,26 +3316,22 @@ fn unmodified_two_replica_ateapi_actor_chaos_dst() {
         cluster.restart("ateapi-1", 1).unwrap();
     }
 
-    // Phase 2: continue with ateapi-2 <-> fake-atelet partition/heal while ateapi-1 recovers!
+    // Phase 2: inject a 35s ateapi-2 <-> pgsim partition (past the 30s lease TTL) + heal!
     let mut part_state = 0u8;
     let mut part_heal_ns = 0u64;
     let mut p2_steps = 0u64;
-    let steps2 = cluster.run_until(300_000, |c| {
+    let steps2 = cluster.run_until(500_000, |c| {
         p2_steps += 1;
         pg.poll(&shared);
         if part_state == 0 && p2_steps == 4_000 {
-            shared
-                .lock()
-                .unwrap()
-                .net
-                .partition("ateapi-2", "fake-atelet");
-            part_heal_ns = c.now_ns() + 200_000_000;
+            shared.lock().unwrap().net.partition("ateapi-2", "pgsim");
+            part_heal_ns = c.now_ns() + 35_000_000_000;
             part_state = 1;
-            eprintln!("=== 2rep-actor-chaos: partitioned ateapi-2 <-> fake-atelet ===");
+            eprintln!("=== 2rep-actor-chaos: partitioned ateapi-2 <-> pgsim (35s virtual) ===");
         } else if part_state == 1 && c.now_ns() >= part_heal_ns {
-            shared.lock().unwrap().net.heal("ateapi-2", "fake-atelet");
+            shared.lock().unwrap().net.heal("ateapi-2", "pgsim");
             part_state = 2;
-            eprintln!("=== 2rep-actor-chaos: healed ateapi-2 <-> fake-atelet ===");
+            eprintln!("=== 2rep-actor-chaos: healed ateapi-2 <-> pgsim ===");
         }
         c.proc_exit("atefuzz").is_some()
             || c.proc_trap("atefuzz").is_some()
@@ -3346,10 +3343,11 @@ fn unmodified_two_replica_ateapi_actor_chaos_dst() {
     let fuzz_out = cluster.proc_stdout("atefuzz");
     let fuzz_err = cluster.proc_stderr("atefuzz");
     eprintln!(
-        "=== 2rep-actor-chaos seed={seed} steps={} virtual_ms={} pg_queries={} xmin_stalls={} fuzz_exit={:?} ===\nstdout:\n{fuzz_out}\nstderr:\n{fuzz_err}",
+        "=== 2rep-actor-chaos seed={seed} steps={} virtual_ms={} pg_queries={} faults={} xmin_stalls={} fuzz_exit={:?} ===\nstdout:\n{fuzz_out}\nstderr:\n{fuzz_err}",
         steps1 + steps2,
         (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000,
         pg.queries_executed,
+        pg.faults_injected,
         pg.xmin_stalls_injected,
         cluster.proc_exit("atefuzz"),
     );

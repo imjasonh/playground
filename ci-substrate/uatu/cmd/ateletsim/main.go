@@ -277,6 +277,7 @@ func main() {
 	delay := flag.Duration("delay", 15*time.Millisecond, "simulated per-RPC latency")
 	faultPct := flag.Int("fault-pct", 0, "percentage of Atelet RPCs returning Unavailable")
 	slowPct := flag.Int("slow-pct", 0, "percentage of Atelet RPCs with extra 100..500ms delay")
+	stallPct := flag.Int("stall-pct", 0, "percentage of Atelet RPCs stalling for 32s (past 30s lease TTL)")
 	seed := flag.Int64("seed", 1, "PRNG seed for fault/delay injection")
 	flag.Parse()
 
@@ -336,12 +337,14 @@ func main() {
 			}
 			rpcDelay := *delay
 			var fail bool
-			if *faultPct > 0 || *slowPct > 0 {
+			if *faultPct > 0 || *slowPct > 0 || *stallPct > 0 {
 				rngMu.Lock()
 				if *faultPct > 0 && rng.Intn(100) < *faultPct {
 					fail = true
 				}
-				if *slowPct > 0 && rng.Intn(100) < *slowPct {
+				if *stallPct > 0 && rng.Intn(100) < *stallPct {
+					rpcDelay = 32 * time.Second
+				} else if *slowPct > 0 && rng.Intn(100) < *slowPct {
 					rpcDelay += time.Duration(100+rng.Intn(400)) * time.Millisecond
 				}
 				rngMu.Unlock()
