@@ -309,6 +309,19 @@ body {
   border-radius: 25%;
 }
 
+.board.won .cell[data-mark="star"] svg {
+  fill: url(#gold-fill);
+  stroke: #1d1a24;
+  stroke-width: 1.4;
+  stroke-linejoin: round;
+  paint-order: stroke fill;
+  filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.28));
+}
+
+.board.won.perfect .cell[data-mark="star"] svg {
+  fill: url(#rainbow-fill);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .cell.hint-target::after {
     animation: pulse 1.2s ease-in-out infinite alternate;
@@ -317,6 +330,11 @@ body {
   .board.won .cell[data-mark="star"] svg {
     animation: pop 500ms ease-out both;
     animation-delay: calc(var(--order) * 60ms);
+  }
+
+  .board.won.perfect .cell[data-mark="star"] svg {
+    animation: pop 500ms ease-out calc(var(--order) * 60ms) both,
+      shimmer 3s linear calc(var(--order) * 140ms) infinite;
   }
 }
 
@@ -333,6 +351,16 @@ body {
 @keyframes pop {
   50% {
     scale: 1.35;
+  }
+}
+
+@keyframes shimmer {
+  from {
+    filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.28)) hue-rotate(0deg);
+  }
+
+  to {
+    filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.28)) hue-rotate(360deg);
   }
 }
 
