@@ -58,6 +58,7 @@ type fakeAteAPI struct {
 	actors          map[string]*actorRecord // key: atespace + "/" + name
 	baseSlots       int
 	actorsPerWorker int
+	pageSize        int
 	faultPct        atomic.Int32
 }
 
@@ -86,7 +87,7 @@ func actorKey(atespace, name string) string {
 
 // --- Worker RPCs (used by atecontroller) ---
 
-func (f *fakeAteAPI) ListWorkers(_ context.Context, _ *ateapi.ListWorkersRequest) (*ateapi.ListWorkersResponse, error) {
+func (f *fakeAteAPI) ListWorkers(_ context.Context, req *ateapi.ListWorkersRequest) (*ateapi.ListWorkersResponse, error) {
 	if err := f.maybeFault(); err != nil {
 		return nil, err
 	}
@@ -98,11 +99,38 @@ func (f *fakeAteAPI) ListWorkers(_ context.Context, _ *ateapi.ListWorkersRequest
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	out := make([]*ateapi.Worker, 0, len(names))
-	for _, k := range names {
+
+	token := req.GetOptions().GetPageToken()
+	start := 0
+	if token != "" {
+		// Stateless cursor: resume strictly after the last returned worker name.
+		start = sort.SearchStrings(names, token)
+		if start < len(names) && names[start] == token {
+			start++
+		}
+	}
+
+	limit := len(names) - start
+	if reqPS := int(req.GetOptions().GetPageSize()); reqPS > 0 && reqPS < limit {
+		limit = reqPS
+	}
+	if f.pageSize > 0 && f.pageSize < limit {
+		limit = f.pageSize
+	}
+
+	end := start + limit
+	out := make([]*ateapi.Worker, 0, limit)
+	for _, k := range names[start:end] {
 		out = append(out, cloneWorker(f.workers[k]))
 	}
-	return &ateapi.ListWorkersResponse{Workers: out}, nil
+	var nextToken string
+	if end < len(names) && len(out) > 0 {
+		nextToken = names[end-1]
+	}
+	return &ateapi.ListWorkersResponse{
+		Workers:       out,
+		NextPageToken: nextToken,
+	}, nil
 }
 
 func (f *fakeAteAPI) GetWorker(_ context.Context, req *ateapi.GetWorkerRequest) (*ateapi.Worker, error) {
@@ -156,6 +184,16 @@ func (f *fakeAteAPI) UpdateWorker(_ context.Context, req *ateapi.UpdateWorkerReq
 	if in.GetMetadata().GetVersion() != 0 && in.GetMetadata().GetVersion() != cur.GetMetadata().GetVersion() {
 		return nil, status.Error(codes.Aborted, "worker version mismatch")
 	}
+	// Enforce immutable worker fields just like real ateapi.
+	if in.GetWorkerNamespace() != cur.GetWorkerNamespace() ||
+		in.GetWorkerPool() != cur.GetWorkerPool() ||
+		in.GetWorkerPod() != cur.GetWorkerPod() ||
+		in.GetWorkerPodUid() != cur.GetWorkerPodUid() ||
+		in.GetNodeName() != cur.GetNodeName() ||
+		in.GetWorkerSpiffeId() != cur.GetWorkerSpiffeId() {
+		outf("INVARIANT_VIOLATION: UpdateWorker mutated immutable field on %s\n", name)
+		return nil, status.Error(codes.InvalidArgument, "immutable worker field modified")
+	}
 	f.ver++
 	cur.Labels = maps.Clone(in.GetLabels())
 	cur.Metadata.Version = f.ver
@@ -174,6 +212,10 @@ func (f *fakeAteAPI) MarkWorkerAvailable(_ context.Context, req *ateapi.MarkWork
 	if !ok {
 		return nil, status.Error(codes.NotFound, "worker not found")
 	}
+	// A DRAINING worker cannot transition back to ACTIVE.
+	if cur.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_DRAINING {
+		return nil, status.Error(codes.FailedPrecondition, "cannot mark draining worker available")
+	}
 	f.ver++
 	cur.Metadata.Version = f.ver
 	cur.Status = &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_ACTIVE}
@@ -191,6 +233,9 @@ func (f *fakeAteAPI) MarkWorkerUnavailable(_ context.Context, req *ateapi.MarkWo
 	cur, ok := f.workers[name]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "worker not found")
+	}
+	if cur.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_DRAINING {
+		return nil, status.Error(codes.FailedPrecondition, "cannot mark draining worker unavailable")
 	}
 	f.ver++
 	cur.Metadata.Version = f.ver
@@ -612,6 +657,7 @@ func main() {
 		actors:          map[string]*actorRecord{},
 		baseSlots:       envInt("ATEAPISIM_BASE_SLOTS", 0),
 		actorsPerWorker: envInt("ATEAPISIM_ACTORS_PER_WORKER", 1),
+		pageSize:        envInt("ATEAPISIM_PAGE_SIZE", 0),
 	}
 	ate.faultPct.Store(int32(envInt("ATEAPISIM_FAULT_PCT", 0)))
 	if os.Getenv("ATEAPISIM_SEED_GHOST") == "1" {
@@ -621,6 +667,15 @@ func main() {
 			WorkerPool:      "ci-runner",
 			WorkerPod:       "ci-runner-ghost-0",
 			WorkerPodUid:    "ghost-worker-orphan",
+			NodeName:        "node-1",
+			Status:          &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_ACTIVE},
+		}
+		ate.workers["ghost-worker-orphan-2"] = &ateapi.Worker{
+			Metadata:        &ateapi.ResourceMetadata{Name: "ghost-worker-orphan-2", Version: 1},
+			WorkerNamespace: "ate-system",
+			WorkerPool:      "ci-runner",
+			WorkerPod:       "ci-runner-ghost-1",
+			WorkerPodUid:    "ghost-worker-orphan-2",
 			NodeName:        "node-1",
 			Status:          &ateapi.WorkerStatus{State: ateapi.WorkerState_WORKER_STATE_ACTIVE},
 		}

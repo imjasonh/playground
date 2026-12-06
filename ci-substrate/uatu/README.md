@@ -110,5 +110,9 @@ cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
 # Multi-seed chaos fuzzing (storage faults, 410 Gone, watch drops, k8s/ateapi partitions, cold restarts):
 UATU_SEEDS=10 K8SSIM_FAULT_PCT=20 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
   unmodified_atecontroller_chaos_invariants_multi_seed -- --ignored --nocapture
+
+# 2-replica HA rolling-update split-brain chaos (paginated ListWorkers, tampering, multi-ns, MITM CA rotation):
+UATU_SEEDS=10 K8SSIM_FAULT_PCT=25 cargo test --release --manifest-path ../../uatu/Cargo.toml --test cluster_test \
+  unmodified_atecontroller_ha_rolling_update_chaos -- --ignored --nocapture
 ```
 

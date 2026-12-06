@@ -9,16 +9,24 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"maps"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -200,8 +208,16 @@ func (c *kubeControllerSim) runLoop(ctx context.Context) {
 }
 
 func (c *kubeControllerSim) reconcileOnce(ctx context.Context) {
-	const ns = "ate-system"
+	nsList, err := c.k8s.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	for _, nsObj := range nsList.Items {
+		c.reconcileNamespace(ctx, nsObj.Name)
+	}
+}
 
+func (c *kubeControllerSim) reconcileNamespace(ctx context.Context, ns string) {
 	// 1. Collect live WorkerPool UIDs for GC.
 	wpList, err := c.ateK8s.AteV1().WorkerPools(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -408,7 +424,60 @@ func waitUntil(timeout time.Duration, cond func() bool) bool {
 	return cond()
 }
 
-func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s ateversioned.Interface, ate *ateAdminClient, expectedReplicas int32, expectedLabelVal string) string {
+const (
+	mitmCAPoolSecretName = "egress-mitm-ca-pool"
+	mitmTrustBundleName  = "egress-mitm.ate.dev:mitm:primary-bundle"
+)
+
+type mitmCAPoolWire struct {
+	CAs              []mitmCAWire
+	ActiveForSigning string
+}
+
+type mitmCAWire struct {
+	ID                 string
+	SigningKeyPKCS8    []byte
+	RootCertificateDER []byte
+}
+
+func makeMITMCAPoolWire(id string, serial int64) ([]byte, string, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, "", err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, "", err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: "sim-mitm-" + id},
+		NotBefore:             time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:              time.Date(2036, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return nil, "", err
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}))
+	wire, err := json.Marshal(mitmCAPoolWire{
+		CAs: []mitmCAWire{{
+			ID:                 id,
+			SigningKeyPKCS8:    keyDER,
+			RootCertificateDER: certDER,
+		}},
+		ActiveForSigning: id,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return wire, certPEM, nil
+}
+
+func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s ateversioned.Interface, ate *ateAdminClient, expectedReplicas int32, expectedLabelVal string, expectedMITMPEM string) string {
 	dep, err := k8s.AppsV1().Deployments("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{})
 	if err != nil {
 		return fmt.Sprintf("missing Deployment ate-system/ci-runner: %v", err)
@@ -431,6 +500,16 @@ func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s a
 		return "missing NetworkPolicy for WorkerPool"
 	}
 
+	if expectedMITMPEM != "" {
+		ctb, err := k8s.CertificatesV1().ClusterTrustBundles().Get(ctx, mitmTrustBundleName, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Sprintf("missing ClusterTrustBundle %s: %v", mitmTrustBundleName, err)
+		}
+		if strings.TrimSpace(ctb.Spec.TrustBundle) != strings.TrimSpace(expectedMITMPEM) {
+			return "ClusterTrustBundle PEM does not match rotated egress-mitm-ca-pool Secret"
+		}
+	}
+
 	sc, err := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
 	if err != nil {
 		return "SandboxConfig/default was deleted while still in use by WorkerPool/ci-runner"
@@ -442,11 +521,27 @@ func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s a
 		return "SandboxConfig/default missing expected DeletionTimestamp"
 	}
 
-	pods, err := k8s.CoreV1().Pods("ate-system").List(ctx, metav1.ListOptions{})
+	// Verify second namespace (tenant-workers/tenant-pool) converged as well.
+	tDep, err := k8s.AppsV1().Deployments("tenant-workers").Get(ctx, "tenant-pool", metav1.GetOptions{})
+	if err != nil {
+		return fmt.Sprintf("missing Deployment tenant-workers/tenant-pool: %v", err)
+	}
+	if tDep.Spec.Replicas == nil || *tDep.Spec.Replicas != 1 {
+		return "Deployment tenant-workers/tenant-pool replicas != 1"
+	}
+	if _, err := k8s.CoreV1().ServiceAccounts("tenant-workers").Get(ctx, "ateworker", metav1.GetOptions{}); err != nil {
+		return fmt.Sprintf("missing ServiceAccount tenant-workers/ateworker: %v", err)
+	}
+	if tNPs, err := k8s.NetworkingV1().NetworkPolicies("tenant-workers").List(ctx, metav1.ListOptions{}); err != nil || len(tNPs.Items) == 0 {
+		return "missing NetworkPolicy in tenant-workers"
+	}
+
+	pods, err := k8s.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Sprintf("list pods: %v", err)
 	}
 	expectedWorkers := map[string]string{}
+	podNamespace := map[string]string{}
 	for _, pod := range pods.Items {
 		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 			return fmt.Sprintf("terminal pod %s (phase=%s) was not deleted by workersync", pod.Name, pod.Status.Phase)
@@ -465,14 +560,17 @@ func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s a
 			}
 		}
 		expectedWorkers[string(pod.UID)] = wantState
+		podNamespace[string(pod.UID)] = pod.Namespace
 	}
 
 	workers, err := ate.listWorkers(ctx)
 	if err != nil {
 		return fmt.Sprintf("list ateapi workers: %v", err)
 	}
-	if _, ghostExists := workers["ghost-worker-orphan"]; ghostExists {
-		return "startup ghost-worker-orphan was never deregistered by workersync"
+	for _, ghostName := range []string{"ghost-worker-orphan", "ghost-worker-orphan-2"} {
+		if _, ghostExists := workers[ghostName]; ghostExists {
+			return fmt.Sprintf("startup %s was never deregistered by workersync", ghostName)
+		}
 	}
 	if len(workers) != len(expectedWorkers) {
 		return fmt.Sprintf("worker count mismatch: ateapi=%d pods=%d", len(workers), len(expectedWorkers))
@@ -485,7 +583,7 @@ func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s a
 		if w.State != wantState {
 			return fmt.Sprintf("worker %s state=%v want=%v", uid, w.State, wantState)
 		}
-		if expectedLabelVal != "" && w.Labels["chaos-gen"] != expectedLabelVal {
+		if expectedLabelVal != "" && podNamespace[uid] == "ate-system" && w.Labels["chaos-gen"] != expectedLabelVal {
 			return fmt.Sprintf("worker %s label chaos-gen=%q want=%q", uid, w.Labels["chaos-gen"], expectedLabelVal)
 		}
 	}
@@ -493,15 +591,31 @@ func checkLiveInvariants(ctx context.Context, k8s kubernetes.Interface, ateK8s a
 }
 
 func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.Interface, ateK8s ateversioned.Interface, kc *kubeControllerSim, ate *ateAdminClient, faultPct int32) {
+	// Seed egress-mitm-ca-pool Secret v1 to exercise EgressMITMTrustReconciler.
+	mitmV1Wire, mitmV1PEM, err := makeMITMCAPoolWire("ca-v1", 101)
+	if err != nil {
+		outf("INVARIANT_VIOLATION: makeMITMCAPoolWire v1: %v\n", err)
+		return
+	}
+	if _, err := k8s.CoreV1().Secrets("ate-system").Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: mitmCAPoolSecretName, Namespace: "ate-system"},
+		Data:       map[string][]byte{"pool": mitmV1Wire},
+	}, metav1.CreateOptions{}); err != nil {
+		outf("INVARIANT_VIOLATION: create mitm secret v1: %v\n", err)
+		return
+	}
+
 	// Phase 1: Initial convergence (3 ACTIVE workers across ci-runner + ci-runner-b,
-	// ghost-worker-orphan cleaned up, SandboxConfig/default protected by finalizer).
+	// both pre-seeded ghost orphans cleaned up across paginated ListWorkers,
+	// SandboxConfig/default protected by finalizer, ClusterTrustBundle synced).
 	ok := waitUntil(20*time.Second, func() bool {
 		workers, err := ate.listWorkers(ctx)
 		if err != nil {
 			return false
 		}
-		_, ghost := workers["ghost-worker-orphan"]
-		if ghost || len(workers) != 3 {
+		_, ghost1 := workers["ghost-worker-orphan"]
+		_, ghost2 := workers["ghost-worker-orphan-2"]
+		if ghost1 || ghost2 || len(workers) != 3 {
 			return false
 		}
 		for _, w := range workers {
@@ -510,13 +624,44 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 			}
 		}
 		sc, err := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
-		return err == nil && len(sc.Finalizers) > 0
+		if err != nil || len(sc.Finalizers) == 0 {
+			return false
+		}
+		ctb, err := k8s.CertificatesV1().ClusterTrustBundles().Get(ctx, mitmTrustBundleName, metav1.GetOptions{})
+		return err == nil && strings.TrimSpace(ctb.Spec.TrustBundle) == strings.TrimSpace(mitmV1PEM)
 	})
 	if !ok {
 		outln("INVARIANT_VIOLATION: timed out waiting for Phase 1 initial convergence")
 		return
 	}
 	outln("CHAOS_PHASE1_CONVERGED")
+
+	// Continuous mid-flight safety invariant monitor during Phase 2 chaos:
+	// SandboxConfig/default is referenced by WorkerPool/ci-runner throughout Phase 2,
+	// so it must NEVER be deleted or lose its protection finalizer even transiently.
+	safetyCtx, stopSafety := context.WithCancel(ctx)
+	var safetyViolation atomic.Pointer[string]
+	go func() {
+		for {
+			select {
+			case <-safetyCtx.Done():
+				return
+			default:
+				sc, err := ateK8s.AteV1().SandboxConfigs().Get(safetyCtx, "default", metav1.GetOptions{})
+				if apierrors.IsNotFound(err) {
+					msg := "SandboxConfig/default was deleted mid-chaos while still referenced by WorkerPool/ci-runner"
+					safetyViolation.CompareAndSwap(nil, &msg)
+					return
+				}
+				if err == nil && len(sc.Finalizers) == 0 {
+					msg := "SandboxConfig/default lost its protection finalizer mid-chaos while still referenced"
+					safetyViolation.CompareAndSwap(nil, &msg)
+					return
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		}
+	}()
 
 	// Phase 2: Enable storage & ateapi fault injection and drive random chaos.
 	hub.faultPct.Store(faultPct)
@@ -661,11 +806,96 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 		}
 	}
 
+	// 2g. External tampering on controller-owned resources: delete ServiceAccount/ateworker,
+	// delete NetworkPolicies, delete ClusterTrustBundle, rotate egress-mitm-ca-pool Secret,
+	// and mutate or delete Deployment/ci-runner.
+	_ = k8s.CoreV1().ServiceAccounts("ate-system").Delete(ctx, "ateworker", metav1.DeleteOptions{})
+	if nps, err := k8s.NetworkingV1().NetworkPolicies("ate-system").List(ctx, metav1.ListOptions{}); err == nil {
+		for _, np := range nps.Items {
+			_ = k8s.NetworkingV1().NetworkPolicies("ate-system").Delete(ctx, np.Name, metav1.DeleteOptions{})
+		}
+	}
+	_ = k8s.CertificatesV1().ClusterTrustBundles().Delete(ctx, mitmTrustBundleName, metav1.DeleteOptions{})
+	mitmV2Wire, mitmV2PEM, err := makeMITMCAPoolWire("ca-v2", 102)
+	if err != nil {
+		stopSafety()
+		outf("INVARIANT_VIOLATION: makeMITMCAPoolWire v2: %v\n", err)
+		return
+	}
+	for i := 0; i < 10; i++ {
+		if sec, err := k8s.CoreV1().Secrets("ate-system").Get(ctx, mitmCAPoolSecretName, metav1.GetOptions{}); err == nil {
+			sec.Data = map[string][]byte{"pool": mitmV2Wire}
+			if _, err := k8s.CoreV1().Secrets("ate-system").Update(ctx, sec, metav1.UpdateOptions{}); err == nil {
+				break
+			}
+		}
+	}
+	if randIntn(2) == 0 {
+		_ = k8s.AppsV1().Deployments("ate-system").Delete(ctx, "ci-runner", metav1.DeleteOptions{})
+	} else if dep, err := k8s.AppsV1().Deployments("ate-system").Get(ctx, "ci-runner", metav1.GetOptions{}); err == nil {
+		dep.Spec.Replicas = ptr.To(int32(99))
+		_, _ = k8s.AppsV1().Deployments("ate-system").Update(ctx, dep, metav1.UpdateOptions{})
+	}
+
+	// 2h. Create a second namespace with its own WorkerPool referencing SandboxConfig/alt.
+	for i := 0; i < 10; i++ {
+		if _, err := k8s.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: "tenant-workers"},
+		}, metav1.CreateOptions{}); err == nil || apierrors.IsAlreadyExists(err) {
+			break
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := ateK8s.AteV1().WorkerPools("tenant-workers").Create(ctx, &atev1.WorkerPool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "tenant-pool",
+				Namespace: "tenant-workers",
+				Labels:    map[string]string{"tenant": "b"},
+			},
+			Spec: atev1.WorkerPoolSpec{
+				Replicas: 1,
+				SandboxClasses: []atev1.WorkerPoolSandboxClass{
+					{
+						Name:      atev1.SandboxClassGvisor,
+						ConfigRef: &atev1.SandboxConfigReference{Name: "alt"},
+					},
+				},
+			},
+		}, metav1.CreateOptions{}); err == nil || apierrors.IsAlreadyExists(err) {
+			break
+		}
+	}
+
 	outln("CHAOS_PHASE2_DONE")
 
 	// Phase 3: Heal faults and wait for full convergence of all live invariants.
 	hub.faultPct.Store(0)
 	ate.setFaultPct(ctx, 0)
+
+	// Ensure rotated MITM Secret and tenant-workers/tenant-pool exist even if retries hit faults.
+	if sec, err := k8s.CoreV1().Secrets("ate-system").Get(ctx, mitmCAPoolSecretName, metav1.GetOptions{}); err == nil {
+		sec.Data = map[string][]byte{"pool": mitmV2Wire}
+		_, _ = k8s.CoreV1().Secrets("ate-system").Update(ctx, sec, metav1.UpdateOptions{})
+	}
+	_, _ = k8s.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant-workers"},
+	}, metav1.CreateOptions{})
+	_, _ = ateK8s.AteV1().WorkerPools("tenant-workers").Create(ctx, &atev1.WorkerPool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "tenant-pool",
+			Namespace: "tenant-workers",
+			Labels:    map[string]string{"tenant": "b"},
+		},
+		Spec: atev1.WorkerPoolSpec{
+			Replicas: 1,
+			SandboxClasses: []atev1.WorkerPoolSandboxClass{
+				{
+					Name:      atev1.SandboxClassGvisor,
+					ConfigRef: &atev1.SandboxConfigReference{Name: "alt"},
+				},
+			},
+		},
+	}, metav1.CreateOptions{})
 
 	// Ensure any drain-hold finalizer left over by injected faults is cleared so
 	// Phase 3 checks steady-state convergence.
@@ -684,14 +914,22 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 
 	var lastViolation string
 	converged := waitUntil(25*time.Second, func() bool {
-		lastViolation = checkLiveInvariants(ctx, k8s, ateK8s, ate, targetReplicas, "v2")
+		lastViolation = checkLiveInvariants(ctx, k8s, ateK8s, ate, targetReplicas, "v2", mitmV2PEM)
 		return lastViolation == ""
 	})
+	stopSafety()
+	if v := safetyViolation.Load(); v != nil {
+		outf("INVARIANT_VIOLATION: continuous safety check failed: %s\n", *v)
+		return
+	}
 	if !converged {
 		outf("INVARIANT_VIOLATION: Phase 3 live convergence failed: %s\n", lastViolation)
 		return
 	}
 	outf("CHAOS_PHASE3_INVARIANTS_OK replicas=%d\n", targetReplicas)
+
+	// Delete tenant-workers/tenant-pool before Phase 4 so ci-runner is the sole user of default.
+	_ = ateK8s.AteV1().WorkerPools("tenant-workers").Delete(ctx, "tenant-pool", metav1.DeleteOptions{})
 
 	// Phase 4: On 50% of seeds, hot-swap ci-runner from SandboxConfig/default -> SandboxConfig/alt
 	// and verify SandboxConfig/default is released while SandboxConfig/alt gains the protection finalizer!
@@ -731,9 +969,11 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 		_ = ateK8s.AteV1().SandboxConfigs().Delete(ctx, "alt", metav1.DeleteOptions{})
 	}
 
-	// Phase 5: Delete WorkerPool/ci-runner -> GC deletes Deployment/RS/Pods ->
-	// verify zero leaked workers in ateapi AND all deleting SandboxConfigs released & deleted.
+	// Phase 5: Delete WorkerPool/ci-runner and egress-mitm-ca-pool Secret ->
+	// verify zero leaked workers, all deleting SandboxConfigs released, and
+	// ClusterTrustBundle deleted.
 	_ = ateK8s.AteV1().WorkerPools("ate-system").Delete(ctx, "ci-runner", metav1.DeleteOptions{})
+	_ = k8s.CoreV1().Secrets("ate-system").Delete(ctx, mitmCAPoolSecretName, metav1.DeleteOptions{})
 
 	cleaned := waitUntil(25*time.Second, func() bool {
 		workers, err := ate.listWorkers(ctx)
@@ -748,6 +988,9 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 				return false
 			}
 		}
+		if _, err := k8s.CertificatesV1().ClusterTrustBundles().Get(ctx, mitmTrustBundleName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			return false
+		}
 		return true
 	})
 	if !cleaned {
@@ -757,7 +1000,7 @@ func runChaosScenario(ctx context.Context, hub *memStorageHub, k8s kubernetes.In
 		}
 		_, scDefErr := ateK8s.AteV1().SandboxConfigs().Get(ctx, "default", metav1.GetOptions{})
 		_, scAltErr := ateK8s.AteV1().SandboxConfigs().Get(ctx, "alt", metav1.GetOptions{})
-		pods, _ := k8s.CoreV1().Pods("ate-system").List(ctx, metav1.ListOptions{})
+		pods, _ := k8s.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
 		podCount := 0
 		if pods != nil {
 			podCount = len(pods.Items)

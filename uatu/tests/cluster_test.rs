@@ -274,7 +274,7 @@ fn build_and_cache_module(
     let go_bin = goroot_overlay.join("bin/go");
     let wasm_path = cache_dir.join(format!("{stem}.wasm"));
     let cwasm_path = cache_dir.join(format!("{stem}.cwasm"));
-    let staging = cache_dir.join(format!("{stem}.wasm.tmp"));
+    let staging = cache_dir.join(format!("{stem}.{}.wasm.tmp", std::process::id()));
     let mut cmd = Command::new(&go_bin);
     cmd.current_dir(dir)
         .env("GOROOT", goroot_overlay)
@@ -652,6 +652,11 @@ impl SimEnv {
 
     /// Boots the unmodified `cmd/atecontroller` pointed at `k8ssim` and `ateapisim`.
     fn spawn_atecontroller(&self, cluster: &mut Cluster, log_level: &str) {
+        self.spawn_atecontroller_named(cluster, "atecontroller", log_level);
+    }
+
+    /// Boots a named unmodified `cmd/atecontroller` instance (for HA / rolling-update tests).
+    fn spawn_atecontroller_named(&self, cluster: &mut Cluster, name: &str, log_level: &str) {
         let mut vfs = Vfs::new();
         vfs.write_file(
             "/var/run/secrets/kubernetes.io/serviceaccount/token",
@@ -665,7 +670,7 @@ impl SimEnv {
         vfs.write_file("/run/ate/client-bundle.pem", self.cli_bundle.clone());
         cluster
             .spawn(ProcessSpec {
-                name: "atecontroller".to_string(),
+                name: name.to_string(),
                 module: self.atectrl_mod.clone(),
                 args: vec![
                     "atecontroller".to_string(),
@@ -771,7 +776,10 @@ fn unmodified_atecontroller_runs_against_simulated_k8s_in_uatu_cluster() {
         let mut cluster = Cluster::new(env.engine.clone(), 1);
         env.spawn_ateapisim(
             &mut cluster,
-            vec![("ATEAPISIM_SEED_GHOST".to_string(), "1".to_string())],
+            vec![
+                ("ATEAPISIM_SEED_GHOST".to_string(), "1".to_string()),
+                ("ATEAPISIM_PAGE_SIZE".to_string(), "1".to_string()),
+            ],
         )
         .unwrap();
         env.spawn_k8ssim(
@@ -888,7 +896,10 @@ fn unmodified_atecontroller_chaos_invariants_multi_seed() {
 
                 if let Err(msg) = env.spawn_ateapisim(
                     &mut cluster,
-                    vec![("ATEAPISIM_SEED_GHOST".to_string(), "1".to_string())],
+                    vec![
+                        ("ATEAPISIM_SEED_GHOST".to_string(), "1".to_string()),
+                        ("ATEAPISIM_PAGE_SIZE".to_string(), "1".to_string()),
+                    ],
                 ) {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     *failure_msg.lock().unwrap() = Some(format!("seed {seed} {msg}"));
@@ -1147,6 +1158,133 @@ fn unmodified_pool_and_atecontroller_end_to_end_in_uatu_cluster() {
         ok,
         "4-process pool + atecontroller end-to-end cluster did not converge"
     );
+
+    let _ = std::fs::remove_dir_all(&env.tmp);
+}
+
+#[test]
+#[ignore = "runs 2 concurrent unmodified atecontroller replicas under split-brain partitions and chaos"]
+fn unmodified_atecontroller_ha_rolling_update_chaos() {
+    // Simulates two concurrent atecontroller pods overlapping (e.g. during a
+    // Deployment rolling update) against k8ssim + ateapisim with paginated
+    // ListWorkers, strict immutable-field & DRAINING preconditions, external
+    // tampering, multi-namespace pools, and asymmetric split-brain partitions
+    // (one replica partitioned from k8s while still connected to ateapi).
+    let env = setup_sim_env("ha-chaos", false);
+    let engine = env.engine.clone();
+
+    let num_seeds: u64 = std::env::var("UATU_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let fault_pct = std::env::var("K8SSIM_FAULT_PCT").unwrap_or_else(|_| "20".to_string());
+
+    for seed in 1..=num_seeds {
+        let mut cluster = Cluster::new(engine.clone(), seed);
+        env.spawn_ateapisim(
+            &mut cluster,
+            vec![
+                ("ATEAPISIM_SEED_GHOST".to_string(), "1".to_string()),
+                ("ATEAPISIM_PAGE_SIZE".to_string(), "1".to_string()),
+            ],
+        )
+        .unwrap();
+        env.spawn_k8ssim(
+            &mut cluster,
+            vec![
+                ("K8SSIM_SCENARIO".to_string(), "chaos".to_string()),
+                ("K8SSIM_FAULT_PCT".to_string(), fault_pct.clone()),
+            ],
+        )
+        .unwrap();
+        env.spawn_atecontroller_named(&mut cluster, "atecontroller-1", "info");
+        env.spawn_atecontroller_named(&mut cluster, "atecontroller-2", "info");
+
+        let done = |c: &Cluster| {
+            let k8s_out = c.proc_stdout("k8ssim");
+            let ate_out = c.proc_stdout("ateapisim");
+            k8s_out.contains("SCENARIO_PASS")
+                || k8s_out.contains("INVARIANT_VIOLATION")
+                || ate_out.contains("INVARIANT_VIOLATION")
+                || c.proc_exit("atecontroller-1").is_some()
+                || c.proc_trap("atecontroller-1").is_some()
+                || c.proc_exit("atecontroller-2").is_some()
+                || c.proc_trap("atecontroller-2").is_some()
+                || c.proc_trap("k8ssim").is_some()
+                || c.proc_trap("ateapisim").is_some()
+        };
+
+        // 1. Wait for Phase 1 convergence with both replicas active.
+        let s1 = cluster.run_until(40_000, |c| {
+            c.proc_stdout("k8ssim").contains("CHAOS_PHASE1_CONVERGED") || done(c)
+        });
+
+        // 2. Asymmetric split-brain during Phase 2:
+        //    - Partition atecontroller-1 from k8ssim (stale cache, still talking to ateapi!)
+        //    - Restart atecontroller-2 mid-chaos
+        //    - Heal atecontroller-1 and partition atecontroller-2 from ateapisim briefly
+        let mut s2 = 0;
+        let delay = 80 + ((seed * 53) % 300) as usize;
+        if !done(&cluster) {
+            s2 += cluster.run_until(delay, done);
+            if !done(&cluster) {
+                cluster
+                    .shared()
+                    .lock()
+                    .unwrap()
+                    .net
+                    .partition("atecontroller-1", "k8ssim");
+                s2 += cluster.run_until(200, done);
+                if !done(&cluster) {
+                    cluster.restart("atecontroller-2", 1).unwrap();
+                }
+                s2 += cluster.run_until(200, done);
+                {
+                    let shared = cluster.shared();
+                    let mut sh = shared.lock().unwrap();
+                    sh.net.heal("atecontroller-1", "k8ssim");
+                    sh.net.partition("atecontroller-2", "ateapisim");
+                }
+                s2 += cluster.run_until(200, done);
+                cluster
+                    .shared()
+                    .lock()
+                    .unwrap()
+                    .net
+                    .heal("atecontroller-2", "ateapisim");
+            }
+        }
+
+        // 3. Run through convergence, optional SandboxConfig swap, and cleanup.
+        let s3 = cluster.run_until(500_000, done);
+        let k8s_out = cluster.proc_stdout("k8ssim");
+        let ate_out = cluster.proc_stdout("ateapisim");
+        let elapsed_ms = (cluster.now_ns() - 1_798_761_600_000_000_000) / 1_000_000;
+        let ok = k8s_out.contains("SCENARIO_PASS")
+            && !ate_out.contains("INVARIANT_VIOLATION")
+            && cluster.proc_trap("k8ssim").is_none()
+            && cluster.proc_trap("ateapisim").is_none()
+            && cluster.proc_trap("atecontroller-1").is_none()
+            && cluster.proc_exit("atecontroller-1").is_none()
+            && cluster.proc_trap("atecontroller-2").is_none()
+            && cluster.proc_exit("atecontroller-2").is_none();
+        eprintln!(
+            "ha-chaos seed={seed}/{num_seeds} steps={} virtual_ms={elapsed_ms} pass={ok}",
+            s1 + s2 + s3
+        );
+        if !ok {
+            for name in ["k8ssim", "ateapisim", "atecontroller-1", "atecontroller-2"] {
+                eprintln!(
+                    "=== {name} exit={:?} trap={:?} ===\nstdout:\n{}\nstderr:\n{}",
+                    cluster.proc_exit(name),
+                    cluster.proc_trap(name),
+                    cluster.proc_stdout(name),
+                    cluster.proc_stderr(name),
+                );
+            }
+            panic!("HA rolling-update chaos failed on seed {seed}");
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&env.tmp);
 }
