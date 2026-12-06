@@ -33,10 +33,17 @@ const RULES_TEXT = {
   twonottouch: 'Place two stars in every row, every column, and every ' +
       "colored region. Stars can't touch, not even at a corner.",
 };
+const GAME_ICONS = {
+  queens: {favicon: 'favicon.svg', touch: 'icon-queens.png'},
+  twonottouch: {favicon: 'favicon-tnt.svg', touch: 'icon-tnt.png'},
+};
 // Leaves time for the stars to pop before the dialog covers them.
 const WIN_DIALOG_DELAY_MS = 900;
 
 const titleEl = document.querySelector('#title');
+const appTitleMeta = document.querySelector('#app-title');
+const faviconLink = document.querySelector('#favicon');
+const touchIconLink = document.querySelector('#touch-icon');
 const boardEl = document.querySelector('#board');
 const infoEl = document.querySelector('#info');
 const timerEl = document.querySelector('#timer');
@@ -216,7 +223,7 @@ function pieceNames() {
 function buildBoard() {
   const {size, regions} = state.puzzle;
   boardEl.style.setProperty('--n', String(size));
-  boardEl.classList.remove('won');
+  boardEl.classList.remove('won', 'perfect');
   cells = [];
   const rows = [];
   for (let r = 0; r < size; r += 1) {
@@ -330,8 +337,12 @@ function render() {
 function renderChrome() {
   const {name} = GAMES[state.game];
   const {one, many} = pieceNames();
+  const icons = GAME_ICONS[state.game];
   titleEl.textContent = name;
   document.title = name;
+  appTitleMeta.setAttribute('content', name);
+  faviconLink.setAttribute('href', icons.favicon);
+  touchIconLink.setAttribute('href', icons.touch);
   for (const input of gameInputs) {
     input.checked = input.value === state.game;
   }
@@ -392,6 +403,7 @@ async function showPuzzle(game, level, seed, historyMode) {
   });
   buildBoard();
   boardEl.classList.toggle('won', state.solved);
+  boardEl.classList.toggle('perfect', state.solved && state.hints === 0);
   boardEl.setAttribute('aria-busy', 'false');
   startTimer();
   render();
@@ -424,6 +436,7 @@ function newPuzzle(game, level) {
 function celebrate() {
   stopTimer();
   boardEl.classList.add('won');
+  boardEl.classList.toggle('perfect', state.hints === 0);
   const {hints} = state;
   const used = hints === 0 ? 'no hints' :
       `${hints} ${hints === 1 ? 'hint' : 'hints'}`;

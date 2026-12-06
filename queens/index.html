@@ -22,11 +22,33 @@
       content="Play Queens and Two Not Touch puzzles at four levels. Every puzzle has one solution and needs no guessing, and hints explain the next step."
     />
     <title>Queens</title>
-    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <meta id="app-title" name="apple-mobile-web-app-title" content="Queens" />
+    <link id="favicon" rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link
+      id="touch-icon"
+      rel="apple-touch-icon"
+      sizes="180x180"
+      href="icon-queens.png"
+    />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <svg class="sprite" aria-hidden="true">
+      <defs>
+        <linearGradient id="gold-fill" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#fff2a6" />
+          <stop offset="48%" stop-color="#f7c438" />
+          <stop offset="100%" stop-color="#d48806" />
+        </linearGradient>
+        <linearGradient id="rainbow-fill" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#ff4d6d" />
+          <stop offset="22%" stop-color="#ff9e2c" />
+          <stop offset="44%" stop-color="#ffe14d" />
+          <stop offset="64%" stop-color="#34d378" />
+          <stop offset="82%" stop-color="#389bff" />
+          <stop offset="100%" stop-color="#a855f7" />
+        </linearGradient>
+      </defs>
       <symbol id="queen" viewBox="0 0 24 24">
         <path d="M4.5 17.5 3 7l5 4 4-7 4 7 5-4-1.5 10.5Z" />
         <rect x="4.5" y="18.75" width="15" height="2.25" rx="0.75" />
