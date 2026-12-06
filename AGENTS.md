@@ -80,6 +80,7 @@ playground/
 ├── posts/                 # human-authored blog posts (posts/<stub>.md; built to /posts/)
 ├── sshapp/                # GKE Autopilot Wish SSH apps (Go + Terraform + ko_build)
 ├── stream-boids/          # Go: boids streamed to YouTube Live from a Spot VM (apko + ko + Terraform)
+├── sumbreak/              # generate and play Sumbreak number-merge puzzles (JS + Node tests)
 ├── sundial/               # sundial clock: long shadow follows the sun
 ├── web-push/              # Rust Cloudflare Worker (Cargo + tests; not a Pages app)
 ├── web-push-demo/         # static browser front-end for the web-push Worker
@@ -123,6 +124,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `palette-swap/` | yes | Nearest-color palette swap in Wasm (scalar, portable simd, archsimd). Vendored wasm from `build-wasm.sh`. Go tests and a Node smoke test |
 | `patches/` | yes | Patches rectangle-partition puzzle generator and player; JS modules, npm scripts, tests |
 | `population-rays/` | yes | Directional 5° population slices; JS modules, npm scripts, tests |
+| `sumbreak/` | yes | Sumbreak number-merge puzzle generator and player; JS modules, npm scripts, tests |
 | `sundial/` | yes | Sundial clock; JS modules, npm scripts, tests |
 | `web-push-demo/` | yes | Static front-end for `web-push`; HTML/JS, no build or tests |
 | `zip/` | yes | Zip path puzzle generator and player; JS modules, npm scripts, tests |
@@ -1108,6 +1110,7 @@ bundle exec fastlane test
 | `palette-swap/` | Nearest-color palette swap comparing scalar Go, portable simd, and Wasm archsimd | Node smoke test of the vendored Wasm module, plus `go test` |
 | `patches/` | Generate and play Patches on phones: divide the grid into non-overlapping rectangles, each matching its clue's shape (square, wide, tall, or any) and area. Three levels set the board size and how many shapes or numbers are omitted; every puzzle has one solution. Hints flag wrong patches first, then highlight the next patch to draw. Workers build puzzles off the main thread, and the URL seed shares a puzzle | Node test runner |
 | `population-rays/` | Directional 5° population slices (distance to N people) over Meta/CIESIN HRSL grids | Node test runner |
+| `sumbreak/` | Generate and play Sumbreak on phones: merge identical neighboring numbers and wildcards (+ and ×) until one tile remains. Three levels set the board size, tile count, and wildcards; every puzzle is verified solvable. Hints show the next merge, or tell you how many moves to undo from a dead end. Workers build puzzles off the main thread, and the URL seed shares a puzzle | Node test runner |
 | `sundial/` | Clock whose long shadow follows the sun; no shadow at night | Node test runner |
 | `web-push-demo/` | Browser front-end for `web-push` (subscribe/unsubscribe/notify) | none (static) |
 | `zip/` | Generate and play Zip on phones: draw one path through every cell, passing the numbers in order. Three levels set the board size, the walls, and how many numbers a puzzle keeps; every puzzle has one solution. Hints point out a wrong turn, then show the next few cells. Workers build puzzles off the main thread, and the URL seed shares a puzzle | Node test runner |
