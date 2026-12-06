@@ -75,6 +75,7 @@ playground/
 ├── packfile-explorer/     # fetch a git packfile via CORS proxy and explore it (JS + Node tests)
 ├── palette-swap/          # nearest-color palette swap in Wasm (Go simd experiment)
 ├── pasta/                 # CUE + tree-sitter multi-language linters/fixers (Go CLI)
+├── patches/               # generate and play Patches rectangle-partition puzzles (JS + Node tests)
 ├── population-rays/       # directional 5° population-slice map (JS + Node tests)
 ├── posts/                 # human-authored blog posts (posts/<stub>.md; built to /posts/)
 ├── sshapp/                # GKE Autopilot Wish SSH apps (Go + Terraform + ko_build)
@@ -120,6 +121,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `laya-web/` | yes | Fetch Laya and compile to WebGPU; JS modules, npm scripts, tests |
 | `packfile-explorer/` | yes | Fetch a git packfile via the CORS proxy and explore objects/deltas; JS modules, npm scripts, tests |
 | `palette-swap/` | yes | Nearest-color palette swap in Wasm (scalar, portable simd, archsimd). Vendored wasm from `build-wasm.sh`. Go tests and a Node smoke test |
+| `patches/` | yes | Patches rectangle-partition puzzle generator and player; JS modules, npm scripts, tests |
 | `population-rays/` | yes | Directional 5° population slices; JS modules, npm scripts, tests |
 | `sundial/` | yes | Sundial clock; JS modules, npm scripts, tests |
 | `web-push-demo/` | yes | Static front-end for `web-push`; HTML/JS, no build or tests |
@@ -1104,6 +1106,7 @@ bundle exec fastlane test
 | `laya-web/` | Fetch Laya and compile the graph to WebGPU | Node test runner |
 | `packfile-explorer/` | Fetch a git packfile through the CORS proxy; index objects/deltas in IndexedDB and browse contents | Node test runner |
 | `palette-swap/` | Nearest-color palette swap comparing scalar Go, portable simd, and Wasm archsimd | Node smoke test of the vendored Wasm module, plus `go test` |
+| `patches/` | Generate and play Patches on phones: divide the grid into non-overlapping rectangles, each matching its clue's shape (square, wide, tall, or any) and area. Three levels set the board size and how many shapes or numbers are omitted; every puzzle has one solution. Hints flag wrong patches first, then highlight the next patch to draw. Workers build puzzles off the main thread, and the URL seed shares a puzzle | Node test runner |
 | `population-rays/` | Directional 5° population slices (distance to N people) over Meta/CIESIN HRSL grids | Node test runner |
 | `sundial/` | Clock whose long shadow follows the sun; no shadow at night | Node test runner |
 | `web-push-demo/` | Browser front-end for `web-push` (subscribe/unsubscribe/notify) | none (static) |
