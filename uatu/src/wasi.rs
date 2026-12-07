@@ -17,6 +17,7 @@
 //!
 //! Any other `wasi_snapshot_preview1` import returns `ENOSYS`.
 
+use crate::vfs::{self, Vfs, ROOT_PREOPEN_FD};
 use crate::vm::VmStoreData;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -69,9 +70,13 @@ pub(crate) struct WasiState {
     pub stderr: Vec<u8>,
     /// NUL-terminated arguments. Empty means the program name alone.
     pub args: Arc<[Vec<u8>]>,
+    /// NUL-terminated `KEY=VALUE\0` environment entries.
+    pub env: Arc<[Vec<u8>]>,
+    /// Deterministic in-memory virtual filesystem rooted at `/`.
+    pub vfs: Vfs,
     /// How far `poll_oneoff` has moved this guest's clocks past the
     /// universe's clock.
-    slept_ns: u64,
+    pub slept_ns: u64,
     rng: u64,
 }
 
@@ -174,6 +179,19 @@ fn is_stdio(fd: i32) -> bool {
     (0..=2).contains(&fd)
 }
 
+fn encode_filestat(stat: &mut [u8; 64], node: &vfs::VfsNode) {
+    // WASI filestat layout:
+    // 0..8 dev, 8..16 ino, 16 filetype, 24..32 nlink, 32..40 size,
+    // 40..48 atim, 48..56 mtim, 56..64 ctim.
+    stat[16] = node.filetype();
+    stat[24..32].copy_from_slice(&1u64.to_le_bytes());
+    stat[32..40].copy_from_slice(&node.size().to_le_bytes());
+    let m = node.mtime_ns().to_le_bytes();
+    stat[40..48].copy_from_slice(&m);
+    stat[48..56].copy_from_slice(&m);
+    stat[56..64].copy_from_slice(&m);
+}
+
 fn virtual_ns(store: &VmStoreData) -> u64 {
     ((store.now_ms.max(0.0) * 1_000_000.0) as u64).saturating_add(store.wasi.slept_ns)
 }
@@ -248,9 +266,14 @@ pub(crate) fn add_to_linker(
             MODULE,
             name,
             |mut caller: Caller<'_, VmStoreData>, count: i32, size: i32| -> i32 {
-                with_memory(&mut caller, |mem, _| {
-                    write_u32(mem, count as u32, 0)?;
-                    write_u32(mem, size as u32, 0)?;
+                with_memory(&mut caller, |mem, store| {
+                    let env = &store.wasi.env;
+                    write_u32(mem, count as u32, env.len() as u32)?;
+                    write_u32(
+                        mem,
+                        size as u32,
+                        env.iter().map(|e| e.len()).sum::<usize>() as u32,
+                    )?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -259,7 +282,21 @@ pub(crate) fn add_to_linker(
 
     let name = def("environ_get");
     linker
-        .func_wrap(MODULE, name, |_: i32, _: i32| -> i32 { ERRNO_SUCCESS })
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>, environ: i32, buf: i32| -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let mut at = buf as u32;
+                    for (i, entry) in store.wasi.env.iter().enumerate() {
+                        write_u32(mem, offset(environ as u32, i as u32, 4)?, at)?;
+                        write_bytes(mem, at, entry)?;
+                        at = at.checked_add(entry.len() as u32)?;
+                    }
+                    Some(ERRNO_SUCCESS)
+                })
+            },
+        )
         .map_err(|e| err(name, e))?;
 
     let name = def("clock_res_get");
@@ -325,20 +362,90 @@ pub(crate) fn add_to_linker(
              count: i32,
              nwritten: i32|
              -> i32 {
-                if fd != 1 && fd != 2 {
-                    return ERRNO_BADF;
+                with_memory(&mut caller, |mem, store| {
+                    let vecs = iovecs(mem, iovs as u32, count as u32)?;
+                    if fd == 1 || fd == 2 {
+                        let mut total = 0usize;
+                        for (buf, len) in vecs {
+                            let bytes = slice(mem, buf, len)?;
+                            let sink = if fd == 1 {
+                                &mut store.wasi.stdout
+                            } else {
+                                &mut store.wasi.stderr
+                            };
+                            capture(sink, bytes);
+                            total = total.saturating_add(len);
+                        }
+                        write_u32(
+                            mem,
+                            nwritten as u32,
+                            u32::try_from(total).unwrap_or(u32::MAX),
+                        )?;
+                        return Some(ERRNO_SUCCESS);
+                    }
+                    let now = virtual_ns(store);
+                    let Some(open) = store.wasi.vfs.get_fd(fd) else {
+                        return Some(ERRNO_BADF);
+                    };
+                    let mut pos = if open.append {
+                        store.wasi.vfs.stat_fd(fd).map(|n| n.size()).unwrap_or(0)
+                    } else {
+                        open.pos
+                    };
+                    let mut total = 0usize;
+                    for (buf, len) in vecs {
+                        let bytes = slice(mem, buf, len)?.to_vec();
+                        match store.wasi.vfs.write_at(fd, pos, &bytes, now) {
+                            Ok(n) => {
+                                pos = pos.saturating_add(n as u64);
+                                total = total.saturating_add(n);
+                            }
+                            Err(e) => return Some(e),
+                        }
+                    }
+                    if let Some(open) = store.wasi.vfs.get_fd_mut(fd) {
+                        open.pos = pos;
+                    }
+                    write_u32(
+                        mem,
+                        nwritten as u32,
+                        u32::try_from(total).unwrap_or(u32::MAX),
+                    )?;
+                    Some(ERRNO_SUCCESS)
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_pwrite");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             fd: i32,
+             iovs: i32,
+             count: i32,
+             off: i64,
+             nwritten: i32|
+             -> i32 {
+                if off < 0 {
+                    return ERRNO_INVAL;
                 }
                 with_memory(&mut caller, |mem, store| {
+                    let vecs = iovecs(mem, iovs as u32, count as u32)?;
+                    let now = virtual_ns(store);
+                    let mut pos = off as u64;
                     let mut total = 0usize;
-                    for (buf, len) in iovecs(mem, iovs as u32, count as u32)? {
-                        let bytes = slice(mem, buf, len)?;
-                        let sink = if fd == 1 {
-                            &mut store.wasi.stdout
-                        } else {
-                            &mut store.wasi.stderr
-                        };
-                        capture(sink, bytes);
-                        total = total.saturating_add(len);
+                    for (buf, len) in vecs {
+                        let bytes = slice(mem, buf, len)?.to_vec();
+                        match store.wasi.vfs.write_at(fd, pos, &bytes, now) {
+                            Ok(n) => {
+                                pos = pos.saturating_add(n as u64);
+                                total = total.saturating_add(n);
+                            }
+                            Err(e) => return Some(e),
+                        }
                     }
                     write_u32(
                         mem,
@@ -362,25 +469,86 @@ pub(crate) fn add_to_linker(
              count: i32,
              nread: i32|
              -> i32 {
-                if fd != 0 {
-                    return ERRNO_BADF;
-                }
                 with_memory(&mut caller, |mem, store| {
-                    let wasi = &mut store.wasi;
-                    let mut pos = wasi.stdin_pos;
-                    for (buf, len) in iovecs(mem, iovs as u32, count as u32)? {
-                        let rest = &wasi.stdin[pos..];
-                        let n = rest.len().min(len);
-                        slice_mut(mem, buf, n)?.copy_from_slice(&rest[..n]);
-                        pos += n;
-                        if n < len {
-                            break;
+                    let vecs = iovecs(mem, iovs as u32, count as u32)?;
+                    if fd == 0 {
+                        let wasi = &mut store.wasi;
+                        let mut pos = wasi.stdin_pos;
+                        for (buf, len) in vecs {
+                            let rest = &wasi.stdin[pos..];
+                            let n = rest.len().min(len);
+                            slice_mut(mem, buf, n)?.copy_from_slice(&rest[..n]);
+                            pos += n;
+                            if n < len {
+                                break;
+                            }
+                        }
+                        let total = pos - wasi.stdin_pos;
+                        write_u32(mem, nread as u32, u32::try_from(total).ok()?)?;
+                        wasi.stdin_pos = pos;
+                        return Some(ERRNO_SUCCESS);
+                    }
+                    let Some(open) = store.wasi.vfs.get_fd(fd) else {
+                        return Some(ERRNO_BADF);
+                    };
+                    let mut pos = open.pos;
+                    let mut total = 0usize;
+                    for (buf, len) in vecs {
+                        let dst = slice_mut(mem, buf, len)?;
+                        match store.wasi.vfs.read_at(fd, pos, dst) {
+                            Ok(n) => {
+                                pos = pos.saturating_add(n as u64);
+                                total = total.saturating_add(n);
+                                if n < len {
+                                    break;
+                                }
+                            }
+                            Err(e) => return Some(e),
                         }
                     }
-                    let total = pos - wasi.stdin_pos;
+                    if let Some(open) = store.wasi.vfs.get_fd_mut(fd) {
+                        open.pos = pos;
+                    }
                     write_u32(mem, nread as u32, u32::try_from(total).ok()?)?;
-                    // A fault above leaves stdin unread, so commit only now.
-                    wasi.stdin_pos = pos;
+                    Some(ERRNO_SUCCESS)
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_pread");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             fd: i32,
+             iovs: i32,
+             count: i32,
+             off: i64,
+             nread: i32|
+             -> i32 {
+                if off < 0 {
+                    return ERRNO_INVAL;
+                }
+                with_memory(&mut caller, |mem, store| {
+                    let vecs = iovecs(mem, iovs as u32, count as u32)?;
+                    let mut pos = off as u64;
+                    let mut total = 0usize;
+                    for (buf, len) in vecs {
+                        let dst = slice_mut(mem, buf, len)?;
+                        match store.wasi.vfs.read_at(fd, pos, dst) {
+                            Ok(n) => {
+                                pos = pos.saturating_add(n as u64);
+                                total = total.saturating_add(n);
+                                if n < len {
+                                    break;
+                                }
+                            }
+                            Err(e) => return Some(e),
+                        }
+                    }
+                    write_u32(mem, nread as u32, u32::try_from(total).ok()?)?;
                     Some(ERRNO_SUCCESS)
                 })
             },
@@ -393,16 +561,50 @@ pub(crate) fn add_to_linker(
             MODULE,
             name,
             |mut caller: Caller<'_, VmStoreData>, fd: i32, out: i32| -> i32 {
-                if !is_stdio(fd) {
-                    return ERRNO_BADF;
-                }
-                with_memory(&mut caller, |mem, _| {
+                with_memory(&mut caller, |mem, store| {
+                    let (ftype, flags): (u8, u16) = if is_stdio(fd) {
+                        (FILETYPE_CHARACTER_DEVICE, 0)
+                    } else if let Some(open) = store.wasi.vfs.get_fd(fd) {
+                        let ft = if open.is_dir {
+                            vfs::FILETYPE_DIRECTORY
+                        } else {
+                            vfs::FILETYPE_REGULAR_FILE
+                        };
+                        let fl = if open.append {
+                            vfs::FDFLAGS_APPEND as u16
+                        } else {
+                            0
+                        };
+                        (ft, fl)
+                    } else {
+                        return Some(ERRNO_BADF);
+                    };
                     let mut stat = [0u8; 24];
-                    stat[0] = FILETYPE_CHARACTER_DEVICE;
+                    stat[0] = ftype;
+                    stat[2..4].copy_from_slice(&flags.to_le_bytes());
                     stat[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+                    stat[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
                     write_bytes(mem, out as u32, &stat)?;
                     Some(ERRNO_SUCCESS)
                 })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_fdstat_set_flags");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>, fd: i32, flags: i32| -> i32 {
+                if is_stdio(fd) {
+                    return ERRNO_SUCCESS;
+                }
+                let Some(open) = caller.data_mut().wasi.vfs.get_fd_mut(fd) else {
+                    return ERRNO_BADF;
+                };
+                open.append = (flags as u32) & vfs::FDFLAGS_APPEND != 0;
+                ERRNO_SUCCESS
             },
         )
         .map_err(|e| err(name, e))?;
@@ -413,12 +615,16 @@ pub(crate) fn add_to_linker(
             MODULE,
             name,
             |mut caller: Caller<'_, VmStoreData>, fd: i32, out: i32| -> i32 {
-                if !is_stdio(fd) {
-                    return ERRNO_BADF;
-                }
-                with_memory(&mut caller, |mem, _| {
+                with_memory(&mut caller, |mem, store| {
                     let mut stat = [0u8; 64];
-                    stat[16] = FILETYPE_CHARACTER_DEVICE;
+                    if is_stdio(fd) {
+                        stat[16] = FILETYPE_CHARACTER_DEVICE;
+                    } else {
+                        match store.wasi.vfs.stat_fd(fd) {
+                            Ok(node) => encode_filestat(&mut stat, node),
+                            Err(e) => return Some(e),
+                        }
+                    }
                     write_bytes(mem, out as u32, &stat)?;
                     Some(ERRNO_SUCCESS)
                 })
@@ -426,36 +632,399 @@ pub(crate) fn add_to_linker(
         )
         .map_err(|e| err(name, e))?;
 
+    let name = def("path_filestat_get");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             dirfd: i32,
+             _flags: i32,
+             path_ptr: i32,
+             path_len: i32,
+             out: i32|
+             -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let path_bytes = slice(mem, path_ptr as u32, path_len as u32 as usize)?;
+                    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+                        return Some(ERRNO_INVAL);
+                    };
+                    let mut stat = [0u8; 64];
+                    match store.wasi.vfs.stat_path(dirfd, path_str) {
+                        Ok(node) => encode_filestat(&mut stat, node),
+                        Err(e) => return Some(e),
+                    }
+                    write_bytes(mem, out as u32, &stat)?;
+                    Some(ERRNO_SUCCESS)
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_filestat_set_size");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>, fd: i32, size: i64| -> i32 {
+                if size < 0 {
+                    return ERRNO_INVAL;
+                }
+                let now = virtual_ns(caller.data());
+                caller.data_mut().wasi.vfs.set_size(fd, size as u64, now)
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_filestat_set_times");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             fd: i32,
+             _atim: i64,
+             mtim: i64,
+             fst_flags: i32|
+             -> i32 {
+                let now = virtual_ns(caller.data());
+                let mtime = if (fst_flags & 8) != 0 {
+                    now
+                } else if (fst_flags & 4) != 0 {
+                    mtim as u64
+                } else {
+                    return ERRNO_SUCCESS;
+                };
+                caller.data_mut().wasi.vfs.set_mtime_fd(fd, mtime)
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("path_filestat_set_times");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             dirfd: i32,
+             _flags: i32,
+             path_ptr: i32,
+             path_len: i32,
+             _atim: i64,
+             mtim: i64,
+             fst_flags: i32|
+             -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let path_bytes = slice(mem, path_ptr as u32, path_len as u32 as usize)?;
+                    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+                        return Some(ERRNO_INVAL);
+                    };
+                    let now = virtual_ns(store);
+                    let mtime = if (fst_flags & 8) != 0 {
+                        now
+                    } else if (fst_flags & 4) != 0 {
+                        mtim as u64
+                    } else {
+                        return Some(ERRNO_SUCCESS);
+                    };
+                    Some(store.wasi.vfs.set_mtime_path(dirfd, path_str, mtime))
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
     let name = def("fd_prestat_get");
     linker
-        .func_wrap(MODULE, name, |_: i32, _: i32| -> i32 { ERRNO_BADF })
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>, fd: i32, out: i32| -> i32 {
+                if fd != ROOT_PREOPEN_FD {
+                    return ERRNO_BADF;
+                }
+                with_memory(&mut caller, |mem, _| {
+                    // tag = 0 (PREOPENTYPE_DIR), pr_name_len = 1 ("/")
+                    let mut buf = [0u8; 8];
+                    buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+                    write_bytes(mem, out as u32, &buf)?;
+                    Some(ERRNO_SUCCESS)
+                })
+            },
+        )
         .map_err(|e| err(name, e))?;
 
     let name = def("fd_prestat_dir_name");
     linker
-        .func_wrap(MODULE, name, |_: i32, _: i32, _: i32| -> i32 { ERRNO_BADF })
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>, fd: i32, path: i32, path_len: i32| -> i32 {
+                if fd != ROOT_PREOPEN_FD {
+                    return ERRNO_BADF;
+                }
+                if path_len < 1 {
+                    return ERRNO_INVAL;
+                }
+                with_memory(&mut caller, |mem, _| {
+                    write_bytes(mem, path as u32, b"/")?;
+                    Some(ERRNO_SUCCESS)
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("path_open");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             dirfd: i32,
+             _dirflags: i32,
+             path_ptr: i32,
+             path_len: i32,
+             oflags: i32,
+             _fs_rights_base: i64,
+             _fs_rights_inheriting: i64,
+             fdflags: i32,
+             out_fd: i32|
+             -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let path_bytes = slice(mem, path_ptr as u32, path_len as u32 as usize)?;
+                    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+                        return Some(ERRNO_INVAL);
+                    };
+                    let now = virtual_ns(store);
+                    match store
+                        .wasi
+                        .vfs
+                        .open(dirfd, path_str, oflags as u32, fdflags as u32, now)
+                    {
+                        Ok(fd) => {
+                            write_u32(mem, out_fd as u32, fd as u32)?;
+                            Some(ERRNO_SUCCESS)
+                        }
+                        Err(e) => Some(e),
+                    }
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_readdir");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             fd: i32,
+             buf_ptr: i32,
+             buf_len: i32,
+             cookie: i64,
+             bufused: i32|
+             -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let entries = match store.wasi.vfs.list_dir(fd) {
+                        Ok(e) => e,
+                        Err(e) => return Some(e),
+                    };
+                    let dst = slice_mut(mem, buf_ptr as u32, buf_len as u32 as usize)?;
+                    let mut written = 0usize;
+                    let start = cookie.max(0) as usize;
+                    for (idx, (entry_name, ftype)) in entries.iter().enumerate().skip(start) {
+                        let name_bytes = entry_name.as_bytes();
+                        let mut hdr = [0u8; 24];
+                        hdr[0..8].copy_from_slice(&((idx + 1) as u64).to_le_bytes());
+                        hdr[8..16].copy_from_slice(&((idx + 1) as u64).to_le_bytes());
+                        hdr[16..20].copy_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+                        hdr[20] = *ftype;
+                        let rem = dst.len() - written;
+                        if rem == 0 {
+                            break;
+                        }
+                        let hcopy = hdr.len().min(rem);
+                        dst[written..written + hcopy].copy_from_slice(&hdr[..hcopy]);
+                        written += hcopy;
+                        let rem = dst.len() - written;
+                        if rem == 0 {
+                            break;
+                        }
+                        let ncopy = name_bytes.len().min(rem);
+                        dst[written..written + ncopy].copy_from_slice(&name_bytes[..ncopy]);
+                        written += ncopy;
+                        if ncopy < name_bytes.len() {
+                            break;
+                        }
+                    }
+                    write_u32(mem, bufused as u32, written as u32)?;
+                    Some(ERRNO_SUCCESS)
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("path_create_directory");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             dirfd: i32,
+             path_ptr: i32,
+             path_len: i32|
+             -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let path_bytes = slice(mem, path_ptr as u32, path_len as u32 as usize)?;
+                    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+                        return Some(ERRNO_INVAL);
+                    };
+                    let now = virtual_ns(store);
+                    Some(store.wasi.vfs.mkdir(dirfd, path_str, now))
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("path_unlink_file");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             dirfd: i32,
+             path_ptr: i32,
+             path_len: i32|
+             -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let path_bytes = slice(mem, path_ptr as u32, path_len as u32 as usize)?;
+                    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+                        return Some(ERRNO_INVAL);
+                    };
+                    Some(store.wasi.vfs.unlink_file(dirfd, path_str))
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("path_remove_directory");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             dirfd: i32,
+             path_ptr: i32,
+             path_len: i32|
+             -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let path_bytes = slice(mem, path_ptr as u32, path_len as u32 as usize)?;
+                    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+                        return Some(ERRNO_INVAL);
+                    };
+                    Some(store.wasi.vfs.rmdir(dirfd, path_str))
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("path_rename");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             old_fd: i32,
+             old_ptr: i32,
+             old_len: i32,
+             new_fd: i32,
+             new_ptr: i32,
+             new_len: i32|
+             -> i32 {
+                with_memory(&mut caller, |mem, store| {
+                    let old_bytes = slice(mem, old_ptr as u32, old_len as u32 as usize)?;
+                    let new_bytes = slice(mem, new_ptr as u32, new_len as u32 as usize)?;
+                    let (Ok(old_s), Ok(new_s)) = (
+                        std::str::from_utf8(old_bytes),
+                        std::str::from_utf8(new_bytes),
+                    ) else {
+                        return Some(ERRNO_INVAL);
+                    };
+                    Some(store.wasi.vfs.rename(old_fd, old_s, new_fd, new_s))
+                })
+            },
+        )
         .map_err(|e| err(name, e))?;
 
     let name = def("fd_close");
     linker
-        .func_wrap(MODULE, name, |fd: i32| -> i32 {
-            if is_stdio(fd) {
-                ERRNO_SUCCESS
-            } else {
-                ERRNO_BADF
-            }
-        })
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>, fd: i32| -> i32 {
+                if is_stdio(fd) {
+                    ERRNO_SUCCESS
+                } else {
+                    caller.data_mut().wasi.vfs.close(fd)
+                }
+            },
+        )
         .map_err(|e| err(name, e))?;
 
     let name = def("fd_seek");
     linker
-        .func_wrap(MODULE, name, |fd: i32, _: i64, _: i32, _: i32| -> i32 {
-            if is_stdio(fd) {
-                ERRNO_SPIPE
-            } else {
-                ERRNO_BADF
-            }
-        })
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>,
+             fd: i32,
+             delta: i64,
+             whence: i32,
+             newoffset: i32|
+             -> i32 {
+                if is_stdio(fd) {
+                    return ERRNO_SPIPE;
+                }
+                with_memory(&mut caller, |mem, store| {
+                    match store.wasi.vfs.seek(fd, delta, whence as u8) {
+                        Ok(pos) => {
+                            write_u64(mem, newoffset as u32, pos)?;
+                            Some(ERRNO_SUCCESS)
+                        }
+                        Err(e) => Some(e),
+                    }
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_tell");
+    linker
+        .func_wrap(
+            MODULE,
+            name,
+            |mut caller: Caller<'_, VmStoreData>, fd: i32, out: i32| -> i32 {
+                if is_stdio(fd) {
+                    return ERRNO_SPIPE;
+                }
+                with_memory(&mut caller, |mem, store| {
+                    let Some(open) = store.wasi.vfs.get_fd(fd) else {
+                        return Some(ERRNO_BADF);
+                    };
+                    write_u64(mem, out as u32, open.pos)?;
+                    Some(ERRNO_SUCCESS)
+                })
+            },
+        )
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_sync");
+    linker
+        .func_wrap(MODULE, name, |_: i32| -> i32 { ERRNO_SUCCESS })
+        .map_err(|e| err(name, e))?;
+
+    let name = def("fd_datasync");
+    linker
+        .func_wrap(MODULE, name, |_: i32| -> i32 { ERRNO_SUCCESS })
         .map_err(|e| err(name, e))?;
 
     let name = def("poll_oneoff");
