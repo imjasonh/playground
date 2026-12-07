@@ -34,6 +34,7 @@ import {
   idBatches,
   isFinished,
   isIsoDate,
+  isRetryableStatus,
   listUrl,
   mergeListed,
   normalizeDoc,
@@ -109,6 +110,7 @@ const pace = createPacer(INTERVAL_MS);
 
 async function fetchJson(url) {
   let lastStatus = 0;
+  let lastSnippet = "";
   for (let attempt = 1; attempt <= 5; attempt += 1) {
     await pace();
     // Do not abort the socket. Aborting while the parser is paused is what
@@ -138,14 +140,17 @@ async function fetchJson(url) {
         throw new Error(`Bad JSON for ${url.pathname}`, { cause: err });
       }
     }
-    if (response.status !== 429 && response.status < 500) {
-      const snippet = text.replace(/\s+/g, " ").trim().slice(0, 180);
+    const snippet = text.replace(/\s+/g, " ").trim().slice(0, 180);
+    if (!isRetryableStatus(response.status)) {
       throw new Error(`HTTP ${response.status} for ${url.pathname}${snippet ? `: ${snippet}` : ""}`);
     }
     lastStatus = response.status;
-    await sleep(500 * attempt * attempt);
+    lastSnippet = snippet;
+    if (attempt < 5) { await sleep(500 * attempt * attempt); }
   }
-  throw new Error(`HTTP ${lastStatus} for ${url.pathname}`);
+  throw new Error(
+    `HTTP ${lastStatus} for ${url.pathname}${lastSnippet ? `: ${lastSnippet}` : ""}`,
+  );
 }
 
 async function readCompleted(path) {
