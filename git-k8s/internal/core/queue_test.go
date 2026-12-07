@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"fmt"
@@ -776,5 +776,45 @@ func TestLandsWithoutAQueue(t *testing.T) {
 	}
 	if b.Status.State != gitk8s.MergeStateLanded || b.Status.Queued != nil {
 		t.Errorf("state = %q, queued %+v; a base check that can't push merges nothing, so branches land without a queue", b.Status.State, b.Status.Queued)
+	}
+}
+
+func TestQueueNothingToLandDoesNotRejoin(t *testing.T) {
+	f, b, w := branches(t)
+	// Put main ahead of b so b.Spec.Head is an ancestor of b.Spec.ParentHead
+	// (distinct SHAs, so merge.go reaches m.land -> MergeStateNothingToLand).
+	w.Branch("main", f.fetchFromMirror("main"))
+	w.Git("merge", "--no-edit", b.Spec.Head)
+	w.Write("extra.txt", "extra\n")
+	newMain := w.Commit("Advance main past branch")
+	w.Push("main")
+	f.fetch()
+
+	b.Generation = 2
+	b.Spec.ParentHead = newMain
+	b.Status.Checks = map[string]gitk8s.CheckResult{
+		"base":  {State: gitk8s.Passed, Scope: gitk8s.ScopeParent, Commit: b.Spec.Head, ParentCommit: newMain},
+		"gofmt": {State: gitk8s.Passed, Scope: gitk8s.ScopeHead, Commit: b.Spec.Head},
+	}
+	b.Status.Queued = &gitk8s.Queued{Head: b.Spec.Head, Position: 1}
+	main := parentOf(b, b.Spec.Branch)
+
+	ctx, _ := kube.Fake(t.Context(), b, f.world(f.repo, main)...)
+	if err := (&merger{mirror: f.mirror}).Reconcile(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if b.Status.State != gitk8s.MergeStateNothingToLand || b.Status.Queued != nil {
+		t.Fatalf("first reconcile: state = %q, queued = %+v; want %s with nil Queued", b.Status.State, b.Status.Queued, gitk8s.MergeStateNothingToLand)
+	}
+
+	// Once main removes b from its queue, a subsequent reconcile of b at the
+	// same generation must NOT rejoin the queue (otherwise it livelocks).
+	main = parentOf(b)
+	ctx, _ = kube.Fake(t.Context(), b, f.world(f.repo, main)...)
+	if err := (&merger{mirror: f.mirror}).Reconcile(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if b.Status.Queued != nil || b.Status.State != gitk8s.MergeStateNothingToLand {
+		t.Fatalf("second reconcile: state = %q, queued = %+v; branch rejoined queue after NothingToLand", b.Status.State, b.Status.Queued)
 	}
 }

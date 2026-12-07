@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"cmp"
@@ -115,7 +115,7 @@ func (m *merger) queued(ctx context.Context, repo *gitk8s.Repository, b *gitk8s.
 		// head, so b holds its place without landing.
 		b.Status.Queued = q
 		return nil
-	case reported(b, gitk8s.MergeStateNeedsRebase):
+	case reported(b, gitk8s.MergeStateNeedsRebase), reported(b, gitk8s.MergeStateNothingToLand):
 		return nil
 	}
 	base := checks["base"]
