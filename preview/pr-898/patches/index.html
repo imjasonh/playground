@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta
+      name="theme-color"
+      content="#f4f1ea"
+      media="(prefers-color-scheme: light)"
+    />
+    <meta
+      name="theme-color"
+      content="#17161a"
+      media="(prefers-color-scheme: dark)"
+    />
+    <meta
+      name="description"
+      content="Play Patches puzzles: divide the grid into rectangles matching each clue's shape and size. Three levels, one solution each, and hints."
+    />
+    <title>Patches</title>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="masthead">
+        <h1>Patches</h1>
+        <fieldset class="segmented">
+          <legend class="visually-hidden">Level</legend>
+          <label>
+            <input type="radio" name="level" value="easy" checked />
+            <span>Easy</span>
+          </label>
+          <label>
+            <input type="radio" name="level" value="medium" />
+            <span>Medium</span>
+          </label>
+          <label>
+            <input type="radio" name="level" value="hard" />
+            <span>Hard</span>
+          </label>
+        </fieldset>
+      </header>
+
+      <main class="play">
+        <noscript>
+          <p class="noscript">Patches needs JavaScript to build puzzles.</p>
+        </noscript>
+        <div class="info">
+          <span id="info"></span>
+          <span id="timer" class="timer">0:00</span>
+        </div>
+        <div class="board-frame">
+          <div
+            id="board"
+            class="board"
+            role="grid"
+            tabindex="0"
+            aria-label="Puzzle"
+            aria-describedby="message"
+            aria-busy="true"
+          >
+            <div id="cells" class="cells"></div>
+            <div id="clues" class="clues" aria-hidden="true"></div>
+            <div id="overlay" class="overlay" aria-hidden="true">
+              <div id="preview" class="preview" hidden></div>
+              <div id="hint-box" class="hint-box" hidden></div>
+            </div>
+          </div>
+        </div>
+        <p id="message" class="message" role="status"></p>
+        <div class="toolbar">
+          <button type="button" id="undo" disabled>Undo</button>
+          <button type="button" id="clear" disabled>Clear</button>
+          <button type="button" id="hint" disabled>Hint</button>
+          <button type="button" id="new" class="primary">New</button>
+        </div>
+        <details class="rules">
+          <summary>How to play</summary>
+          <p>
+            Divide the whole grid into non-overlapping rectangles. Each patch
+            must hold exactly one clue and match its shape and size.
+          </p>
+          <p>
+            A square chip means equal sides, a wide chip means wider than tall,
+            a tall chip means taller than wide, and a dashed chip accepts any
+            rectangle. A number sets the exact cell count; a blank chip can be
+            any size.
+          </p>
+          <p>
+            Drag across the grid to draw a patch, and tap a placed patch to
+            remove it. On a keyboard, move with the arrow keys, press Enter to
+            start or finish a patch, and press Backspace to remove one.
+          </p>
+        </details>
+      </main>
+    </div>
+
+    <dialog id="won" aria-labelledby="won-title" closedby="any">
+      <h2 id="won-title">Solved</h2>
+      <p id="won-text"></p>
+      <form method="dialog" class="dialog-actions">
+        <button type="submit" value="close">Close</button>
+        <button type="submit" value="new" class="primary" autofocus>
+          New puzzle
+        </button>
+      </form>
+    </dialog>
+
+    <script type="module" src="src/app.js"></script>
+    <script src="whbiab.js" data-app="patches"></script>
+  </body>
+</html>
