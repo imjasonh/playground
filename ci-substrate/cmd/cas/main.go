@@ -74,6 +74,12 @@ type config struct {
 	ActorJWTIssuer   string `env:"ACTOR_JWT_ISSUER"`
 	ActorJWTAudience string `env:"ACTOR_JWT_AUDIENCE, default=cas.ci-substrate.svc.cluster.local"`
 	ActorJWTCAFile   string `env:"ACTOR_JWT_CA_FILE"`
+	// BES completion CloudEvents webhook; disabled when BESWebhookURL is empty.
+	BESWebhookURL         string        `env:"BES_WEBHOOK_URL"`
+	BESWebhookSecret      string        `env:"BES_WEBHOOK_SECRET"`
+	BESWebhookBearerToken string        `env:"BES_WEBHOOK_BEARER_TOKEN"`
+	BESWebhookSource      string        `env:"BES_WEBHOOK_SOURCE, default=ci-substrate/cas"`
+	BESWebhookTimeout     time.Duration `env:"BES_WEBHOOK_TIMEOUT, default=10s"`
 }
 
 func main() {
@@ -137,6 +143,22 @@ func main() {
 	if err != nil {
 		slog.Error("opening BES store", "dir", c.StoreDir, "err", err)
 		os.Exit(1)
+	}
+	var besWebhook *bes.WebhookEmitter
+	if c.BESWebhookURL != "" {
+		besWebhook, err = bes.NewWebhookEmitter(bes.WebhookConfig{
+			URL:         c.BESWebhookURL,
+			Source:      c.BESWebhookSource,
+			Secret:      c.BESWebhookSecret,
+			BearerToken: c.BESWebhookBearerToken,
+			Timeout:     c.BESWebhookTimeout,
+		})
+		if err != nil {
+			slog.Error("configuring BES webhook", "err", err)
+			os.Exit(1)
+		}
+		besSrv.SetWebhook(besWebhook)
+		slog.Info("BES webhook enabled", "url", c.BESWebhookURL, "source", c.BESWebhookSource)
 	}
 	logs := logstream.New(tenants)
 
@@ -213,6 +235,13 @@ func main() {
 		os.Exit(1)
 	}
 	<-flushed
+	if besWebhook != nil {
+		wctx, wcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := besWebhook.Close(wctx); err != nil {
+			slog.Warn("draining BES webhooks", "err", err)
+		}
+		wcancel()
+	}
 	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := shutdown(sctx); err != nil {

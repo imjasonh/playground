@@ -48,14 +48,15 @@ type TestResultSummary struct {
 }
 
 type parsedEvent struct {
-	testLabel   string
-	started     *startedEvent
-	finished    *finishedEvent
-	metrics     *BuildMetrics
-	toolLogs    []FileRef
-	testResult  *TestResultSummary
-	namedFiles  []FileRef
-	lastMessage bool
+	testLabel     string
+	started       *startedEvent
+	finished      *finishedEvent
+	metrics       *BuildMetrics
+	buildMetadata map[string]string
+	toolLogs      []FileRef
+	testResult    *TestResultSummary
+	namedFiles    []FileRef
+	lastMessage   bool
 }
 
 type startedEvent struct {
@@ -146,6 +147,13 @@ func decodeBazelEvent(b []byte) parsedEvent {
 			}
 			bm := decodeBuildMetrics(v)
 			ev.metrics = &bm
+			b = b[m:]
+		case num == 26 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return ev
+			}
+			ev.buildMetadata = decodeBuildMetadata(v)
 			b = b[m:]
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, b)
@@ -750,6 +758,68 @@ func decodeNetworkMetrics(b []byte, bm *BuildMetrics) {
 		}
 		b = b[m:]
 	}
+}
+
+func decodeBuildMetadata(b []byte) map[string]string {
+	var out map[string]string
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return out
+		}
+		b = b[n:]
+		if num == 1 && typ == protowire.BytesType {
+			entry, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return out
+			}
+			b = b[m:]
+			var key, val string
+		entryLoop:
+			for len(entry) > 0 {
+				en, et, k := protowire.ConsumeTag(entry)
+				if k < 0 {
+					break
+				}
+				entry = entry[k:]
+				switch {
+				case en == 1 && et == protowire.BytesType:
+					s, l := protowire.ConsumeString(entry)
+					if l < 0 {
+						break entryLoop
+					}
+					key = s
+					entry = entry[l:]
+				case en == 2 && et == protowire.BytesType:
+					s, l := protowire.ConsumeString(entry)
+					if l < 0 {
+						break entryLoop
+					}
+					val = s
+					entry = entry[l:]
+				default:
+					l := protowire.ConsumeFieldValue(en, et, entry)
+					if l < 0 {
+						break entryLoop
+					}
+					entry = entry[l:]
+				}
+			}
+			if key != "" {
+				if out == nil {
+					out = map[string]string{}
+				}
+				out[key] = val
+			}
+			continue
+		}
+		m := protowire.ConsumeFieldValue(num, typ, b)
+		if m < 0 {
+			return out
+		}
+		b = b[m:]
+	}
+	return out
 }
 
 func isCoverageFile(f FileRef) bool {

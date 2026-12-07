@@ -15,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -48,6 +49,7 @@ type InvocationRecord struct {
 	Workspace        string              `json:"workspace,omitempty"`
 	Host             string              `json:"host,omitempty"`
 	User             string              `json:"user,omitempty"`
+	BuildMetadata    map[string]string   `json:"build_metadata,omitempty"`
 	StartedAt        time.Time           `json:"started_at"`
 	FinishedAt       *time.Time          `json:"finished_at,omitempty"`
 	Success          *bool               `json:"success,omitempty"`
@@ -71,6 +73,7 @@ type InvocationRecord struct {
 // clone returns a deep copy of r safe to read without holding Server.mu.
 func (r *InvocationRecord) clone() *InvocationRecord {
 	cp := *r
+	cp.BuildMetadata = maps.Clone(r.BuildMetadata)
 	if r.Metrics != nil {
 		m := *r.Metrics
 		cp.Metrics = &m
@@ -99,6 +102,7 @@ type Server struct {
 	tenants     *tenant.Registry
 	invocations *invocation.Tracker
 	metrics     besMetrics
+	webhook     *WebhookEmitter
 
 	mu        sync.Mutex
 	active    map[string]*InvocationRecord // keyed by instance + "\x00" + invocationID
@@ -162,6 +166,12 @@ func New(root string, tenants *tenant.Registry, invocations *invocation.Tracker)
 		metrics:     newBESMetrics(),
 		active:      map[string]*InvocationRecord{},
 	}, nil
+}
+
+// SetWebhook attaches an asynchronous CloudEvents webhook emitter for finalized
+// invocations. Call before serving requests.
+func (s *Server) SetWebhook(w *WebhookEmitter) {
+	s.webhook = w
 }
 
 // resolveInstance authorizes ctx for projectID, or selects the token's primary
@@ -407,6 +417,12 @@ func (s *Server) applyEvent(ctx context.Context, instance string, rec *Invocatio
 	if parsed.metrics != nil {
 		rec.Metrics = parsed.metrics
 	}
+	if len(parsed.buildMetadata) > 0 {
+		if rec.BuildMetadata == nil {
+			rec.BuildMetadata = map[string]string{}
+		}
+		maps.Copy(rec.BuildMetadata, parsed.buildMetadata)
+	}
 	for _, f := range parsed.toolLogs {
 		rec.ToolLogs = append(rec.ToolLogs, f)
 		if isProfileFile(f) {
@@ -466,17 +482,21 @@ func (s *Server) finalize(ctx context.Context, instance, invID string, rec *Invo
 	}
 	s.emitTelemetry(ctx, snap)
 	s.invocations.Finish(ctx, instance, invID)
+	s.webhook.Emit(snap)
+}
+
+func invocationOutcome(rec *InvocationRecord) string {
+	if rec.Success == nil {
+		return "unknown"
+	}
+	if *rec.Success {
+		return "ok"
+	}
+	return "failed"
 }
 
 func (s *Server) emitTelemetry(ctx context.Context, rec *InvocationRecord) {
-	outcome := "unknown"
-	if rec.Success != nil {
-		if *rec.Success {
-			outcome = "ok"
-		} else {
-			outcome = "failed"
-		}
-	}
+	outcome := invocationOutcome(rec)
 	instAttr := telemetry.AttrInstance.String(rec.Instance)
 	cmdAttr := attribute.String("command", rec.Command)
 	s.metrics.builds.Add(ctx, 1, metric.WithAttributes(instAttr, cmdAttr, telemetry.AttrOutcome.String(outcome)))
