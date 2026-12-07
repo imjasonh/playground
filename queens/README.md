@@ -85,4 +85,6 @@ second worker builds the next puzzle at the same level.
 
 `src/game.js` handles the player's marks: conflicts, the win check, the
 dots, and hints. A hint runs the same rules from your marks and explains
-the first step it finds.
+the first step it finds, recognizing Two Not Touch patterns (essential
+stars, 2×2 block packing, and region/line counting) before falling back
+to the shortest forcing chain.

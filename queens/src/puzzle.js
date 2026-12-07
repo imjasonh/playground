@@ -64,10 +64,6 @@ const RULES = [
   {name: 'forcing', rank: 3, find: findForcing},
 ];
 
-// Rules whose steps follow from the stars already on the board. Hints
-// apply them silently, since the board shows them as dots.
-const IMPLIED_RULES = new Set(['neighbors', 'full']);
-
 // Region reshaping gives up on a layout after this many moves and starts
 // again from a new solution.
 const CLIMB_MOVES = 1500;
@@ -449,6 +445,499 @@ function findForcing(shape, state, all) {
   return steps;
 }
 
+// Maximum number of non-touching stars that fit among cells (up to 2).
+function maxFit(size, cells) {
+  if (cells.length === 0) {
+    return 0;
+  }
+  return canFit(size, cells, 2) ? 2 : 1;
+}
+
+// Open cells outside cells that touch every cell in cells.
+function touchingAll(shape, state, cells) {
+  if (cells.length === 0) {
+    return [];
+  }
+  const inside = new Set(cells);
+  return shape.neighbors[cells[0]].filter(
+      (c) => state[c] === UNKNOWN && !inside.has(c) &&
+          cells.every((other) => touches(shape.size, c, other)));
+}
+
+// Reports the first rule violation in state, or null if none.
+function findBroken(shape, state) {
+  const {size} = shape;
+  for (let cell = 0; cell < state.length; cell += 1) {
+    if (state[cell] !== STAR) {
+      continue;
+    }
+    const touching = shape.neighbors[cell].filter(
+        (other) => state[other] === STAR);
+    if (touching.length > 0) {
+      return {kind: 'touching', unit: -1, cells: [cell, ...touching]};
+    }
+  }
+  const {stars, open} = countUnits(shape, state);
+  for (let u = 0; u < shape.units.length; u += 1) {
+    const need = shape.stars - stars[u];
+    if (need < 0) {
+      const placed = shape.units[u].filter((c) => state[c] === STAR);
+      return {kind: 'crowded', unit: u, cells: placed};
+    }
+    if (open[u] < need) {
+      return {kind: 'starved', unit: u, cells: openCells(shape, state, u)};
+    }
+    if (need >= 2 && !canFit(size, openCells(shape, state, u), need)) {
+      return {kind: 'starved', unit: u, cells: openCells(shape, state, u)};
+    }
+  }
+  return null;
+}
+
+// A unit that still needs 2 stars must place a star in any open cell
+// whose removal leaves the remaining open cells all touching each other.
+function findEssential(shape, state) {
+  if (shape.stars < 2) {
+    return null;
+  }
+  const {stars} = countUnits(shape, state);
+  for (let u = 0; u < shape.units.length; u += 1) {
+    const need = shape.stars - stars[u];
+    if (need !== 2) {
+      continue;
+    }
+    const open = openCells(shape, state, u);
+    if (open.length <= 2) {
+      continue;
+    }
+    const place = open.filter(
+        (c) => !canFit(shape.size, open.filter((x) => x !== c), 2));
+    if (place.length > 0) {
+      return {rule: 'essential', place, clear: [], reason: open, units: [u]};
+    }
+  }
+  return null;
+}
+
+// Two adjacent rows or columns needing k stars whose open cells can be
+// covered by k disjoint 2×2 blocks must hold exactly one star per block.
+function findBlocks(shape, state) {
+  if (shape.stars < 2) {
+    return null;
+  }
+  const {size} = shape;
+  const {stars} = countUnits(shape, state);
+  for (const isRow of [true, false]) {
+    for (let i = 0; i < size - 1; i += 1) {
+      const u1 = isRow ? i : size + i;
+      const u2 = isRow ? i + 1 : size + i + 1;
+      const need = (shape.stars - stars[u1]) + (shape.stars - stars[u2]);
+      if (need < 2) {
+        continue;
+      }
+      for (const reverse of [false, true]) {
+        const blocks = [];
+        for (let pos = 0; pos < size; ) {
+          const k = reverse ? size - 1 - pos : pos;
+          const c1 = isRow ? i * size + k : k * size + i;
+          const c2 = isRow ? (i + 1) * size + k : k * size + i + 1;
+          if (state[c1] !== UNKNOWN && state[c2] !== UNKNOWN) {
+            pos += 1;
+            continue;
+          }
+          const cells = [];
+          for (let d = 0; d < 2 && pos + d < size; d += 1) {
+            const col = reverse ? size - 1 - (pos + d) : pos + d;
+            const a = isRow ? i * size + col : col * size + i;
+            const b = isRow ? (i + 1) * size + col : col * size + i + 1;
+            if (state[a] === UNKNOWN) {
+              cells.push(a);
+            }
+            if (state[b] === UNKNOWN) {
+              cells.push(b);
+            }
+          }
+          blocks.push(cells);
+          pos += 2;
+        }
+        if (blocks.length !== need) {
+          continue;
+        }
+        const stripOpen = blocks.flat();
+        const single = blocks.find((block) => block.length === 1);
+        if (single) {
+          return {rule: 'blocks', place: single, clear: [], reason: stripOpen,
+            units: [u1, u2], need};
+        }
+        for (const block of blocks) {
+          const clear = touchingAll(shape, state, block);
+          if (clear.length > 0) {
+            return {rule: 'blocks', place: [], clear, reason: stripOpen,
+              units: [u1, u2], need};
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isContiguousMask(mask) {
+  return ((mask + (mask & -mask)) & mask) === 0;
+}
+
+// Region/line capacity counting (undercounting and overcounting): compares
+// the stars needed by a set of rows or columns with the minimum or maximum
+// stars each region can place inside them.
+function findCounting(shape, state) {
+  if (shape.stars < 2) {
+    return null;
+  }
+  const {size} = shape;
+  const {stars} = countUnits(shape, state);
+  const regionNeed = new Int8Array(size);
+  for (let r = 0; r < size; r += 1) {
+    regionNeed[r] = shape.stars - stars[2 * size + r];
+  }
+  const maxLines = Math.floor(size / 2);
+  const subsets = subsetsBySize(size)
+      .filter((mask) => popcount(mask) <= maxLines)
+      .sort((a, b) => popcount(a) - popcount(b) ||
+          Number(isContiguousMask(b)) - Number(isContiguousMask(a)) ||
+          a - b);
+
+  for (const mask of subsets) {
+    for (const isRow of [true, false]) {
+      let lineNeed = 0;
+      const lineUnits = [];
+      for (let i = 0; i < size; i += 1) {
+        if (mask & (1 << i)) {
+          const u = isRow ? i : size + i;
+          lineUnits.push(u);
+          lineNeed += shape.stars - stars[u];
+        }
+      }
+      if (lineNeed === 0) {
+        continue;
+      }
+      let sumMaxIn = 0;
+      let sumMinIn = 0;
+      const regInfo = [];
+      for (let r = 0; r < size; r += 1) {
+        const inCells = [];
+        const outCells = [];
+        for (const c of shape.units[2 * size + r]) {
+          if (state[c] !== UNKNOWN) {
+            continue;
+          }
+          const idx = isRow ? Math.floor(c / size) : c % size;
+          if (mask & (1 << idx)) {
+            inCells.push(c);
+          } else {
+            outCells.push(c);
+          }
+        }
+        const maxIn = Math.min(regionNeed[r], maxFit(size, inCells));
+        const maxOut = Math.min(regionNeed[r], maxFit(size, outCells));
+        const minIn = Math.max(0, regionNeed[r] - maxOut);
+        sumMaxIn += maxIn;
+        sumMinIn += minIn;
+        regInfo.push({r, inCells, outCells, maxIn, maxOut, minIn,
+          need: regionNeed[r]});
+      }
+
+      // Overcounting: regions that cannot fit enough stars outside these
+      // lines must supply all of the lines' remaining stars.
+      if (sumMinIn === lineNeed) {
+        const forcing = regInfo.filter((info) => info.minIn > 0);
+        const forcingUnits = forcing.map((info) => 2 * size + info.r);
+        const reason = forcing.flatMap((info) => [...info.inCells,
+          ...info.outCells]);
+        const otherIn = regInfo
+            .filter((info) => info.minIn === 0)
+            .flatMap((info) => info.inCells);
+        if (otherIn.length > 0) {
+          return {
+            rule: 'counting',
+            kind: 'overcount-clear',
+            place: [],
+            clear: otherIn,
+            reason,
+            units: [...forcingUnits, ...lineUnits],
+            count: forcingUnits.length,
+            need: lineNeed,
+          };
+        }
+        for (const info of forcing) {
+          const targetUnit = 2 * size + info.r;
+          if (info.maxOut === 1) {
+            if (info.outCells.length === 1) {
+              return {
+                rule: 'counting',
+                kind: 'overcount-place',
+                place: info.outCells,
+                clear: [],
+                reason,
+                units: [...forcingUnits, ...lineUnits],
+                count: forcingUnits.length,
+                need: lineNeed,
+                targetUnit,
+              };
+            }
+            const clear = touchingAll(shape, state, info.outCells);
+            if (clear.length > 0) {
+              return {
+                rule: 'counting',
+                kind: 'overcount-touch',
+                place: [],
+                clear,
+                reason,
+                units: [...forcingUnits, ...lineUnits],
+                count: forcingUnits.length,
+                need: lineNeed,
+                targetUnit,
+              };
+            }
+          }
+          if (info.minIn === 1) {
+            if (info.inCells.length === 1) {
+              return {
+                rule: 'counting',
+                kind: 'overcount-place',
+                place: info.inCells,
+                clear: [],
+                reason,
+                units: [...forcingUnits, ...lineUnits],
+                count: forcingUnits.length,
+                need: lineNeed,
+                targetUnit,
+              };
+            }
+            const clear = touchingAll(shape, state, info.inCells);
+            if (clear.length > 0) {
+              return {
+                rule: 'counting',
+                kind: 'overcount-touch',
+                place: [],
+                clear,
+                reason,
+                units: [...forcingUnits, ...lineUnits],
+                count: forcingUnits.length,
+                need: lineNeed,
+                targetUnit,
+              };
+            }
+          }
+        }
+      }
+
+      // Undercounting: all regions touching these lines can contribute at
+      // most lineNeed stars in total, so each must contribute its maximum.
+      if (sumMaxIn === lineNeed) {
+        const active = regInfo.filter((info) => info.maxIn > 0);
+        const activeUnits = active.map((info) => 2 * size + info.r);
+        const reason = active.flatMap((info) => info.inCells);
+        for (const info of active) {
+          const targetUnit = 2 * size + info.r;
+          if (info.maxIn === info.need && info.outCells.length > 0) {
+            return {
+              rule: 'counting',
+              kind: 'undercount-clear',
+              place: [],
+              clear: info.outCells,
+              reason,
+              units: [...activeUnits, ...lineUnits],
+              count: activeUnits.length,
+              need: lineNeed,
+              targetUnit,
+            };
+          }
+          if (info.maxIn === 1) {
+            if (info.inCells.length === 1) {
+              return {
+                rule: 'counting',
+                kind: 'undercount-place',
+                place: info.inCells,
+                clear: [],
+                reason,
+                units: [...activeUnits, ...lineUnits],
+                count: activeUnits.length,
+                need: lineNeed,
+                targetUnit,
+              };
+            }
+            const clear = touchingAll(shape, state, info.inCells);
+            if (clear.length > 0) {
+              return {
+                rule: 'counting',
+                kind: 'undercount-touch',
+                place: [],
+                clear,
+                reason,
+                units: [...activeUnits, ...lineUnits],
+                count: activeUnits.length,
+                need: lineNeed,
+                targetUnit,
+              };
+            }
+          }
+          const outNeed = info.need - info.maxIn;
+          if (outNeed === 1) {
+            const fullReason = [...reason, ...info.outCells];
+            if (info.outCells.length === 1) {
+              return {
+                rule: 'counting',
+                kind: 'undercount-place',
+                place: info.outCells,
+                clear: [],
+                reason: fullReason,
+                units: [...activeUnits, ...lineUnits],
+                count: activeUnits.length,
+                need: lineNeed,
+                targetUnit,
+              };
+            }
+            const clear = touchingAll(shape, state, info.outCells);
+            if (clear.length > 0) {
+              return {
+                rule: 'counting',
+                kind: 'undercount-touch',
+                place: [],
+                clear,
+                reason: fullReason,
+                units: [...activeUnits, ...lineUnits],
+                count: activeUnits.length,
+                need: lineNeed,
+                targetUnit,
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// Replays a forcing chain of forced-unit placements from state[cell] = STAR.
+// Returns the resulting violation, or null if any link is no longer forced
+// or the chain does not break.
+function replayForcingChain(shape, state, cell, chain) {
+  const trial = Uint8Array.from(state);
+  trial[cell] = STAR;
+  for (const link of chain) {
+    trial.set(implied(shape, trial));
+    if (findBroken(shape, trial)) {
+      return null;
+    }
+    const {stars, open} = countUnits(shape, trial);
+    if (open[link.unit] === 0 || open[link.unit] !== shape.stars - stars[link.unit]) {
+      return null;
+    }
+    for (const c of openCells(shape, trial, link.unit)) {
+      trial[c] = STAR;
+    }
+  }
+  trial.set(implied(shape, trial));
+  return findBroken(shape, trial);
+}
+
+// Finds the forcing step with the shortest minimal chain of forced
+// placements, so hints explain the exact deduction instead of a generic
+// contradiction.
+function findBestForcing(shape, state) {
+  let best = null;
+  for (let cell = 0; cell < state.length; cell += 1) {
+    if (state[cell] !== UNKNOWN) {
+      continue;
+    }
+    const trial = Uint8Array.from(state);
+    trial[cell] = STAR;
+    const chain = [];
+    let broken = null;
+    for (let iter = 0; iter < state.length; iter += 1) {
+      trial.set(implied(shape, trial));
+      broken = findBroken(shape, trial);
+      if (broken) {
+        break;
+      }
+      const {stars, open} = countUnits(shape, trial);
+      let chosen = null;
+      for (let u = 0; u < shape.units.length; u += 1) {
+        if (open[u] > 0 && open[u] === shape.stars - stars[u]) {
+          const place = openCells(shape, trial, u);
+          if (!chosen || place.length < chosen.place.length) {
+            chosen = {unit: u, place};
+            if (place.length === 1) {
+              break;
+            }
+          }
+        }
+      }
+      if (!chosen) {
+        break;
+      }
+      chain.push(chosen);
+      for (const c of chosen.place) {
+        trial[c] = STAR;
+      }
+      if (best && chain.length >= best.chain.length) {
+        break;
+      }
+    }
+    if (!broken) {
+      continue;
+    }
+    // Prune any forced links that aren't needed for the contradiction.
+    let pruned = [...chain];
+    for (let i = pruned.length - 1; i >= 0; i -= 1) {
+      const candidate = [...pruned.slice(0, i), ...pruned.slice(i + 1)];
+      const result = replayForcingChain(shape, state, cell, candidate);
+      if (result) {
+        pruned = candidate;
+        broken = result;
+      }
+    }
+    if (!best || pruned.length < best.chain.length) {
+      best = {cell, chain: pruned, broken};
+      if (best.chain.length <= 1) {
+        break;
+      }
+    }
+  }
+  if (!best) {
+    return null;
+  }
+  const reasonSet = new Set();
+  for (const link of best.chain) {
+    for (const c of link.place) {
+      reasonSet.add(c);
+    }
+  }
+  if (best.broken.unit >= 0) {
+    for (const c of openCells(shape, state, best.broken.unit)) {
+      if (c !== best.cell) {
+        reasonSet.add(c);
+      }
+    }
+  } else {
+    for (const c of best.broken.cells) {
+      if (c !== best.cell) {
+        reasonSet.add(c);
+      }
+    }
+  }
+  return {
+    rule: 'forcing',
+    place: [],
+    clear: [best.cell],
+    reason: [...reasonSet],
+    units: best.broken.unit >= 0 ? [best.broken.unit] : [],
+    chain: best.chain,
+    broken: best.broken,
+  };
+}
+
 // Applies step to state. Returns false if the step contradicts a cell
 // that is already known.
 export function applyStep(state, step) {
@@ -531,16 +1020,31 @@ export function implied(shape, state) {
 // or null if no rule finds one. Steps the stars imply are applied first.
 export function nextStep(shape, state) {
   const known = implied(shape, state);
-  for (const rule of RULES) {
-    if (IMPLIED_RULES.has(rule.name)) {
-      continue;
-    }
-    const [step] = rule.find(shape, known, false);
-    if (step) {
-      return step;
-    }
+  const [forced] = findForced(shape, known, false);
+  if (forced) {
+    return forced;
   }
-  return null;
+  const [touch] = findTouch(shape, known, false);
+  if (touch) {
+    return touch;
+  }
+  const essential = findEssential(shape, known);
+  if (essential) {
+    return essential;
+  }
+  const [group] = findGroup(shape, known, false);
+  if (group) {
+    return group;
+  }
+  const blocks = findBlocks(shape, known);
+  if (blocks) {
+    return blocks;
+  }
+  const counting = findCounting(shape, known);
+  if (counting) {
+    return counting;
+  }
+  return findBestForcing(shape, known);
 }
 
 // Picks k stars in each row and column with none touching, row by row.

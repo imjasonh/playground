@@ -124,7 +124,60 @@ function nameUnits(shape, units) {
 function nouns(game) {
   return game.stars === 1 ?
       {one: 'queen', many: 'queens'} :
-      {one: 'star', many: 'stars'};
+      {one: '★', many: 'stars'};
+}
+
+function nameCell(size, cell) {
+  return `row ${Math.floor(cell / size) + 1}, column ${(cell % size) + 1}`;
+}
+
+function describeForcedLink(shape, link, one, many) {
+  const unitName = nameUnits(shape, [link.unit]);
+  const {kind} = unitKind(shape, link.unit);
+  if (link.place.length === 1) {
+    const cell = link.place[0];
+    if (kind === 'row') {
+      return `${unitName} would force a ${one} in column ` +
+          `${(cell % shape.size) + 1}`;
+    }
+    if (kind === 'column') {
+      return `${unitName} would force a ${one} in row ` +
+          `${Math.floor(cell / shape.size) + 1}`;
+    }
+    return `${unitName} would force a ${one} at ${nameCell(shape.size, cell)}`;
+  }
+  if (kind === 'row') {
+    const cols = link.place.map((c) => String((c % shape.size) + 1));
+    return `${unitName} would force ${many} in columns ${joinList(cols)}`;
+  }
+  if (kind === 'column') {
+    const rows = link.place.map((c) => String(Math.floor(c / shape.size) + 1));
+    return `${unitName} would force ${many} in rows ${joinList(rows)}`;
+  }
+  const cells = link.place.map((c) => nameCell(shape.size, c));
+  return `${unitName} would force ${many} at ${joinList(cells)}`;
+}
+
+function describeBroken(shape, broken, one, many, stars) {
+  const pieces = stars === 1 ? one : many;
+  if (broken.kind === 'starved') {
+    const unit = nameUnits(shape, [broken.unit]);
+    return {
+      participle: `leaving ${unit} without room for its ${pieces}`,
+      verb: `leave ${unit} without room for its ${pieces}`,
+    };
+  }
+  if (broken.kind === 'crowded') {
+    const unit = nameUnits(shape, [broken.unit]);
+    return {
+      participle: `putting too many ${many} in ${unit}`,
+      verb: `put too many ${many} in ${unit}`,
+    };
+  }
+  return {
+    participle: `forcing two ${many} to touch`,
+    verb: `force two ${many} to touch`,
+  };
 }
 
 // Explains step in a sentence or two, for the hint line.
@@ -148,6 +201,15 @@ export function describeStep(puzzle, step) {
       return `A ${one} here would leave ${unit} without room for its ` +
           `${piece(puzzle.stars)}. Mark it ×.`;
     }
+    case 'essential': {
+      const unit = nameUnits(shape, step.units);
+      if (step.place.length === 1) {
+        return `${capitalize(unit)} needs 2 ${many}, and its other open ` +
+            `cells all touch each other, so this cell must hold a ${one}.`;
+      }
+      return `${capitalize(unit)} needs 2 ${many}, and without these cells ` +
+          `the rest can't fit 2 ${many}, so both must hold a ${one}.`;
+    }
     case 'group': {
       const {count} = step;
       const from = nameUnits(shape, step.units.slice(0, count));
@@ -164,10 +226,95 @@ export function describeStep(puzzle, step) {
           `${intoName}. That uses up all the ${pieces} in those ` +
           `${kind}s, so mark their other cells ×.`;
     }
-    case 'forcing':
-      return `If this cell held a ${one}, the basic rules would soon ` +
-          'leave a row, column, or region without room for its ' +
-          `${piece(puzzle.stars)}. Mark it ×.`;
+    case 'blocks': {
+      const lines = nameUnits(shape, step.units);
+      const count = step.need;
+      const intro = `${capitalize(lines)} need ${count} ${many} and fit ` +
+          `in ${count} 2×2 blocks, so each block holds one ${one}.`;
+      if (step.place.length > 0) {
+        return `${intro} This block has only one open cell, so a ${one} ` +
+            'goes there.';
+      }
+      if (step.clear.length === 1) {
+        return `${intro} A ${one} here would rule out a block, so mark it ×.`;
+      }
+      return `${intro} A ${one} in any of these cells would rule out a ` +
+          'block, so mark them ×.';
+    }
+    case 'counting': {
+      const {count, need} = step;
+      const from = nameUnits(shape, step.units.slice(0, count));
+      const lineUnits = step.units.slice(count);
+      const lines = nameUnits(shape, lineUnits);
+      const pieces = piece(need);
+      const needsVerb = lineUnits.length === 1 ? 'needs' : 'need';
+      const target = step.targetUnit === undefined ?
+          '' : nameUnits(shape, [step.targetUnit]);
+      const single = step.clear?.length === 1;
+      const them = single ? 'it' : 'them';
+      const these = single ? 'this cell' : 'these cells';
+      const usedUp = need === 1 ? `the last ${one}` : `all the ${many}`;
+      switch (step.kind) {
+        case 'overcount-clear':
+          return `${capitalize(from)} must put at least ${need} ${pieces} ` +
+              `in ${lines}, using up ${usedUp} in ${lines}. Mark ` +
+              `the other cells in ${lines} ×.`;
+        case 'overcount-place':
+          return `${capitalize(from)} must put at least ${need} ${pieces} ` +
+              `in ${lines}, using up ${usedUp} in ${lines} and ` +
+              `forcing ${target} to place a ${one} here.`;
+        case 'overcount-touch':
+          return `${capitalize(from)} must put at least ${need} ${pieces} ` +
+              `in ${lines}, using up ${usedUp} in ${lines} and ` +
+              `ruling out ${these}. Mark ${them} ×.`;
+        case 'undercount-clear':
+          return `${capitalize(lines)} ${needsVerb} ${need} ${pieces}, and ` +
+              `${from} can put at most ${need} ${pieces} there, so ` +
+              `${target} must put all its ${many} inside ${lines}. Mark ` +
+              'its other cells ×.';
+        case 'undercount-place':
+          return `${capitalize(lines)} ${needsVerb} ${need} ${pieces}, and ` +
+              `${from} can put at most ${need} ${pieces} there, forcing ` +
+              `${target} to place a ${one} here.`;
+        case 'undercount-touch':
+          return `${capitalize(lines)} ${needsVerb} ${need} ${pieces}, and ` +
+              `${from} can put at most ${need} ${pieces} there, which ` +
+              `forces a ${one} in ${target} and rules out ${these}. Mark ` +
+              `${them} ×.`;
+        default:
+          throw new Error(`unknown counting kind ${step.kind}`);
+      }
+    }
+    case 'forcing': {
+      if (!step.broken) {
+        return `If this cell held a ${one}, the basic rules would soon ` +
+            'leave a row, column, or region without room for its ' +
+            `${piece(puzzle.stars)}. Mark it ×.`;
+      }
+      const chain = step.chain ?? [];
+      const broken = describeBroken(shape, step.broken, one, many,
+          puzzle.stars);
+      if (chain.length === 0) {
+        return `If this cell held a ${one}, it would ${broken.verb}. ` +
+            'Mark it ×.';
+      }
+      if (chain.length === 1) {
+        const first = describeForcedLink(shape, chain[0], one, many);
+        return `If this cell held a ${one}, ${first}, ${broken.participle}. ` +
+            'Mark it ×.';
+      }
+      if (chain.length === 2) {
+        const first = describeForcedLink(shape, chain[0], one, many);
+        const second = describeForcedLink(shape, chain[1], one, many);
+        return `If this cell held a ${one}, ${first}, then ${second}, ` +
+            `${broken.participle}. Mark it ×.`;
+      }
+      const shown = chain.slice(0, 3).map((link) =>
+        nameUnits(shape, [link.unit]));
+      const prefix = chain.length === 3 ? 'in' : 'starting in';
+      return `If this cell held a ${one}, forced ${many} ${prefix} ` +
+          `${joinList(shown)} would ${broken.verb}. Mark it ×.`;
+    }
     case 'reveal':
       return `This cell holds a ${one}.`;
     default:
