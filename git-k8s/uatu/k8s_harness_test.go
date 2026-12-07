@@ -30,7 +30,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type pipeResponseWriter struct {
-	ctx         context.Context
+	done        <-chan struct{}
 	header      http.Header
 	pw          *io.PipeWriter
 	wroteHeader chan struct{}
@@ -65,7 +65,7 @@ func (w *pipeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 func (w *pipeResponseWriter) CloseNotify() <-chan bool {
 	ch := make(chan bool, 1)
 	go func() {
-		<-w.ctx.Done()
+		<-w.done
 		ch <- true
 	}()
 	return ch
@@ -266,7 +266,7 @@ func (c *k8sCluster) roundTrip(req *http.Request) (*http.Response, error) {
 
 	pr, pw := io.Pipe()
 	rw := &pipeResponseWriter{
-		ctx:         childCtx,
+		done:        childCtx.Done(),
 		header:      make(http.Header),
 		pw:          pw,
 		wroteHeader: make(chan struct{}),

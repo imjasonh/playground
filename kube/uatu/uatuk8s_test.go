@@ -36,7 +36,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type pipeResponseWriter struct {
-	ctx         context.Context
+	done        <-chan struct{}
 	header      http.Header
 	pw          *io.PipeWriter
 	wroteHeader chan struct{}
@@ -75,7 +75,7 @@ func (w *pipeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 func (w *pipeResponseWriter) CloseNotify() <-chan bool {
 	ch := make(chan bool, 1)
 	go func() {
-		<-w.ctx.Done()
+		<-w.done
 		ch <- true
 	}()
 	return ch
@@ -230,7 +230,7 @@ func (c *uatuK8sCluster) roundTrip(req *http.Request) (*http.Response, error) {
 
 	pr, pw := io.Pipe()
 	rw := &pipeResponseWriter{
-		ctx:         childCtx,
+		done:        childCtx.Done(),
 		header:      make(http.Header),
 		pw:          pw,
 		wroteHeader: make(chan struct{}),
@@ -910,8 +910,7 @@ type builtinReconciler struct {
 
 func (r *builtinReconciler) Reconcile(ctx context.Context, cm *k8s.ConfigMap) error {
 	// 1. Metadata-only list (PartialObjectMetadata).
-	metas := kube.List[partialCM](ctx, kube.InNamespace(cm.Namespace))
-	_ = metas
+	kube.List[partialCM](ctx, kube.InNamespace(cm.Namespace))
 
 	// 2. Apply a built-in apps/v1 Deployment WITH /status subresource!
 	replicas := int32(1)
