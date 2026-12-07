@@ -2,10 +2,8 @@
 //! listening on [`uatu::net::VirtualNet`] for running unmodified PostgreSQL-backed
 //! services inside [`uatu::cluster::Cluster`].
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::types::{Value, ValueRef};
@@ -173,26 +171,22 @@ impl PgSim {
     /// whenever a transaction advances `next_xid`, with probability `pct%` a
     /// simulated concurrent transaction holds `pg_snapshot_xmin` at that xid for
     /// 60..240ms of virtual time before committing.
-    #[allow(dead_code)]
     pub fn set_xmin_stall_pct(&mut self, pct: u32) {
         self.xmin_stall_pct = pct;
     }
 
     /// Simulates a concurrent in-flight Postgres transaction holding
     /// `pg_snapshot_xmin(pg_current_snapshot())` at `xid` (while `xid > 0`).
-    #[allow(dead_code)]
     pub fn pin_xmin(&self, xid: u64) {
         self.xmin_pin.store(xid, Ordering::Relaxed);
     }
 
     /// Releases any simulated concurrent transaction pinning `pg_snapshot_xmin`.
-    #[allow(dead_code)]
     pub fn unpin_xmin(&self) {
         self.xmin_pin.store(0, Ordering::Relaxed);
     }
 
     /// Returns the next transaction ID to be allocated.
-    #[allow(dead_code)]
     pub fn current_xid(&self) -> u64 {
         self.next_xid.load(Ordering::Relaxed)
     }
@@ -429,21 +423,12 @@ fn open_sqlite_conn(
     )
     .map_err(|e| format!("register pg_add_secs: {e}"))?;
 
-    let cur_xid = Arc::new(AtomicI64::new(0));
     let xid_gen = Arc::clone(next_xid);
-    let xid_cur = Arc::clone(&cur_xid);
     db.create_scalar_function(
         "pg_current_xact_id",
         0,
         rusqlite::functions::FunctionFlags::empty(),
-        move |_| {
-            let v = xid_cur.load(Ordering::Relaxed);
-            if v > 0 {
-                Ok(v)
-            } else {
-                Ok(xid_gen.fetch_add(1, Ordering::Relaxed) as i64)
-            }
-        },
+        move |_| Ok(xid_gen.fetch_add(1, Ordering::Relaxed) as i64),
     )
     .map_err(|e| format!("register pg_current_xact_id: {e}"))?;
 
