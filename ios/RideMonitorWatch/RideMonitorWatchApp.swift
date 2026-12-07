@@ -8,7 +8,7 @@ struct RideMonitorWatchApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RideMonitorWatchView()
+            PlaygroundWatchRootView()
                 .environmentObject(receiver)
                 .environmentObject(workout)
         }

@@ -60,6 +60,7 @@ ios/
 | `app-attest` | App Attest | Sign in with Apple, attest once, then `generateAssertion` on each whoami; needs App Attest and Sign in with Apple capability bootstrap |
 | `laya` | Laya | Swift port of the `laya-coreml` runtime; downloads the ANE bundle from Hugging Face on demand and answers choice / score / yes-no questions in one Core ML pass |
 | `phone-vr` | Phone VR | In-app; 6DoF VR for an iPhone in a lens viewer: ARKit and gyro fusion, Metal stereo at 120 Hz, lens and lateral color correction, late-latched timewarp, optional AirPods cross-check, Minecraft voxel scene |
+| `funhouse` | Funhouse | In-app; live camera distortions & on-device Vision face filters, full-screen AirPlay TV external display output, and Apple Watch remote (Digital Crown filter picker + Double Tap / shutter capture) |
 
 ### Ride Monitor
 

@@ -9,6 +9,7 @@ final class RideWatchReceiver: NSObject, ObservableObject {
     static let shared = RideWatchReceiver()
 
     @Published private(set) var snapshot: RideLiveSnapshot = .idle
+    @Published private(set) var funhouseState: FunhouseWatchState = .inactive
 
     private var session: WCSession?
     private let workout = RideWatchWorkoutController.shared
@@ -16,6 +17,7 @@ final class RideWatchReceiver: NSObject, ObservableObject {
     /// after the phone already sent the end-of-ride snapshot.
     private var lastAppliedStartedAt: Date = .distantPast
     private var lastAppliedIsRiding = false
+    private var lastFunhouseUpdatedAt: Date = .distantPast
 
     private override init() {
         super.init()
@@ -45,7 +47,27 @@ final class RideWatchReceiver: NSObject, ObservableObject {
         }
     }
 
+    /// Send a Funhouse remote control command (filter switch, capture photo, timer) to iPhone.
+    func sendFunhouseCommand(_ command: FunhouseWatchCommand) {
+        guard let session, session.activationState == .activated else { return }
+        guard let data = try? JSONEncoder().encode(command),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        let payload: [String: Any] = [FunhouseWatchKeys.command: json]
+        if session.isReachable {
+            session.sendMessage(payload, replyHandler: nil, errorHandler: { _ in })
+        } else {
+            session.transferUserInfo(payload)
+        }
+    }
+
     private func apply(context: [String: Any]) {
+        applyRideSnapshot(from: context)
+        applyFunhouseState(from: context)
+    }
+
+    private func applyRideSnapshot(from context: [String: Any]) {
         guard let json = context["rideLiveSnapshot"] else { return }
         guard JSONSerialization.isValidJSONObject(json),
               let data = try? JSONSerialization.data(withJSONObject: json),
@@ -70,6 +92,18 @@ final class RideWatchReceiver: NSObject, ObservableObject {
         lastAppliedIsRiding = decoded.isRiding
         snapshot = decoded
         workout.sync(isRiding: decoded.isRiding, startedAt: decoded.startedAt)
+    }
+
+    private func applyFunhouseState(from context: [String: Any]) {
+        guard let json = context[FunhouseWatchKeys.state] else { return }
+        guard JSONSerialization.isValidJSONObject(json),
+              let data = try? JSONSerialization.data(withJSONObject: json),
+              let decoded = try? JSONDecoder().decode(FunhouseWatchState.self, from: data) else {
+            return
+        }
+        guard decoded.updatedAt >= lastFunhouseUpdatedAt else { return }
+        lastFunhouseUpdatedAt = decoded.updatedAt
+        funhouseState = decoded
     }
 }
 

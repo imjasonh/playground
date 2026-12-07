@@ -381,4 +381,17 @@ final class PlaygroundUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Phone VR"].waitForExistence(timeout: 10), "Leaving VR did not return to the launch page. \(describeScreen(app))")
         XCTAssertTrue(enter.waitForExistence(timeout: 5), "Enter VR is off screen after leaving VR. \(describeScreen(app))")
     }
+
+    func testFunhouseExperimentOpens() {
+        let app = launchApp()
+
+        openExperiment("funhouse", title: "Funhouse", in: app)
+
+        XCTAssertTrue(app.navigationBars["Funhouse"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["funhouseShutterButton"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["funhouseAirPlayButton"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["funhouseCategory-faces"].waitForExistence(timeout: 5))
+        app.buttons["funhouseCategory-faces"].tap()
+        XCTAssertTrue(app.buttons["funhouseFilter-bigEyes"].waitForExistence(timeout: 5))
+    }
 }

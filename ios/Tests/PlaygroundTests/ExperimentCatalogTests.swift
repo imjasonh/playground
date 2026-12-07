@@ -67,4 +67,8 @@ final class ExperimentCatalogTests: XCTestCase {
     func testIncludesMCULab() {
         XCTAssertTrue(ExperimentCatalog.all.contains { $0.id == "mcu-lab" })
     }
+
+    func testIncludesFunhouse() {
+        XCTAssertTrue(ExperimentCatalog.all.contains { $0.id == "funhouse" })
+    }
 }
