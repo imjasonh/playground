@@ -5,5 +5,6 @@ import {generatePuzzle} from './patches.js';
 
 self.addEventListener('message', (event) => {
   const {key, level, seed} = event.data;
-  self.postMessage({key, puzzle: generatePuzzle(level, seed)});
+  const {solution: _solution, ...puzzle} = generatePuzzle(level, seed);
+  self.postMessage({key, puzzle});
 });

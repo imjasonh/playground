@@ -300,7 +300,6 @@ function render() {
     }
   }
   const clueByCell = new Map(clues.map((c) => [c.row * size + c.col, c]));
-  const wrongClueId = hint?.rule === 'wrong' ? hint.clueId : -1;
 
   for (let i = 0; i < cells.length; i += 1) {
     const r = Math.floor(i / size);
@@ -308,8 +307,7 @@ function render() {
     const cell = cells[i];
     const id = owner[i];
     const hasPatch = id >= 0;
-    const isWrong = hasPatch && id === wrongClueId;
-    if (hasPatch && !isWrong) {
+    if (hasPatch) {
       cell.style.setProperty('--patch-bg', `var(--r${clues[id].color})`);
     } else {
       cell.style.removeProperty('--patch-bg');
@@ -326,7 +324,6 @@ function render() {
     cell.classList.toggle('edge-left', leftDiff);
     cell.classList.toggle('edge-right', rightDiff);
     cell.classList.toggle('edge-bottom', bottomDiff);
-    cell.classList.toggle('wrong', isWrong);
     cell.classList.toggle('focused', i === state.cursor);
 
     const parts = [`Row ${r + 1}`, `column ${c + 1}`];
@@ -365,7 +362,7 @@ function render() {
   if (hint) {
     hintBoxEl.hidden = false;
     positionBox(hintBoxEl, size, hint.rect);
-    hintBoxEl.classList.toggle('wrong', hint.rule === 'wrong');
+    hintBoxEl.classList.toggle('blocked', hint.rule === 'blocked');
   } else {
     hintBoxEl.hidden = true;
   }
