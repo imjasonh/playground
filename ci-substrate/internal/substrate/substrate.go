@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
@@ -83,6 +84,9 @@ type Actors struct {
 	template    string
 	envTemplate string
 	policy      *ateapi.EgressPolicy
+
+	mu        sync.Mutex
+	hasPolicy map[string]bool
 }
 
 // NewActors returns an adapter that creates actors in atespace from template
@@ -97,7 +101,13 @@ func NewActors(ctx context.Context, client ateapi.ControlClient, atespace, templ
 	if _, err := client.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{ActorTemplate: &ateapi.ObjectRef{Atespace: atespace, Name: template}}); err != nil {
 		return nil, fmt.Errorf("actor template %s/%s: %w", atespace, template, err)
 	}
-	return &Actors{client: client, atespace: atespace, template: template, policy: policy}, nil
+	return &Actors{
+		client:    client,
+		atespace:  atespace,
+		template:  template,
+		policy:    policy,
+		hasPolicy: map[string]bool{},
+	}, nil
 }
 
 // SetEnvTemplate configures the ActorTemplate used by CreateFromTag.
@@ -236,6 +246,16 @@ func (a *Actors) create(ctx context.Context, name, sourceTag string) error {
 	if _, err := a.client.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: actor}); err != nil && status.Code(err) != codes.AlreadyExists {
 		return err
 	}
+	if err := a.ensureEgressPolicy(ctx, name); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.hasPolicy[name] = true
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *Actors) ensureEgressPolicy(ctx context.Context, name string) error {
 	policy := &ateapi.EgressPolicy{
 		Metadata: &ateapi.ResourceMetadata{Atespace: a.atespace, Name: "default"},
 		Rules:    a.policy.GetRules(),
@@ -247,8 +267,22 @@ func (a *Actors) create(ctx context.Context, name, sourceTag string) error {
 }
 
 // Resume starts the actor from its snapshot, or from the image the first
-// time.
+// time. If this process has not yet confirmed the actor's egress policy
+// (either because an earlier Create failed after CreateActor or because the
+// pool restarted), Resume ensures the policy exists first so the actor never
+// runs without egress.
 func (a *Actors) Resume(ctx context.Context, name string) error {
+	a.mu.Lock()
+	confirmed := a.hasPolicy[name]
+	a.mu.Unlock()
+	if !confirmed {
+		if err := a.ensureEgressPolicy(ctx, name); err != nil {
+			return err
+		}
+		a.mu.Lock()
+		a.hasPolicy[name] = true
+		a.mu.Unlock()
+	}
 	_, err := a.client.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: a.ref(name)})
 	return err
 }
@@ -270,7 +304,12 @@ func (a *Actors) Revert(ctx context.Context, name string) error {
 func (a *Actors) Delete(ctx context.Context, name string) error {
 	_, err := a.client.DeleteActor(ctx, &ateapi.DeleteActorRequest{Actor: a.ref(name)})
 	if status.Code(err) == codes.NotFound {
-		return nil
+		err = nil
+	}
+	if err == nil {
+		a.mu.Lock()
+		delete(a.hasPolicy, name)
+		a.mu.Unlock()
 	}
 	return err
 }

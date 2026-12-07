@@ -21,9 +21,9 @@ import (
 
 // Scaler reads and sets one WorkerPool's replicas.
 type Scaler struct {
-	client    *http.Client
-	url       string
-	tokenFile string
+	client *http.Client
+	url    string
+	token  func() (string, error)
 }
 
 // New returns a Scaler for the WorkerPool namespace/name on the API server at
@@ -31,13 +31,6 @@ type Scaler struct {
 // the bearer token in tokenFile, read on every request so a rotated projected
 // token takes effect without a restart.
 func New(host, port, caFile, tokenFile, workerPool string) (*Scaler, error) {
-	namespace, name, ok := strings.Cut(workerPool, "/")
-	if !ok || namespace == "" || name == "" || strings.Contains(name, "/") {
-		return nil, fmt.Errorf("workerpool: %q is not namespace/name", workerPool)
-	}
-	if host == "" || port == "" {
-		return nil, fmt.Errorf("workerpool: no API server address (host %q, port %q)", host, port)
-	}
 	pem, err := os.ReadFile(caFile)
 	if err != nil {
 		return nil, err
@@ -46,18 +39,42 @@ func New(host, port, caFile, tokenFile, workerPool string) (*Scaler, error) {
 	if !roots.AppendCertsFromPEM(pem) {
 		return nil, fmt.Errorf("workerpool: %s holds no certificates", caFile)
 	}
+	client := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}},
+	}
+	token := func() (string, error) {
+		b, err := os.ReadFile(tokenFile)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	return NewWithClient(client, host, port, token, workerPool)
+}
+
+// NewWithClient returns a Scaler that sends requests through client and reads
+// the bearer token from token on every request.
+func NewWithClient(client *http.Client, host, port string, token func() (string, error), workerPool string) (*Scaler, error) {
+	namespace, name, ok := strings.Cut(workerPool, "/")
+	if !ok || namespace == "" || name == "" || strings.Contains(name, "/") {
+		return nil, fmt.Errorf("workerpool: %q is not namespace/name", workerPool)
+	}
+	if host == "" || port == "" {
+		return nil, fmt.Errorf("workerpool: no API server address (host %q, port %q)", host, port)
+	}
+	if client == nil || token == nil {
+		return nil, fmt.Errorf("workerpool: client and token provider are required")
+	}
 	u := url.URL{
 		Scheme: "https",
 		Host:   net.JoinHostPort(host, port),
 		Path:   fmt.Sprintf("/apis/ate.dev/v1/namespaces/%s/workerpools/%s/scale", namespace, name),
 	}
 	return &Scaler{
-		client: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}},
-		},
-		url:       u.String(),
-		tokenFile: tokenFile,
+		client: client,
+		url:    u.String(),
+		token:  token,
 	}, nil
 }
 
@@ -89,7 +106,7 @@ func (s *Scaler) Scale(ctx context.Context, replicas int) error {
 }
 
 func (s *Scaler) do(ctx context.Context, method string, body []byte, out any) error {
-	token, err := os.ReadFile(s.tokenFile)
+	token, err := s.token()
 	if err != nil {
 		return err
 	}
@@ -97,7 +114,7 @@ func (s *Scaler) do(ctx context.Context, method string, body []byte, out any) er
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/merge-patch+json")
