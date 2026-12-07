@@ -3,12 +3,14 @@ package uatu
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -98,6 +100,57 @@ func besEventReq(instance, buildID, invID string, seq int64, payload []byte) *bu
 	}
 }
 
+func makeSimJWT(exp time.Time, gen int) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	payloadBytes, _ := json.Marshal(map[string]any{"sub": fmt.Sprintf("cas-gen-%d", gen), "exp": exp.Unix()})
+	payload := base64.RawURLEncoding.EncodeToString(payloadBytes)
+	return hdr + "." + payload + ".sig"
+}
+
+type simMetadataTransport struct {
+	t        *testing.T
+	audience string
+
+	mu            sync.Mutex
+	gen           int
+	currentTok    string
+	failFirstCall bool
+	calls         int
+	sawMeta503    bool
+}
+
+func (m *simMetadataTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	uatu.Always(m.t, "metadata_flavor_google", req.Header.Get("Metadata-Flavor") == "Google",
+		"Metadata-Flavor = %q, want Google", req.Header.Get("Metadata-Flavor"))
+	uatu.Always(m.t, "metadata_audience_matches", req.URL.Query().Get("audience") == m.audience,
+		"metadata audience = %q, want %q", req.URL.Query().Get("audience"), m.audience)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if m.failFirstCall && m.calls == 1 {
+		m.sawMeta503 = true
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Body:       io.NopCloser(strings.NewReader("metadata temporarily unavailable")),
+			Header:     make(http.Header),
+		}, nil
+	}
+	m.gen++
+	m.currentTok = makeSimJWT(time.Now().Add(time.Hour), m.gen)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(m.currentTok)),
+		Header:     make(http.Header),
+	}, nil
+}
+
+func (m *simMetadataTransport) validToken(tok string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return tok != "" && tok == m.currentTok
+}
+
 type webhookFaultMode int
 
 const (
@@ -106,13 +159,13 @@ const (
 	faultTransient429
 	faultTransportErr
 	faultTimeout
+	faultStale401
 	faultPermanent400
 )
 
 type simWebhookTransport struct {
 	t      *testing.T
-	secret string
-	bearer string
+	meta   *simMetadataTransport
 	source string
 
 	mu            sync.Mutex
@@ -120,10 +173,12 @@ type simWebhookTransport struct {
 	attemptsByID  map[string]int
 	deliveredByID map[string]*bes.InvocationRecord
 	deliveryCount map[string]int
+	firstTokByID  map[string]string
 	pauseCh       chan struct{} // when non-nil, RoundTrip waits on it or ctx.Done
 
 	sawRetryRecovered bool
 	saw400NoRetry     bool
+	saw401Refreshed   bool
 	sawTimeoutRetry   bool
 	saw429Retry       bool
 	sawTransportRetry bool
@@ -136,7 +191,7 @@ func (s *simWebhookTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 	_ = req.Body.Close()
 
-	// Check CloudEvents 1.0 and auth invariants on every attempt.
+	// Check CloudEvents 1.0 and OIDC bearer invariants on every attempt.
 	uatu.Always(s.t, "webhook_method_post", req.Method == http.MethodPost,
 		"webhook method = %q, want POST", req.Method)
 	uatu.Always(s.t, "webhook_content_type_json", req.Header.Get("Content-Type") == "application/json",
@@ -147,10 +202,9 @@ func (s *simWebhookTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		"ce-type = %q", req.Header.Get("ce-type"))
 	uatu.Always(s.t, "webhook_ce_source", req.Header.Get("ce-source") == s.source,
 		"ce-source = %q, want %q", req.Header.Get("ce-source"), s.source)
-	uatu.Always(s.t, "webhook_bearer_auth", req.Header.Get("Authorization") == "Bearer "+s.bearer,
-		"Authorization = %q", req.Header.Get("Authorization"))
-	uatu.Always(s.t, "webhook_hmac_valid", bes.VerifySignature(s.secret, body, req.Header.Get(bes.SignatureHeader)),
-		"HMAC signature verification failed")
+	gotTok, hasBearer := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	uatu.Always(s.t, "webhook_oidc_bearer_valid", hasBearer && s.meta.validToken(gotTok),
+		"Authorization header missing or invalid OIDC token")
 
 	var rec bes.InvocationRecord
 	err = json.Unmarshal(body, &rec)
@@ -204,6 +258,18 @@ func (s *simWebhookTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			Body:       io.NopCloser(bytes.NewReader(nil)),
 			Header:     make(http.Header),
 		}, nil
+	case faultStale401:
+		if attempt == 1 {
+			s.firstTokByID[ceID] = gotTok
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		uatu.Always(s.t, "webhook_401_refreshed_token", gotTok != s.firstTokByID[ceID],
+			"ce-id %q retried after 401 without refreshing OIDC token", ceID)
+		s.saw401Refreshed = true
 	case faultTransient503:
 		if attempt == 1 {
 			return &http.Response{
@@ -253,18 +319,19 @@ func (s *simWebhookTransport) RoundTrip(req *http.Request) (*http.Response, erro
 }
 
 // TestUatuBESWebhookAndLifecycle exercises bes.Server and bes.WebhookEmitter
-// under multi-tenant colliding invocation IDs, BEP BuildMetadata persistence,
-// trailing/concurrent lifecycle events, webhook transient/permanent faults,
-// queue saturation backpressure, and concurrent Close shutdown drain.
+// with GCP OIDC ID token auth under multi-tenant colliding invocation IDs, BEP
+// BuildMetadata persistence, trailing lifecycle deduplication, metadata-server
+// and webhook transient/permanent faults, 401 forced token refresh, queue
+// saturation backpressure, and concurrent Close shutdown drain.
 func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 	const (
-		instA  = "tenant-a"
-		instB  = "tenant-b"
-		tokA   = "tok-a"
-		tokB   = "tok-b"
-		secret = "uatu-webhook-secret"
-		bearer = "uatu-bearer-token"
-		source = "ci-substrate/uatu-cas"
+		instA      = "tenant-a"
+		instB      = "tenant-b"
+		tokA       = "tok-a"
+		tokB       = "tok-b"
+		source     = "ci-substrate/uatu-cas"
+		webhookURL = "https://reconciler.example.test/bes"
+		audience   = "https://reconciler.example.test"
 	)
 
 	reg := tenant.NewRegistry()
@@ -274,22 +341,31 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 	invTracker := invocation.New(time.Minute)
 	srv := bes.NewMemory(reg, invTracker)
 
+	meta := &simMetadataTransport{
+		t:             t,
+		audience:      audience,
+		failFirstCall: true,
+	}
+	tokSrc, err := bes.NewGCPIDTokenSourceWithBaseURL(audience, "http://metadata.example.test", &http.Client{Transport: meta})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	transport := &simWebhookTransport{
 		t:             t,
-		secret:        secret,
-		bearer:        bearer,
+		meta:          meta,
 		source:        source,
 		faultByID:     map[string]webhookFaultMode{},
 		attemptsByID:  map[string]int{},
 		deliveredByID: map[string]*bes.InvocationRecord{},
 		deliveryCount: map[string]int{},
+		firstTokByID:  map[string]string{},
 	}
 
 	emitter, err := bes.NewWebhookEmitter(bes.WebhookConfig{
-		URL:          "https://reconciler.example.test/bes",
+		URL:          webhookURL,
 		Source:       source,
-		Secret:       secret,
-		BearerToken:  bearer,
+		TokenSource:  tokSrc,
 		Timeout:      25 * time.Millisecond,
 		MaxAttempts:  3,
 		RetryBackoff: 2 * time.Millisecond,
@@ -307,7 +383,7 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 			besEncodeString(3, "8.4.2"),
 			besEncodeString(5, "test"),
 		))
-		meta := besEncodeMsg(26, besConcat(
+		metaEv := besEncodeMsg(26, besConcat(
 			besEncodeMsg(1, besConcat(besEncodeString(1, "WORKQUEUE_KEY"), besEncodeString(2, wkKey))),
 			besEncodeMsg(1, besConcat(besEncodeString(1, "TENANT"), besEncodeString(2, inst))),
 		))
@@ -319,7 +395,7 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 			ctx: incomingTenantCtx(t.Context(), tok),
 			reqs: []*buildpb.PublishBuildToolEventStreamRequest{
 				besEventReq(inst, "b-"+invID, invID, 1, started),
-				besEventReq(inst, "b-"+invID, invID, 2, meta),
+				besEventReq(inst, "b-"+invID, invID, 2, metaEv),
 				besEventReq(inst, "b-"+invID, invID, 3, finished),
 			},
 		}
@@ -333,11 +409,13 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 		faultTransient429,
 		faultTransportErr,
 		faultTimeout,
+		faultStale401,
 		faultPermanent400,
 	}
+	const batchCount = 14
 	var sawCrossTenantDenied bool
 	var sawLifecycleDeduped bool
-	for i := range 12 {
+	for i := range batchCount {
 		invID := fmt.Sprintf("shared-inv-%d", i)
 		modeA := faultModes[i%len(faultModes)]
 		modeB := faultModes[uatu.Intn(len(faultModes))]
@@ -423,7 +501,7 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 	for time.Now().Before(deadline) {
 		transport.mu.Lock()
 		done := true
-		for i := range 12 {
+		for i := range batchCount {
 			idA := fmt.Sprintf("%s/shared-inv-%d", instA, i)
 			if transport.attemptsByID[idA] == 0 {
 				done = false
@@ -478,7 +556,14 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 	ok := true
 	emitter.Emit(&bes.InvocationRecord{InvocationID: "after-close", Instance: instA, Success: &ok})
 
-	// Verify delivered payloads match tenant metadata and at-most-once counts.
+	// Verify delivered payloads match tenant metadata and OIDC tokens were cached.
+	meta.mu.Lock()
+	metaCalls := meta.calls
+	sawMeta503 := meta.sawMeta503
+	meta.mu.Unlock()
+	uatu.Always(t, "oidc_token_cached_across_requests", metaCalls < batchCount+burstCount,
+		"metadata server called %d times for %d+ events (token not cached)", metaCalls, batchCount+burstCount)
+
 	transport.mu.Lock()
 	sawDrop := 0
 	for i := range burstCount {
@@ -486,7 +571,7 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 			sawDrop++
 		}
 	}
-	for i := range 12 {
+	for i := range batchCount {
 		idA := fmt.Sprintf("%s/shared-inv-%d", instA, i)
 		modeA := faultModes[i%len(faultModes)]
 		if modeA == faultPermanent400 {
@@ -505,6 +590,7 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 	}
 	sawRetry := transport.sawRetryRecovered
 	saw400 := transport.saw400NoRetry
+	saw401 := transport.saw401Refreshed
 	sawTimeout := transport.sawTimeoutRetry
 	saw429 := transport.saw429Retry
 	sawTransport := transport.sawTransportRetry
@@ -512,6 +598,8 @@ func TestUatuBESWebhookAndLifecycle(t *testing.T) {
 
 	uatu.Sometimes("bes_webhook_retry_recovered", sawRetry)
 	uatu.Sometimes("bes_webhook_400_no_retry", saw400)
+	uatu.Sometimes("bes_webhook_401_token_refreshed", saw401)
+	uatu.Sometimes("bes_webhook_metadata_503_recovered", sawMeta503)
 	uatu.Sometimes("bes_webhook_timeout_retried", sawTimeout)
 	uatu.Sometimes("bes_webhook_429_retried", saw429)
 	uatu.Sometimes("bes_webhook_transport_err_retried", sawTransport)

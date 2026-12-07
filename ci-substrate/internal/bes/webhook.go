@@ -3,9 +3,6 @@ package bes
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,10 +28,6 @@ const (
 	// BES invocation is finalized.
 	EventTypeInvocationFinished = "dev.ci-substrate.bes.invocation.finished"
 
-	// SignatureHeader carries the HMAC-SHA256 signature of the HTTP request
-	// body as "sha256=<hex>" when WebhookConfig.Secret is configured.
-	SignatureHeader = "X-CI-Substrate-Signature-256"
-
 	// DefaultWebhookSource is the default CloudEvents ce-source attribute.
 	DefaultWebhookSource = "ci-substrate/cas"
 
@@ -53,10 +46,9 @@ type WebhookConfig struct {
 	URL string
 	// Source is the CloudEvents ce-source attribute. Defaults to DefaultWebhookSource.
 	Source string
-	// Secret, when non-empty, signs each payload with HMAC-SHA256 in SignatureHeader.
-	Secret string
-	// BearerToken, when non-empty, sets Authorization: Bearer <token>.
-	BearerToken string
+	// TokenSource, when non-nil, supplies short-lived OIDC/bearer tokens sent
+	// in Authorization: Bearer <token> (e.g. GCPIDTokenSource or FileTokenSource).
+	TokenSource TokenSource
 	// Timeout bounds each delivery attempt. Defaults to DefaultWebhookTimeout.
 	Timeout time.Duration
 	// MaxAttempts bounds delivery attempts per event. Defaults to 3.
@@ -205,13 +197,18 @@ func (w *WebhookEmitter) deliver(rec *InvocationRecord) {
 	defer span.End()
 
 	backoff := w.cfg.RetryBackoff
-	var lastErr error
+	var (
+		lastErr      error
+		forceRefresh bool
+		refreshed    bool
+	)
 	for attempt := 1; attempt <= w.cfg.MaxAttempts; attempt++ {
 		if attempt > 1 {
 			time.Sleep(backoff)
 			backoff *= 2
 		}
-		statusCode, retryable, err := w.sendOnce(spanCtx, rec, outcome, eventTime, body)
+		statusCode, retryable, err := w.sendOnce(spanCtx, rec, outcome, eventTime, body, forceRefresh)
+		forceRefresh = false
 		if err == nil {
 			span.SetAttributes(attribute.Int("http.response.status_code", statusCode))
 			w.recordOutcome(rec.Instance, "ok")
@@ -221,6 +218,11 @@ func (w *WebhookEmitter) deliver(rec *InvocationRecord) {
 			return
 		}
 		lastErr = err
+		if statusCode == http.StatusUnauthorized && w.cfg.TokenSource != nil && !refreshed {
+			forceRefresh = true
+			refreshed = true
+			continue
+		}
 		if !retryable {
 			break
 		}
@@ -233,9 +235,17 @@ func (w *WebhookEmitter) deliver(rec *InvocationRecord) {
 		"invocation", rec.InvocationID, "instance", rec.Instance, "err", lastErr)
 }
 
-func (w *WebhookEmitter) sendOnce(ctx context.Context, rec *InvocationRecord, outcome string, eventTime time.Time, body []byte) (statusCode int, retryable bool, err error) {
+func (w *WebhookEmitter) sendOnce(ctx context.Context, rec *InvocationRecord, outcome string, eventTime time.Time, body []byte, forceRefresh bool) (statusCode int, retryable bool, err error) {
 	reqCtx, cancel := context.WithTimeout(ctx, w.cfg.Timeout)
 	defer cancel()
+
+	var bearer string
+	if w.cfg.TokenSource != nil {
+		bearer, err = w.cfg.TokenSource.Token(reqCtx, forceRefresh)
+		if err != nil {
+			return 0, true, fmt.Errorf("obtaining webhook auth token: %w", err)
+		}
+	}
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, w.cfg.URL, bytes.NewReader(body))
 	if err != nil {
@@ -252,11 +262,8 @@ func (w *WebhookEmitter) sendOnce(ctx context.Context, rec *InvocationRecord, ou
 	req.Header.Set("ce-outcome", outcome)
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
-	if w.cfg.Secret != "" {
-		req.Header.Set(SignatureHeader, SignPayload(w.cfg.Secret, body))
-	}
-	if w.cfg.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+w.cfg.BearerToken)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 
 	resp, err := w.client.Do(req)
@@ -280,31 +287,4 @@ func (w *WebhookEmitter) recordOutcome(instance, outcome string) {
 		telemetry.AttrInstance.String(instance),
 		telemetry.AttrOutcome.String(outcome),
 	))
-}
-
-// SignPayload returns the SignatureHeader value ("sha256=<hex>") for body
-// computed with HMAC-SHA256 using secret.
-func SignPayload(secret string, body []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(body)
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
-}
-
-// VerifySignature reports whether sigHeader matches the HMAC-SHA256 signature
-// of body under secret.
-func VerifySignature(secret string, body []byte, sigHeader string) bool {
-	if secret == "" {
-		return false
-	}
-	gotHex, ok := strings.CutPrefix(sigHeader, "sha256=")
-	if !ok {
-		return false
-	}
-	got, err := hex.DecodeString(gotHex)
-	if err != nil {
-		return false
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(body)
-	return hmac.Equal(got, mac.Sum(nil))
 }

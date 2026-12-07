@@ -58,22 +58,25 @@ curl -H "x-ci-substrate-tenant: <TOKEN>" \
 ```
 
 Configure `cas` to emit CloudEvents 1.0 completion webhooks (for example to a
-CloudEvents broker or a `go-driftlessaf` reconciler):
+CloudEvents broker or a `go-driftlessaf` reconciler on Cloud Run):
 
 | Environment variable | Purpose |
 |---|---|
 | `BES_WEBHOOK_URL` | Target HTTP(S) URL for `dev.ci-substrate.bes.invocation.finished` CloudEvents (disabled when empty). |
-| `BES_WEBHOOK_SECRET` | Optional HMAC-SHA256 shared secret; adds `X-CI-Substrate-Signature-256: sha256=<hex>`. |
-| `BES_WEBHOOK_BEARER_TOKEN` | Optional bearer token sent in `Authorization: Bearer <token>`. |
+| `BES_WEBHOOK_AUTH` | Authentication mode: `none` (default), `gcp` (fetches short-lived Google-signed OIDC ID tokens from the GKE Workload Identity metadata server), or `file` (reads a rotating projected Kubernetes ServiceAccount JWT from disk). |
+| `BES_WEBHOOK_AUDIENCE` | Target OIDC audience for `BES_WEBHOOK_AUTH=gcp` (defaults to `scheme://host` of `BES_WEBHOOK_URL`, matching Cloud Run IAM). |
+| `BES_WEBHOOK_TOKEN_FILE` | Path to the rotating bearer token file when `BES_WEBHOOK_AUTH=file`. |
 | `BES_WEBHOOK_SOURCE` | CloudEvents `ce-source` attribute (default `ci-substrate/cas`). |
 | `BES_WEBHOOK_TIMEOUT` | Per-attempt HTTP timeout (default `10s`). |
 
 Each webhook sends `ce-specversion: 1.0`, `ce-type`, `ce-source`,
 `ce-id` (`<instance>/<invocation_id>`), `ce-subject` (`<invocation_id>`),
 `ce-time`, `ce-instance`, `ce-outcome` (`ok`, `failed`, or `unknown`), and
-W3C `traceparent` / `tracestate` headers parented on the build's trace. Delivery
-is asynchronous with bounded queuing, retries on 5xx / 429 / network errors,
-and graceful drain on shutdown.
+W3C `traceparent` / `tracestate` headers parented on the build's trace. When
+`BES_WEBHOOK_AUTH` is `gcp` or `file`, tokens are cached until shortly before
+their JWT `exp` claim and refreshed automatically on HTTP `401`. Delivery is
+asynchronous with bounded queuing, retries on 5xx / 429 / network errors, and
+graceful drain on shutdown.
 
 For Bazel's client-side JSON trace profile (`--profile=command.profile.gz`),
 the scheduler and runner populate every `ExecutedActionMetadata` stage

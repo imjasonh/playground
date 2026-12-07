@@ -2,10 +2,13 @@ package bes
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -270,6 +273,13 @@ func TestDecodeMalformedBuildFinished(t *testing.T) {
 	_ = decodeBazelEvent(encodeMsg(26, encodeMsg(1, badMeta)))
 }
 
+func makeTestJWT(exp time.Time, sub string) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	payloadBytes, _ := json.Marshal(map[string]any{"sub": sub, "exp": exp.Unix()})
+	payload := base64.RawURLEncoding.EncodeToString(payloadBytes)
+	return hdr + "." + payload + ".sig"
+}
+
 func TestBESWebhookCloudEventAndBuildMetadata(t *testing.T) {
 	type received struct {
 		header http.Header
@@ -294,11 +304,31 @@ func TestBESWebhookCloudEventAndBuildMetadata(t *testing.T) {
 	}))
 	t.Cleanup(whSrv.Close)
 
+	wantTok := makeTestJWT(time.Now().Add(time.Hour), "cas@project.iam.gserviceaccount.com")
+	var metaCalls atomic.Int32
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metaCalls.Add(1)
+		if r.Header.Get("Metadata-Flavor") != "Google" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.Query().Get("audience") != whSrv.URL {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(wantTok))
+	}))
+	t.Cleanup(metaSrv.Close)
+
+	tokSrc, err := NewGCPIDTokenSourceWithBaseURL(whSrv.URL, metaSrv.URL, metaSrv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	emitter, err := NewWebhookEmitter(WebhookConfig{
 		URL:          whSrv.URL,
 		Source:       "ci-substrate/test-cas",
-		Secret:       "super-secret",
-		BearerToken:  "tok-webhook",
+		TokenSource:  tokSrc,
 		RetryBackoff: 5 * time.Millisecond,
 	})
 	if err != nil {
@@ -401,6 +431,9 @@ func TestBESWebhookCloudEventAndBuildMetadata(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("received %d webhook events, want 1", len(events))
 	}
+	if metaCalls.Load() != 1 {
+		t.Errorf("metadata server calls = %d, want 1", metaCalls.Load())
+	}
 	ev := <-events
 	if got := ev.header.Get("Content-Type"); got != "application/json" {
 		t.Errorf("Content-Type = %q, want application/json", got)
@@ -429,11 +462,8 @@ func TestBESWebhookCloudEventAndBuildMetadata(t *testing.T) {
 	if got := ev.header.Get("ce-time"); got == "" {
 		t.Error("ce-time is empty")
 	}
-	if got := ev.header.Get("Authorization"); got != "Bearer tok-webhook" {
-		t.Errorf("Authorization = %q, want Bearer tok-webhook", got)
-	}
-	if sig := ev.header.Get(SignatureHeader); !VerifySignature("super-secret", ev.body, sig) {
-		t.Errorf("VerifySignature failed for header %q", sig)
+	if got := ev.header.Get("Authorization"); got != "Bearer "+wantTok {
+		t.Errorf("Authorization = %q, want Bearer %q", got, wantTok)
 	}
 
 	var rec InvocationRecord
@@ -504,28 +534,74 @@ func TestWebhookRetryAndNoRetryOnClientError(t *testing.T) {
 	}
 }
 
-func TestWebhookConfigValidationAndSignature(t *testing.T) {
+func TestWebhook401RefreshesFileToken(t *testing.T) {
+	tokFile := filepath.Join(t.TempDir(), "token")
+	tok1 := makeTestJWT(time.Now().Add(time.Hour), "sa-1")
+	tok2 := makeTestJWT(time.Now().Add(time.Hour), "sa-2")
+	if err := os.WriteFile(tokFile, []byte(tok1+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			if r.Header.Get("Authorization") != "Bearer "+tok1 {
+				t.Errorf("attempt 1 Authorization = %q, want tok1", r.Header.Get("Authorization"))
+			}
+			// Simulate kubelet rotating the projected token file before retry.
+			_ = os.WriteFile(tokFile, []byte(tok2+"\n"), 0o600)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+tok2 {
+			t.Errorf("attempt 2 Authorization = %q, want tok2", r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(whSrv.Close)
+
+	src, err := NewFileTokenSource(tokFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter, err := NewWebhookEmitter(WebhookConfig{
+		URL:          whSrv.URL,
+		TokenSource:  src,
+		MaxAttempts:  3,
+		RetryBackoff: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := true
+	emitter.Emit(&InvocationRecord{InvocationID: "inv-401", Instance: "tenant-a", Success: &ok})
+	if err := emitter.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Errorf("webhook calls = %d, want 2 (initial 401 + refreshed retry)", got)
+	}
+}
+
+func TestWebhookConfigValidationAndAudience(t *testing.T) {
 	for _, bad := range []string{"", "not-a-url", "ftp://example.com/hook", "https://"} {
 		if _, err := NewWebhookEmitter(WebhookConfig{URL: bad}); err == nil {
 			t.Errorf("NewWebhookEmitter(%q) succeeded, want error", bad)
 		}
+		if _, err := DefaultWebhookAudience(bad); err == nil {
+			t.Errorf("DefaultWebhookAudience(%q) succeeded, want error", bad)
+		}
 	}
-
-	body := []byte(`{"invocation_id":"inv-1"}`)
-	sig := SignPayload("my-secret", body)
-	if !VerifySignature("my-secret", body, sig) {
-		t.Error("VerifySignature rejected valid signature")
+	aud, err := DefaultWebhookAudience("https://reconciler-xyz.a.run.app/bes/events?x=1")
+	if err != nil || aud != "https://reconciler-xyz.a.run.app" {
+		t.Errorf("DefaultWebhookAudience = (%q, %v), want (https://reconciler-xyz.a.run.app, nil)", aud, err)
 	}
-	if VerifySignature("wrong-secret", body, sig) {
-		t.Error("VerifySignature accepted wrong secret")
+	if _, err := NewGCPIDTokenSource("", nil); err == nil {
+		t.Error("NewGCPIDTokenSource empty audience succeeded, want error")
 	}
-	if VerifySignature("my-secret", []byte(`{"invocation_id":"inv-2"}`), sig) {
-		t.Error("VerifySignature accepted tampered body")
-	}
-	if VerifySignature("", body, sig) {
-		t.Error("VerifySignature accepted empty secret")
-	}
-	if VerifySignature("my-secret", body, "invalid") {
-		t.Error("VerifySignature accepted malformed header")
+	if _, err := NewFileTokenSource(""); err == nil {
+		t.Error("NewFileTokenSource empty path succeeded, want error")
 	}
 }

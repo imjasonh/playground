@@ -75,11 +75,15 @@ type config struct {
 	ActorJWTAudience string `env:"ACTOR_JWT_AUDIENCE, default=cas.ci-substrate.svc.cluster.local"`
 	ActorJWTCAFile   string `env:"ACTOR_JWT_CA_FILE"`
 	// BES completion CloudEvents webhook; disabled when BESWebhookURL is empty.
-	BESWebhookURL         string        `env:"BES_WEBHOOK_URL"`
-	BESWebhookSecret      string        `env:"BES_WEBHOOK_SECRET"`
-	BESWebhookBearerToken string        `env:"BES_WEBHOOK_BEARER_TOKEN"`
-	BESWebhookSource      string        `env:"BES_WEBHOOK_SOURCE, default=ci-substrate/cas"`
-	BESWebhookTimeout     time.Duration `env:"BES_WEBHOOK_TIMEOUT, default=10s"`
+	// BESWebhookAuth selects authentication: "none" (default), "gcp" (GKE
+	// Workload Identity metadata server OIDC ID token), or "file" (projected
+	// Kubernetes ServiceAccount token file).
+	BESWebhookURL       string        `env:"BES_WEBHOOK_URL"`
+	BESWebhookAuth      string        `env:"BES_WEBHOOK_AUTH, default=none"`
+	BESWebhookAudience  string        `env:"BES_WEBHOOK_AUDIENCE"`
+	BESWebhookTokenFile string        `env:"BES_WEBHOOK_TOKEN_FILE"`
+	BESWebhookSource    string        `env:"BES_WEBHOOK_SOURCE, default=ci-substrate/cas"`
+	BESWebhookTimeout   time.Duration `env:"BES_WEBHOOK_TIMEOUT, default=10s"`
 }
 
 func main() {
@@ -146,11 +150,37 @@ func main() {
 	}
 	var besWebhook *bes.WebhookEmitter
 	if c.BESWebhookURL != "" {
+		var tokSrc bes.TokenSource
+		switch c.BESWebhookAuth {
+		case "", "none":
+		case "gcp":
+			aud := c.BESWebhookAudience
+			if aud == "" {
+				aud, err = bes.DefaultWebhookAudience(c.BESWebhookURL)
+				if err != nil {
+					slog.Error("deriving BES webhook OIDC audience", "err", err)
+					os.Exit(1)
+				}
+			}
+			tokSrc, err = bes.NewGCPIDTokenSource(aud, nil)
+			if err != nil {
+				slog.Error("configuring BES GCP OIDC token source", "err", err)
+				os.Exit(1)
+			}
+		case "file":
+			tokSrc, err = bes.NewFileTokenSource(c.BESWebhookTokenFile)
+			if err != nil {
+				slog.Error("configuring BES file token source", "err", err)
+				os.Exit(1)
+			}
+		default:
+			slog.Error("unknown BES_WEBHOOK_AUTH mode", "auth", c.BESWebhookAuth)
+			os.Exit(1)
+		}
 		besWebhook, err = bes.NewWebhookEmitter(bes.WebhookConfig{
 			URL:         c.BESWebhookURL,
 			Source:      c.BESWebhookSource,
-			Secret:      c.BESWebhookSecret,
-			BearerToken: c.BESWebhookBearerToken,
+			TokenSource: tokSrc,
 			Timeout:     c.BESWebhookTimeout,
 		})
 		if err != nil {
@@ -158,7 +188,7 @@ func main() {
 			os.Exit(1)
 		}
 		besSrv.SetWebhook(besWebhook)
-		slog.Info("BES webhook enabled", "url", c.BESWebhookURL, "source", c.BESWebhookSource)
+		slog.Info("BES webhook enabled", "url", c.BESWebhookURL, "source", c.BESWebhookSource, "auth", c.BESWebhookAuth)
 	}
 	logs := logstream.New(tenants)
 

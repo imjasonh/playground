@@ -6,6 +6,7 @@ go_library(
         "bep.go",
         "bes.go",
         "webhook.go",
+        "webhook_auth.go",
     ],
     importpath = "github.com/imjasonh/playground/ci-substrate/internal/bes",
     visibility = ["//:__subpackages__"],
