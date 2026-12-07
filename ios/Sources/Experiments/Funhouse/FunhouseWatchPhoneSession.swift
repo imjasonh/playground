@@ -1,5 +1,24 @@
 import Foundation
 
+/// Pure validator that rejects stale or out-of-order Watch commands so queued
+/// `WCSession` deliveries can never trigger surprise delayed captures.
+struct FunhouseWatchCommandValidator: Sendable {
+    let maxAgeSeconds: TimeInterval
+    private(set) var lastAcceptedSentAt: Date = .distantPast
+
+    init(maxAgeSeconds: TimeInterval = 15) {
+        self.maxAgeSeconds = maxAgeSeconds
+    }
+
+    mutating func shouldAccept(_ command: FunhouseWatchCommand, now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince(command.sentAt)
+        guard age <= maxAgeSeconds else { return false }
+        guard command.sentAt >= lastAcceptedSentAt else { return false }
+        lastAcceptedSentAt = command.sentAt
+        return true
+    }
+}
+
 /// Phone-side WatchConnectivity bridge for Funhouse.
 /// Pushes active/filter/timer state to the Playground Watch companion and
 /// forwards remote filter switches & photo shutter commands back to `FunhouseSession`.
@@ -11,6 +30,7 @@ final class FunhouseWatchPhoneSession {
 
     private let connectivity = PlaygroundWatchConnectivity.shared
     private var latestState: FunhouseWatchState = .inactive
+    private var commandValidator = FunhouseWatchCommandValidator()
 
     private init() {
         connectivity.register(
@@ -57,6 +77,7 @@ final class FunhouseWatchPhoneSession {
               let command = try? JSONDecoder().decode(FunhouseWatchCommand.self, from: data) else {
             return
         }
+        guard commandValidator.shouldAccept(command) else { return }
         onCommand?(command)
     }
 }

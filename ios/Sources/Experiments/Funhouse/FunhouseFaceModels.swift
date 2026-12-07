@@ -43,12 +43,15 @@ struct FunhouseDetectedFace: Equatable, Sendable {
         )
     }
 
-    /// Eye-line angle in Core Image coordinates (radians).
+    /// Eye-line angle in Core Image coordinates (radians), always in `[-π/2, π/2]`
+    /// regardless of whether the frame is mirrored (front camera) or unmirrored (rear camera).
     var eyeLineAngle: CGFloat {
-        let left = resolvedLeftEye
-        let right = resolvedRightEye
-        let dx = right.x - left.x
-        let dy = right.y - left.y
+        let a = resolvedLeftEye
+        let b = resolvedRightEye
+        let leftMost = a.x <= b.x ? a : b
+        let rightMost = a.x <= b.x ? b : a
+        let dx = rightMost.x - leftMost.x
+        let dy = rightMost.y - leftMost.y
         if hypot(dx, dy) > 1 {
             return atan2(dy, dx)
         }

@@ -305,8 +305,10 @@ final class FunhouseFilterEngine {
 
         let scaleX = dstBox.width / srcBox.width
         let scaleY = dstBox.height / srcBox.height
+        let deltaAngle = targetFace.eyeLineAngle - sourceFace.eyeLineAngle
         let transform = CGAffineTransform(translationX: -srcBox.midX, y: -srcBox.midY)
             .concatenating(CGAffineTransform(scaleX: scaleX, y: scaleY))
+            .concatenating(CGAffineTransform(rotationAngle: deltaAngle))
             .concatenating(CGAffineTransform(translationX: dstBox.midX, y: dstBox.midY))
 
         let warpedFace = source.transformed(by: transform)
@@ -396,10 +398,12 @@ final class FunhouseFilterEngine {
                 let faceW = face.boundingBox.width
                 let faceH = face.boundingBox.height
 
-                // 1. Party Hat above forehead
+                // 1. Party Hat above forehead (offset along tilted head axis)
+                let eyeMid = CGPoint(x: (leftEye.x + rightEye.x) * 0.5, y: (leftEye.y + rightEye.y) * 0.5)
+                let foreheadOffset = faceH * 0.36
                 let foreheadCenter = CGPoint(
-                    x: (leftEye.x + rightEye.x) * 0.5,
-                    y: min(leftEye.y, rightEye.y) - faceH * 0.34
+                    x: eyeMid.x + sin(angle) * foreheadOffset,
+                    y: eyeMid.y - cos(angle) * foreheadOffset
                 )
                 ctx.saveGState()
                 ctx.translateBy(x: foreheadCenter.x, y: foreheadCenter.y)
@@ -433,7 +437,6 @@ final class FunhouseFilterEngine {
                 ctx.restoreGState()
 
                 // 2. Retro Sunglasses across the eyes
-                let eyeMid = CGPoint(x: (leftEye.x + rightEye.x) * 0.5, y: (leftEye.y + rightEye.y) * 0.5)
                 let eyeDist = max(faceW * 0.32, hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y))
                 ctx.saveGState()
                 ctx.translateBy(x: eyeMid.x, y: eyeMid.y)

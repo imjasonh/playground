@@ -179,6 +179,38 @@ final class FunhouseTests: XCTestCase {
         )
     }
 
+    func testEyeLineAngleNeverFlipsUpsideDownForUnmirroredRearCamera() {
+        // Rear camera: anatomical leftEye has larger X than rightEye.
+        let rearFace = FunhouseDetectedFace(
+            boundingBox: CGRect(x: 100, y: 100, width: 100, height: 120),
+            leftEyeCenter: CGPoint(x: 170, y: 175),
+            rightEyeCenter: CGPoint(x: 130, y: 170),
+            noseCenter: nil,
+            mouthCenter: nil,
+            rollRadians: 0
+        )
+        let angle = rearFace.eyeLineAngle
+        XCTAssertLessThan(abs(angle), .pi / 2, "eyeLineAngle must stay in [-pi/2, pi/2] even when leftEye.x > rightEye.x")
+        XCTAssertEqual(angle, atan2(5, 40), accuracy: 0.001)
+    }
+
+    func testWatchCommandValidatorRejectsStaleAndOutOfOrderCommands() {
+        var validator = FunhouseWatchCommandValidator(maxAgeSeconds: 15)
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        let stale = FunhouseWatchCommand.capturePhoto(sentAt: now.addingTimeInterval(-30))
+        XCTAssertFalse(validator.shouldAccept(stale, now: now))
+
+        let fresh = FunhouseWatchCommand.selectFilter(.wavy, sentAt: now.addingTimeInterval(-2))
+        XCTAssertTrue(validator.shouldAccept(fresh, now: now))
+
+        let olderThanLast = FunhouseWatchCommand.capturePhoto(sentAt: now.addingTimeInterval(-5))
+        XCTAssertFalse(validator.shouldAccept(olderThanLast, now: now))
+
+        let newer = FunhouseWatchCommand.capturePhoto(sentAt: now)
+        XCTAssertTrue(validator.shouldAccept(newer, now: now))
+    }
+
     private func makeCheckerboardImage(size: CGSize) -> CIImage {
         let rect = CGRect(origin: .zero, size: size)
         if let filter = CIFilter(

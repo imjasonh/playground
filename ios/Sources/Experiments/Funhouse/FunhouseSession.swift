@@ -51,7 +51,10 @@ final class FunhouseSession: ObservableObject {
     private var orientationObserver: NSObjectProtocol?
     private var countdownTask: Task<Void, Never>?
     private var bannerTask: Task<Void, Never>?
+    private var flashTask: Task<Void, Never>?
     private var isStarted = false
+    private var shouldResumeOnForeground = false
+    private var previousIdleTimerDisabled: Bool?
 
     init() {
         isExternalDisplayConnected = externalDisplay.isExternalDisplayConnected
@@ -68,6 +71,12 @@ final class FunhouseSession: ObservableObject {
     func start() {
         guard !isStarted else { return }
         isStarted = true
+        shouldResumeOnForeground = false
+
+        if previousIdleTimerDisabled == nil {
+            previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+        }
+        UIApplication.shared.isIdleTimerDisabled = true
 
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         updateOrientation(UIDevice.current.orientation)
@@ -118,6 +127,14 @@ final class FunhouseSession: ObservableObject {
         countdownRemaining = nil
         bannerTask?.cancel()
         bannerTask = nil
+        flashTask?.cancel()
+        flashTask = nil
+        showShutterFlash = false
+
+        if let previous = previousIdleTimerDisabled {
+            UIApplication.shared.isIdleTimerDisabled = previous
+            previousIdleTimerDisabled = nil
+        }
 
         if let orientationObserver {
             NotificationCenter.default.removeObserver(orientationObserver)
@@ -130,7 +147,21 @@ final class FunhouseSession: ObservableObject {
         watchBridge.onCommand = nil
         externalDisplay.resetSession()
         pushWatchState(activeOverride: false)
+        previewImage = nil
+        detectedFaceCount = 0
         runState = .idle
+    }
+
+    func handleDidEnterBackground() {
+        guard isStarted else { return }
+        shouldResumeOnForeground = true
+        stop()
+    }
+
+    func handleDidBecomeActive() {
+        guard shouldResumeOnForeground else { return }
+        shouldResumeOnForeground = false
+        start()
     }
 
     func flipCamera() {
@@ -164,6 +195,7 @@ final class FunhouseSession: ObservableObject {
             externalDisplay.countdownRemaining = nil
             return
         }
+        guard !isSavingPhoto else { return }
 
         if countdownEnabled {
             countdownTask = Task { [weak self] in
@@ -214,12 +246,15 @@ final class FunhouseSession: ObservableObject {
     }
 
     private func triggerShutterFlash() {
+        flashTask?.cancel()
         showShutterFlash = true
         externalDisplay.showShutterFlash = true
-        Task { [weak self] in
+        flashTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 160_000_000)
+            guard !Task.isCancelled else { return }
             self?.showShutterFlash = false
             self?.externalDisplay.showShutterFlash = false
+            self?.flashTask = nil
         }
     }
 

@@ -10,6 +10,7 @@ struct FunhouseWatchView: View {
     private let filters = FunhouseFilter.allCases
     @State private var crownIndex: Double = 0
     @State private var selectedIndex: Int = 0
+    @State private var lastLocalSelectionAt: Date = .distantPast
     @State private var feedbackText: String?
     @State private var feedbackTask: Task<Void, Never>?
 
@@ -33,13 +34,14 @@ struct FunhouseWatchView: View {
                     .lineLimit(1)
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Button {
                     stepFilter(by: -1)
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.body.weight(.semibold))
-                        .frame(minWidth: 32, minHeight: 44)
+                        .frame(minWidth: 36, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Previous filter")
@@ -65,7 +67,8 @@ struct FunhouseWatchView: View {
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.body.weight(.semibold))
-                        .frame(minWidth: 32, minHeight: 44)
+                        .frame(minWidth: 36, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Next filter")
@@ -110,16 +113,17 @@ struct FunhouseWatchView: View {
             isHapticFeedbackEnabled: true
         )
         .onAppear {
-            syncSelectionFromPhone(receiver.funhouseState.selectedFilter)
+            syncSelectionFromPhone(receiver.funhouseState.selectedFilter, force: true)
         }
         .onChange(of: crownIndex) { _, newValue in
             let wrapped = normalizedIndex(Int(newValue.rounded()))
             guard wrapped != selectedIndex else { return }
             selectedIndex = wrapped
+            lastLocalSelectionAt = Date()
             receiver.sendFunhouseCommand(.selectFilter(filters[wrapped]))
         }
         .onChange(of: receiver.funhouseState.selectedFilterID) { _, _ in
-            syncSelectionFromPhone(receiver.funhouseState.selectedFilter)
+            syncSelectionFromPhone(receiver.funhouseState.selectedFilter, force: false)
         }
         .onChange(of: receiver.funhouseState.savedPhotoCount) { oldCount, newCount in
             guard newCount > oldCount else { return }
@@ -132,9 +136,13 @@ struct FunhouseWatchView: View {
     @ViewBuilder
     private var shutterButton: some View {
         let button = Button {
-            WKInterfaceDevice.current().play(.click)
-            receiver.sendFunhouseCommand(.capturePhoto())
-            showFeedback(receiver.funhouseState.countdownSeconds > 0 ? "3… 2… 1…" : "Snapping…")
+            if receiver.sendFunhouseCommand(.capturePhoto()) {
+                WKInterfaceDevice.current().play(.click)
+                showFeedback(receiver.funhouseState.countdownSeconds > 0 ? "3… 2… 1…" : "Snapping…")
+            } else {
+                WKInterfaceDevice.current().play(.failure)
+                showFeedback("Open iPhone")
+            }
         } label: {
             Label("Snap", systemImage: "camera.fill")
                 .font(.headline)
@@ -156,12 +164,17 @@ struct FunhouseWatchView: View {
     private func stepFilter(by delta: Int) {
         let next = normalizedIndex(selectedIndex + delta)
         selectedIndex = next
+        lastLocalSelectionAt = Date()
         crownIndex = Double(next)
         WKInterfaceDevice.current().play(.click)
         receiver.sendFunhouseCommand(.selectFilter(filters[next]))
     }
 
-    private func syncSelectionFromPhone(_ filter: FunhouseFilter) {
+    private func syncSelectionFromPhone(_ filter: FunhouseFilter, force: Bool) {
+        // Ignore brief echo bounces while the user is actively spinning the Crown.
+        if !force, Date().timeIntervalSince(lastLocalSelectionAt) < 0.7 {
+            return
+        }
         guard let idx = filters.firstIndex(of: filter), idx != selectedIndex else { return }
         selectedIndex = idx
         crownIndex = Double(idx)

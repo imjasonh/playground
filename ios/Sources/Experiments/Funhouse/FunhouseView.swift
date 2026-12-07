@@ -15,6 +15,7 @@ struct FunhouseView: View {
 
     @StateObject private var session = FunhouseSession()
     @State private var presentedSheet: PresentedSheet?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -60,6 +61,16 @@ struct FunhouseView: View {
         }
         .onAppear { session.start() }
         .onDisappear { session.stop() }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                session.handleDidEnterBackground()
+            case .active:
+                session.handleDidBecomeActive()
+            default:
+                break
+            }
+        }
     }
 
     // MARK: - Stage
@@ -247,7 +258,7 @@ struct FunhouseView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(isSelected ? .black : .white)
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                         .background(
                             isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.ultraThinMaterial),
                             in: Capsule()
