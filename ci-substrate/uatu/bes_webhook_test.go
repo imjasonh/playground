@@ -30,7 +30,7 @@ import (
 
 type inProcBESStream struct {
 	grpc.ServerStream
-	ctx  context.Context
+	ctx  context.Context // pasta:ignore
 	reqs []*buildpb.PublishBuildToolEventStreamRequest
 	idx  int
 	acks []*buildpb.PublishBuildToolEventStreamResponse
