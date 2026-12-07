@@ -182,6 +182,34 @@ describe('rules', () => {
     assert.ok(!touches(5, 4, 5));
     assert.ok(!touches(5, 0, 0));
   });
+
+  test('essential places a star when a unit has 3 open cells and 2 touch', () => {
+    const puzzle = generatePuzzle('twonottouch', 'expert', 1);
+    const tnt = makeShape(puzzle.size, puzzle.stars, puzzle.regions);
+    const state = new Uint8Array(puzzle.size * puzzle.size);
+    const seen = new Set();
+    for (let i = 0; i < state.length; i += 1) {
+      const step = nextStep(tnt, state);
+      if (!step) {
+        break;
+      }
+      seen.add(step.rule);
+      if (step.rule === 'forcing') {
+        assert.ok(step.broken, 'forcing step includes broken unit details');
+        assert.ok(Array.isArray(step.chain), 'forcing step includes chain');
+        assert.ok(step.reason.length > 0, 'forcing step highlights reasons');
+      }
+      step.place.forEach((c) => {
+        state[c] = STAR;
+      });
+      step.clear.forEach((c) => {
+        state[c] = EMPTY;
+      });
+    }
+    assert.ok(seen.has('essential'), 'expert TNT uses essential rule');
+    assert.ok(seen.has('blocks'), 'expert TNT uses blocks rule');
+    assert.ok(seen.has('counting'), 'expert TNT uses counting rule');
+  });
 });
 
 describe('parsing', () => {

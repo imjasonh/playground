@@ -84,6 +84,7 @@ describe('hints', () => {
           assert.notEqual(hint.rule, 'reveal');
           assert.notEqual(hint.rule, 'mistake');
           assert.doesNotMatch(hint.text, /undefined|NaN/);
+          assert.doesNotMatch(hint.text, /the basic rules would soon/);
           assert.ok(hint.cells.length > 0);
           rules.add(hint.rule);
           hint.place.forEach((cell) => {
@@ -159,6 +160,13 @@ describe('describeStep', () => {
         'stars. Mark it ×.');
   });
 
+  test('essential', () => {
+    assert.equal(
+        describeStep(stars, {rule: 'essential', place: [4], units: [12]}),
+        'The blue region needs 2 stars, and its other open cells all touch ' +
+        'each other, so this cell must hold a star.');
+  });
+
   test('group', () => {
     assert.equal(
         describeStep(queens, {rule: 'group', count: 1, units: [10, 0]}),
@@ -178,10 +186,96 @@ describe('describeStep', () => {
         'mark their other cells ×.');
   });
 
+  test('blocks', () => {
+    assert.equal(
+        describeStep(stars,
+            {rule: 'blocks', place: [2], clear: [], units: [0, 1], need: 3}),
+        'Rows 1 and 2 need 3 stars and fit in 3 2×2 blocks, so each block ' +
+        'holds one star. This block has only one open cell, so a star goes ' +
+        'there.');
+    assert.equal(
+        describeStep(stars,
+            {rule: 'blocks', place: [], clear: [10], units: [5, 6], need: 4}),
+        'Columns 1 and 2 need 4 stars and fit in 4 2×2 blocks, so each ' +
+        'block holds one star. A star here would rule out a block, so mark ' +
+        'it ×.');
+  });
+
+  test('counting', () => {
+    assert.equal(
+        describeStep(stars, {
+          rule: 'counting',
+          kind: 'overcount-clear',
+          place: [],
+          clear: [2],
+          units: [10, 11, 0, 1],
+          count: 2,
+          need: 4,
+        }),
+        'The purple and orange regions must put at least 4 stars in rows 1 ' +
+        'and 2, using up all the stars in rows 1 and 2. Mark the other ' +
+        'cells in rows 1 and 2 ×.');
+    assert.equal(
+        describeStep(stars, {
+          rule: 'counting',
+          kind: 'overcount-touch',
+          place: [],
+          clear: [5, 6],
+          units: [10, 5],
+          count: 1,
+          need: 1,
+          targetUnit: 10,
+        }),
+        'The purple region must put at least 1 star in column 1, using up ' +
+        'the last star in column 1 and ruling out these cells. Mark them ×.');
+    assert.equal(
+        describeStep(stars, {
+          rule: 'counting',
+          kind: 'undercount-clear',
+          place: [],
+          clear: [7],
+          units: [10, 11, 0],
+          count: 2,
+          need: 2,
+          targetUnit: 11,
+        }),
+        'Row 1 needs 2 stars, and the purple and orange regions can put at ' +
+        'most 2 stars there, so the orange region must put all its stars ' +
+        'inside row 1. Mark its other cells ×.');
+  });
+
   test('forcing', () => {
     assert.equal(
         describeStep(queens, {rule: 'forcing'}),
         'If this cell held a queen, the basic rules would soon leave a ' +
         'row, column, or region without room for its queen. Mark it ×.');
+    assert.equal(
+        describeStep(stars, {
+          rule: 'forcing',
+          chain: [{unit: 12, place: [8]}],
+          broken: {kind: 'starved', unit: 6},
+        }),
+        'If this cell held a star, the blue region would force a star at ' +
+        'row 2, column 4, leaving column 2 without room for its stars. ' +
+        'Mark it ×.');
+    assert.equal(
+        describeStep(stars, {
+          rule: 'forcing',
+          chain: [{unit: 1, place: [6, 9]}, {unit: 10, place: [0]}],
+          broken: {kind: 'starved', unit: 2},
+        }),
+        'If this cell held a star, row 2 would force stars in columns 2 ' +
+        'and 5, then the purple region would force a star at row 1, ' +
+        'column 1, leaving row 3 without room for its stars. Mark it ×.');
+    assert.equal(
+        describeStep(queens, {
+          rule: 'forcing',
+          chain: [{unit: 0, place: [1]}, {unit: 1, place: [8]},
+            {unit: 2, place: [10]}],
+          broken: {kind: 'starved', unit: 13},
+        }),
+        'If this cell held a queen, forced queens in row 1, row 2, and ' +
+        'row 3 would leave the green region without room for its queen. ' +
+        'Mark it ×.');
   });
 });
