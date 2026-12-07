@@ -186,3 +186,71 @@ func TestAPIServerSSAAndWatchList(t *testing.T) {
 		t.Fatalf("expected Create to succeed after clearing fault rate: %v", err)
 	}
 }
+
+func TestStatusSSAPruningAndRVPrecondition(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	hub := NewStorageHub()
+	handler, _, err := NewAPIServer(hub)
+	if err != nil {
+		t.Fatalf("NewAPIServer: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	k8s, err := kubernetes.NewForConfig(&restclient.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("kubernetes.NewForConfig: %v", err)
+	}
+
+	if _, err := k8s.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "status-ns"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create Namespace: %v", err)
+	}
+
+	dep, err := k8s.AppsV1().Deployments("status-ns").Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web"},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("Create Deployment: %v", err)
+	}
+
+	// 1. Server-Side Apply on /status sets readyReplicas=3 and availableReplicas=3.
+	force := true
+	ssa1 := []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","namespace":"status-ns"},"status":{"readyReplicas":3,"availableReplicas":3}}`)
+	dep, err = k8s.AppsV1().Deployments("status-ns").Patch(ctx, "web", types.ApplyPatchType, ssa1, metav1.PatchOptions{
+		FieldManager: "status-ctrl",
+		Force:        &force,
+	}, "status")
+	if err != nil {
+		t.Fatalf("SSA /status 1: %v", err)
+	}
+	if dep.Status.ReadyReplicas != 3 || dep.Status.AvailableReplicas != 3 {
+		t.Fatalf("after SSA 1: ready=%d available=%d, want 3, 3", dep.Status.ReadyReplicas, dep.Status.AvailableReplicas)
+	}
+	staleRV := dep.ResourceVersion
+
+	// 2. Second SSA on /status from the same fieldManager omits availableReplicas:
+	//    managedFields must be preserved so availableReplicas is pruned back to 0.
+	ssa2 := []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","namespace":"status-ns"},"status":{"readyReplicas":2}}`)
+	dep, err = k8s.AppsV1().Deployments("status-ns").Patch(ctx, "web", types.ApplyPatchType, ssa2, metav1.PatchOptions{
+		FieldManager: "status-ctrl",
+		Force:        &force,
+	}, "status")
+	if err != nil {
+		t.Fatalf("SSA /status 2: %v", err)
+	}
+	if dep.Status.ReadyReplicas != 2 || dep.Status.AvailableReplicas != 0 {
+		t.Fatalf("after SSA 2: ready=%d available=%d, want 2, 0 (managedFields pruning broken)", dep.Status.ReadyReplicas, dep.Status.AvailableReplicas)
+	}
+
+	// 3. UpdateStatus with a stale ResourceVersion must return 409 Conflict.
+	stale := dep.DeepCopy()
+	stale.ResourceVersion = staleRV
+	stale.Status.ReadyReplicas = 99
+	if _, err := k8s.AppsV1().Deployments("status-ns").UpdateStatus(ctx, stale, metav1.UpdateOptions{}); !apierrors.IsConflict(err) {
+		t.Fatalf("UpdateStatus with stale RV=%s: got err=%v, want 409 Conflict", staleRV, err)
+	}
+}

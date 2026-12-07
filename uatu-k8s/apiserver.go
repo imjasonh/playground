@@ -78,14 +78,30 @@ func (s genericStrategy) PrepareForUpdate(_ context.Context, obj, old runtime.Ob
 	_ = json.Unmarshal(newRaw, &newM)
 	_ = json.Unmarshal(oldRaw, &oldM)
 	if s.statusOnly {
-		// Preserve spec/metadata from old; keep only status from obj.
+		// Preserve spec/metadata from old; keep status and updated managedFields from obj.
+		newRV := newAcc.GetResourceVersion()
 		if st, ok := newM["status"]; ok {
 			oldM["status"] = st
+		} else {
+			delete(oldM, "status")
+		}
+		if newMeta, ok := newM["metadata"].(map[string]any); ok {
+			if mf, ok := newMeta["managedFields"]; ok {
+				if oldMeta, ok := oldM["metadata"].(map[string]any); ok {
+					oldMeta["managedFields"] = mf
+				}
+			}
 		}
 		merged, _ := json.Marshal(oldM)
+		// Clear obj before unmarshaling so omitted status fields are zeroed.
+		reflect.ValueOf(obj).Elem().Set(reflect.Zero(reflect.TypeOf(obj).Elem()))
 		_ = json.Unmarshal(merged, obj)
 		if acc, err := meta.Accessor(obj); err == nil {
-			acc.SetResourceVersion(oldAcc.GetResourceVersion())
+			if newRV != "" {
+				acc.SetResourceVersion(newRV)
+			} else {
+				acc.SetResourceVersion(oldAcc.GetResourceVersion())
+			}
 		}
 		return
 	}
