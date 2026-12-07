@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"context"
@@ -186,7 +186,7 @@ func (m *merger) squash(ctx context.Context, w *writer, spec *gitk8s.GitBranchSp
 // check whose fix the squash undoes would push it forever.
 func (m *merger) fixedAfterSquash(spec *gitk8s.GitBranchSpec, log []git.LogEntry) bool {
 	first := log[0]
-	return slices.Equal(first.Parents, []string{spec.ParentHead}) && first.Committer == m.ident.Written() &&
+	return slices.Equal(first.Parents, []string{spec.ParentHead}) && first.Committer == m.identity().Written() &&
 		!slices.ContainsFunc(log[1:], func(c git.LogEntry) bool { return !c.Fixer() })
 }
 
@@ -370,6 +370,6 @@ func copyProblem(c git.LogEntry) string {
 // the commits that it makes come from the commits that it copies, so making
 // them again gives the same SHAs.
 func (m *merger) committer(unix int64) git.Signature {
-	id := m.ident.Written()
+	id := m.identity().Written()
 	return git.Signature{Name: id.Name, Email: id.Email, Date: fmt.Sprintf("%d +0000", unix)}
 }

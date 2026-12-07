@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"context"
@@ -19,8 +19,16 @@ import (
 // reconciles the full GitBranch type, so its manager installs the
 // CustomResourceDefinition.
 type merger struct {
-	mirror *mirror.Mirror
-	ident  git.Identity
+	mirror  *mirror.Mirror
+	ident   git.Identity
+	identFn func() git.Identity
+}
+
+func (m *merger) identity() git.Identity {
+	if m.identFn != nil {
+		return m.identFn()
+	}
+	return m.ident
 }
 
 func (m *merger) Reconcile(ctx context.Context, b *gitk8s.GitBranch) error {

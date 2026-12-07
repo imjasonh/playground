@@ -32,16 +32,14 @@ import (
 	"context"
 	"flag"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	_ "github.com/chainguard-dev/clog/gcp/init"
-	gitk8s "github.com/imjasonh/playground/git-k8s"
-	"github.com/imjasonh/playground/git-k8s/config"
 	"github.com/imjasonh/playground/git-k8s/internal/caller"
+	"github.com/imjasonh/playground/git-k8s/internal/core"
 	"github.com/imjasonh/playground/git-k8s/internal/git"
 	"github.com/imjasonh/playground/git-k8s/internal/mirror"
 	"github.com/imjasonh/playground/kube"
@@ -54,16 +52,15 @@ func main() {
 	g := &git.Git{}
 	checks := &caller.Checks{}
 	m := &mirror.Mirror{Git: g, Checks: checks}
-	repos := &repositories{mirror: m}
-	merge := &merger{mirror: m}
-	rs := &results{timeout: 10 * time.Second, poll: 100 * time.Millisecond, refetch: time.Second, checks: checks}
+	var ident git.Identity
+	var installPolicies bool
 	flag.StringVar(&g.Bin, "git", "git", "git executable")
 	flag.DurationVar(&g.Timeout, "git-timeout", 5*time.Minute, "longest that one git command can take, such as the mirror's first fetch of a repository")
 	flag.DurationVar(&m.MaintenanceTimeout, "maintenance-timeout", time.Hour, "longest that git's maintenance of one copy in the mirror can take")
 	flag.StringVar(&m.Dir, "mirror-dir", mirrorDir, "writable directory for the mirror's copies of repositories, which one process at a time may use")
-	flag.StringVar(&merge.ident.Name, "identity-name", "git-k8s", "committer name of the commits that squash and rebase landings make")
-	flag.StringVar(&merge.ident.Email, "identity-email", "git-k8s@users.noreply.github.com", "committer email of the commits that squash and rebase landings make")
-	flag.BoolVar(&repos.installPolicies, "install-policies", true, "install the admission policies in config/policy.yaml when the program starts")
+	flag.StringVar(&ident.Name, "identity-name", "git-k8s", "committer name of the commits that squash and rebase landings make")
+	flag.StringVar(&ident.Email, "identity-email", "git-k8s@users.noreply.github.com", "committer email of the commits that squash and rebase landings make")
+	flag.BoolVar(&installPolicies, "install-policies", true, "install the admission policies in config/policy.yaml when the program starts")
 	flag.Func("branch-prefix", "let a controller start branches, as NAMESPACE/SERVICEACCOUNT=PREFIX, such as git-k8s-deps/git-k8s-deps=deps/; repeat for more", func(s string) error {
 		p, err := mirror.ParsePrefix(s)
 		if err != nil {
@@ -94,29 +91,12 @@ func main() {
 		stop()
 		<-maintained
 	}()
-	kube.Main(
-		kube.Install(func() []byte {
-			if !repos.installPolicies {
-				return nil
-			}
-			return config.Policy
-		}),
-		kube.For[gitk8s.GitRepository](repos, kube.Named("repositories")),
-		kube.For[gitk8s.GitBranch](merge, kube.Named("merge")),
-		kube.For[resultsBranch](rs, kube.Named("results")),
-		kube.For[branchResults](&checkRuns{}, kube.Named("check-runs")),
-		kube.Serve(serve(m, rs)),
-		kube.Volume(mirrorDir),
-	)
-}
-
-// serve routes check results to the results endpoint and every other
-// request to the mirror, because a program serves one handler. git's smart
-// HTTP protocol sends no PUT requests, so the mirror still serves a
-// repository in a namespace named results.
-func serve(m http.Handler, rs *results) http.Handler {
-	mux := http.NewServeMux()
-	mux.Handle("PUT /results/", rs.handler())
-	mux.Handle("/", m)
-	return mux
+	opts, _ := core.Options(core.Config{
+		Mirror:          m,
+		Checks:          checks,
+		Ident:           &ident,
+		InstallPolicies: func() bool { return installPolicies },
+	})
+	opts = append(opts, kube.Volume(mirrorDir))
+	kube.Main(opts...)
 }
