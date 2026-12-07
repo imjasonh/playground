@@ -1,5 +1,4 @@
 import Foundation
-import WatchConnectivity
 import HealthKit
 
 /// Phone-side WatchConnectivity session that pushes live ride snapshots to
@@ -12,7 +11,7 @@ final class RideWatchPhoneSession: NSObject, ObservableObject {
     /// Latest activity stats mirrored from the Watch workout builder.
     @Published private(set) var latestActivity = RideWatchActivityMetrics.empty
 
-    private var session: WCSession?
+    private let connectivity = PlaygroundWatchConnectivity.shared
     /// Latest snapshot waiting for WCSession activation (ride start can race it).
     private var pendingSnapshot: RideLiveSnapshot?
     private let healthStore = HKHealthStore()
@@ -28,11 +27,20 @@ final class RideWatchPhoneSession: NSObject, ObservableObject {
 
     private override init() {
         super.init()
-        guard WCSession.isSupported() else { return }
-        let session = WCSession.default
-        self.session = session
-        session.delegate = self
-        session.activate()
+        connectivity.register(
+            id: "rideMonitor",
+            observer: .init(
+                onActivation: { [weak self] _ in
+                    self?.flushPending()
+                },
+                onReachabilityChanged: { [weak self] isReachable in
+                    self?.handleWatchReachabilityChanged(isReachable: isReachable)
+                },
+                onPayload: { [weak self] payload in
+                    self?.applyActivity(from: payload)
+                }
+            )
+        )
     }
 
     func send(_ snapshot: RideLiveSnapshot) {
@@ -75,11 +83,7 @@ final class RideWatchPhoneSession: NSObject, ObservableObject {
 
     private func flushPending() {
         guard let snapshot = pendingSnapshot else { return }
-        guard let session, session.activationState == .activated else { return }
-
-        // Prefer the installed-app check once activated; fall back to paired
-        // so we still stage application context before the Watch app launches.
-        guard session.isPaired else { return }
+        guard connectivity.isActivated, connectivity.isPaired else { return }
 
         // Watch UI does not render the elevation profile; omit it so we stay
         // under the small application-context budget (~4 KB) and end-of-ride
@@ -94,24 +98,16 @@ final class RideWatchPhoneSession: NSObject, ObservableObject {
         }
 
         let payload: [String: Any] = ["rideLiveSnapshot": json]
+        let shouldTransfer = !snapshot.isRiding || !didQueueStartTransfer
 
-        // Application context always delivers the latest snapshot when the
-        // Watch wakes; message is best-effort for an immediate UI refresh.
-        // transferUserInfo queues authoritative start/stop even when unreachable.
-        do {
-            try session.updateApplicationContext(payload)
-        } catch {
-            RideMonitorLog.error("Watch applicationContext failed: \(error.localizedDescription)")
-        }
-        if session.isReachable {
-            session.sendMessage(payload, replyHandler: nil, errorHandler: { error in
-                RideMonitorLog.error("Watch sendMessage failed: \(error.localizedDescription)")
-            })
-        }
-        if !snapshot.isRiding {
-            session.transferUserInfo(payload)
-        } else if !didQueueStartTransfer {
-            session.transferUserInfo(payload)
+        connectivity.send(
+            entries: payload,
+            alsoTransferUserInfo: shouldTransfer,
+            onError: { error in
+                RideMonitorLog.error("Watch send failed: \(error.localizedDescription)")
+            }
+        )
+        if snapshot.isRiding && shouldTransfer {
             didQueueStartTransfer = true
         }
         // Keep pending while riding so a later activation / reachability
@@ -138,7 +134,7 @@ final class RideWatchPhoneSession: NSObject, ObservableObject {
     /// configuration.
     private func launchWatchWorkoutIfPossible(generation: Int) {
         guard HKHealthStore.isHealthDataAvailable() else { return }
-        guard let session, session.isPaired else { return }
+        guard connectivity.isPaired else { return }
 
         Task {
             await ensureHealthAuthorization()
@@ -181,42 +177,4 @@ final class RideWatchPhoneSession: NSObject, ObservableObject {
         }
         latestActivity = decoded
     }
-}
-
-extension RideWatchPhoneSession: WCSessionDelegate {
-    nonisolated func session(
-        _ session: WCSession,
-        activationDidCompleteWith activationState: WCSessionActivationState,
-        error: Error?
-    ) {
-        Task { @MainActor in
-            self.flushPending()
-            self.applyActivity(from: session.receivedApplicationContext)
-        }
-    }
-
-    #if os(iOS)
-    nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
-    nonisolated func sessionDidDeactivate(_ session: WCSession) {
-        session.activate()
-    }
-
-    nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
-        Task { @MainActor in
-            self.handleWatchReachabilityChanged(isReachable: session.isReachable)
-        }
-    }
-
-    nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
-        Task { @MainActor in
-            self.applyActivity(from: applicationContext)
-        }
-    }
-
-    nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
-        Task { @MainActor in
-            self.applyActivity(from: message)
-        }
-    }
-    #endif
 }

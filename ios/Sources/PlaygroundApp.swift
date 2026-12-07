@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Entry point for the single "Playground" iOS app. The app itself is just a
 /// shell: it shows a launcher (`RootView`) listing every experiment registered
@@ -6,6 +7,7 @@ import SwiftUI
 /// separate apps.
 @main
 struct PlaygroundApp: App {
+    @UIApplicationDelegateAdaptor(PlaygroundAppDelegate.self) private var appDelegate
     @StateObject private var navigation = ExperimentNavigation()
 
     var body: some Scene {
@@ -25,5 +27,22 @@ struct PlaygroundApp: App {
                     }
                 }
         }
+    }
+}
+
+/// Routes non-interactive external display scenes (AirPlay Screen Mirroring TV
+/// or wired HDMI) to `FunhouseExternalSceneDelegate` while leaving normal phone
+/// scenes managed by SwiftUI's `WindowGroup`.
+final class PlaygroundAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        if connectingSceneSession.role == .windowExternalDisplayNonInteractive {
+            config.delegateClass = FunhouseExternalSceneDelegate.self
+        }
+        return config
     }
 }

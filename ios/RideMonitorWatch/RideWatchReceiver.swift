@@ -9,6 +9,8 @@ final class RideWatchReceiver: NSObject, ObservableObject {
     static let shared = RideWatchReceiver()
 
     @Published private(set) var snapshot: RideLiveSnapshot = .idle
+    @Published private(set) var funhouseState: FunhouseWatchState = .inactive
+    @Published private(set) var isPhoneReachable: Bool = false
 
     private var session: WCSession?
     private let workout = RideWatchWorkoutController.shared
@@ -16,6 +18,7 @@ final class RideWatchReceiver: NSObject, ObservableObject {
     /// after the phone already sent the end-of-ride snapshot.
     private var lastAppliedStartedAt: Date = .distantPast
     private var lastAppliedIsRiding = false
+    private var lastFunhouseUpdatedAt: Date = .distantPast
 
     private override init() {
         super.init()
@@ -24,6 +27,7 @@ final class RideWatchReceiver: NSObject, ObservableObject {
         self.session = session
         session.delegate = self
         session.activate()
+        isPhoneReachable = session.isReachable
         // Best-effort early read; the authoritative load is in
         // `activationDidCompleteWith`, once the session is actually ready.
         apply(context: session.receivedApplicationContext)
@@ -45,7 +49,34 @@ final class RideWatchReceiver: NSObject, ObservableObject {
         }
     }
 
+    /// Send a Funhouse remote control command (filter switch, capture photo, timer) to iPhone.
+    /// Returns `true` if the command was dispatched live to a reachable iPhone.
+    /// Capture commands are never queued via `transferUserInfo` so an old tap
+    /// can't fire a surprise photo later.
+    @discardableResult
+    func sendFunhouseCommand(_ command: FunhouseWatchCommand) -> Bool {
+        guard let session, session.activationState == .activated else { return false }
+        guard let data = try? JSONEncoder().encode(command),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        let payload: [String: Any] = [FunhouseWatchKeys.command: json]
+        if session.isReachable {
+            session.sendMessage(payload, replyHandler: nil, errorHandler: { _ in })
+            return true
+        }
+        if command.action != .capturePhoto {
+            session.transferUserInfo(payload)
+        }
+        return false
+    }
+
     private func apply(context: [String: Any]) {
+        applyRideSnapshot(from: context)
+        applyFunhouseState(from: context)
+    }
+
+    private func applyRideSnapshot(from context: [String: Any]) {
         guard let json = context["rideLiveSnapshot"] else { return }
         guard JSONSerialization.isValidJSONObject(json),
               let data = try? JSONSerialization.data(withJSONObject: json),
@@ -71,6 +102,18 @@ final class RideWatchReceiver: NSObject, ObservableObject {
         snapshot = decoded
         workout.sync(isRiding: decoded.isRiding, startedAt: decoded.startedAt)
     }
+
+    private func applyFunhouseState(from context: [String: Any]) {
+        guard let json = context[FunhouseWatchKeys.state] else { return }
+        guard JSONSerialization.isValidJSONObject(json),
+              let data = try? JSONSerialization.data(withJSONObject: json),
+              let decoded = try? JSONDecoder().decode(FunhouseWatchState.self, from: data) else {
+            return
+        }
+        guard decoded.updatedAt >= lastFunhouseUpdatedAt else { return }
+        lastFunhouseUpdatedAt = decoded.updatedAt
+        funhouseState = decoded
+    }
 }
 
 extension RideWatchReceiver: WCSessionDelegate {
@@ -79,9 +122,18 @@ extension RideWatchReceiver: WCSessionDelegate {
         activationDidCompleteWith activationState: WCSessionActivationState,
         error: Error?
     ) {
+        let reachable = session.isReachable
         Task { @MainActor in
+            self.isPhoneReachable = reachable
             // Application context is reliable only after activation completes.
             self.apply(context: session.receivedApplicationContext)
+        }
+    }
+
+    nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
+        let reachable = session.isReachable
+        Task { @MainActor in
+            self.isPhoneReachable = reachable
         }
     }
 
