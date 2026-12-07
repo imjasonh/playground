@@ -12,16 +12,19 @@
 pub mod abi;
 pub mod choices;
 pub mod cli;
+pub mod cluster;
 pub mod command;
 pub mod db;
 pub mod exec;
 pub mod explorer;
 pub mod instrument;
+pub mod net;
 pub mod properties;
 pub mod rng;
 pub mod shrink;
 pub mod sim;
 pub mod target;
+pub mod vfs;
 pub mod vm;
 pub mod wasi;
 
