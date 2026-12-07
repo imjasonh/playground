@@ -76,6 +76,12 @@ export function idBatches(ids, size = STATE_BATCH) {
   return batches;
 }
 
+// NYT's puzzle list endpoint intermittently returns "404 page not found" for
+// valid date ranges, so retry 404s alongside 429 and 5xx.
+export function isRetryableStatus(status) {
+  return status === 404 || status === 429 || status >= 500;
+}
+
 export function cookieValue(raw) {
   const trimmed = String(raw ?? "").trim();
   const prefix = "NYT-S=";
