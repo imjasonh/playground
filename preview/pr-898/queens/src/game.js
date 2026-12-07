@@ -124,7 +124,7 @@ function nameUnits(shape, units) {
 function nouns(game) {
   return game.stars === 1 ?
       {one: 'queen', many: 'queens'} :
-      {one: 'star', many: 'stars'};
+      {one: '★', many: 'stars'};
 }
 
 function nameCell(size, cell) {

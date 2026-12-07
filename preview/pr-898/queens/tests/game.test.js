@@ -146,7 +146,7 @@ describe('describeStep', () => {
     assert.equal(
         describeStep(stars, {rule: 'forced', place: [0, 2], units: [0]}),
         'Row 1 has 2 open cells left and needs 2 stars, so each one holds ' +
-        'a star.');
+        'a ★.');
   });
 
   test('touch', () => {
@@ -156,7 +156,7 @@ describe('describeStep', () => {
         'Mark it ×.');
     assert.equal(
         describeStep(stars, {rule: 'touch', units: [11]}),
-        'A star here would leave the orange region without room for its ' +
+        'A ★ here would leave the orange region without room for its ' +
         'stars. Mark it ×.');
   });
 
@@ -164,7 +164,7 @@ describe('describeStep', () => {
     assert.equal(
         describeStep(stars, {rule: 'essential', place: [4], units: [12]}),
         'The blue region needs 2 stars, and its other open cells all touch ' +
-        'each other, so this cell must hold a star.');
+        'each other, so this cell must hold a ★.');
   });
 
   test('group', () => {
@@ -191,13 +191,13 @@ describe('describeStep', () => {
         describeStep(stars,
             {rule: 'blocks', place: [2], clear: [], units: [0, 1], need: 3}),
         'Rows 1 and 2 need 3 stars and fit in 3 2×2 blocks, so each block ' +
-        'holds one star. This block has only one open cell, so a star goes ' +
+        'holds one ★. This block has only one open cell, so a ★ goes ' +
         'there.');
     assert.equal(
         describeStep(stars,
             {rule: 'blocks', place: [], clear: [10], units: [5, 6], need: 4}),
         'Columns 1 and 2 need 4 stars and fit in 4 2×2 blocks, so each ' +
-        'block holds one star. A star here would rule out a block, so mark ' +
+        'block holds one ★. A ★ here would rule out a block, so mark ' +
         'it ×.');
   });
 
@@ -226,8 +226,8 @@ describe('describeStep', () => {
           need: 1,
           targetUnit: 10,
         }),
-        'The purple region must put at least 1 star in column 1, using up ' +
-        'the last star in column 1 and ruling out these cells. Mark them ×.');
+        'The purple region must put at least 1 ★ in column 1, using up ' +
+        'the last ★ in column 1 and ruling out these cells. Mark them ×.');
     assert.equal(
         describeStep(stars, {
           rule: 'counting',
@@ -255,7 +255,7 @@ describe('describeStep', () => {
           chain: [{unit: 12, place: [8]}],
           broken: {kind: 'starved', unit: 6},
         }),
-        'If this cell held a star, the blue region would force a star at ' +
+        'If this cell held a ★, the blue region would force a ★ at ' +
         'row 2, column 4, leaving column 2 without room for its stars. ' +
         'Mark it ×.');
     assert.equal(
@@ -264,8 +264,8 @@ describe('describeStep', () => {
           chain: [{unit: 1, place: [6, 9]}, {unit: 10, place: [0]}],
           broken: {kind: 'starved', unit: 2},
         }),
-        'If this cell held a star, row 2 would force stars in columns 2 ' +
-        'and 5, then the purple region would force a star at row 1, ' +
+        'If this cell held a ★, row 2 would force stars in columns 2 ' +
+        'and 5, then the purple region would force a ★ at row 1, ' +
         'column 1, leaving row 3 without room for its stars. Mark it ×.');
     assert.equal(
         describeStep(queens, {
