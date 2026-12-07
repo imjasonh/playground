@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"path"
 	"reflect"
-	"sync/atomic"
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
@@ -25,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/user"
@@ -44,15 +42,10 @@ import (
 	openapispec "k8s.io/kube-openapi/pkg/validation/spec"
 )
 
-var uidSeq atomic.Int64
-
-func nextUID() types.UID {
-	return types.UID(fmt.Sprintf("k8s-uid-%d", uidSeq.Add(1)))
-}
-
 type genericStrategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
+	hub        *StorageHub
 	namespaced bool
 	statusOnly bool
 }
@@ -62,7 +55,7 @@ func (s genericStrategy) NamespaceScoped() bool { return s.namespaced }
 func (s genericStrategy) PrepareForCreate(_ context.Context, obj runtime.Object) {
 	if acc, err := meta.Accessor(obj); err == nil {
 		if acc.GetUID() == "" {
-			acc.SetUID(nextUID())
+			acc.SetUID(s.hub.nextUID())
 		}
 		if acc.GetGeneration() == 0 {
 			acc.SetGeneration(1)
@@ -158,6 +151,7 @@ func makeStore(
 	strat := genericStrategy{
 		ObjectTyper:   scheme,
 		NameGenerator: names.SimpleNameGenerator,
+		hub:           hub,
 		namespaced:    namespaced,
 	}
 	mem := hub.newStore(codec, newFunc)

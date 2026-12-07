@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
-	"path"
 	"reflect"
 	"sort"
 	"strconv"
@@ -19,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/conversion"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage"
 )
@@ -56,6 +56,7 @@ type memWatcher struct {
 	newFunc   func() runtime.Object
 	codec     runtime.Codec
 	ch        chan watch.Event
+	done      chan struct{}
 	stopOnce  sync.Once
 	onStop    func()
 }
@@ -65,6 +66,7 @@ func (w *memWatcher) Stop() {
 		if w.onStop != nil {
 			w.onStop()
 		}
+		close(w.done)
 		close(w.ch)
 	})
 }
@@ -94,6 +96,7 @@ type memStorage struct {
 type StorageHub struct {
 	mu       sync.Mutex
 	rv       uint64
+	uidSeq   atomic.Int64
 	faultPct atomic.Int32
 	stores   []*memStorage
 }
@@ -101,6 +104,10 @@ type StorageHub struct {
 // NewStorageHub creates a new StorageHub starting at revision 1.
 func NewStorageHub() *StorageHub {
 	return &StorageHub{rv: 1}
+}
+
+func (h *StorageHub) nextUID() types.UID {
+	return types.UID(fmt.Sprintf("k8s-uid-%d", h.uidSeq.Add(1)))
 }
 
 // SetFaultPct sets the probability (0..100) that a storage operation returns a
@@ -222,7 +229,13 @@ func (s *memStorage) notifyLocked(ev historyEvent) {
 	if len(s.history) > 2048 {
 		s.history = s.history[len(s.history)-1024:]
 	}
-	for _, w := range s.watchers {
+	ids := make([]int64, 0, len(s.watchers))
+	for id := range s.watchers {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		w := s.watchers[id]
 		if !matchKey(ev.key, w.prefix, w.recursive) {
 			continue
 		}
@@ -497,6 +510,7 @@ func (s *memStorage) Watch(ctx context.Context, key string, opts storage.ListOpt
 		newFunc:   s.newFunc,
 		codec:     s.codec,
 		ch:        make(chan watch.Event, 128),
+		done:      make(chan struct{}),
 	}
 	w.onStop = func() {
 		s.mu.Lock()
@@ -538,8 +552,11 @@ func (s *memStorage) Watch(ctx context.Context, key string, opts storage.ListOpt
 
 	s.watchers[id] = w
 	go func() {
-		<-ctx.Done()
-		w.Stop()
+		select {
+		case <-ctx.Done():
+			w.Stop()
+		case <-w.done:
+		}
 	}()
 	return w, nil
 }
@@ -569,11 +586,3 @@ func (s *memStorage) CompactRevision() int64 {
 }
 
 var _ storage.Interface = (*memStorage)(nil)
-
-// Helper for building etcd-style keys.
-func namespacedKey(prefix, ns, name string) string {
-	if ns == "" {
-		return path.Join(prefix, name)
-	}
-	return path.Join(prefix, ns, name)
-}
