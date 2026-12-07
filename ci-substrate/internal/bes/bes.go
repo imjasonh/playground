@@ -106,6 +106,7 @@ type Server struct {
 
 	mu        sync.Mutex
 	active    map[string]*InvocationRecord // keyed by instance + "\x00" + invocationID
+	mem       map[string][]byte            // non-nil when backed by memory (NewMemory)
 	lastSweep time.Time
 }
 
@@ -166,6 +167,18 @@ func New(root string, tenants *tenant.Registry, invocations *invocation.Tracker)
 		metrics:     newBESMetrics(),
 		active:      map[string]*InvocationRecord{},
 	}, nil
+}
+
+// NewMemory returns a PublishBuildEvent server backed by memory instead of
+// disk, for deterministic tests (such as Wasm/Uatu) without filesystem access.
+func NewMemory(tenants *tenant.Registry, invocations *invocation.Tracker) *Server {
+	return &Server{
+		tenants:     tenants,
+		invocations: invocations,
+		metrics:     newBESMetrics(),
+		active:      map[string]*InvocationRecord{},
+		mem:         map[string][]byte{},
+	}
 }
 
 // SetWebhook attaches an asynchronous CloudEvents webhook emitter for finalized
@@ -346,7 +359,7 @@ func (s *Server) getOrCreate(instance, invID, buildID string) *InvocationRecord 
 	// If the stream already persisted this invocation, reload it so a
 	// trailing InvocationAttemptFinished lifecycle event merges cleanly
 	// instead of overwriting the recorded metrics and events.
-	if b, err := os.ReadFile(s.recordPath(instance, invID)); err == nil {
+	if b, err := s.loadPersistedLocked(instance, invID); err == nil {
 		var existing InvocationRecord
 		if json.Unmarshal(b, &existing) == nil {
 			if existing.BuildID == "" && buildID != "" {
@@ -564,12 +577,29 @@ func (s *Server) recordPath(instance, invID string) string {
 	return filepath.Join(s.root, hex.EncodeToString([]byte(instance)), invID+".json")
 }
 
+func (s *Server) loadPersistedLocked(instance, invID string) ([]byte, error) {
+	if s.mem != nil {
+		b, ok := s.mem[instance+"\x00"+invID]
+		if !ok {
+			return nil, fs.ErrNotExist
+		}
+		return b, nil
+	}
+	return os.ReadFile(s.recordPath(instance, invID))
+}
+
 func (s *Server) persist(rec *InvocationRecord) error {
-	p := s.recordPath(rec.Instance, rec.InvocationID)
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return err
 	}
+	if s.mem != nil {
+		s.mu.Lock()
+		s.mem[rec.Instance+"\x00"+rec.InvocationID] = b
+		s.mu.Unlock()
+		return nil
+	}
+	p := s.recordPath(rec.Instance, rec.InvocationID)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
@@ -599,6 +629,18 @@ func (s *Server) Get(instance, invID string) (*InvocationRecord, error) {
 		cp := rec.clone()
 		s.mu.Unlock()
 		return cp, nil
+	}
+	if s.mem != nil {
+		b, ok := s.mem[instance+"\x00"+invID]
+		s.mu.Unlock()
+		if !ok {
+			return nil, fs.ErrNotExist
+		}
+		var rec InvocationRecord
+		if err := json.Unmarshal(b, &rec); err != nil {
+			return nil, err
+		}
+		return &rec, nil
 	}
 	s.mu.Unlock()
 

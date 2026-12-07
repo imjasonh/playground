@@ -54,6 +54,12 @@ TCP sockets or filesystem access (so everything runs under `GOOS=wasip1 GOARCH=w
   `substrate.Directory` under paginated `ListActors`, `PermissionDenied`
   propagation, interrupted `Create` retries, `Delete` `NotFound` idempotency,
   and transitional `ActorState` mapping.
+- [`bes_webhook_test.go`](bes_webhook_test.go) (`TestUatuBESWebhookAndLifecycle`):
+  multi-tenant `bes.Server` (`NewMemory`) and `bes.WebhookEmitter` under
+  colliding invocation IDs, BEP `BuildMetadata` persistence, trailing lifecycle
+  deduplication, CloudEvents 1.0 + HMAC signature verification, transient
+  (`503`, `429`, timeout, transport error) vs. permanent (`400`) webhook faults,
+  queue-full backpressure, and concurrent `Emit` + `Close` shutdown drain.
 
 ## Running
 
