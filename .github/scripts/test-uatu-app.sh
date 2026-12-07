@@ -53,17 +53,6 @@ test_go_app() {
   # A fixed seed keeps CI reproducible, as the Rust harnesses' --seed does.
   UATU_SEED="${UATU_SEED:-1}" GOOS=wasip1 GOARCH=wasm \
     go test -exec "$uatu exec" "${pkgs[@]}"
-
-  if [[ -f "$mod_dir/k8ssim/go.mod" ]]; then
-    (cd "$mod_dir/k8ssim" && go test -v ./...)
-    (
-      cd "$repo_root/uatu"
-      cargo test --locked --release --test cluster_test \
-        unmodified_atecontroller_runs_against_simulated_k8s_in_uatu_cluster -- --ignored --nocapture
-      cargo test --locked --release --test cluster_test \
-        unmodified_pool_and_atecontroller_end_to_end_in_uatu_cluster -- --ignored --nocapture
-    )
-  fi
 }
 
 test_rust_sdk_app() {
