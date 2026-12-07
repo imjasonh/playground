@@ -49,6 +49,7 @@ playground/
 ├── tank-commander/        # Rust CLI: Tank Commander balance/fun simulator (skirmish/platoon/combined)
 ├── uatu/                  # Rust: deterministic Wasm hypervisor + explorer; harnesses in <app>/uatu/, Go SDK in uatu/go/, Rust SDK in uatu/rust/
 ├── uatu-cf/               # Rust library: simulated R2, KV, and Durable Object faults for uatu harnesses
+├── uatu-pg/               # Rust library: deterministic SQLite-backed PostgreSQL v3 simulator for uatu clusters
 ├── testtrace/             # Go library: parent OpenTelemetry spans on the running test's span
 ├── gitdb/                 # Go CLI (Go module + Go tests)
 ├── gcping/                # browser HTTPS latency to GCS regional endpoints (JS + Node tests)
@@ -155,6 +156,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `tank-commander/` | no | Rust CLI (Tank Commander balance/fun simulator); no `index.html` |
 | `uatu/` | no | Rust CLI and library (deterministic Wasm hypervisor and explorer); no `index.html` |
 | `uatu-cf/` | no | Rust library (Cloudflare models for uatu harnesses); no `index.html` |
+| `uatu-pg/` | no | Rust library (PostgreSQL v3 simulator for uatu clusters); no `index.html` |
 | `mapvelopes/` | no | Rust Cloudflare Worker; no `index.html` |
 | `rails-server/` | no | Rust Cloudflare Worker (Durable Object) + Wasm engine + AI simulator for `rails/`; no `index.html` |
 | `its-not-jaws/` | no | Cursor SDK knower/guesser guessing harness; no `index.html` |
