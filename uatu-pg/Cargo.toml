@@ -1,0 +1,14 @@
+[package]
+name = "uatu-pg"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deterministic SQLite-backed PostgreSQL wire-protocol v3 simulator for Uatu clusters"
+publish = false
+
+[dependencies]
+uatu = { path = "../uatu" }
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+
+[lints.rust]
+unused = "deny"
