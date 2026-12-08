@@ -13,6 +13,7 @@ require (
 	github.com/imjasonh/playground/ci-substrate v0.0.0-00010101000000-000000000000
 	github.com/imjasonh/playground/uatu/go v0.0.0-00010101000000-000000000000
 	go.ate.dev/substrate v1.0.1
+	google.golang.org/genproto v0.0.0-20261202194610-22e8acf14972
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )

@@ -17,7 +17,8 @@ When you stream BEP events to `cas`, the server:
 
 - Authorizes every stream using the `x-ci-substrate-tenant` header and the
   `project_id` (`--bes_instance_name`), isolating records by tenant.
-- Indexes `BuildStarted`, `BuildFinished`, `BuildMetrics` (action counts,
+- Indexes `BuildStarted`, `BuildFinished`, `BuildMetadata`
+  (`--build_metadata=KEY=VALUE`), `BuildMetrics` (action counts,
   package and target counts, analysis/execution/wall/CPU timings, peak post-GC
   JVM heap size, and host network bytes), `TestResult` summaries, coverage
   artifact references (`coverage.dat`, `*.lcov`), and `BuildToolLogs` including
@@ -29,6 +30,9 @@ When you stream BEP events to `cas`, the server:
   waiting for `INVOCATION_IDLE`.
 - Serves tenant-authorized JSON invocation summaries at
   `GET /invocations/<INVOCATION_ID>` when `HTTP_ADDR` is configured on `cas`.
+- Optionally emits a CloudEvents 1.0 HTTP binary-mode webhook
+  (`ce-type: dev.ci-substrate.bes.invocation.finished`) with the finalized
+  `InvocationRecord` JSON payload when `BES_WEBHOOK_URL` is configured.
 
 Configure Bazel to stream BEP, upload JSON trace profiles, and publish memory
 metrics:
@@ -42,6 +46,7 @@ bazel test //... \
   --bes_instance_name=<INSTANCE> \
   --bes_header=x-ci-substrate-tenant=<TOKEN> \
   --bes_results_url=http://<CAS_HTTP_ADDR>/invocations/ \
+  --build_metadata=WORKQUEUE_KEY=<KEY> \
   --profile=command.profile.gz
 ```
 
@@ -51,6 +56,27 @@ Query a recorded invocation over HTTP:
 curl -H "x-ci-substrate-tenant: <TOKEN>" \
   "http://<CAS_HTTP_ADDR>/invocations/<INVOCATION_ID>"
 ```
+
+Configure `cas` to emit CloudEvents 1.0 completion webhooks (for example to a
+CloudEvents broker or a `go-driftlessaf` reconciler on Cloud Run):
+
+| Environment variable | Purpose |
+|---|---|
+| `BES_WEBHOOK_URL` | Target HTTP(S) URL for `dev.ci-substrate.bes.invocation.finished` CloudEvents (disabled when empty). |
+| `BES_WEBHOOK_AUTH` | Authentication mode: `none` (default), `gcp` (fetches short-lived Google-signed OIDC ID tokens from the GKE Workload Identity metadata server), or `file` (reads a rotating projected Kubernetes ServiceAccount JWT from disk). |
+| `BES_WEBHOOK_AUDIENCE` | Target OIDC audience for `BES_WEBHOOK_AUTH=gcp` (defaults to `scheme://host` of `BES_WEBHOOK_URL`, matching Cloud Run IAM). |
+| `BES_WEBHOOK_TOKEN_FILE` | Path to the rotating bearer token file when `BES_WEBHOOK_AUTH=file`. |
+| `BES_WEBHOOK_SOURCE` | CloudEvents `ce-source` attribute (default `ci-substrate/cas`). |
+| `BES_WEBHOOK_TIMEOUT` | Per-attempt HTTP timeout (default `10s`). |
+
+Each webhook sends `ce-specversion: 1.0`, `ce-type`, `ce-source`,
+`ce-id` (`<instance>/<invocation_id>`), `ce-subject` (`<invocation_id>`),
+`ce-time`, `ce-instance`, `ce-outcome` (`ok`, `failed`, or `unknown`), and
+W3C `traceparent` / `tracestate` headers parented on the build's trace. When
+`BES_WEBHOOK_AUTH` is `gcp` or `file`, tokens are cached until shortly before
+their JWT `exp` claim and refreshed automatically on HTTP `401`. Delivery is
+asynchronous with bounded queuing, retries on 5xx / 429 / network errors, and
+graceful drain on shutdown.
 
 For Bazel's client-side JSON trace profile (`--profile=command.profile.gz`),
 the scheduler and runner populate every `ExecutedActionMetadata` stage
