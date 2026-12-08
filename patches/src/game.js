@@ -284,7 +284,7 @@ export function findHint(puzzle, placed) {
     rule: 'focus',
     clueId: bestClue.id,
     rect: {r: bestClue.row, c: bestClue.col, w: 1, h: 1},
-    text: `No patch is directly forced. This clue has only ` +
+    text: 'No patch is directly forced. This clue has only ' +
         `${bestClueCount} valid placements.`,
   };
 }
