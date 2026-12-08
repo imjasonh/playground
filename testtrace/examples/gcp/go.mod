@@ -3,7 +3,6 @@ module github.com/imjasonh/playground/testtrace/examples/gcp
 go 1.26.0
 
 require (
-	github.com/imjasonh/playground/testtrace v0.0.0-00010101000000-000000000000
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
