@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	cloud.google.com/go/longrunning v1.5.0
-	github.com/bazelbuild/remote-apis v0.0.0-20261110225606-e0c0554bfc8a
+	github.com/bazelbuild/remote-apis v0.0.0-20261207155247-78a9395b6530
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/container-storage-interface/spec v1.14.0
 	github.com/google/uuid v1.6.0
