@@ -269,22 +269,22 @@ export function findHint(puzzle, placed) {
   }
 
   if (bestCell !== -1 && bestCellCount < bestClueCount) {
+    const count = `${bestCellCount} valid patches`;
     return {
       rule: 'focus',
       clueId: -1,
       rect: {r: Math.floor(bestCell / size), c: bestCell % size, w: 1, h: 1},
-      text: `No patch is directly forced. Only ${bestCellCount} valid ` +
-          'patches can cover this cell.',
+      text: `No patch is forced. Only ${count} can cover this cell.`,
     };
   }
   if (!bestClue) {
     return null;
   }
+  const placements = `${bestClueCount} valid placements`;
   return {
     rule: 'focus',
     clueId: bestClue.id,
     rect: {r: bestClue.row, c: bestClue.col, w: 1, h: 1},
-    text: 'No patch is directly forced. This clue has only ' +
-        `${bestClueCount} valid placements.`,
+    text: `No patch is directly forced. This clue has only ${placements}.`,
   };
 }
