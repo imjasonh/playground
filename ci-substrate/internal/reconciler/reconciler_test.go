@@ -381,8 +381,15 @@ func TestReconcilerForcePushCancelsSupersededGraph(t *testing.T) {
 		t.Fatalf("missing graph_id in sha-old details: %+v", dOld)
 	}
 
-	// Force-push sha-new on PR #7 -> must cancel sha-old's running graph.
-	if _, err := rec.Reconcile(ctx, WorkItem{Owner: "octo", Repo: "demo", PRNumber: 7, SHA: "sha-new", PriorSHA: "sha-old"}); err != nil {
+	// Force-push sha-new on PR #7 using a FRESH Reconciler (simulating Cloud Run
+	// scale-to-zero / restart with empty prActive) -> must still cancel sha-old
+	// via PriorSHA Check Run lookup.
+	recFresh := New(Config{
+		Instance:    "tenant-a",
+		CheckName:   "ci-substrate",
+		FallbackEnv: "bazel-driver",
+	}, casClient, gh)
+	if _, err := recFresh.Reconcile(ctx, WorkItem{Owner: "octo", Repo: "demo", PRNumber: 7, SHA: "sha-new", PriorSHA: "sha-old"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -391,10 +398,19 @@ func TestReconcilerForcePushCancelsSupersededGraph(t *testing.T) {
 	for time.Now().Before(deadline) {
 		g, found, err := casClient.GetGraph(ctx, "tenant-a", dOld.GraphID)
 		if err == nil && found && g.Status == graph.StatusCancelled {
-			return
+			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	g, _, _ := casClient.GetGraph(ctx, "tenant-a", dOld.GraphID)
-	t.Fatalf("expected superseded graph %s to be cancelled, got %+v", dOld.GraphID, g)
+	if g == nil || g.Status != graph.StatusCancelled {
+		t.Fatalf("expected superseded graph %s to be cancelled, got %+v", dOld.GraphID, g)
+	}
+
+	// Verify BuildDetails with "-->" in FallbackReason round-trips cleanly.
+	out := formatCheckOutput("test", BuildDetails{GraphID: "g1", FallbackReason: "a --> b"}, nil)
+	parsed, ok := parseBuildDetails(out)
+	if !ok || parsed.GraphID != "g1" || parsed.FallbackReason != "a --> b" {
+		t.Fatalf("parseBuildDetails round-trip failed: %+v (ok=%v)", parsed, ok)
+	}
 }

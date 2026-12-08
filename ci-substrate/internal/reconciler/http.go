@@ -163,19 +163,22 @@ func (r *Reconciler) handleCloudEvent(w http.ResponseWriter, req *http.Request) 
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, maxWebhookBodyBytes))
-	if err != nil {
-		http.Error(w, "reading body failed", http.StatusBadRequest)
-		return
+	wk := strings.TrimSpace(req.Header.Get("ce-workqueuekey"))
+	if wk == "" {
+		body, err := io.ReadAll(io.LimitReader(req.Body, maxWebhookBodyBytes))
+		if err != nil {
+			http.Error(w, "reading body failed", http.StatusBadRequest)
+			return
+		}
+		var envelope struct {
+			BuildMetadata map[string]string `json:"build_metadata"`
+		}
+		if err := json.Unmarshal(body, &envelope); err != nil {
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		wk = strings.TrimSpace(envelope.BuildMetadata["WORKQUEUE_KEY"])
 	}
-	var envelope struct {
-		BuildMetadata map[string]string `json:"build_metadata"`
-	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
-		return
-	}
-	wk := envelope.BuildMetadata["WORKQUEUE_KEY"]
 	if wk == "" {
 		w.WriteHeader(http.StatusOK)
 		return

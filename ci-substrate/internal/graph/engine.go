@@ -898,14 +898,19 @@ func (e *Engine) finalize(ag *activeGraph, finalStatus Status, errMsg string) {
 			slog.Error("marshaling graph webhook payload", "graph", snap.GraphID, "err", err)
 			return
 		}
+		var exts map[string]string
+		if wk := snap.BuildMetadata["WORKQUEUE_KEY"]; wk != "" {
+			exts = map[string]string{"workqueuekey": wk}
+		}
 		e.webhook.EmitEvent(bes.CloudEvent{
-			Type:     EventTypeGraphFinished,
-			ID:       snap.Instance + "/" + snap.GraphID,
-			Subject:  snap.GraphID,
-			Instance: snap.Instance,
-			Outcome:  string(snap.Status),
-			Time:     now,
-			Body:     body,
+			Type:       EventTypeGraphFinished,
+			ID:         snap.Instance + "/" + snap.GraphID,
+			Subject:    snap.GraphID,
+			Instance:   snap.Instance,
+			Outcome:    string(snap.Status),
+			Time:       now,
+			Extensions: exts,
+			Body:       body,
 		})
 	}
 }

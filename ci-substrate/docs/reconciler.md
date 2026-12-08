@@ -150,3 +150,30 @@ The dedicated `ci-substrate/env=bazel-driver` pool is defined in
   `EgressPolicy` allowing `cas:8980` and `cas:8981` with Substrate Actor JWT
   header replacement, `otel-collector:4317`, GitHub (`github.com`,
   `api.github.com`, `codeload.github.com`), and BCR mirrors.
+
+---
+
+## GCP Terraform deployment (`terraform/`)
+
+[`terraform/`](../terraform/) deploys the Cloud Run reconciler, CloudEvents
+broker, GitHub webhook ingress, and GCS-backed workqueue using
+[`chainguard-dev/terraform-infra-common`](https://github.com/chainguard-dev/terraform-infra-common)
+and
+[`driftlessaf/terraform-infra-reconcilers`](https://github.com/driftlessaf/terraform-infra-reconcilers):
+
+- `networking`, `cloudevent-broker`, `github-events`, and
+  `authorize-private-service` (granting `cas`'s Workload Identity GSA
+  `roles/run.invoker` on the broker ingress) from `terraform-infra-common`.
+- `regional-go-reconciler` (building `cmd/gh-reconciler` with `ko` + GCS
+  workqueue) and two `cloudevents-workqueue` subscriptions from
+  `terraform-infra-reconcilers`: one for `dev.chainguard.github.pull_request` /
+  `check_run` (`extension_key = "pullrequesturl"`) and one for
+  `dev.ci-substrate.graph.finished` / `dev.ci-substrate.bes.invocation.finished`
+  (`extension_key = "workqueuekey"`, populated automatically by `cas` from
+  `build_metadata.WORKQUEUE_KEY` as the `ce-workqueuekey` CloudEvent header).
+
+The stack is **disabled by default** (`enable_reconciler = false` in
+[`terraform/variables.tf`](../terraform/variables.tf)) so `tofu plan` /
+`tofu apply` creates zero resources until opted in via
+[`terraform.tfvars.example`](../terraform/terraform.tfvars.example).
+

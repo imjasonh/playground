@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/imjasonh/playground/ci-substrate/internal/digest"
 	"github.com/imjasonh/playground/ci-substrate/internal/graph"
 	"github.com/imjasonh/playground/ci-substrate/internal/platform"
+	"github.com/imjasonh/playground/ci-substrate/internal/reconciler"
 	"github.com/imjasonh/playground/ci-substrate/internal/remote"
 	"github.com/imjasonh/playground/ci-substrate/internal/tenant"
 	"github.com/imjasonh/playground/ci-substrate/internal/tree"
@@ -1041,5 +1043,194 @@ func waitGraphE2E(ctx context.Context, t *testing.T, client *http.Client, baseUR
 			t.Fatalf("timed out waiting for graph %s", graphID)
 		case <-tick.C:
 		}
+	}
+}
+
+type e2eFakeGitHub struct {
+	mu     sync.Mutex
+	trees  map[string][]graph.TreeEntry
+	runs   map[string][]reconciler.CheckRun
+	nextID int64
+}
+
+func (f *e2eFakeGitHub) GetTree(_ context.Context, owner, repo, sha string) ([]graph.TreeEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entries, ok := f.trees[owner+"/"+repo+"@"+sha]
+	if !ok {
+		return nil, fmt.Errorf("missing tree %s/%s@%s", owner, repo, sha)
+	}
+	return entries, nil
+}
+
+func (f *e2eFakeGitHub) ListCheckRuns(_ context.Context, owner, repo, sha, name string) ([]reconciler.CheckRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []reconciler.CheckRun
+	for _, cr := range f.runs[owner+"/"+repo+"@"+sha] {
+		if name == "" || cr.Name == name {
+			out = append(out, cr)
+		}
+	}
+	return out, nil
+}
+
+func (f *e2eFakeGitHub) CreateCheckRun(_ context.Context, owner, repo string, cr reconciler.CheckRun) (reconciler.CheckRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	cr.ID = f.nextID
+	key := owner + "/" + repo + "@" + cr.HeadSHA
+	f.runs[key] = append(f.runs[key], cr)
+	return cr, nil
+}
+
+func (f *e2eFakeGitHub) UpdateCheckRun(_ context.Context, owner, repo string, id int64, cr reconciler.CheckRun) (reconciler.CheckRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := owner + "/" + repo + "@" + cr.HeadSHA
+	cr.ID = id
+	list := f.runs[key]
+	for i := range list {
+		if list[i].ID == id {
+			list[i] = cr
+			break
+		}
+	}
+	f.runs[key] = list
+	return cr, nil
+}
+
+// TestE2EReconcilerCrossCommitAndForcePush runs reconciler.Reconciler against
+// the live KinD cas HTTP API, verifying cross-commit structure_key analysis
+// cache hits executing Option 1 DAGs on live runners and force-push
+// cancellation via DELETE /graphs/{old}.
+func TestE2EReconcilerCrossCommitAndForcePush(t *testing.T) {
+	e := dialE2E(t)
+	if e.HTTPURL == "" {
+		t.Skip("set CI_SUBSTRATE_E2E_HTTP_URL to test reconciler against a live cluster")
+	}
+	salt := uuid.NewString()[:8]
+	httpClient := &http.Client{Timeout: 30 * time.Second}
+	casClient := &reconciler.CASClient{BaseURL: e.HTTPURL, Token: e.TokenA, HTTPClient: httpClient}
+
+	gh := &e2eFakeGitHub{
+		trees: map[string][]graph.TreeEntry{
+			"octo/e2e@rev1-" + salt: {
+				{Path: "MODULE.bazel", BlobOID: "mod-" + salt},
+				{Path: "foo/BUILD.bazel", BlobOID: "bld-" + salt},
+				{Path: "foo/app.js", BlobOID: "app-v1"},
+			},
+			"octo/e2e@rev2-" + salt: {
+				{Path: "MODULE.bazel", BlobOID: "mod-" + salt},
+				{Path: "foo/BUILD.bazel", BlobOID: "bld-" + salt},
+				{Path: "foo/app.js", BlobOID: "app-v2-edited"},
+			},
+			"octo/e2e@revslow-" + salt: {
+				{Path: "MODULE.bazel", BlobOID: "mod-" + salt},
+				{Path: "foo/BUILD.bazel", BlobOID: "bld-slow-" + salt},
+				{Path: "foo/app.js", BlobOID: "app-v2-edited"},
+			},
+		},
+		runs: map[string][]reconciler.CheckRun{},
+	}
+
+	putCache := func(sha string, nodes []graph.NodeSpec) {
+		t.Helper()
+		sk, err := graph.StructureKeyFromTree(gh.trees["octo/e2e@"+sha], graph.StructureKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ck, err := graph.AnalysisCacheKey(graph.AnalysisKeyInput{
+			SourceKey: sk,
+			Targets:   []string{"//..."},
+			Flags:     []string{"--config=e2e"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(&graph.CachedAnalysis{Supported: true, Nodes: nodes})
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, e.HTTPURL+"/graphs/cache/"+ck+"?instance="+e.InstanceA, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(tenant.MetadataKey, e.TokenA)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT /graphs/cache/%s: %v", ck, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT /graphs/cache/%s = %d: %s", ck, resp.StatusCode, string(body))
+		}
+	}
+
+	putCache("rev1-"+salt, []graph.NodeSpec{
+		{ID: "write", Kind: graph.NodeKindFileWrite, OutputPaths: []string{"msg.txt"}, FileContent: "reconciler-" + salt},
+		{
+			ID:          "run",
+			Kind:        graph.NodeKindSpawn,
+			DependsOn:   []string{"write"},
+			Arguments:   []string{"sh", "-c", "cat msg.txt > out.txt"},
+			Inputs:      []graph.InputRef{{Path: "msg.txt", FromNode: "write"}},
+			OutputPaths: []string{"out.txt"},
+		},
+	})
+	putCache("revslow-"+salt, []graph.NodeSpec{
+		{ID: "sleep", Kind: graph.NodeKindSpawn, Arguments: []string{"sh", "-c", "sleep 60"}, DoNotCache: true, OutputPaths: []string{"out.txt"}},
+	})
+
+	rec := reconciler.New(reconciler.Config{
+		Instance:  e.InstanceA,
+		CheckName: "ci-substrate-e2e",
+		Targets:   []string{"//..."},
+		Flags:     []string{"--config=e2e"},
+	}, casClient, gh)
+
+	reconcileUntilDone := func(item reconciler.WorkItem) reconciler.CheckRun {
+		t.Helper()
+		wctx, cancel := context.WithTimeout(t.Context(), e.ExecTimeout)
+		defer cancel()
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			requeue, err := rec.Reconcile(wctx, item)
+			if err != nil {
+				t.Fatalf("Reconcile(%s): %v", item.SHA, err)
+			}
+			if requeue == 0 {
+				runs, _ := gh.ListCheckRuns(wctx, item.Owner, item.Repo, item.SHA, "ci-substrate-e2e")
+				if len(runs) == 0 {
+					t.Fatalf("no check runs for %s", item.SHA)
+				}
+				return runs[len(runs)-1]
+			}
+			select {
+			case <-wctx.Done():
+				t.Fatalf("timed out reconciling %s", item.SHA)
+			case <-tick.C:
+			}
+		}
+	}
+
+	// 1. Reconcile rev2 (source-only edit vs rev1) -> hits rev1's cross-commit cache & succeeds on live KinD runners!
+	cr2 := reconcileUntilDone(reconciler.WorkItem{Owner: "octo", Repo: "e2e", PRNumber: 99, SHA: "rev2-" + salt})
+	if cr2.Status != "completed" || cr2.Conclusion != "success" {
+		t.Fatalf("rev2 check run = (%s, %s), want (completed, success); output=%+v", cr2.Status, cr2.Conclusion, cr2.Output)
+	}
+	if cr2.Output == nil || !strings.Contains(cr2.Output.Summary, "analysis cache hit: `true`") {
+		t.Fatalf("expected rev2 analysis cache hit in CheckRun summary, got %+v", cr2.Output)
+	}
+
+	// 2. Start slow build on PR #99, then force-push rev1 -> must cancel revslow's graph on cas.
+	if _, err := rec.Reconcile(t.Context(), reconciler.WorkItem{Owner: "octo", Repo: "e2e", PRNumber: 99, SHA: "revslow-" + salt}); err != nil {
+		t.Fatalf("start revslow: %v", err)
+	}
+	cr1 := reconcileUntilDone(reconciler.WorkItem{Owner: "octo", Repo: "e2e", PRNumber: 99, SHA: "rev1-" + salt, PriorSHA: "revslow-" + salt})
+	if cr1.Status != "completed" || cr1.Conclusion != "success" {
+		t.Fatalf("rev1 after force-push = (%s, %s), want (completed, success)", cr1.Status, cr1.Conclusion)
+	}
+	crSlow := reconcileUntilDone(reconciler.WorkItem{Owner: "octo", Repo: "e2e", PRNumber: 99, SHA: "revslow-" + salt})
+	if crSlow.Status != "completed" || crSlow.Conclusion != "cancelled" {
+		t.Fatalf("revslow after force-push = (%s, %s), want (completed, cancelled)", crSlow.Status, crSlow.Conclusion)
 	}
 }

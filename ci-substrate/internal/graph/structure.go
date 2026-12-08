@@ -222,10 +222,11 @@ func MergeCachedAnalyses(analyses []*CachedAnalysis, opts CompileOptions, fallba
 	}
 
 	// Deduplicate nodes across subgraphs by a canonical signature of their
-	// outputs + kind + arguments/content so shared toolchains/libraries execute
-	// once in the merged DAG.
+	// outputs + kind + arguments/env/platform/inputs/content so shared
+	// toolchains/libraries execute once in the merged DAG.
 	sigToCanonicalID := make(map[string]string)
 	usedIDs := make(map[string]bool)
+	mergedSet := make(map[string]bool)
 	var merged []NodeSpec
 
 	for subIdx, a := range analyses {
@@ -250,25 +251,13 @@ func MergeCachedAnalyses(analyses []*CachedAnalysis, opts CompileOptions, fallba
 		}
 
 		// Second pass: emit non-duplicate nodes with remapped dependencies.
-		emitted := make(map[string]bool)
 		for i := range cloned {
 			n := cloned[i]
 			canonID := idMap[n.ID]
-			if emitted[canonID] {
+			if mergedSet[canonID] {
 				continue
 			}
-			// Check if this canonical node was already added by an earlier subgraph.
-			alreadyInMerged := false
-			for j := range merged {
-				if merged[j].ID == canonID {
-					alreadyInMerged = true
-					break
-				}
-			}
-			if alreadyInMerged {
-				continue
-			}
-			emitted[canonID] = true
+			mergedSet[canonID] = true
 			n.ID = canonID
 			if len(n.DependsOn) > 0 {
 				deps := make([]string, 0, len(n.DependsOn))
@@ -314,6 +303,17 @@ func nodeMergeSignature(n *NodeSpec) string {
 		_, _ = h.Write(b[:])
 		_, _ = h.Write([]byte(s))
 	}
+	writeMap := func(m map[string]string) {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			write(k)
+			write(m[k])
+		}
+	}
 	kind := n.Kind
 	if kind == "" {
 		kind = NodeKindSpawn
@@ -327,6 +327,27 @@ func nodeMergeSignature(n *NodeSpec) string {
 	write("--args--")
 	for _, a := range n.Arguments {
 		write(a)
+	}
+	write("--env--")
+	writeMap(n.Env)
+	write("--platform--")
+	writeMap(n.Platform)
+	write("--inputs--")
+	ins := slices.Clone(n.Inputs)
+	slices.SortFunc(ins, func(a, b InputRef) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	for _, in := range ins {
+		write(in.Path)
+		if in.FromSource {
+			write("src")
+		}
+		if in.OutputPath != "" {
+			write(in.OutputPath)
+		}
+		if in.Digest != nil {
+			write(in.Digest.Hash)
+		}
 	}
 	write("--content--")
 	write(n.FileContent)

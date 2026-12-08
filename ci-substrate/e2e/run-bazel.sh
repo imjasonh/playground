@@ -281,20 +281,28 @@ assert any("profile" in p.get("name", "") for p in profiles), f"profiles={profil
 print(f"BES invocation verified: events={rec.get('event_count')} actions_created={bm.get('actions_created')} profiles={len(profiles)} tests={len(tests)} meta={meta}")
 PY
 
-  echo "--> 10. Real bazel aquery --output=proto -> rbe-graph analysis cache + Option 2 fallback"
+  echo "--> 10. Real bazel aquery --output=proto -> rbe-graph cross-commit analysis cache + Option 2 fallback"
   (cd "${WORKDIR}/a/ws" && "${BAZEL}" --output_user_root="${WORKDIR}/a/root" aquery \
     --output=proto --include_file_write_contents --include_param_files //:whoami_test \
     >"${WORKDIR}/aquery_test.pb" 2>"${WORKDIR}/10a_aquery.log") ||
     { cat "${WORKDIR}/10a_aquery.log" >&2; fail "bazel aquery //:whoami_test failed"; }
 
-  # First call: analysis cache miss -> compiles aquery -> populates /graphs/cache/{key} -> runs fallback.
+  # Initialize a git repo in the Bazel workspace to test cross-commit structure_key caching.
+  (cd "${WORKDIR}/a/ws" && \
+    git init -q && \
+    git config user.email "e2e@ci-substrate.local" && \
+    git config user.name "ci-substrate-e2e" && \
+    echo "v1" > src_note.txt && \
+    git add -A && git commit -q -m "rev-1")
+
+  # First call (rev-1): analysis cache miss -> computes structure_key -> compiles aquery -> populates /graphs/cache/{key}.
   (cd "${ROOT}" && go run ./cmd/rbe-graph \
     -http-addr="http://${CAS_HTTP_ADDR}" \
     -instance="${INSTANCE_A}" \
     -token="${TOKEN_A}" \
     -aquery="${WORKDIR}/aquery_test.pb" \
     -use-cache \
-    -git-hash="e2e-sha" \
+    -git-dir="${WORKDIR}/a/ws" \
     -targets="//:whoami_test" \
     -flags="--spawn_strategy=remote" \
     -fallback-env="" \
@@ -303,20 +311,25 @@ PY
     -wait) >"${WORKDIR}/graph_fallback.json" ||
     fail "rbe-graph -aquery (cache miss) failed"
 
-  # Second call: analysis cache hit -> omits -aquery completely and still succeeds.
+  # Second commit (rev-2): edit ONLY src_note.txt (no BUILD.bazel or path changes).
+  # rbe-graph -use-cache -git-dir omits -aquery completely and hits the cross-commit analysis cache.
+  (cd "${WORKDIR}/a/ws" && \
+    echo "v2-source-only-edit" > src_note.txt && \
+    git add src_note.txt && git commit -q -m "rev-2")
+
   (cd "${ROOT}" && go run ./cmd/rbe-graph \
     -http-addr="http://${CAS_HTTP_ADDR}" \
     -instance="${INSTANCE_A}" \
     -token="${TOKEN_A}" \
     -use-cache \
-    -git-hash="e2e-sha" \
+    -git-dir="${WORKDIR}/a/ws" \
     -targets="//:whoami_test" \
     -flags="--spawn_strategy=remote" \
     -fallback-env="" \
     -fallback-cmd="echo aquery-opt2-cache-hit-ok" \
     -metadata="WORKQUEUE_KEY=e2e/aquery/2" \
     -wait) >"${WORKDIR}/graph_fallback_cached.json" ||
-    fail "rbe-graph -use-cache (cache hit without -aquery) failed"
+    fail "rbe-graph -use-cache -git-dir (cross-commit cache hit without -aquery) failed"
 
   python3 - "${WORKDIR}/graph_fallback.json" "${WORKDIR}/graph_fallback_cached.json" "${INSTANCE_A}" <<'PY'
 import json, sys

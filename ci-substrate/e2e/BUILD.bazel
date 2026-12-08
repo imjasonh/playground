@@ -12,6 +12,7 @@ go_test(
         "//internal/digest",
         "//internal/graph",
         "//internal/platform",
+        "//internal/reconciler",
         "//internal/remote",
         "//internal/tenant",
         "//internal/tree",

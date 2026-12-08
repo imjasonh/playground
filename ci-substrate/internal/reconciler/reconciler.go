@@ -100,6 +100,8 @@ type Reconciler struct {
 
 	mu       sync.Mutex
 	prActive map[string]activePRRun // "owner/repo#pr" -> latest submitted graph
+	active   map[string]bool        // keys currently inside Reconcile
+	dirty    map[string]WorkItem    // keys re-enqueued while active
 	queue    chan WorkItem
 	queued   map[string]struct{}
 	timers   map[string]*time.Timer
@@ -137,6 +139,8 @@ func New(cfg Config, cas *CASClient, gh GitHubClient) *Reconciler {
 		cas:      cas,
 		gh:       gh,
 		prActive: make(map[string]activePRRun),
+		active:   make(map[string]bool),
+		dirty:    make(map[string]WorkItem),
 		queue:    make(chan WorkItem, 256),
 		queued:   make(map[string]struct{}),
 		timers:   make(map[string]*time.Timer),
@@ -164,12 +168,28 @@ func (r *Reconciler) Start(ctx context.Context, workers int) {
 					key := item.Key()
 					r.mu.Lock()
 					delete(r.queued, key)
+					if r.active[key] {
+						r.dirty[key] = item
+						r.mu.Unlock()
+						continue
+					}
+					r.active[key] = true
 					r.mu.Unlock()
+
 					requeueAfter, err := r.Reconcile(ctx, item)
 					if err != nil {
 						slog.Error("reconcile failed", "key", key, "err", err)
 					}
-					if requeueAfter > 0 {
+
+					r.mu.Lock()
+					delete(r.active, key)
+					dirtyItem, wasDirty := r.dirty[key]
+					delete(r.dirty, key)
+					r.mu.Unlock()
+
+					if wasDirty {
+						r.Enqueue(dirtyItem)
+					} else if requeueAfter > 0 {
 						r.scheduleRequeue(item, requeueAfter)
 					}
 				}
@@ -274,18 +294,41 @@ func (r *Reconciler) Reconcile(ctx context.Context, item WorkItem) (time.Duratio
 }
 
 func (r *Reconciler) startBuild(ctx context.Context, item WorkItem) (time.Duration, error) {
-	// Best-effort cancel of superseded build on the same PR.
+	// Best-effort cancel of superseded build on the same PR (in-memory first,
+	// falling back to Check Runs on item.PriorSHA so cancellation works even
+	// across stateless Cloud Run restarts / scale-to-zero).
+	var cancelGraphID, cancelInst string
 	if item.PRNumber > 0 {
 		prKey := fmt.Sprintf("%s/%s#%d", item.Owner, item.Repo, item.PRNumber)
 		r.mu.Lock()
 		prev, hasPrev := r.prActive[prKey]
 		r.mu.Unlock()
 		if hasPrev && prev.sha != item.SHA && prev.graphID != "" {
-			if _, err := r.cas.CancelGraph(ctx, r.cfg.Instance, prev.graphID); err != nil {
-				slog.Warn("cancelling superseded PR graph failed", "pr", prKey, "old_graph", prev.graphID, "err", err)
-			} else {
-				slog.Info("cancelled superseded PR graph", "pr", prKey, "old_sha", prev.sha, "old_graph", prev.graphID)
+			cancelGraphID = prev.graphID
+			cancelInst = r.cfg.Instance
+		}
+	}
+	if cancelGraphID == "" && item.PriorSHA != "" && item.PriorSHA != item.SHA {
+		if priorRuns, err := r.gh.ListCheckRuns(ctx, item.Owner, item.Repo, item.PriorSHA, r.cfg.CheckName); err == nil {
+			for _, pr := range priorRuns {
+				if pr.Status == "in_progress" {
+					if d, ok := parseBuildDetails(pr.Output); ok && d.GraphID != "" {
+						cancelGraphID = d.GraphID
+						cancelInst = d.Instance
+						if cancelInst == "" {
+							cancelInst = r.cfg.Instance
+						}
+						break
+					}
+				}
 			}
+		}
+	}
+	if cancelGraphID != "" {
+		if _, err := r.cas.CancelGraph(ctx, cancelInst, cancelGraphID); err != nil {
+			slog.Warn("cancelling superseded PR graph failed", "repo", item.Owner+"/"+item.Repo, "old_graph", cancelGraphID, "err", err)
+		} else {
+			slog.Info("cancelled superseded PR graph", "repo", item.Owner+"/"+item.Repo, "old_graph", cancelGraphID)
 		}
 	}
 
@@ -505,7 +548,8 @@ func formatCheckOutput(title string, details BuildDetails, rec *graph.GraphRecor
 	}
 
 	b, _ := json.Marshal(details)
-	text := fmt.Sprintf("%s%s%s", detailsMarkerStart, string(b), detailsMarkerEnd)
+	safeJSON := strings.ReplaceAll(string(b), "-->", `--\u003e`)
+	text := fmt.Sprintf("%s%s%s", detailsMarkerStart, safeJSON, detailsMarkerEnd)
 	return &CheckRunOutput{
 		Title:   title,
 		Summary: sb.String(),
