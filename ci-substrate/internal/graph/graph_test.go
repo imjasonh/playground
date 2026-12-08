@@ -610,3 +610,197 @@ func TestMerkleCollisionAndLocalTagFallback(t *testing.T) {
 		t.Errorf("CompileAquery(no-remote-exec) = (supported=%v, reasons=%v), want fallback", res.Supported, res.FallbackReasons)
 	}
 }
+
+func TestAnalysisCacheKeyAndHTTP(t *testing.T) {
+	// Key determinism (order-independent targets & flags) and collision resistance.
+	k1, err := AnalysisCacheKey(AnalysisKeyInput{
+		SourceKey:    "abc123",
+		BazelVersion: "7.4.1",
+		Targets:      []string{"//b:all", "//a:all", "//a:all"},
+		Flags:        []string{"--config=ci", "--compilation_mode=opt"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := AnalysisCacheKey(AnalysisKeyInput{
+		SourceKey:    "abc123",
+		BazelVersion: "7.4.1",
+		Targets:      []string{"//a:all", "//b:all"},
+		Flags:        []string{"--compilation_mode=opt", "--config=ci"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k1 != k2 {
+		t.Fatalf("expected identical keys for reordered targets/flags: %s != %s", k1, k2)
+	}
+
+	// Length-prefixing prevents boundary collisions (["a","bc"] vs ["ab","c"]).
+	c1, err := AnalysisCacheKey(AnalysisKeyInput{SourceKey: "s", Targets: []string{"//a", "//bc"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := AnalysisCacheKey(AnalysisKeyInput{SourceKey: "s", Targets: []string{"//ab", "//c"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1 == c2 {
+		t.Fatalf("unexpected collision between distinct target slices: %s", c1)
+	}
+
+	// Missing source_key or targets must fail.
+	if _, err := AnalysisCacheKey(AnalysisKeyInput{Targets: []string{"//..."}}); err == nil {
+		t.Error("expected error for empty SourceKey")
+	}
+	if _, err := AnalysisCacheKey(AnalysisKeyInput{SourceKey: "sha"}); err == nil {
+		t.Error("expected error for empty Targets")
+	}
+
+	// Set up Engine with write token (tok-a), read-only AC token (tok-a-ro), and other tenant (tok-b).
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := blob.NewMemoryStore()
+	ac := actioncache.NewMemoryStore()
+	reg := tenant.NewRegistry()
+	reg.Allow("tok-a", "tenant-a")
+	reg.AllowReadOnlyAC("tok-a-ro", "tenant-a")
+	reg.Allow("tok-b", "tenant-b")
+
+	sched := ciexec.New(store, ac, reg, time.Second, nil)
+	go sched.Run(ctx)
+	engine := NewMemory(store, sched, reg, nil)
+	t.Cleanup(func() { _ = engine.Close(context.WithoutCancel(t.Context())) })
+
+	srv := httptest.NewServer(engine.Handler())
+	defer srv.Close()
+
+	// Cold GET -> 404.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/graphs/cache/"+k1+"?instance=tenant-a", nil)
+	req.Header.Set(tenant.MetadataKey, "tok-a")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cold GET status = %d, want 404", resp.StatusCode)
+	}
+
+	// Build a valid Option 1 CachedAnalysis from a compiled aquery result.
+	in := AnalysisKeyInput{
+		SourceKey:    "abc123",
+		BazelVersion: "7.4.1",
+		Targets:      []string{"//pkg:app"},
+		Flags:        []string{"--config=ci"},
+	}
+	compileRes := &CompileResult{
+		Supported: true,
+		Graph: &GraphSpec{
+			Nodes: []NodeSpec{
+				{ID: "write-msg", Kind: NodeKindFileWrite, OutputPaths: []string{"msg.txt"}, FileContent: "cached-dag-ok"},
+				{
+					ID:          "run-cat",
+					Kind:        NodeKindSpawn,
+					DependsOn:   []string{"write-msg"},
+					Arguments:   []string{"cat", "msg.txt"},
+					Inputs:      []InputRef{{Path: "msg.txt", FromNode: "write-msg", OutputPath: "msg.txt"}},
+					OutputPaths: []string{"out.txt"},
+				},
+			},
+		},
+	}
+	entry := CachedAnalysisFromResult(k1, in, compileRes)
+	body, _ := json.Marshal(entry)
+
+	// Read-only AC token cannot PUT -> 403.
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPut, srv.URL+"/graphs/cache/"+k1+"?instance=tenant-a", bytes.NewReader(body))
+	req.Header.Set(tenant.MetadataKey, "tok-a-ro")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only AC PUT status = %d, want 403", resp.StatusCode)
+	}
+
+	// Invalid cyclic DAG PUT -> 400.
+	badEntry := &CachedAnalysis{
+		Supported: true,
+		Nodes: []NodeSpec{
+			{ID: "a", Kind: NodeKindSpawn, Arguments: []string{"true"}, DependsOn: []string{"b"}},
+			{ID: "b", Kind: NodeKindSpawn, Arguments: []string{"true"}, DependsOn: []string{"a"}},
+		},
+	}
+	badBody, _ := json.Marshal(badEntry)
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPut, srv.URL+"/graphs/cache/"+k1+"?instance=tenant-a", bytes.NewReader(badBody))
+	req.Header.Set(tenant.MetadataKey, "tok-a")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("cyclic DAG PUT status = %d, want 400", resp.StatusCode)
+	}
+
+	// Tenant A write token PUT -> 200.
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPut, srv.URL+"/graphs/cache/"+k1+"?instance=tenant-a", bytes.NewReader(body))
+	req.Header.Set(tenant.MetadataKey, "tok-a")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tenant A PUT status = %d, want 200", resp.StatusCode)
+	}
+
+	// Tenant B GET -> 404 (tenant isolation).
+	req, _ = http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/graphs/cache/"+k1, nil)
+	req.Header.Set(tenant.MetadataKey, "tok-b")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("tenant B GET status = %d, want 404", resp.StatusCode)
+	}
+
+	// Read-only AC token GET -> 200 and returns the cached DAG.
+	req, _ = http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/graphs/cache/"+k1+"?instance=tenant-a", nil)
+	req.Header.Set(tenant.MetadataKey, "tok-a-ro")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got CachedAnalysis
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		_ = resp.Body.Close()
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !got.Supported || len(got.Nodes) != 2 {
+		t.Fatalf("read-only AC GET = (status=%d, supported=%v, nodes=%d)", resp.StatusCode, got.Supported, len(got.Nodes))
+	}
+
+	// Materialize the cached analysis into a GraphSpec and execute it on Engine without re-running aquery.
+	startFakeRunner(ctx, t, sched, store, "tok-a", "tenant-a", "bot-cache", "", func(_ *repb.Command, files map[string][]byte) (map[string][]byte, int32) {
+		return map[string][]byte{"out.txt": append([]byte("echo:"), files["msg.txt"]...)}, 0
+	})
+	spec, err := got.ToGraphSpec(CompileOptions{GraphID: "from-cache-1", Instance: "tenant-a"}, FallbackSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Submit(incomingAuthCtx(ctx, "tok-a"), spec); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := engine.Wait(incomingAuthCtx(ctx, "tok-a"), "tenant-a", "from-cache-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != StatusSucceeded || rec.Mode != ModeDAG || rec.Summary.Succeeded != 2 {
+		t.Fatalf("from-cache-1 = (status=%s, mode=%s, summary=%+v, err=%q)", rec.Status, rec.Mode, rec.Summary, rec.Error)
+	}
+}

@@ -114,6 +114,8 @@ during execution:
 | `POST /graphs` | Submit a `GraphSpec` (Option 1 `nodes` or Option 2 `fallback`); returns `202 Accepted` with the initial `GraphRecord`. |
 | `GET /graphs/<GRAPH_ID>` | Query live or persisted `GraphRecord` (scoped by `x-ci-substrate-tenant`). |
 | `DELETE /graphs/<GRAPH_ID>` | Cancel a running graph and all of its in-flight RBE operations. |
+| `GET /graphs/cache/<KEY>` | Look up a cached `aquery` compilation result keyed by `sha256(git_hash_or_source_digest, bazel_version, targets, flags)` (skipping `bazel aquery` on hit). |
+| `PUT /graphs/cache/<KEY>` | Store a compiled `CachedAnalysis` entry (requires ActionCache write permission; read-only dev tokens get `403`). |
 
 ### Transfer compression (Zstd and Deflate)
 

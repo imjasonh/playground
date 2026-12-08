@@ -1091,10 +1091,113 @@ func (e *Engine) persist(rec *GraphRecord) error {
 	return os.Rename(tmpName, p)
 }
 
+func (e *Engine) analysisPath(instance, key string) string {
+	return filepath.Join(e.root, "analysis", hex.EncodeToString([]byte(instance)), key+".json")
+}
+
+// GetAnalysis fetches a cached aquery compilation result for (instance, key).
+func (e *Engine) GetAnalysis(ctx context.Context, instance, key string) (*CachedAnalysis, error) {
+	if err := validateID(key); err != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid cache key")
+	}
+	if err := e.tenants.Authorize(ctx, instance); err != nil {
+		return nil, err
+	}
+	return e.getAnalysisAuthorized(instance, key)
+}
+
+func (e *Engine) getAnalysisAuthorized(instance, key string) (*CachedAnalysis, error) {
+	memKey := "analysis\x00" + instance + "\x00" + key
+	if e.mem != nil {
+		e.mu.Lock()
+		b, ok := e.mem[memKey]
+		e.mu.Unlock()
+		if !ok {
+			return nil, fs.ErrNotExist
+		}
+		var ca CachedAnalysis
+		if err := json.Unmarshal(b, &ca); err != nil {
+			return nil, err
+		}
+		return &ca, nil
+	}
+	b, err := os.ReadFile(e.analysisPath(instance, key))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fs.ErrNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ca CachedAnalysis
+	if err := json.Unmarshal(b, &ca); err != nil {
+		return nil, err
+	}
+	return &ca, nil
+}
+
+// PutAnalysis stores a compiled aquery result under (instance, key). Read-only
+// ActionCache tokens are rejected with PermissionDenied so developer
+// workstations cannot poison CI analysis caches.
+func (e *Engine) PutAnalysis(ctx context.Context, instance, key string, entry *CachedAnalysis) (*CachedAnalysis, error) {
+	if err := validateID(key); err != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid cache key")
+	}
+	if entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "analysis entry is required")
+	}
+	if err := e.tenants.AuthorizeActionCacheWrite(ctx, instance); err != nil {
+		return nil, err
+	}
+	if entry.Supported {
+		if err := validateSpec(&GraphSpec{GraphID: "validate", Instance: instance, Nodes: entry.Nodes}); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid cached DAG: %v", err)
+		}
+	}
+	cp := *entry
+	cp.Key = key
+	cp.Instance = instance
+	if cp.CachedAt.IsZero() {
+		cp.CachedAt = time.Now().UTC()
+	}
+	b, err := json.MarshalIndent(&cp, "", "  ")
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if e.mem != nil {
+		e.mu.Lock()
+		e.mem["analysis\x00"+instance+"\x00"+key] = b
+		e.mu.Unlock()
+		return &cp, nil
+	}
+	p := e.analysisPath(instance, key)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".tmp-*")
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &cp, nil
+}
+
 // Handler returns a tenant-authorized HTTP handler serving:
-//   - POST /graphs         submit a GraphSpec (returns 202 Accepted)
-//   - GET /graphs/{id}     query live or persisted GraphRecord
-//   - DELETE /graphs/{id}  cancel a running graph
+//   - POST /graphs               submit a GraphSpec (returns 202 Accepted)
+//   - GET /graphs/{id}           query live or persisted GraphRecord
+//   - DELETE /graphs/{id}        cancel a running graph
+//   - GET /graphs/cache/{key}    fetch cached aquery analysis by (source, targets, flags) key
+//   - PUT /graphs/cache/{key}    store cached aquery analysis (requires AC write permission)
 func (e *Engine) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/graphs", func(w http.ResponseWriter, r *http.Request) {
@@ -1118,6 +1221,75 @@ func (e *Engine) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(rec)
+	})
+	mux.HandleFunc("/graphs/cache/", func(w http.ResponseWriter, r *http.Request) {
+		cacheKey := strings.TrimPrefix(r.URL.Path, "/graphs/cache/")
+		if err := validateID(cacheKey); err != nil {
+			http.Error(w, "invalid cache key", http.StatusBadRequest)
+			return
+		}
+		tok := r.Header.Get(tenant.MetadataKey)
+		ctx := incomingAuthCtx(r.Context(), tok)
+
+		switch r.Method {
+		case http.MethodGet:
+			if q := r.URL.Query().Get("instance"); q != "" {
+				ca, err := e.GetAnalysis(ctx, q, cacheKey)
+				if errors.Is(err, fs.ErrNotExist) {
+					http.Error(w, "analysis cache miss", http.StatusNotFound)
+					return
+				}
+				if err != nil {
+					writeGRPCError(w, err)
+					return
+				}
+				writeJSON(w, ca)
+				return
+			}
+			allowed := e.tenants.Instances(ctx)
+			if len(allowed) == 0 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			names := make([]string, 0, len(allowed))
+			for name := range allowed {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			for _, inst := range names {
+				if ca, err := e.getAnalysisAuthorized(inst, cacheKey); err == nil {
+					writeJSON(w, ca)
+					return
+				}
+			}
+			http.Error(w, "analysis cache miss", http.StatusNotFound)
+
+		case http.MethodPut:
+			var entry CachedAnalysis
+			dec := json.NewDecoder(io.LimitReader(r.Body, maxGraphRequestBytes))
+			if err := dec.Decode(&entry); err != nil {
+				http.Error(w, fmt.Sprintf("invalid JSON: %v", err), http.StatusBadRequest)
+				return
+			}
+			instParam := r.URL.Query().Get("instance")
+			if instParam == "" {
+				instParam = entry.Instance
+			}
+			inst, err := e.resolveInstance(ctx, instParam)
+			if err != nil {
+				writeGRPCError(w, err)
+				return
+			}
+			saved, err := e.PutAnalysis(ctx, inst, cacheKey, &entry)
+			if err != nil {
+				writeGRPCError(w, err)
+				return
+			}
+			writeJSON(w, saved)
+
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
 	})
 	mux.HandleFunc("/graphs/", func(w http.ResponseWriter, r *http.Request) {
 		graphID := strings.TrimPrefix(r.URL.Path, "/graphs/")

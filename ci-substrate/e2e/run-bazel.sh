@@ -281,34 +281,55 @@ assert any("profile" in p.get("name", "") for p in profiles), f"profiles={profil
 print(f"BES invocation verified: events={rec.get('event_count')} actions_created={bm.get('actions_created')} profiles={len(profiles)} tests={len(tests)} meta={meta}")
 PY
 
-  echo "--> 10. Real bazel aquery --output=proto -> rbe-graph automatic Option 2 fallback"
+  echo "--> 10. Real bazel aquery --output=proto -> rbe-graph analysis cache + Option 2 fallback"
   (cd "${WORKDIR}/a/ws" && "${BAZEL}" --output_user_root="${WORKDIR}/a/root" aquery \
     --output=proto --include_file_write_contents --include_param_files //:whoami_test \
     >"${WORKDIR}/aquery_test.pb" 2>"${WORKDIR}/10a_aquery.log") ||
     { cat "${WORKDIR}/10a_aquery.log" >&2; fail "bazel aquery //:whoami_test failed"; }
 
+  # First call: analysis cache miss -> compiles aquery -> populates /graphs/cache/{key} -> runs fallback.
   (cd "${ROOT}" && go run ./cmd/rbe-graph \
     -http-addr="http://${CAS_HTTP_ADDR}" \
     -instance="${INSTANCE_A}" \
     -token="${TOKEN_A}" \
     -aquery="${WORKDIR}/aquery_test.pb" \
+    -use-cache \
+    -git-hash="e2e-sha" \
+    -targets="//:whoami_test" \
+    -flags="--spawn_strategy=remote" \
     -fallback-env="" \
     -fallback-cmd="echo aquery-opt2-fallback-ok" \
     -metadata="WORKQUEUE_KEY=e2e/aquery/1" \
     -wait) >"${WORKDIR}/graph_fallback.json" ||
-    fail "rbe-graph -aquery failed"
+    fail "rbe-graph -aquery (cache miss) failed"
 
-  python3 - "${WORKDIR}/graph_fallback.json" "${INSTANCE_A}" <<'PY'
+  # Second call: analysis cache hit -> omits -aquery completely and still succeeds.
+  (cd "${ROOT}" && go run ./cmd/rbe-graph \
+    -http-addr="http://${CAS_HTTP_ADDR}" \
+    -instance="${INSTANCE_A}" \
+    -token="${TOKEN_A}" \
+    -use-cache \
+    -git-hash="e2e-sha" \
+    -targets="//:whoami_test" \
+    -flags="--spawn_strategy=remote" \
+    -fallback-env="" \
+    -fallback-cmd="echo aquery-opt2-cache-hit-ok" \
+    -metadata="WORKQUEUE_KEY=e2e/aquery/2" \
+    -wait) >"${WORKDIR}/graph_fallback_cached.json" ||
+    fail "rbe-graph -use-cache (cache hit without -aquery) failed"
+
+  python3 - "${WORKDIR}/graph_fallback.json" "${WORKDIR}/graph_fallback_cached.json" "${INSTANCE_A}" <<'PY'
 import json, sys
-rec = json.load(open(sys.argv[1]))
-assert rec.get("instance") == sys.argv[2], f"instance={rec.get('instance')}"
-assert rec.get("mode") == "fallback", f"mode={rec.get('mode')}"
-assert rec.get("status") == "succeeded", f"status={rec.get('status')} err={rec.get('error')}"
-assert rec.get("fallback_reason"), f"fallback_reason empty: {rec}"
-assert rec.get("fallback_operation"), f"fallback_operation empty: {rec}"
-meta = rec.get("build_metadata") or {}
-assert meta.get("WORKQUEUE_KEY") == "e2e/aquery/1", f"build_metadata={meta}"
-print(f"aquery->rbe-graph fallback verified: graph={rec.get('graph_id')} reason={rec.get('fallback_reason')}")
+for idx, (path, want_key) in enumerate([(sys.argv[1], "e2e/aquery/1"), (sys.argv[2], "e2e/aquery/2")], 1):
+    rec = json.load(open(path))
+    assert rec.get("instance") == sys.argv[3], f"run {idx}: instance={rec.get('instance')}"
+    assert rec.get("mode") == "fallback", f"run {idx}: mode={rec.get('mode')}"
+    assert rec.get("status") == "succeeded", f"run {idx}: status={rec.get('status')} err={rec.get('error')}"
+    assert rec.get("fallback_reason"), f"run {idx}: fallback_reason empty: {rec}"
+    assert rec.get("fallback_operation"), f"run {idx}: fallback_operation empty: {rec}"
+    meta = rec.get("build_metadata") or {}
+    assert meta.get("WORKQUEUE_KEY") == want_key, f"run {idx}: build_metadata={meta}"
+    print(f"aquery->rbe-graph run {idx} verified: graph={rec.get('graph_id')} reason={rec.get('fallback_reason')}")
 PY
 fi
 
