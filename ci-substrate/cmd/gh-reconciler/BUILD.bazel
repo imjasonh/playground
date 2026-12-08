@@ -1,0 +1,18 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library")
+
+go_library(
+    name = "gh-reconciler_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/imjasonh/playground/ci-substrate/cmd/gh-reconciler",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//internal/reconciler",
+        "@com_github_sethvargo_go_envconfig//:go-envconfig",
+    ],
+)
+
+go_binary(
+    name = "gh-reconciler",
+    embed = [":gh-reconciler_lib"],
+    visibility = ["//visibility:public"],
+)

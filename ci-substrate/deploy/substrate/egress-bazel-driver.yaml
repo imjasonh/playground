@@ -1,0 +1,36 @@
+# EgressPolicy for a bazel-driver actor (ci-substrate/env=bazel-driver).
+#
+# Unlike default RBE runner actors (egress-cas.yaml), bazel-driver actors also
+# need:
+#   - cas HTTP API (:8981) for GET/PUT /graphs/cache/{key} and POST /graphs
+#     with the same Substrate Actor JWT header replacement,
+#   - GitHub (github.com, api.github.com, codeload.github.com) for shallow
+#     git fetch / OctoSTS short-lived token exchange,
+#   - Bazel Central Registry and release mirrors for module resolution.
+#
+#   kubectl ate create egress-policy <actor> -a tenant-a -f egress-bazel-driver.yaml
+rules:
+- http:
+    hostnames: ["cas.ci-substrate.svc.cluster.local"]
+    ports:
+      numbers: [8980, 8981]
+    effects:
+      replaceHeaders:
+      - header: x-ci-substrate-tenant
+        actorJwt:
+          audiences: ["cas.ci-substrate.svc.cluster.local"]
+          expirationSeconds: 600
+- http:
+    hostnames: ["otel-collector.ci-substrate.svc.cluster.local"]
+    ports:
+      numbers: [4317]
+- tls:
+    hostnames:
+    - "github.com"
+    - "api.github.com"
+    - "codeload.github.com"
+    - "bcr.bazel.build"
+    - "releases.bazel.build"
+    - "storage.googleapis.com"
+    ports:
+      numbers: [443]
