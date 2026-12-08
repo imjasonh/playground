@@ -72,7 +72,9 @@ func main() {
 		}
 		fb := graph.FallbackSpec{
 			Arguments: []string{"bash", "-c", *fallbackCmd},
-			Platform:  map[string]string{"ci-substrate/env": *fallbackEnv},
+		}
+		if *fallbackEnv != "" {
+			fb.Platform = map[string]string{"ci-substrate/env": *fallbackEnv}
 		}
 		var res *graph.CompileResult
 		spec, res, err = graph.CompileAqueryOrFallback(b, graph.CompileOptions{

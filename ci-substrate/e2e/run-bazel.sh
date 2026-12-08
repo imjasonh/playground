@@ -239,13 +239,15 @@ if [[ -n "${TOKEN_A_RO}" ]]; then
 fi
 
 if [[ -n "${CAS_HTTP_ADDR}" ]]; then
-  echo "--> 9. BES streaming, JSON trace profile, and tenant-isolated HTTP /invocations/{id}"
+  echo "--> 9. BES streaming, BuildMetadata, JSON trace profile, and tenant-isolated HTTP /invocations/{id}"
   BES_INV_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
   remote a "${WORKDIR}/9a.log" test //:whoami_test \
     --invocation_id="${BES_INV_ID}" \
     --bes_backend="grpc://${CAS_ADDR}" \
     --bes_instance_name="${INSTANCE_A}" \
     --bes_header="x-ci-substrate-tenant=${TOKEN_A}" \
+    --build_metadata="WORKQUEUE_KEY=e2e/pr/907" \
+    --build_metadata="GITHUB_SHA=e2e-sha" \
     --profile="${WORKDIR}/command.profile.gz"
   grep -q '//:whoami_test .*PASSED' "${WORKDIR}/9a.log" || { cat "${WORKDIR}/9a.log" >&2; fail "//:whoami_test did not pass with BES"; }
 
@@ -267,13 +269,46 @@ assert rec["instance"] == want_inst, f"instance={rec.get('instance')}"
 assert rec.get("command") == "test", f"command={rec.get('command')}"
 assert rec.get("success") is True, f"success={rec.get('success')}"
 assert rec.get("exit_code") == 0, f"exit_code={rec.get('exit_code')}"
+meta = rec.get("build_metadata") or {}
+assert meta.get("WORKQUEUE_KEY") == "e2e/pr/907", f"build_metadata={meta}"
+assert meta.get("GITHUB_SHA") == "e2e-sha", f"build_metadata={meta}"
 bm = rec.get("build_metrics") or {}
 assert bm.get("actions_created", 0) > 0, f"build_metrics={bm}"
 tests = rec.get("tests") or []
 assert any(t.get("label") == "//:whoami_test" and t.get("status") == "PASSED" for t in tests), f"tests={tests}"
 profiles = rec.get("profiles") or []
 assert any("profile" in p.get("name", "") for p in profiles), f"profiles={profiles}"
-print(f"BES invocation verified: events={rec.get('event_count')} actions_created={bm.get('actions_created')} profiles={len(profiles)} tests={len(tests)}")
+print(f"BES invocation verified: events={rec.get('event_count')} actions_created={bm.get('actions_created')} profiles={len(profiles)} tests={len(tests)} meta={meta}")
+PY
+
+  echo "--> 10. Real bazel aquery --output=proto -> rbe-graph automatic Option 2 fallback"
+  (cd "${WORKDIR}/a/ws" && "${BAZEL}" --output_user_root="${WORKDIR}/a/root" aquery \
+    --output=proto --include_file_write_contents --include_param_files //:whoami_test \
+    >"${WORKDIR}/aquery_test.pb" 2>"${WORKDIR}/10a_aquery.log") ||
+    { cat "${WORKDIR}/10a_aquery.log" >&2; fail "bazel aquery //:whoami_test failed"; }
+
+  (cd "${ROOT}" && go run ./cmd/rbe-graph \
+    -http-addr="http://${CAS_HTTP_ADDR}" \
+    -instance="${INSTANCE_A}" \
+    -token="${TOKEN_A}" \
+    -aquery="${WORKDIR}/aquery_test.pb" \
+    -fallback-env="" \
+    -fallback-cmd="echo aquery-opt2-fallback-ok" \
+    -metadata="WORKQUEUE_KEY=e2e/aquery/1" \
+    -wait) >"${WORKDIR}/graph_fallback.json" ||
+    fail "rbe-graph -aquery failed"
+
+  python3 - "${WORKDIR}/graph_fallback.json" "${INSTANCE_A}" <<'PY'
+import json, sys
+rec = json.load(open(sys.argv[1]))
+assert rec.get("instance") == sys.argv[2], f"instance={rec.get('instance')}"
+assert rec.get("mode") == "fallback", f"mode={rec.get('mode')}"
+assert rec.get("status") == "succeeded", f"status={rec.get('status')} err={rec.get('error')}"
+assert rec.get("fallback_reason"), f"fallback_reason empty: {rec}"
+assert rec.get("fallback_operation"), f"fallback_operation empty: {rec}"
+meta = rec.get("build_metadata") or {}
+assert meta.get("WORKQUEUE_KEY") == "e2e/aquery/1", f"build_metadata={meta}"
+print(f"aquery->rbe-graph fallback verified: graph={rec.get('graph_id')} reason={rec.get('fallback_reason')}")
 PY
 fi
 
