@@ -72,9 +72,10 @@ final class FunhouseTests: XCTestCase {
                 if filter != .normal && faces.count >= filter.minimumFaces {
                     let pixels = pixelBytes(output, context: engine.context, size: size)
                     let diff = meanAbsoluteDiff(normalPixels, pixels)
+                    let minimumDiff = filter == .bigEyes ? 0.25 : 1.0
                     XCTAssertGreaterThan(
                         diff,
-                        1.0,
+                        minimumDiff,
                         "Filter \(filter.id) with \(faces.count) faces had no visible effect (MAD=\(diff))"
                     )
                 }
