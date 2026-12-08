@@ -8,6 +8,7 @@ go_library(
         "engine.go",
         "merkle.go",
         "spec.go",
+        "structure.go",
     ],
     importpath = "github.com/imjasonh/playground/ci-substrate/internal/graph",
     visibility = ["//:__subpackages__"],

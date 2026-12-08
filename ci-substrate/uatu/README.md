@@ -67,6 +67,12 @@ TCP sockets or filesystem access (so everything runs under `GOOS=wasip1 GOARCH=w
   splicing), automatic Option 2 `bazel-driver` fallback on `is_tree_artifact` /
   `discovers_inputs`, fail-fast downstream skipping, mid-flight cancellation,
   and at-most-once `dev.ci-substrate.graph.finished` GCP OIDC CloudEvents.
+- [`reconciler_test.go`](reconciler_test.go) (`TestUatuReconcilerCrossCommitAndForcePush`):
+  end-to-end deterministic simulation of `reconciler.Reconciler` wired to
+  `graph.Engine`, `exec.Scheduler`, and `bes.WebhookEmitter` (with GCP OIDC +
+  `ce-workqueuekey` CloudEvent wakeups), verifying cold `bazel-driver` misses,
+  cross-commit `StructureKeyFromTree` analysis cache hits on source-only edits,
+  `BUILD.bazel` invalidation, and `graph.MergeCachedAnalyses` execution.
 
 ## Running
 

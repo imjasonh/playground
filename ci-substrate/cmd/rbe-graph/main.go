@@ -4,10 +4,11 @@
 // input discovery, rbe-graph automatically falls back to submitting an Option 2
 // warm bazel-driver RBE action (ci-substrate/env=bazel-driver).
 //
-// When -use-cache is enabled with -git-hash (or -source-hash) and -targets,
-// rbe-graph checks cas's analysis cache (GET /graphs/cache/{key}) first so
-// warm builds skip Bazel analysis completely, and populates the cache on miss.
-// See ci-substrate/ANALYSIS_CACHE.md for the cross-commit structure_key plan.
+// When -use-cache is enabled with -git-hash, -git-dir (for cross-commit
+// structure_key), or -source-hash and -targets, rbe-graph checks cas's
+// analysis cache (GET /graphs/cache/{key}) first so warm builds skip Bazel
+// analysis completely, and populates the cache on miss.
+// See ci-substrate/docs/analysis-cache.md for details.
 package main
 
 import (
@@ -35,7 +36,9 @@ func main() {
 	aqueryFile := flag.String("aquery", "", "path to a Bazel `aquery --output=proto` file")
 	sourceHash := flag.String("source-hash", "", "optional source_root_digest SHA-256 hash")
 	sourceSize := flag.Int64("source-size", 0, "optional source_root_digest byte size")
-	gitHash := flag.String("git-hash", "", "git commit/tree hash for analysis cache key (defaults to -source-hash)")
+	gitHash := flag.String("git-hash", "", "git commit/tree hash for analysis cache key (defaults to -git-dir structure key or -source-hash)")
+	gitDir := flag.String("git-dir", "", "optional git repository directory to compute a cross-commit build-definition structure_key")
+	gitRev := flag.String("git-rev", "HEAD", "git revision to inspect when -git-dir is set")
 	bazelVersion := flag.String("bazel-version", "", "Bazel version included in analysis cache key")
 	targetsFlag := flag.String("targets", "", "comma-separated Bazel target patterns for analysis cache key")
 	flagsFlag := flag.String("flags", "", "comma-separated Bazel build flags for analysis cache key")
@@ -97,6 +100,15 @@ func main() {
 		)
 		if *useCache {
 			srcKey := *gitHash
+			if srcKey == "" && *gitDir != "" {
+				var err error
+				srcKey, err = graph.StructureKeyFromGitDir(ctx, *gitDir, *gitRev, graph.StructureKeyOptions{})
+				if err != nil {
+					slog.Error("computing cross-commit structure key", "git_dir", *gitDir, "rev", *gitRev, "err", err)
+					os.Exit(1)
+				}
+				slog.Info("computed cross-commit structure key", "structure_key", srcKey)
+			}
 			if srcKey == "" {
 				srcKey = *sourceHash
 			}

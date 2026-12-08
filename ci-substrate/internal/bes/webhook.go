@@ -42,13 +42,14 @@ const (
 // CloudEvent describes one CloudEvents 1.0 HTTP binary-mode event to deliver
 // asynchronously through WebhookEmitter.
 type CloudEvent struct {
-	Type     string
-	ID       string
-	Subject  string
-	Instance string
-	Outcome  string
-	Time     time.Time
-	Body     []byte
+	Type       string
+	ID         string
+	Subject    string
+	Instance   string
+	Outcome    string
+	Time       time.Time
+	Extensions map[string]string
+	Body       []byte
 }
 
 // WebhookConfig configures CloudEvents 1.0 HTTP webhook emission for finalized
@@ -145,14 +146,19 @@ func (w *WebhookEmitter) Emit(rec *InvocationRecord) {
 	if snap.FinishedAt != nil {
 		eventTime = snap.FinishedAt.UTC()
 	}
+	var exts map[string]string
+	if wk := snap.BuildMetadata["WORKQUEUE_KEY"]; wk != "" {
+		exts = map[string]string{"workqueuekey": wk}
+	}
 	w.EmitEvent(CloudEvent{
-		Type:     EventTypeInvocationFinished,
-		ID:       snap.Instance + "/" + snap.InvocationID,
-		Subject:  snap.InvocationID,
-		Instance: snap.Instance,
-		Outcome:  invocationOutcome(snap),
-		Time:     eventTime,
-		Body:     body,
+		Type:       EventTypeInvocationFinished,
+		ID:         snap.Instance + "/" + snap.InvocationID,
+		Subject:    snap.InvocationID,
+		Instance:   snap.Instance,
+		Outcome:    invocationOutcome(snap),
+		Time:       eventTime,
+		Extensions: exts,
+		Body:       body,
 	})
 }
 
@@ -289,6 +295,15 @@ func (w *WebhookEmitter) sendOnce(ctx context.Context, ev CloudEvent, forceRefre
 	req.Header.Set("ce-time", ev.Time.UTC().Format(time.RFC3339Nano))
 	req.Header.Set("ce-instance", ev.Instance)
 	req.Header.Set("ce-outcome", ev.Outcome)
+	for k, v := range ev.Extensions {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if v == "" || !isValidCEExtensionName(k) {
+			continue
+		}
+		if req.Header.Get("ce-"+k) == "" {
+			req.Header.Set("ce-"+k, v)
+		}
+	}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	if bearer != "" {
@@ -316,4 +331,17 @@ func (w *WebhookEmitter) recordOutcome(instance, outcome string) {
 		telemetry.AttrInstance.String(instance),
 		telemetry.AttrOutcome.String(outcome),
 	))
+}
+
+func isValidCEExtensionName(name string) bool {
+	if name == "" || len(name) > 20 {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }

@@ -1,0 +1,54 @@
+# ActorTemplate (protojson-shaped ateapi.ActorTemplate) for the dedicated
+# bazel-driver Substrate environment (ci-substrate/env=bazel-driver).
+#
+# Keeping bazel-driver on its own pool/template ensures Bazel analysis/fallback
+# jobs can never starve default RBE runner actors, and SNAPSHOT_FIDELITY_MEMORY
+# preserves the warm Bazel Skyframe JVM across commits so BUILD.bazel/.bzl
+# cache misses re-analyze incrementally in seconds.
+#
+#   ko resolve -f bazel-driver-template.yaml > /tmp/bazel-driver-template.yaml
+#   kubectl ate create actor-template -f /tmp/bazel-driver-template.yaml
+metadata:
+  atespace: tenant-a
+  name: ci-bazel-driver
+workerSelector:
+  matchLabels:
+    workload: ci-bazel-driver
+containers:
+- name: runner
+  image: ko://github.com/imjasonh/playground/ci-substrate/cmd/runner # pasta:ignore unpinned_container_image
+  args:
+  - -origin-addr=cas.ci-substrate.svc.cluster.local:8980
+  - -instances=tenant-a
+  - -token=placeholder
+  - -bot-id-file=/system/name
+  - -work-dir=/tmp/ci-substrate
+  - -input-mode=copy
+  env:
+  - name: CAS_HTTP_ADDR
+    value: http://cas.ci-substrate.svc.cluster.local:8981
+  - name: BAZEL_OUTPUT_BASE
+    value: /var/cache/bazel
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel-collector.ci-substrate.svc.cluster.local:4317
+  - name: OTEL_METRIC_EXPORT_INTERVAL
+    value: "10000"
+  - name: OTEL_RESOURCE_ATTRIBUTES
+    value: ci_substrate.atespace=tenant-a,ci_substrate.pool=bazel-driver
+  volumeMounts:
+  - name: system
+    mountPath: /system
+volumes:
+- name: system
+  systemInfo:
+    dataSources:
+    - actorMetadata:
+        items:
+        - field: ACTOR_METADATA_FIELD_NAME
+          path: name
+resources:
+  limits:
+    cpuMillicores: 2000
+    memoryBytes: 4294967296 # 4Gi
+snapshotConfig:
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY

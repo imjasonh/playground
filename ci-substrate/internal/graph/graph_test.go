@@ -804,3 +804,156 @@ func TestAnalysisCacheKeyAndHTTP(t *testing.T) {
 		t.Fatalf("from-cache-1 = (status=%s, mode=%s, summary=%+v, err=%q)", rec.Status, rec.Mode, rec.Summary, rec.Error)
 	}
 }
+
+func TestStructureKeyCrossCommitAndGlob(t *testing.T) {
+	baseTree := []TreeEntry{
+		{Path: "MODULE.bazel", BlobOID: "mod-1"},
+		{Path: "foo/BUILD.bazel", BlobOID: "foo-build-1"},
+		{Path: "foo/app.js", BlobOID: "foo-app-v1"},
+		{Path: "bar/BUILD.bazel", BlobOID: "bar-build-1"},
+		{Path: "bar/app.js", BlobOID: "bar-app-v1"},
+	}
+	kBase, err := StructureKeyFromTree(baseTree, StructureKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Editing foo/app.js content must NOT change structure_key (cross-commit cache hit).
+	editedSource := []TreeEntry{
+		{Path: "bar/app.js", BlobOID: "bar-app-v1"},
+		{Path: "bar/BUILD.bazel", BlobOID: "bar-build-1"},
+		{Path: "foo/app.js", BlobOID: "foo-app-v2-changed"},
+		{Path: "foo/BUILD.bazel", BlobOID: "foo-build-1"},
+		{Path: "MODULE.bazel", BlobOID: "mod-1"},
+	}
+	kEditedSource, err := StructureKeyFromTree(editedSource, StructureKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kBase != kEditedSource {
+		t.Fatalf("source-only edit changed structure key: %s != %s", kBase, kEditedSource)
+	}
+
+	// Adding a new file (glob impact) MUST change structure_key.
+	addedFile := append(append([]TreeEntry(nil), baseTree...), TreeEntry{Path: "foo/new.js", BlobOID: "new-1"})
+	kAdded, err := StructureKeyFromTree(addedFile, StructureKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kAdded == kBase {
+		t.Fatal("adding foo/new.js should invalidate structure_key for glob()")
+	}
+
+	// Editing foo/BUILD.bazel MUST change structure_key.
+	editedBuild := append([]TreeEntry(nil), baseTree...)
+	editedBuild[1].BlobOID = "foo-build-2"
+	kBuild, err := StructureKeyFromTree(editedBuild, StructureKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kBuild == kBase {
+		t.Fatal("editing foo/BUILD.bazel should invalidate structure_key")
+	}
+
+	// Custom IncludePaths (e.g. from buildfiles(deps(...))) hashes that file's OID.
+	kCustom1, err := StructureKeyFromTree(baseTree, StructureKeyOptions{IncludePaths: map[string]bool{"foo/app.js": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kCustom2, err := StructureKeyFromTree(editedSource, StructureKeyOptions{IncludePaths: map[string]bool{"foo/app.js": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kCustom1 == kCustom2 {
+		t.Fatal("IncludePaths file content change should invalidate structure_key")
+	}
+
+	// ParseGitLsTree parses `git ls-tree -r` output and ignores non-blobs.
+	lsTree := "100644 blob aaa111\tMODULE.bazel\n040000 tree bbb222\tfoo\n100644 blob ccc333\tfoo/app.js\n"
+	parsed, err := ParseGitLsTree([]byte(lsTree))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed) != 2 || parsed[0].Path != "MODULE.bazel" || parsed[1].BlobOID != "ccc333" {
+		t.Fatalf("ParseGitLsTree = %+v, want 2 blobs", parsed)
+	}
+}
+
+func TestMergeCachedAnalyses(t *testing.T) {
+	sharedWrite := NodeSpec{
+		ID:          "shared-cfg",
+		Kind:        NodeKindFileWrite,
+		OutputPaths: []string{"cfg.txt"},
+		FileContent: "shared",
+	}
+	subFoo := &CachedAnalysis{
+		Supported: true,
+		Nodes: []NodeSpec{
+			sharedWrite,
+			{
+				ID:          "build-foo",
+				Kind:        NodeKindSpawn,
+				DependsOn:   []string{"shared-cfg"},
+				Arguments:   []string{"sh", "-c", "cat cfg.txt > foo.out"},
+				Inputs:      []InputRef{{Path: "cfg.txt", FromNode: "shared-cfg", OutputPath: "cfg.txt"}},
+				OutputPaths: []string{"foo.out"},
+			},
+		},
+	}
+	subBar := &CachedAnalysis{
+		Supported: true,
+		Nodes: []NodeSpec{
+			// Same canonical node under a different local ID — must deduplicate and remap!
+			{
+				ID:          "cfg-copy",
+				Kind:        NodeKindFileWrite,
+				OutputPaths: []string{"cfg.txt"},
+				FileContent: "shared",
+			},
+			{
+				ID:          "build-bar",
+				Kind:        NodeKindSpawn,
+				DependsOn:   []string{"cfg-copy"},
+				Arguments:   []string{"sh", "-c", "cat cfg.txt > bar.out"},
+				Inputs:      []InputRef{{Path: "cfg.txt", FromNode: "cfg-copy", OutputPath: "cfg.txt"}},
+				OutputPaths: []string{"bar.out"},
+			},
+		},
+	}
+
+	merged, err := MergeCachedAnalyses([]*CachedAnalysis{subFoo, subBar}, CompileOptions{
+		GraphID:  "merged-1",
+		Instance: "tenant-a",
+	}, FallbackSpec{Arguments: []string{"bazel", "test", "//..."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.Fallback != nil {
+		t.Fatalf("expected Option 1 merged DAG, got fallback: %+v", merged.Fallback)
+	}
+	if len(merged.Nodes) != 3 {
+		t.Fatalf("expected 3 deduplicated nodes, got %d: %+v", len(merged.Nodes), merged.Nodes)
+	}
+	var barNode *NodeSpec
+	for i := range merged.Nodes {
+		if merged.Nodes[i].ID == "build-bar" {
+			barNode = &merged.Nodes[i]
+		}
+	}
+	if barNode == nil || len(barNode.DependsOn) != 1 || barNode.DependsOn[0] != "shared-cfg" || barNode.Inputs[0].FromNode != "shared-cfg" {
+		t.Fatalf("build-bar did not remap to shared-cfg: %+v", barNode)
+	}
+
+	// If any subgraph is unsupported, MergeCachedAnalyses falls back to Option 2.
+	subUnsupported := &CachedAnalysis{Supported: false, FallbackReasons: []string{"tree artifact"}}
+	fbSpec, err := MergeCachedAnalyses([]*CachedAnalysis{subFoo, subUnsupported}, CompileOptions{
+		GraphID:  "merged-fb",
+		Instance: "tenant-a",
+	}, FallbackSpec{Arguments: []string{"bazel", "test", "//..."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fbSpec.Fallback == nil || !strings.Contains(fbSpec.Fallback.Reason, "tree artifact") {
+		t.Fatalf("expected Option 2 fallback with tree artifact reason, got %+v", fbSpec.Fallback)
+	}
+}
