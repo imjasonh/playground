@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
-# Idempotently installs Agent Substrate (agent-substrate/substrate) and
-# ci-substrate's Substrate actor resources (WorkerPools, AccessPolicy,
-# CSIDriverConfig, StorageClass, and ActorTemplates including ci-bazel-driver)
-# into a GKE Standard cluster provisioned by ci-substrate/terraform/gke.tf.
+# Idempotently installs ci-substrate's in-cluster control plane (cas, cascache,
+# casfs-csi, pool) and Agent Substrate (agent-substrate/substrate, WorkerPools,
+# AccessPolicy, CSIDriverConfig, StorageClass, and ActorTemplates including
+# ci-bazel-driver) into a GKE Standard cluster provisioned by
+# ci-substrate/terraform/gke.tf.
 #
 # Required env:
 #   PROJECT_ID        GCP project ID
 #   REGION            GKE cluster region
 #   CLUSTER_NAME      GKE cluster name
 #   SUBSTRATE_VERSION Agent Substrate release tag (e.g. v1.0.1)
+#   CAS_IMAGE         Resolved Artifact Registry image ref for cmd/cas
+#   CASCACHE_IMAGE    Resolved Artifact Registry image ref for cmd/cascache
+#   CASFS_CSI_IMAGE   Resolved Artifact Registry image ref for cmd/casfs-csi
+#   POOL_IMAGE        Resolved Artifact Registry image ref for cmd/pool
 #   RUNNER_IMAGE      Resolved Artifact Registry image ref for cmd/runner
 # Optional env:
+#   CAS_SA_EMAIL      GKE Workload Identity Google Service Account for cas
+#   CAS_INTERNAL_IP   Static internal IP for cas-internal LoadBalancer Service
+#   CAS_WEBHOOK_URL   CloudEvents broker ingress URL for BES_WEBHOOK_URL
+#   CAS_TENANT_TOKEN  Tenant token to seed in the ci-substrate/tenants Secret
 #   TENANT            Tenant/atespace name (default: tenant-a)
 set -euo pipefail
 
@@ -18,6 +27,10 @@ set -euo pipefail
 : "${REGION:?REGION is required}"
 : "${CLUSTER_NAME:?CLUSTER_NAME is required}"
 : "${SUBSTRATE_VERSION:?SUBSTRATE_VERSION is required}"
+: "${CAS_IMAGE:?CAS_IMAGE is required}"
+: "${CASCACHE_IMAGE:?CASCACHE_IMAGE is required}"
+: "${CASFS_CSI_IMAGE:?CASFS_CSI_IMAGE is required}"
+: "${POOL_IMAGE:?POOL_IMAGE is required}"
 : "${RUNNER_IMAGE:?RUNNER_IMAGE is required}"
 
 TENANT="${TENANT:-tenant-a}"
@@ -105,27 +118,65 @@ for ns in "${SUBSTRATE_NAMESPACES[@]}"; do
   done
 done
 
-echo "==> Applying Substrate WorkerPools and CSI StorageClass"
-kubectl apply -f "${ROOT}/deploy/substrate/workerpool.yaml"
-kubectl apply -f - <<EOF
-apiVersion: ate.dev/v1
-kind: CSIDriverConfig
+echo "==> Deploying ci-substrate control plane (cas, cascache, casfs-csi, pool)"
+kubectl apply -f "${ROOT}/deploy/00-namespace-and-config.yaml"
+
+if [[ -n "${CAS_TENANT_TOKEN:-}" ]]; then
+  kubectl -n ci-substrate create secret generic tenants \
+    --from-literal="TENANTS={\"${CAS_TENANT_TOKEN}\":[\"${TENANT}\"]}" \
+    --dry-run=client -o yaml | kubectl apply -f -
+fi
+
+kubectl -n ci-substrate apply -f - <<EOF
+apiVersion: v1
+kind: ServiceAccount
 metadata:
-  name: casfs.ci-substrate.imjasonh.com
-spec:
-  endpoint: casfs-csi.ci-substrate.svc.cluster.local:9095
----
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: casfs-${TENANT}
-provisioner: casfs.ci-substrate.imjasonh.com
-parameters:
-  instance: ${TENANT}
-  atespace: ${TENANT}
+  name: cas
+  namespace: ci-substrate
+  annotations:
+    iam.gke.io/gcp-service-account: "${CAS_SA_EMAIL:-}"
 EOF
 
-echo "==> Configuring atespace ${TENANT}, access policy, and ActorTemplates"
+sed "s|ko://github.com/imjasonh/playground/ci-substrate/cmd/cas.*|${CAS_IMAGE}|g" \
+  "${ROOT}/deploy/10-cas.yaml" | kubectl apply -f -
+kubectl -n ci-substrate patch statefulset cas --type=strategic -p '{"spec":{"template":{"spec":{"serviceAccountName":"cas"}}}}'
+kubectl -n ci-substrate set env statefulset/cas \
+  ACTOR_JWT_ISSUER=https://idp.ate-system.svc \
+  ACTOR_JWT_AUDIENCE=cas.ci-substrate.svc.cluster.local \
+  ${CAS_WEBHOOK_URL:+BES_WEBHOOK_URL="${CAS_WEBHOOK_URL}" BES_WEBHOOK_AUTH=gcp BES_WEBHOOK_AUDIENCE="${CAS_WEBHOOK_URL}"}
+
+if [[ -n "${CAS_INTERNAL_IP:-}" ]]; then
+  kubectl -n ci-substrate apply -f - <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: cas-internal
+  namespace: ci-substrate
+  annotations:
+    networking.gke.io/load-balancer-type: "Internal"
+spec:
+  type: LoadBalancer
+  loadBalancerIP: "${CAS_INTERNAL_IP}"
+  selector:
+    app: cas
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+    - {name: grpc, port: 8980, targetPort: 8980}
+EOF
+fi
+
+sed "s|ko://github.com/imjasonh/playground/ci-substrate/cmd/cascache.*|${CASCACHE_IMAGE}|g" \
+  "${ROOT}/deploy/20-cascache.yaml" | kubectl apply -f -
+
+sed "s|ko://github.com/imjasonh/playground/ci-substrate/cmd/casfs-csi.*|${CASFS_CSI_IMAGE}|g" \
+  "${ROOT}/deploy/substrate/casfs-csi.yaml" | kubectl apply -f -
+
+kubectl -n ci-substrate rollout status statefulset/cas --timeout=300s
+kubectl -n ci-substrate rollout status daemonset/cascache --timeout=300s
+kubectl -n ci-substrate rollout status daemonset/casfs-csi --timeout=300s
+
+echo "==> Applying Substrate WorkerPools, atespace ${TENANT}, AccessPolicy, and ActorTemplates"
+kubectl apply -f "${ROOT}/deploy/substrate/workerpool.yaml"
 kubectl ate create atespace "${TENANT}" 2>/dev/null || true
 
 cat >"${WORKDIR}/access-policy.yaml" <<EOF
@@ -153,4 +204,13 @@ kubectl ate --preview create actor-template -f "${WORKDIR}/runner-template.yaml"
 kubectl ate create actor-template -f "${WORKDIR}/runner-env-template.yaml" 2>/dev/null || true
 kubectl ate create actor-template -f "${WORKDIR}/bazel-driver-template.yaml" 2>/dev/null || true
 
-echo "==> Agent Substrate ${SUBSTRATE_VERSION} installed and configured for ${TENANT}"
+kubectl -n ci-substrate create configmap "ci-substrate-pool-${TENANT}" \
+  --from-file=egress-policy.yaml="${ROOT}/deploy/substrate/egress-cas.yaml" \
+  --from-file=egress-bazel-driver.yaml="${ROOT}/deploy/substrate/egress-bazel-driver.yaml" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+sed "s|ko://github.com/imjasonh/playground/ci-substrate/cmd/pool.*|${POOL_IMAGE}|g" \
+  "${ROOT}/deploy/substrate/pool.yaml" | kubectl apply -f -
+kubectl -n ci-substrate rollout status "deployment/ci-substrate-pool-${TENANT}" --timeout=300s
+
+echo "==> ci-substrate control plane and Agent Substrate ${SUBSTRATE_VERSION} ready for ${TENANT}"

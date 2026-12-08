@@ -20,7 +20,7 @@ output "cluster_dns_endpoint" {
 
 output "cas_internal_ip" {
   description = "Internal LoadBalancer IP for cas inside the shared VPC."
-  value       = var.enable_cluster ? try(kubernetes_service.cas_internal[0].status[0].load_balancer[0].ingress[0].ip, null) : null
+  value       = var.enable_cluster ? google_compute_address.cas_internal[0].address : null
 }
 
 output "reconciler_uris" {

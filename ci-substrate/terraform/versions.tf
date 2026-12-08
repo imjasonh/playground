@@ -20,10 +20,6 @@ terraform {
       source  = "ko-build/ko"
       version = ">= 0.0.21"
     }
-    kubernetes = {
-      source  = "hashicorp/kubernetes"
-      version = ">= 2.30.0, < 3.0.0"
-    }
     random = {
       source  = "hashicorp/random"
       version = ">= 3.6.0, < 4.0.0"
@@ -41,14 +37,6 @@ provider "google-beta" {
   region  = var.regions[0]
 }
 
-data "google_client_config" "default" {}
-
 provider "ko" {
   repo = var.ko_repo != "" ? var.ko_repo : "${var.regions[0]}-docker.pkg.dev/${var.project_id}/${var.name}"
-}
-
-provider "kubernetes" {
-  host                   = var.enable_cluster ? "https://${coalesce(module.gke[0].cluster_dns_endpoint, module.gke[0].cluster_endpoint)}" : "https://127.0.0.1"
-  token                  = data.google_client_config.default.access_token
-  cluster_ca_certificate = var.enable_cluster && module.gke[0].cluster_dns_endpoint == null ? base64decode(module.gke[0].cluster_ca_certificate) : null
 }

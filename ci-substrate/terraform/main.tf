@@ -16,7 +16,7 @@ locals {
 
   cas_http_addr = (
     var.cas_http_addr != "" ? var.cas_http_addr :
-    (local.cluster_enabled ? "http://${try(kubernetes_service.cas_internal[0].status[0].load_balancer[0].ingress[0].ip, "cas.ci-substrate.svc.cluster.local")}:8080" : "")
+    (local.cluster_enabled ? "http://${google_compute_address.cas_internal[0].address}:8080" : "")
   )
 
   cas_token_secret_id = (
