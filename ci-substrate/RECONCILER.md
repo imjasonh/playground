@@ -68,7 +68,7 @@ flowchart TB
      1. Shallow-fetches `$GITHUB_SHA` via OctoSTS (no static PAT in the sandbox).
      2. Uploads the source tree to CAS (producing `source_root_digest`) and runs `bazel aquery --output=proto --include_file_write_contents --include_param_files <targets>`.
      3. Invokes `rbe-graph -use-cache -git-hash="$GITHUB_SHA" -targets=... -flags=... -aquery=...` (or directly `CompileAqueryOrFallback` + `PUT /graphs/cache/{key}`), populating the analysis cache for future retries/re-runs and executing the build.
-   - *(Follow-up optimization: an in-cluster git-tree-to-CAS uploader lets even warm cache hits populate `source_root_digest` without touching `bazel-driver`.)*
+   - *(Follow-up optimizations: see [`ANALYSIS_CACHE.md`](ANALYSIS_CACHE.md) for cross-commit `structure_key` caching, warm `bazel-driver` Skyframe pools, and per-package subgraph caching; and an in-cluster git-tree-to-CAS uploader so warm cache hits populate `source_root_digest` without touching `bazel-driver`.)*
 
 ---
 

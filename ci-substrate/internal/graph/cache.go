@@ -14,8 +14,14 @@ import (
 // AnalysisKeyInput identifies the inputs to a Bazel aquery analysis pass so
 // the compiled Option 1 DAG (or Option 2 fallback decision) can be cached
 // across builds with the same source tree and build flags.
+//
+// See ci-substrate/ANALYSIS_CACHE.md for the cross-commit caching plan
+// (replacing raw git commit SHAs in SourceKey with a build-definition +
+// path-manifest structure_key, warm bazel-driver Skyframe pools, and
+// per-package subgraph caching).
 type AnalysisKeyInput struct {
-	// SourceKey is the git commit/tree hash or source_root_digest hash.
+	// SourceKey is the git commit/tree hash, source_root_digest hash, or a
+	// cross-commit build-definition structure_key (see ANALYSIS_CACHE.md).
 	SourceKey    string   `json:"source_key"`
 	BazelVersion string   `json:"bazel_version,omitempty"`
 	Targets      []string `json:"targets"`

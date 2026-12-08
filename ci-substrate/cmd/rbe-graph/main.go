@@ -7,6 +7,7 @@
 // When -use-cache is enabled with -git-hash (or -source-hash) and -targets,
 // rbe-graph checks cas's analysis cache (GET /graphs/cache/{key}) first so
 // warm builds skip Bazel analysis completely, and populates the cache on miss.
+// See ci-substrate/ANALYSIS_CACHE.md for the cross-commit structure_key plan.
 package main
 
 import (
