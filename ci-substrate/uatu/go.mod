@@ -9,7 +9,7 @@ replace (
 
 require (
 	cloud.google.com/go/longrunning v1.5.0
-	github.com/bazelbuild/remote-apis v0.0.0-20261110225606-e0c0554bfc8a
+	github.com/bazelbuild/remote-apis v0.0.0-20261207155247-78a9395b6530
 	github.com/imjasonh/playground/ci-substrate v0.0.0-00010101000000-000000000000
 	github.com/imjasonh/playground/uatu/go v0.0.0-00010101000000-000000000000
 	go.ate.dev/substrate v1.0.1
