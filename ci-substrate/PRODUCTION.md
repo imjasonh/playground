@@ -117,6 +117,8 @@ during execution:
 | `GET /graphs/cache/<KEY>` | Look up a cached `aquery` compilation result keyed by `sha256(git_hash_or_source_digest, bazel_version, targets, flags)` (skipping `bazel aquery` on hit). |
 | `PUT /graphs/cache/<KEY>` | Store a compiled `CachedAnalysis` entry (requires ActionCache write permission; read-only dev tokens get `403`). |
 
+See [`RECONCILER.md`](RECONCILER.md) for how to wire these endpoints and CloudEvents webhooks into a stateless GitHub event reconciler (e.g. `go-driftlessaf` on Cloud Run).
+
 ### Transfer compression (Zstd and Deflate)
 
 Both `cas` and `cascache` support `Compressor.ZSTD` and `Compressor.DEFLATE` on
