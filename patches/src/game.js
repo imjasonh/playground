@@ -137,60 +137,154 @@ function shapeLabel(shape) {
   return '';
 }
 
-function describeHint(clue, rect) {
+function describePatch(clue, rect) {
   const dims = `${rect.w}×${rect.h}`;
   const kind = shapeLabel(clue.shape);
-  const patchDesc = kind ? `${dims} ${kind} patch` : `${dims} patch`;
-  if (clue.area > 0) {
-    return `Draw a ${patchDesc} for this ${clue.area} clue.`;
-  }
-  return `Draw a ${patchDesc} for this clue.`;
+  return kind ? `${dims} ${kind} patch` : `${dims} patch`;
 }
 
-// Finds a hint for placed. If any placed patch disagrees with the solution,
-// points it out first. Otherwise picks the most constrained unplaced clue and
-// highlights its solution rectangle.
+function describeForcedClue(clue, rect) {
+  const patchDesc = describePatch(clue, rect);
+  if (clue.area > 0) {
+    return `Only one ${patchDesc} fits this ${clue.area} clue.`;
+  }
+  return `Only one ${patchDesc} fits this clue.`;
+}
+
+function describeForcedCell(clue, rect, row, col) {
+  const patchDesc = describePatch(clue, rect);
+  return `Only this ${patchDesc} can cover row ${row + 1}, column ${col + 1}.`;
+}
+
+// Finds a hint from the current board without looking at any hidden solution.
+// Checks for local contradictions (a clue with no valid placement or an
+// uncovered cell no remaining clue can reach), then logically forced moves
+// (a clue with one valid placement or an uncovered cell covered by one valid
+// candidate), and otherwise points to the most constrained clue or cell.
 export function findHint(puzzle, placed) {
   if (isSolved(puzzle, placed)) {
     return null;
   }
+  const {size, clues} = puzzle;
+  const cells = size * size;
+  const placedIds = new Set(placed.map((p) => p.clueId));
+  const used = new Uint8Array(cells);
   for (const patch of placed) {
-    const target = puzzle.solution[patch.clueId];
-    if (!rectsEqual(patch, target)) {
+    for (let r = patch.r; r < patch.r + patch.h; r += 1) {
+      for (let c = patch.c; c < patch.c + patch.w; c += 1) {
+        used[r * size + c] = 1;
+      }
+    }
+  }
+
+  const byClue = new Map();
+  const byCell = Array.from({length: cells}, () => []);
+  for (const clue of clues) {
+    if (placedIds.has(clue.id)) {
+      continue;
+    }
+    const valid = candidatesForClue(size, clues, clue.id)
+        .filter((cand) => !placed.some((p) => rectsOverlap(p, cand)));
+    if (valid.length === 0) {
       return {
-        rule: 'wrong',
-        clueId: patch.clueId,
-        rect: {r: patch.r, c: patch.c, w: patch.w, h: patch.h},
-        text: 'This patch doesn\'t fit the solution. Tap it to remove it.',
+        rule: 'blocked',
+        clueId: clue.id,
+        rect: {r: clue.row, c: clue.col, w: 1, h: 1},
+        text: 'No valid patch fits this clue. ' +
+            'Remove a nearby patch to make room.',
+      };
+    }
+    byClue.set(clue.id, valid);
+    for (const cand of valid) {
+      for (let r = cand.r; r < cand.r + cand.h; r += 1) {
+        for (let c = cand.c; c < cand.c + cand.w; c += 1) {
+          byCell[r * size + c].push(cand);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < cells; i += 1) {
+    if (used[i]) {
+      continue;
+    }
+    if (byCell[i].length === 0) {
+      return {
+        rule: 'blocked',
+        clueId: -1,
+        rect: {r: Math.floor(i / size), c: i % size, w: 1, h: 1},
+        text: 'No remaining clue can cover this cell. ' +
+            'Remove a nearby patch to make room.',
       };
     }
   }
 
-  const placedIds = new Set(placed.map((p) => p.clueId));
   let bestClue = null;
-  let bestCount = Infinity;
-  for (const clue of puzzle.clues) {
-    if (placedIds.has(clue.id)) {
+  let bestClueCount = Infinity;
+  for (const clue of clues) {
+    const valid = byClue.get(clue.id);
+    if (!valid) {
       continue;
     }
-    const valid = candidatesForClue(puzzle.size, puzzle.clues, clue.id)
-        .filter((cand) => !placed.some((p) => rectsOverlap(p, cand)));
-    if (valid.length < bestCount) {
-      bestCount = valid.length;
-      bestClue = clue;
-      if (bestCount <= 1) {
-        break;
-      }
+    if (valid.length === 1) {
+      const cand = valid[0];
+      const rect = {r: cand.r, c: cand.c, w: cand.w, h: cand.h};
+      return {
+        rule: 'place',
+        clueId: clue.id,
+        rect,
+        text: describeForcedClue(clue, rect),
+      };
     }
+    if (valid.length < bestClueCount) {
+      bestClueCount = valid.length;
+      bestClue = clue;
+    }
+  }
+
+  let bestCell = -1;
+  let bestCellCount = Infinity;
+  for (let i = 0; i < cells; i += 1) {
+    if (used[i]) {
+      continue;
+    }
+    const list = byCell[i];
+    if (list.length === 1) {
+      const cand = list[0];
+      const clue = clues[cand.clueIndex];
+      const rect = {r: cand.r, c: cand.c, w: cand.w, h: cand.h};
+      const r = Math.floor(i / size);
+      const c = i % size;
+      return {
+        rule: 'place',
+        clueId: clue.id,
+        rect,
+        text: describeForcedCell(clue, rect, r, c),
+      };
+    }
+    if (list.length < bestCellCount) {
+      bestCellCount = list.length;
+      bestCell = i;
+    }
+  }
+
+  if (bestCell !== -1 && bestCellCount < bestClueCount) {
+    const count = `${bestCellCount} valid patches`;
+    return {
+      rule: 'focus',
+      clueId: -1,
+      rect: {r: Math.floor(bestCell / size), c: bestCell % size, w: 1, h: 1},
+      text: `No patch is forced. Only ${count} can cover this cell.`,
+    };
   }
   if (!bestClue) {
     return null;
   }
-  const rect = puzzle.solution[bestClue.id];
+  const placements = `${bestClueCount} valid placements`;
   return {
-    rule: 'place',
+    rule: 'focus',
     clueId: bestClue.id,
-    rect: {r: rect.r, c: rect.c, w: rect.w, h: rect.h},
-    text: describeHint(bestClue, rect),
+    rect: {r: bestClue.row, c: bestClue.col, w: 1, h: 1},
+    text: `No patch is directly forced. This clue has only ${placements}.`,
   };
 }
