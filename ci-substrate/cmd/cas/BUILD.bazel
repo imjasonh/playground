@@ -12,6 +12,7 @@ go_library(
         "//internal/bes",
         "//internal/blob",
         "//internal/exec",
+        "//internal/graph",
         "//internal/invocation",
         "//internal/logstream",
         "//internal/remote",

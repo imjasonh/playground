@@ -61,6 +61,12 @@ TCP sockets or filesystem access (so everything runs under `GOOS=wasip1 GOARCH=w
   metadata-server `503` recovery, `401` forced token refresh, transient
   (`503`, `429`, timeout, transport error) vs. permanent (`400`) webhook faults,
   queue-full backpressure, and concurrent `Emit` + `Close` shutdown drain.
+- [`graph_test.go`](graph_test.go) (`TestUatuGraphDAGAndFallback`):
+  multi-tenant `graph.Engine` (`NewMemory`) exercising Option 1 static DAGs
+  compiled from Bazel `aquery` protos (with ActionCache hits and Merkle output
+  splicing), automatic Option 2 `bazel-driver` fallback on `is_tree_artifact` /
+  `discovers_inputs`, fail-fast downstream skipping, mid-flight cancellation,
+  and at-most-once `dev.ci-substrate.graph.finished` GCP OIDC CloudEvents.
 
 ## Running
 

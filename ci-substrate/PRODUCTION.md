@@ -86,6 +86,39 @@ timestamp (`queued`, `worker_start/completed`, `input_fetch_start/completed`,
 metrics (`user_seconds`, `system_seconds`, `max_rss_bytes`, `inblock`,
 `oublock`) to its `runner.execute` OpenTelemetry span.
 
+### In-cluster DAG execution (`POST /graphs`) and Bazel `aquery` fallback
+
+When `HTTP_ADDR` is configured on `cas`, it also serves a tenant-authorized DAG
+execution API (`internal/graph`) so CI orchestrators can submit an entire build
+graph and walk away—without keeping a long-running `bazel build` process alive
+during execution:
+
+- **Option 1 (Native DAG):** Compile a short-lived
+  `bazel aquery --output=proto --include_file_write_contents --include_param_files //...`
+  dump with `graph.CompileAqueryOrFallback` (or [`cmd/rbe-graph`](cmd/rbe-graph)).
+  `cas` materializes `FileWrite`, `TemplateExpand`, `ParamsFile`, and
+  `UnresolvedSymlink` nodes directly in CAS, schedules `Spawn` nodes onto
+  `exec.Scheduler` as their dependencies complete, splices upstream outputs into
+  downstream Merkle trees in-process, reuses `ActionCache`, fails fast on node
+  errors, and emits a `dev.ci-substrate.graph.finished` CloudEvent when done.
+- **Option 2 (Automatic `bazel-driver` fallback):** If the `aquery` dump
+  contains dynamic Bazel features (`is_tree_artifact`, `discovers_inputs`, or
+  unsupported internal actions without spawn arguments),
+  `CompileAqueryOrFallback` automatically switches to a fire-and-forget
+  `FallbackSpec` action routed to a dedicated Substrate pool (for example
+  `ci-substrate/env=bazel-driver`) and still tracks status and emits the same
+  `dev.ci-substrate.graph.finished` CloudEvent on completion.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /graphs` | Submit a `GraphSpec` (Option 1 `nodes` or Option 2 `fallback`); returns `202 Accepted` with the initial `GraphRecord`. |
+| `GET /graphs/<GRAPH_ID>` | Query live or persisted `GraphRecord` (scoped by `x-ci-substrate-tenant`). |
+| `DELETE /graphs/<GRAPH_ID>` | Cancel a running graph and all of its in-flight RBE operations. |
+| `GET /graphs/cache/<KEY>` | Look up a cached `aquery` compilation result keyed by `sha256(git_hash_or_source_digest, bazel_version, targets, flags)` (skipping `bazel aquery` on hit). |
+| `PUT /graphs/cache/<KEY>` | Store a compiled `CachedAnalysis` entry (requires ActionCache write permission; read-only dev tokens get `403`). |
+
+See [`RECONCILER.md`](RECONCILER.md) for how to wire these endpoints and CloudEvents webhooks into a stateless GitHub event reconciler (e.g. `go-driftlessaf` on Cloud Run), and [`ANALYSIS_CACHE.md`](ANALYSIS_CACHE.md) for the cross-commit analysis caching roadmap.
+
 ### Transfer compression (Zstd and Deflate)
 
 Both `cas` and `cascache` support `Compressor.ZSTD` and `Compressor.DEFLATE` on

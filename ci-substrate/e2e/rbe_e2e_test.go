@@ -34,6 +34,7 @@ import (
 	workerv1 "github.com/imjasonh/playground/ci-substrate/api/worker/v1"
 	"github.com/imjasonh/playground/ci-substrate/internal/cache"
 	"github.com/imjasonh/playground/ci-substrate/internal/digest"
+	"github.com/imjasonh/playground/ci-substrate/internal/graph"
 	"github.com/imjasonh/playground/ci-substrate/internal/platform"
 	"github.com/imjasonh/playground/ci-substrate/internal/remote"
 	"github.com/imjasonh/playground/ci-substrate/internal/tenant"
@@ -42,6 +43,7 @@ import (
 
 type e2eConfig struct {
 	OriginAddr      string        `env:"CI_SUBSTRATE_E2E_ORIGIN_ADDR"`
+	HTTPURL         string        `env:"CI_SUBSTRATE_E2E_HTTP_URL"`
 	CacheAddr       string        `env:"CI_SUBSTRATE_E2E_CACHE_ADDR"`
 	MetricsURL      string        `env:"CI_SUBSTRATE_E2E_CACHE_METRICS_URL"`
 	InstanceA       string        `env:"CI_SUBSTRATE_E2E_INSTANCE_A, default=tenant-a"`
@@ -824,4 +826,220 @@ func runnerInputMode(ar *repb.ActionResult) string {
 		}
 	}
 	return ""
+}
+
+// TestE2EGraphDAGAndFallback exercises cas's /graphs HTTP API against live
+// runners in KinD: an Option 1 diamond DAG (FileWrite + Spawn -> Spawn) with
+// Merkle output splicing, ActionCache reuse on re-submission, cross-tenant
+// isolation, Option 2 FallbackSpec execution, and DELETE /graphs/{id} cancel.
+func TestE2EGraphDAGAndFallback(t *testing.T) {
+	e := dialE2E(t)
+	if e.HTTPURL == "" {
+		t.Skip("set CI_SUBSTRATE_E2E_HTTP_URL to test /graphs against a live cluster")
+	}
+	ctxA := tenant.Outgoing(t.Context(), e.TokenA)
+	salt := uuid.NewString()
+
+	// Upload source tree containing src/in.txt.
+	srcBytes := []byte("hello-" + salt + "\n")
+	srcFileDig, err := e.origin.Upload(ctxA, e.InstanceA, srcBytes)
+	if err != nil {
+		t.Fatalf("upload src/in.txt: %v", err)
+	}
+	srcSubDir := mustUploadProto(ctxA, t, e.origin, e.InstanceA, &repb.Directory{
+		Files: []*repb.FileNode{{Name: "in.txt", Digest: srcFileDig}},
+	})
+	srcRoot := mustUploadProto(ctxA, t, e.origin, e.InstanceA, &repb.Directory{
+		Directories: []*repb.DirectoryNode{{Name: "src", Digest: srcSubDir}},
+	})
+
+	graphID1 := "e2e-dag-" + salt[:8]
+	spec := &graph.GraphSpec{
+		GraphID:          graphID1,
+		Instance:         e.InstanceA,
+		SourceRootDigest: &graph.DigestRef{Hash: srcRoot.GetHash(), SizeBytes: srcRoot.GetSizeBytes()},
+		BuildMetadata:    map[string]string{"WORKQUEUE_KEY": "e2e/graph/" + salt[:8]},
+		Nodes: []graph.NodeSpec{
+			{
+				ID:          "write-prefix",
+				Kind:        graph.NodeKindFileWrite,
+				Mnemonic:    "FileWrite",
+				OutputPaths: []string{"gen/prefix.txt"},
+				FileContent: "PREFIX:",
+			},
+			{
+				ID:          "upper",
+				Kind:        graph.NodeKindSpawn,
+				Mnemonic:    "Upper",
+				Arguments:   []string{"sh", "-c", "mkdir -p out && tr a-z A-Z < src/in.txt > out/upper.txt"},
+				Inputs:      []graph.InputRef{{Path: "src/in.txt", FromSource: true}},
+				OutputPaths: []string{"out/upper.txt"},
+			},
+			{
+				ID:        "combine",
+				Kind:      graph.NodeKindSpawn,
+				Mnemonic:  "Combine",
+				Arguments: []string{"sh", "-c", "mkdir -p out && cat gen/prefix.txt out/upper.txt > out/final.txt"},
+				Inputs: []graph.InputRef{
+					{Path: "gen/prefix.txt", FromNode: "write-prefix"},
+					{Path: "out/upper.txt", FromNode: "upper"},
+				},
+				OutputPaths: []string{"out/final.txt"},
+			},
+		},
+	}
+
+	httpClient := &http.Client{Timeout: 30 * time.Second}
+	rec := submitGraphE2E(t.Context(), t, httpClient, e.HTTPURL, e.TokenA, spec)
+	if rec.GraphID != graphID1 || rec.Mode != graph.ModeDAG {
+		t.Fatalf("submit response = (%q, %s), want (%q, dag)", rec.GraphID, rec.Mode, graphID1)
+	}
+	finalRec := waitGraphE2E(t.Context(), t, httpClient, e.HTTPURL, e.TokenA, e.InstanceA, graphID1, e.ExecTimeout)
+	if finalRec.Status != graph.StatusSucceeded || finalRec.Summary.Total != 3 || finalRec.Summary.Succeeded != 3 {
+		t.Fatalf("DAG final = (status=%s, summary=%+v, err=%q)", finalRec.Status, finalRec.Summary, finalRec.Error)
+	}
+	outRef := finalRec.Nodes["combine"].Outputs["out/final.txt"].Digest
+	if outRef == nil {
+		t.Fatalf("combine missing out/final.txt output: %+v", finalRec.Nodes["combine"])
+	}
+	gotFinal := mustFetchString(ctxA, t, e.cacheClient, e.InstanceA, &repb.Digest{Hash: outRef.Hash, SizeBytes: outRef.SizeBytes})
+	wantFinal := "PREFIX:" + strings.ToUpper("hello-"+salt+"\n")
+	if gotFinal != wantFinal {
+		t.Errorf("DAG out/final.txt = %q, want %q", gotFinal, wantFinal)
+	}
+
+	// Cross-tenant GET /graphs/{id} must return 404.
+	reqB, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, e.HTTPURL+"/graphs/"+graphID1, nil)
+	reqB.Header.Set(tenant.MetadataKey, e.TokenB)
+	respB, err := httpClient.Do(reqB)
+	if err != nil {
+		t.Fatalf("tenant B GET /graphs: %v", err)
+	}
+	_ = respB.Body.Close()
+	if respB.StatusCode != http.StatusNotFound {
+		t.Errorf("tenant B GET /graphs/%s = %d, want 404", graphID1, respB.StatusCode)
+	}
+
+	// Second identical DAG must hit ActionCache on both spawn nodes.
+	graphID2 := "e2e-dag-cached-" + salt[:8]
+	spec.GraphID = graphID2
+	_ = submitGraphE2E(t.Context(), t, httpClient, e.HTTPURL, e.TokenA, spec)
+	cachedRec := waitGraphE2E(t.Context(), t, httpClient, e.HTTPURL, e.TokenA, e.InstanceA, graphID2, e.ExecTimeout)
+	if cachedRec.Status != graph.StatusSucceeded || cachedRec.Summary.Cached != 2 {
+		t.Errorf("cached DAG = (status=%s, cached=%d), want (succeeded, 2)", cachedRec.Status, cachedRec.Summary.Cached)
+	}
+
+	// Option 2 FallbackSpec executes on a live runner and records mode=fallback.
+	fbID := "e2e-fb-" + salt[:8]
+	fbSpec := &graph.GraphSpec{
+		GraphID:  fbID,
+		Instance: e.InstanceA,
+		Fallback: &graph.FallbackSpec{
+			Reason:    "e2e fallback verification",
+			Arguments: []string{"sh", "-c", "echo fallback-ok-" + salt[:8]},
+		},
+	}
+	_ = submitGraphE2E(t.Context(), t, httpClient, e.HTTPURL, e.TokenA, fbSpec)
+	fbRec := waitGraphE2E(t.Context(), t, httpClient, e.HTTPURL, e.TokenA, e.InstanceA, fbID, e.ExecTimeout)
+	if fbRec.Status != graph.StatusSucceeded || fbRec.Mode != graph.ModeFallback || fbRec.FallbackOperation == "" {
+		t.Fatalf("fallback graph = (status=%s, mode=%s, op=%q, err=%q)", fbRec.Status, fbRec.Mode, fbRec.FallbackOperation, fbRec.Error)
+	}
+
+	// DELETE /graphs/{id} cancels an in-flight graph.
+	cancelID := "e2e-cancel-" + salt[:8]
+	cancelSpec := &graph.GraphSpec{
+		GraphID:  cancelID,
+		Instance: e.InstanceA,
+		Nodes: []graph.NodeSpec{{
+			ID:          "slow",
+			Kind:        graph.NodeKindSpawn,
+			Arguments:   []string{"sh", "-c", "sleep 60"},
+			DoNotCache:  true,
+			OutputPaths: []string{"out.txt"},
+		}},
+	}
+	_ = submitGraphE2E(t.Context(), t, httpClient, e.HTTPURL, e.TokenA, cancelSpec)
+	delReq, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, e.HTTPURL+"/graphs/"+cancelID, nil)
+	delReq.Header.Set(tenant.MetadataKey, e.TokenA)
+	delResp, err := httpClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE /graphs/%s: %v", cancelID, err)
+	}
+	defer delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(delResp.Body)
+		t.Fatalf("DELETE /graphs/%s = %d: %s", cancelID, delResp.StatusCode, string(b))
+	}
+	var cancelled graph.GraphRecord
+	if err := json.NewDecoder(delResp.Body).Decode(&cancelled); err != nil {
+		t.Fatalf("decode DELETE response: %v", err)
+	}
+	if cancelled.Status != graph.StatusCancelled {
+		t.Errorf("cancelled graph status = %q, want cancelled", cancelled.Status)
+	}
+}
+
+func submitGraphE2E(ctx context.Context, t *testing.T, client *http.Client, baseURL, tok string, spec *graph.GraphSpec) *graph.GraphRecord {
+	t.Helper()
+	b, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/graphs", bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(tenant.MetadataKey, tok)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /graphs: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /graphs = %d: %s", resp.StatusCode, string(body))
+	}
+	var rec graph.GraphRecord
+	if err := json.Unmarshal(body, &rec); err != nil {
+		t.Fatalf("decode POST /graphs: %v", err)
+	}
+	return &rec
+}
+
+func waitGraphE2E(ctx context.Context, t *testing.T, client *http.Client, baseURL, tok, inst, graphID string, timeout time.Duration) *graph.GraphRecord {
+	t.Helper()
+	wctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	url := fmt.Sprintf("%s/graphs/%s?instance=%s", baseURL, graphID, inst)
+	for {
+		req, err := http.NewRequestWithContext(wctx, http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(tenant.MetadataKey, tok)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", url, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", url, resp.StatusCode, string(body))
+		}
+		var rec graph.GraphRecord
+		if err := json.Unmarshal(body, &rec); err != nil {
+			t.Fatalf("decode GET %s: %v", url, err)
+		}
+		if rec.Status != graph.StatusRunning {
+			return &rec
+		}
+		select {
+		case <-wctx.Done():
+			t.Fatalf("timed out waiting for graph %s", graphID)
+		case <-tick.C:
+		}
+	}
 }

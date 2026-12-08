@@ -39,8 +39,20 @@ const (
 	defaultWebhookRetryBackoff = 500 * time.Millisecond
 )
 
+// CloudEvent describes one CloudEvents 1.0 HTTP binary-mode event to deliver
+// asynchronously through WebhookEmitter.
+type CloudEvent struct {
+	Type     string
+	ID       string
+	Subject  string
+	Instance string
+	Outcome  string
+	Time     time.Time
+	Body     []byte
+}
+
 // WebhookConfig configures CloudEvents 1.0 HTTP webhook emission for finalized
-// BES invocations.
+// BES invocations and DAG executions.
 type WebhookConfig struct {
 	// URL is the HTTP(S) endpoint that receives CloudEvents in binary content mode.
 	URL string
@@ -62,8 +74,8 @@ type WebhookConfig struct {
 	Client *http.Client
 }
 
-// WebhookEmitter delivers finalized BES InvocationRecords asynchronously as
-// CloudEvents 1.0 HTTP binary-mode webhooks.
+// WebhookEmitter delivers finalized BES InvocationRecords and DAG completion
+// records asynchronously as CloudEvents 1.0 HTTP binary-mode webhooks.
 type WebhookEmitter struct {
 	cfg     WebhookConfig
 	client  *http.Client
@@ -71,7 +83,7 @@ type WebhookEmitter struct {
 
 	mu     sync.RWMutex
 	closed bool
-	ch     chan *InvocationRecord
+	ch     chan CloudEvent
 	done   chan struct{}
 }
 
@@ -109,33 +121,63 @@ func NewWebhookEmitter(cfg WebhookConfig) (*WebhookEmitter, error) {
 		cfg:    cfg,
 		client: client,
 		counter: telemetry.Handle(telemetry.Meter().Int64Counter("bazel.bep.webhooks",
-			metric.WithDescription("BES completion CloudEvents emitted, by outcome."))),
-		ch:   make(chan *InvocationRecord, cfg.QueueSize),
+			metric.WithDescription("BES and graph completion CloudEvents emitted, by outcome."))),
+		ch:   make(chan CloudEvent, cfg.QueueSize),
 		done: make(chan struct{}),
 	}
 	go w.run()
 	return w, nil
 }
 
-// Emit enqueues rec for asynchronous delivery. It never blocks the caller; if
-// the queue is full or the emitter is closed, the event is dropped and logged.
+// Emit enqueues a finalized BES InvocationRecord for asynchronous delivery.
 func (w *WebhookEmitter) Emit(rec *InvocationRecord) {
 	if w == nil || rec == nil {
 		return
 	}
 	snap := rec.clone()
+	body, err := json.Marshal(snap)
+	if err != nil {
+		slog.Error("marshaling BES webhook payload", "invocation", snap.InvocationID, "instance", snap.Instance, "err", err)
+		w.recordOutcome(snap.Instance, "failed")
+		return
+	}
+	eventTime := time.Now().UTC()
+	if snap.FinishedAt != nil {
+		eventTime = snap.FinishedAt.UTC()
+	}
+	w.EmitEvent(CloudEvent{
+		Type:     EventTypeInvocationFinished,
+		ID:       snap.Instance + "/" + snap.InvocationID,
+		Subject:  snap.InvocationID,
+		Instance: snap.Instance,
+		Outcome:  invocationOutcome(snap),
+		Time:     eventTime,
+		Body:     body,
+	})
+}
+
+// EmitEvent enqueues ev for asynchronous CloudEvents 1.0 delivery. It never
+// blocks the caller; if the queue is full or the emitter is closed, the event
+// is dropped and logged.
+func (w *WebhookEmitter) EmitEvent(ev CloudEvent) {
+	if w == nil {
+		return
+	}
+	if ev.Time.IsZero() {
+		ev.Time = time.Now().UTC()
+	}
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if w.closed {
 		return
 	}
 	select {
-	case w.ch <- snap:
+	case w.ch <- ev:
 	default:
 		slog.Warn("BES webhook queue full; dropping completion event",
-			"invocation", snap.InvocationID, "instance", snap.Instance)
+			"type", ev.Type, "subject", ev.Subject, "instance", ev.Instance)
 		w.counter.Add(context.Background(), 1, metric.WithAttributes(
-			telemetry.AttrInstance.String(snap.Instance),
+			telemetry.AttrInstance.String(ev.Instance),
 			telemetry.AttrOutcome.String("dropped"),
 		))
 	}
@@ -163,35 +205,22 @@ func (w *WebhookEmitter) Close(ctx context.Context) error {
 
 func (w *WebhookEmitter) run() {
 	defer close(w.done)
-	for rec := range w.ch {
-		w.deliver(rec)
+	for ev := range w.ch {
+		w.deliver(ev)
 	}
 }
 
-func (w *WebhookEmitter) deliver(rec *InvocationRecord) {
-	body, err := json.Marshal(rec)
-	if err != nil {
-		slog.Error("marshaling BES webhook payload", "invocation", rec.InvocationID, "instance", rec.Instance, "err", err)
-		w.recordOutcome(rec.Instance, "failed")
-		return
-	}
-
-	outcome := invocationOutcome(rec)
-	eventTime := time.Now().UTC()
-	if rec.FinishedAt != nil {
-		eventTime = rec.FinishedAt.UTC()
-	}
-
-	sc := telemetry.InvocationSpanContext(rec.InvocationID)
+func (w *WebhookEmitter) deliver(ev CloudEvent) {
+	sc := telemetry.InvocationSpanContext(ev.Subject)
 	spanCtx, span := telemetry.Tracer().Start(
 		trace.ContextWithSpanContext(context.Background(), sc),
 		"bes.webhook",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
-			attribute.String("bazel.invocation_id", rec.InvocationID),
-			telemetry.AttrInstance.String(rec.Instance),
-			attribute.String("cloudevents.event_type", EventTypeInvocationFinished),
-			attribute.String("bazel.bep.outcome", outcome),
+			attribute.String("bazel.invocation_id", ev.Subject),
+			telemetry.AttrInstance.String(ev.Instance),
+			attribute.String("cloudevents.event_type", ev.Type),
+			attribute.String("bazel.bep.outcome", ev.Outcome),
 		),
 	)
 	defer span.End()
@@ -207,14 +236,14 @@ func (w *WebhookEmitter) deliver(rec *InvocationRecord) {
 			time.Sleep(backoff)
 			backoff *= 2
 		}
-		statusCode, retryable, err := w.sendOnce(spanCtx, rec, outcome, eventTime, body, forceRefresh)
+		statusCode, retryable, err := w.sendOnce(spanCtx, ev, forceRefresh)
 		forceRefresh = false
 		if err == nil {
 			span.SetAttributes(attribute.Int("http.response.status_code", statusCode))
-			w.recordOutcome(rec.Instance, "ok")
+			w.recordOutcome(ev.Instance, "ok")
 			slog.InfoContext(spanCtx, "BES webhook delivered",
-				"invocation", rec.InvocationID, "instance", rec.Instance,
-				"outcome", outcome, "status", statusCode, "attempt", attempt)
+				"type", ev.Type, "subject", ev.Subject, "instance", ev.Instance,
+				"outcome", ev.Outcome, "status", statusCode, "attempt", attempt)
 			return
 		}
 		lastErr = err
@@ -230,12 +259,12 @@ func (w *WebhookEmitter) deliver(rec *InvocationRecord) {
 
 	span.RecordError(lastErr)
 	span.SetStatus(codes.Error, lastErr.Error())
-	w.recordOutcome(rec.Instance, "failed")
+	w.recordOutcome(ev.Instance, "failed")
 	slog.ErrorContext(spanCtx, "BES webhook delivery failed",
-		"invocation", rec.InvocationID, "instance", rec.Instance, "err", lastErr)
+		"type", ev.Type, "subject", ev.Subject, "instance", ev.Instance, "err", lastErr)
 }
 
-func (w *WebhookEmitter) sendOnce(ctx context.Context, rec *InvocationRecord, outcome string, eventTime time.Time, body []byte, forceRefresh bool) (statusCode int, retryable bool, err error) {
+func (w *WebhookEmitter) sendOnce(ctx context.Context, ev CloudEvent, forceRefresh bool) (statusCode int, retryable bool, err error) {
 	reqCtx, cancel := context.WithTimeout(ctx, w.cfg.Timeout)
 	defer cancel()
 
@@ -247,19 +276,19 @@ func (w *WebhookEmitter) sendOnce(ctx context.Context, rec *InvocationRecord, ou
 		}
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, w.cfg.URL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, w.cfg.URL, bytes.NewReader(ev.Body))
 	if err != nil {
 		return 0, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("ce-specversion", "1.0")
-	req.Header.Set("ce-type", EventTypeInvocationFinished)
+	req.Header.Set("ce-type", ev.Type)
 	req.Header.Set("ce-source", w.cfg.Source)
-	req.Header.Set("ce-id", rec.Instance+"/"+rec.InvocationID)
-	req.Header.Set("ce-subject", rec.InvocationID)
-	req.Header.Set("ce-time", eventTime.Format(time.RFC3339Nano))
-	req.Header.Set("ce-instance", rec.Instance)
-	req.Header.Set("ce-outcome", outcome)
+	req.Header.Set("ce-id", ev.ID)
+	req.Header.Set("ce-subject", ev.Subject)
+	req.Header.Set("ce-time", ev.Time.UTC().Format(time.RFC3339Nano))
+	req.Header.Set("ce-instance", ev.Instance)
+	req.Header.Set("ce-outcome", ev.Outcome)
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	if bearer != "" {
