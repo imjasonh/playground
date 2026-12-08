@@ -10,15 +10,15 @@ terraform {
   required_providers {
     google = {
       source  = "hashicorp/google"
-      version = ">= 6.0.0, < 8.0.0"
+      version = ">= 8.7.0, < 9.0.0"
     }
     google-beta = {
       source  = "hashicorp/google-beta"
-      version = ">= 6.0.0, < 8.0.0"
+      version = ">= 8.7.0, < 9.0.0"
     }
     ko = {
       source  = "ko-build/ko"
-      version = ">= 0.0.12"
+      version = ">= 0.0.21"
     }
     kubernetes = {
       source  = "hashicorp/kubernetes"
