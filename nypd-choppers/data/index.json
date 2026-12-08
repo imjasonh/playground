@@ -1,6 +1,6 @@
 {
   "generator": "nypd-choppers scraper",
-  "updated": 1796498404,
+  "updated": 1796695787,
   "days": [
     {
       "date": "2026-07-03",
@@ -541,6 +541,10 @@
     {
       "date": "2026-12-05",
       "samples": 2
+    },
+    {
+      "date": "2026-12-07",
+      "samples": 1
     }
   ]
 }
