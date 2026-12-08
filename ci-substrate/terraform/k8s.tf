@@ -364,7 +364,7 @@ resource "kubernetes_service" "cas_internal" {
 }
 
 # Node-local verified CAS cache DaemonSet.
-resource "kubernetes_daemon_set" "cascache" {
+resource "kubernetes_daemonset" "cascache" {
   count = local.cluster_enabled ? 1 : 0
 
   metadata {
@@ -478,7 +478,7 @@ resource "kubernetes_service_account" "casfs_csi" {
   }
 }
 
-resource "kubernetes_daemon_set" "casfs_csi" {
+resource "kubernetes_daemonset" "casfs_csi" {
   count = local.cluster_enabled ? 1 : 0
 
   metadata {
@@ -778,7 +778,7 @@ resource "terraform_data" "install_agent_substrate" {
     module.gke,
     kubernetes_namespace.ci_substrate,
     kubernetes_stateful_set.cas,
-    kubernetes_daemon_set.cascache,
-    kubernetes_daemon_set.casfs_csi,
+    kubernetes_daemonset.cascache,
+    kubernetes_daemonset.casfs_csi,
   ]
 }
