@@ -570,4 +570,43 @@ func TestAqueryFallsBackToOption2OnTreeArtifactAndInputDiscovery(t *testing.T) {
 	if status.Code(unauthErr) != codes.Unauthenticated {
 		t.Errorf("unauthenticated Submit = %v, want Unauthenticated", unauthErr)
 	}
+
+	// Resubmitting an already-completed graph_id must fail with AlreadyExists.
+	_, dupErr := engine.Submit(incomingAuthCtx(ctx, "tok-a"), spec)
+	if status.Code(dupErr) != codes.AlreadyExists {
+		t.Errorf("duplicate Submit = %v, want AlreadyExists", dupErr)
+	}
+}
+
+func TestMerkleCollisionAndLocalTagFallback(t *testing.T) {
+	store := blob.NewMemoryStore()
+	d := digest.FromBytes([]byte("x"))
+	_ = store.Put(d, []byte("x"))
+	if _, err := BuildInputRoot(store, map[string]Artifact{
+		"a":   {Digest: d},
+		"a/b": {Digest: d},
+	}); err == nil || !strings.Contains(err.Error(), "collision") {
+		t.Errorf("BuildInputRoot(collision) = %v, want collision error", err)
+	}
+
+	// Action tagged execution_info "no-remote-exec" must fall back to Option 2.
+	container := aqConcat(
+		aqMsg(8, aqConcat(aqVarint(1, 1), aqString(2, "out.txt"))),
+		aqMsg(1, aqConcat(aqVarint(1, 1), aqVarint(2, 1))),
+		aqMsg(3, aqConcat(aqVarint(1, 1), aqString(2, "//pkg:local_only"))),
+		aqMsg(2, aqConcat(
+			aqVarint(1, 1),
+			aqString(4, "Genrule"),
+			aqString(6, "sh"),
+			aqVarint(9, 1),
+			aqMsg(11, aqConcat(aqString(1, "no-remote-exec"), aqString(2, ""))),
+		)),
+	)
+	res, err := CompileAquery(container, CompileOptions{Instance: "tenant-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Supported || len(res.FallbackReasons) == 0 || !strings.Contains(res.FallbackReasons[0], "no-remote-exec") {
+		t.Errorf("CompileAquery(no-remote-exec) = (supported=%v, reasons=%v), want fallback", res.Supported, res.FallbackReasons)
+	}
 }

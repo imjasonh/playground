@@ -302,8 +302,11 @@ func CompileAquery(protoBytes []byte, opts CompileOptions) (*CompileResult, erro
 				return nil, fmt.Errorf("action %d: %w", i, err)
 			}
 			for _, aid := range artIDs {
-				p := artPath[aid]
-				if p == "" || seenInputPath[p] {
+				p, ok := artPath[aid]
+				if !ok || p == "" {
+					return nil, fmt.Errorf("action %d references unknown input artifact %d", i, aid)
+				}
+				if seenInputPath[p] {
 					continue
 				}
 				seenInputPath[p] = true
@@ -338,13 +341,21 @@ func CompileAquery(protoBytes []byte, opts CompileOptions) (*CompileResult, erro
 			plat = map[string]string{}
 		}
 		var doNotCache bool
+		var localOnly bool
 		for _, kv := range act.executionInfo {
-			if kv.key == "no-cache" || kv.key == "no-remote-cache" {
+			switch kv.key {
+			case "no-cache", "no-remote-cache":
 				doNotCache = true
+			case "local", "no-remote", "no-remote-exec":
+				localOnly = true
+				addReason(fmt.Sprintf("action %s (%s) has execution_info %q", act.mnemonic, label, kv.key))
 			}
 			if strings.HasPrefix(kv.key, "ci-substrate/") {
 				plat[kv.key] = kv.value
 			}
+		}
+		if localOnly {
+			continue
 		}
 		if len(plat) == 0 {
 			plat = nil

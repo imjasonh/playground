@@ -237,6 +237,11 @@ func (e *Engine) Submit(ctx context.Context, spec *GraphSpec) (*GraphRecord, err
 		runCancel()
 		return nil, status.Errorf(codes.AlreadyExists, "graph %q is already running", graphID)
 	}
+	if e.existsPersistedLocked(instance, graphID) {
+		e.mu.Unlock()
+		runCancel()
+		return nil, status.Errorf(codes.AlreadyExists, "graph %q already exists", graphID)
+	}
 	e.active[key] = ag
 	snap := rec.clone()
 	e.mu.Unlock()
@@ -398,14 +403,14 @@ func (e *Engine) runFallback(ctx context.Context, ag *activeGraph, spec *GraphSp
 
 	cmdDig, err := e.putProto(cmd)
 	if err != nil {
-		e.finalize(ag, StatusFailed, fmt.Sprintf("storing fallback command: %v", err))
+		e.failFallback(ag, fmt.Sprintf("storing fallback command: %v", err))
 		return
 	}
 	inputRoot := spec.SourceRootDigest.toProto()
 	if inputRoot == nil {
 		inputRoot, err = e.putProto(&repb.Directory{})
 		if err != nil {
-			e.finalize(ag, StatusFailed, fmt.Sprintf("storing empty input root: %v", err))
+			e.failFallback(ag, fmt.Sprintf("storing empty input root: %v", err))
 			return
 		}
 	}
@@ -422,31 +427,32 @@ func (e *Engine) runFallback(ctx context.Context, ag *activeGraph, spec *GraphSp
 	}
 	actDig, err := e.putProto(action)
 	if err != nil {
-		e.finalize(ag, StatusFailed, fmt.Sprintf("storing fallback action: %v", err))
+		e.failFallback(ag, fmt.Sprintf("storing fallback action: %v", err))
 		return
 	}
 
-	execResp, opName, err := e.executeAction(ctx, ag, "fallback", spec.Instance, actDig, fb.Priority, true)
-	e.mu.Lock()
-	if opName != "" {
-		ag.rec.FallbackOperation = opName
-	}
-	e.mu.Unlock()
+	execResp, _, err := e.executeAction(ctx, ag, "fallback", spec.Instance, actDig, fb.Priority, true)
 
 	if ctx.Err() != nil {
+		e.mu.Lock()
+		ag.rec.Summary.Cancelled = 1
+		e.mu.Unlock()
 		e.finalize(ag, StatusCancelled, "graph cancelled")
 		return
 	}
 	if err != nil {
-		e.finalize(ag, StatusFailed, fmt.Sprintf("fallback execution error: %v", err))
+		e.failFallback(ag, fmt.Sprintf("fallback execution error: %v", err))
 		return
 	}
 	if st := status.FromProto(execResp.GetStatus()); st.Code() != codes.OK {
 		if st.Code() == codes.Canceled {
+			e.mu.Lock()
+			ag.rec.Summary.Cancelled = 1
+			e.mu.Unlock()
 			e.finalize(ag, StatusCancelled, st.Message())
 			return
 		}
-		e.finalize(ag, StatusFailed, fmt.Sprintf("fallback action failed (%s): %s", st.Code(), st.Message()))
+		e.failFallback(ag, fmt.Sprintf("fallback action failed (%s): %s", st.Code(), st.Message()))
 		return
 	}
 	exitCode := execResp.GetResult().GetExitCode()
@@ -454,10 +460,7 @@ func (e *Engine) runFallback(ctx context.Context, ag *activeGraph, spec *GraphSp
 	ag.rec.FallbackExitCode = &exitCode
 	e.mu.Unlock()
 	if exitCode != 0 {
-		e.mu.Lock()
-		ag.rec.Summary.Failed = 1
-		e.mu.Unlock()
-		e.finalize(ag, StatusFailed, fmt.Sprintf("fallback action exited with code %d", exitCode))
+		e.failFallback(ag, fmt.Sprintf("fallback action exited with code %d", exitCode))
 		return
 	}
 	e.mu.Lock()
@@ -466,12 +469,25 @@ func (e *Engine) runFallback(ctx context.Context, ag *activeGraph, spec *GraphSp
 	e.finalize(ag, StatusSucceeded, "")
 }
 
+func (e *Engine) failFallback(ag *activeGraph, errMsg string) {
+	e.mu.Lock()
+	ag.rec.Summary.Failed = 1
+	e.mu.Unlock()
+	e.finalize(ag, StatusFailed, errMsg)
+}
+
 func (e *Engine) runDAG(ctx context.Context, ag *activeGraph, spec *GraphSpec) {
 	var sourceFiles map[string]Artifact
 	if spec.SourceRootDigest != nil {
 		var err error
 		sourceFiles, err = IndexSourceTree(e.store, spec.SourceRootDigest.toProto())
 		if err != nil {
+			e.mu.Lock()
+			for _, ns := range ag.rec.Nodes {
+				ns.State = NodeSkipped
+			}
+			ag.rec.Summary.Skipped = len(ag.rec.Nodes)
+			e.mu.Unlock()
 			e.finalize(ag, StatusFailed, fmt.Sprintf("indexing source_root_digest: %v", err))
 			return
 		}
@@ -901,6 +917,13 @@ func (e *Engine) executeAction(ctx context.Context, ag *activeGraph, nodeKey, in
 			ag.mu.Lock()
 			ag.ops[nodeKey] = opName
 			ag.mu.Unlock()
+			e.mu.Lock()
+			if nodeKey == "fallback" {
+				ag.rec.FallbackOperation = opName
+			} else if ns, ok := ag.rec.Nodes[nodeKey]; ok {
+				ns.OperationName = opName
+			}
+			e.mu.Unlock()
 		},
 	}
 	err := e.scheduler.Execute(&repb.ExecuteRequest{
@@ -1028,6 +1051,15 @@ func (e *Engine) recordPath(instance, graphID string) string {
 	return filepath.Join(e.root, hex.EncodeToString([]byte(instance)), graphID+".json")
 }
 
+func (e *Engine) existsPersistedLocked(instance, graphID string) bool {
+	if e.mem != nil {
+		_, ok := e.mem[instance+"\x00"+graphID]
+		return ok
+	}
+	_, err := os.Stat(e.recordPath(instance, graphID))
+	return err == nil
+}
+
 func (e *Engine) persist(rec *GraphRecord) error {
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -1130,17 +1162,37 @@ func (e *Engine) Handler() http.Handler {
 			http.Error(w, "graph not found", http.StatusNotFound)
 
 		case http.MethodDelete:
-			inst, err := e.resolveInstance(ctx, r.URL.Query().Get("instance"))
-			if err != nil {
-				writeGRPCError(w, err)
+			if q := r.URL.Query().Get("instance"); q != "" {
+				rec, err := e.Cancel(ctx, q, graphID)
+				if err != nil {
+					writeGRPCError(w, err)
+					return
+				}
+				writeJSON(w, rec)
 				return
 			}
-			rec, err := e.Cancel(ctx, inst, graphID)
-			if err != nil {
-				writeGRPCError(w, err)
+			allowed := e.tenants.Instances(ctx)
+			if len(allowed) == 0 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			writeJSON(w, rec)
+			names := make([]string, 0, len(allowed))
+			for name := range allowed {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			for _, inst := range names {
+				if _, err := e.getAuthorized(inst, graphID); err == nil {
+					rec, err := e.Cancel(ctx, inst, graphID)
+					if err != nil {
+						writeGRPCError(w, err)
+						return
+					}
+					writeJSON(w, rec)
+					return
+				}
+			}
+			http.Error(w, "graph not found", http.StatusNotFound)
 
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

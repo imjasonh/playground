@@ -176,6 +176,12 @@ func (d *dirBuilder) flush(store *blob.Store) (*repb.Digest, error) {
 
 	fileNames := make([]string, 0, len(d.files))
 	for name := range d.files {
+		if _, isDir := d.subdirs[name]; isDir {
+			return nil, fmt.Errorf("path collision: %q is both a file and a directory", name)
+		}
+		if _, isSym := d.symlinks[name]; isSym {
+			return nil, fmt.Errorf("path collision: %q is both a file and a symlink", name)
+		}
 		fileNames = append(fileNames, name)
 	}
 	slices.Sort(fileNames)
@@ -190,6 +196,9 @@ func (d *dirBuilder) flush(store *blob.Store) (*repb.Digest, error) {
 
 	subNames := make([]string, 0, len(d.subdirs))
 	for name := range d.subdirs {
+		if _, isSym := d.symlinks[name]; isSym {
+			return nil, fmt.Errorf("path collision: %q is both a directory and a symlink", name)
+		}
 		subNames = append(subNames, name)
 	}
 	slices.Sort(subNames)
