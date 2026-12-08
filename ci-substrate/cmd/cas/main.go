@@ -37,6 +37,7 @@ import (
 	"github.com/imjasonh/playground/ci-substrate/internal/bes"
 	"github.com/imjasonh/playground/ci-substrate/internal/blob"
 	"github.com/imjasonh/playground/ci-substrate/internal/exec"
+	"github.com/imjasonh/playground/ci-substrate/internal/graph"
 	"github.com/imjasonh/playground/ci-substrate/internal/invocation"
 	"github.com/imjasonh/playground/ci-substrate/internal/logstream"
 	"github.com/imjasonh/playground/ci-substrate/internal/remote"
@@ -199,6 +200,12 @@ func main() {
 	scheduler := exec.New(store, actions, tenants, c.LeaseDuration, invocations)
 	go scheduler.Run(ctx)
 
+	graphEngine, err := graph.New(filepath.Join(c.StoreDir, "graph"), store, scheduler, tenants, besWebhook)
+	if err != nil {
+		slog.Error("opening graph store", "dir", c.StoreDir, "err", err)
+		os.Exit(1)
+	}
+
 	opts := telemetry.ServerOptions()
 	tlsOpt, err := (tlscfg.ServerConfig{
 		CertFile:     c.TLSCertFile,
@@ -230,9 +237,14 @@ func main() {
 
 	var httpSrv *http.Server
 	if c.HTTPAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/invocations/", besSrv.Handler())
+		graphHandler := graphEngine.Handler()
+		mux.Handle("/graphs", graphHandler)
+		mux.Handle("/graphs/", graphHandler)
 		httpSrv = &http.Server{
 			Addr:              c.HTTPAddr,
-			Handler:           besSrv.Handler(),
+			Handler:           mux,
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		go func() {
@@ -264,6 +276,11 @@ func main() {
 		slog.Error("serve", "err", err)
 		os.Exit(1)
 	}
+	gctx, gcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := graphEngine.Close(gctx); err != nil {
+		slog.Warn("draining active graphs", "err", err)
+	}
+	gcancel()
 	<-flushed
 	if besWebhook != nil {
 		wctx, wcancel := context.WithTimeout(context.Background(), 10*time.Second)
