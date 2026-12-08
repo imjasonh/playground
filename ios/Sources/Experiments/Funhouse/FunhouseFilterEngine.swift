@@ -86,16 +86,65 @@ final class FunhouseFilterEngine {
 
     private func applyWavyMirror(to image: CIImage, phase: Double) -> CIImage {
         let extent = image.extent
-        guard let map = makeWaveDisplacementMap(size: extent.size, phase: phase) else {
-            return image
+        let w = extent.width
+        let h = extent.height
+        let waveShiftY = CGFloat(sin(phase * 1.6)) * h * 0.08
+        let waveShiftX = CGFloat(cos(phase * 1.3)) * w * 0.08
+
+        var current = image
+        // Alternating horizontal convex/concave ridges (vertical stretch/squash bands).
+        let horizontalBands: [(yFraction: CGFloat, scale: CGFloat)] = [
+            (0.22, 0.68),
+            (0.50, -0.68),
+            (0.78, 0.68),
+        ]
+        let hRadius = max(32, h * 0.24)
+        for band in horizontalBands {
+            let center = CGPoint(x: extent.midX, y: extent.minY + h * band.yFraction + waveShiftY)
+            current = applyLinearBump(
+                to: current,
+                center: center,
+                radius: hRadius,
+                angle: 0,
+                scale: band.scale
+            )
         }
-        let scale = max(18, min(extent.width, extent.height) * 0.14)
-        let clamped = image.clampedToExtent()
+
+        // Alternating vertical convex/concave ridges (horizontal funhouse wobble).
+        let verticalBands: [(xFraction: CGFloat, scale: CGFloat)] = [
+            (0.32, 0.55),
+            (0.68, -0.55),
+        ]
+        let vRadius = max(32, w * 0.28)
+        for band in verticalBands {
+            let center = CGPoint(x: extent.minX + w * band.xFraction + waveShiftX, y: extent.midY)
+            current = applyLinearBump(
+                to: current,
+                center: center,
+                radius: vRadius,
+                angle: .pi / 2,
+                scale: band.scale
+            )
+        }
+
+        return current.cropped(to: extent)
+    }
+
+    private func applyLinearBump(
+        to image: CIImage,
+        center: CGPoint,
+        radius: CGFloat,
+        angle: CGFloat,
+        scale: CGFloat
+    ) -> CIImage {
+        let extent = image.extent
         guard let filter = CIFilter(
-            name: "CIDisplacementDistortion",
+            name: "CIBumpDistortionLinear",
             parameters: [
-                kCIInputImageKey: clamped,
-                "inputDisplacementImage": map,
+                kCIInputImageKey: image.clampedToExtent(),
+                kCIInputCenterKey: CIVector(cgPoint: center),
+                kCIInputRadiusKey: radius,
+                kCIInputAngleKey: angle,
                 kCIInputScaleKey: scale,
             ]
         ),
@@ -103,39 +152,6 @@ final class FunhouseFilterEngine {
             return image
         }
         return output.cropped(to: extent)
-    }
-
-    /// Build a lightweight 1×128 sinusoidal horizontal-displacement strip and
-    /// stretch it across `size`. Red channel encodes X offset around 0.5;
-    /// green stays 0.5 (no vertical shift).
-    private func makeWaveDisplacementMap(size: CGSize, phase: Double) -> CIImage? {
-        let stripHeight = 128
-        var bytes = [UInt8](repeating: 128, count: stripHeight * 4)
-        let waves = 3.2
-        for y in 0..<stripHeight {
-            let t = Double(y) / Double(stripHeight)
-            let s = sin(t * .pi * 2.0 * waves + phase * 2.8)
-            let r = UInt8(max(0, min(255, Int((0.5 + 0.45 * s) * 255.0))))
-            let idx = y * 4
-            bytes[idx] = r       // R -> X displacement
-            bytes[idx + 1] = 128 // G -> Y displacement (neutral)
-            bytes[idx + 2] = 128 // B
-            bytes[idx + 3] = 255 // A
-        }
-        let data = Data(bytes)
-        let strip = CIImage(
-            bitmapData: data,
-            bytesPerRow: 4,
-            size: CGSize(width: 1, height: stripHeight),
-            format: .RGBA8,
-            colorSpace: CGColorSpaceCreateDeviceRGB()
-        )
-        return strip.transformed(
-            by: CGAffineTransform(
-                scaleX: size.width,
-                y: size.height / CGFloat(stripHeight)
-            )
-        )
     }
 
     private func applyTallSkinny(to image: CIImage) -> CIImage {

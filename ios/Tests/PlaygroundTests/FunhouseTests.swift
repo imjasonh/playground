@@ -44,6 +44,12 @@ final class FunhouseTests: XCTestCase {
             rollRadians: -0.04
         )
 
+        let normalPixels = pixelBytes(
+            engine.apply(filter: .normal, to: synthetic, faces: [], phase: 0),
+            context: engine.context,
+            size: size
+        )
+
         let faceCases: [[FunhouseDetectedFace]] = [[], [face1], [face1, face2]]
         for filter in FunhouseFilter.allCases {
             for faces in faceCases {
@@ -62,6 +68,17 @@ final class FunhouseTests: XCTestCase {
                 )
                 let rendered = engine.renderUIImage(from: output)
                 XCTAssertNotNil(rendered, "Filter \(filter.id) failed to render with \(faces.count) faces")
+
+                if filter != .normal && faces.count >= filter.minimumFaces {
+                    let pixels = pixelBytes(output, context: engine.context, size: size)
+                    let diff = meanAbsoluteDiff(normalPixels, pixels)
+                    let minimumDiff = filter == .bigEyes ? 0.25 : 1.0
+                    XCTAssertGreaterThan(
+                        diff,
+                        minimumDiff,
+                        "Filter \(filter.id) with \(faces.count) faces had no visible effect (MAD=\(diff))"
+                    )
+                }
             }
         }
     }
@@ -225,5 +242,30 @@ final class FunhouseTests: XCTestCase {
             return output.cropped(to: rect)
         }
         return CIImage(color: CIColor.blue).cropped(to: rect)
+    }
+
+    private func pixelBytes(_ image: CIImage, context: CIContext, size: CGSize) -> [UInt8] {
+        let width = Int(size.width)
+        let height = Int(size.height)
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        context.render(
+            image,
+            toBitmap: &bytes,
+            rowBytes: width * 4,
+            bounds: CGRect(origin: .zero, size: size),
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+        return bytes
+    }
+
+    private func meanAbsoluteDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        let count = min(a.count, b.count)
+        guard count > 0 else { return 0 }
+        var total = 0
+        for i in 0..<count {
+            total += abs(Int(a[i]) - Int(b[i]))
+        }
+        return Double(total) / Double(count)
     }
 }
