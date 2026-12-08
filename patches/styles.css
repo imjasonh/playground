@@ -266,10 +266,6 @@ body {
   --bottom: 0px;
 }
 
-.cell.wrong {
-  background-color: color-mix(in oklch, var(--danger) 32%, var(--surface));
-}
-
 .board:focus-visible .cell.focused::after {
   content: "";
   position: absolute;
@@ -345,9 +341,9 @@ body {
   background: color-mix(in oklch, var(--accent) 12%, transparent);
 }
 
-.hint-box.wrong {
+.hint-box.blocked {
   border-color: var(--danger);
-  background: transparent;
+  background: color-mix(in oklch, var(--danger) 14%, transparent);
 }
 
 @media (prefers-reduced-motion: no-preference) {

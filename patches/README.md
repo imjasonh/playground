@@ -15,8 +15,9 @@ exactly one clue and matches what that clue specifies:
 Drag across the grid to draw a patch, and tap a placed patch to remove it. On a
 keyboard, move with the arrow keys, press Enter or Space to start or finish a
 patch, press Escape to cancel, and press Backspace to remove a patch. **Hint**
-first points out a patch that disagrees with the solution, then highlights the
-next patch to draw.
+deduces a move from the current board without checking the solution: it points
+out a blocked clue or unreachable cell, highlights a logically forced patch, or
+points to the most constrained spot.
 
 The URL holds the level and an eight-digit hex seed. The same URL always builds
 the same puzzle, so a link shares a puzzle. The page saves your patches and
