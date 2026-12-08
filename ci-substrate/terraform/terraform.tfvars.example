@@ -1,17 +1,11 @@
-# Default is disabled (no resources created). Set enable_reconciler = true to deploy.
-enable_reconciler = false
-
+# Both GKE + Agent Substrate + ci-substrate control plane and the Cloud Run
+# GitHub event reconciler are enabled by default.
 project_id = "my-gcp-project"
 regions    = ["us-central1"]
 name       = "ci-substrate"
 team       = "ci-substrate"
 
-cas_http_addr       = "https://cas.internal.example.com"
-cas_instance        = "tenant-a"
-cas_token_secret    = "ci-substrate-cas-token"
-cas_service_account = "cas@my-gcp-project.iam.gserviceaccount.com"
-
-github_organizations        = "my-org"
+github_organizations        = "imjasonh"
 github_webhook_secret_adder = "user:you@example.com"
 targets                     = "//..."
 flags                       = "--config=ci"

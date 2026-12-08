@@ -40,6 +40,7 @@ on:
       - ".github/scripts/deploy-gcp-result_test.sh"
       - ".github/scripts/install-zig.sh"
       - "**/gcp-deploy.json"
+      - "ci-substrate/**"
       - "cloudrun-sqlite/**"
       - "stream-boids/**"
       - "wehadababyitsaboy/terraform/**"
