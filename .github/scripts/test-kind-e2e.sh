@@ -37,8 +37,10 @@ case "$module" in
     ;;
   kube)
     # Installs the examples with generate, which pushes their images to a
-    # local registry.
-    KUBE_KIND_E2E=1 go test -v -count=1 -timeout 20m ./e2e/kind/
+    # local registry. Use Chainguard's Docker Hub mirror by default because
+    # cgr.dev's image-layer downloads can fail with 403s on hosted runners.
+    KUBE_KIND_CHAINGUARD="${KUBE_KIND_CHAINGUARD:-docker.io/chainguard}" \
+      KUBE_KIND_E2E=1 go test -v -count=1 -timeout 20m ./e2e/kind/
     ;;
   sshapp)
     # The mux and hello apps: scale-up, the registry menu, and scale-to-zero.
