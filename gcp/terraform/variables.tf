@@ -92,10 +92,12 @@ variable "app_service_accounts" {
   description = "Runtime service accounts for app stacks: account ID to display name. This stack creates them, and they are the only accounts the deploy account can act as. An app stack reads its account with a google_service_account data source."
   type        = map(string)
   default = {
-    "cloudrun-sqlite"        = "cloudrun-sqlite service"
-    "cloudrun-sqlite-reader" = "cloudrun-sqlite read-only replica"
-    "stream-boids"           = "stream-boids VM"
-    "xiao-otel"              = "xiao-otel App Attest OTLP collector"
+    "ci-substrate-cas"        = "ci-substrate cas control plane"
+    "ci-substrate-reconciler" = "ci-substrate GitHub event reconciler"
+    "cloudrun-sqlite"         = "cloudrun-sqlite service"
+    "cloudrun-sqlite-reader"  = "cloudrun-sqlite read-only replica"
+    "stream-boids"            = "stream-boids VM"
+    "xiao-otel"               = "xiao-otel App Attest OTLP collector"
   }
 
   validation {

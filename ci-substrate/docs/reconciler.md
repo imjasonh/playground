@@ -153,27 +153,36 @@ The dedicated `ci-substrate/env=bazel-driver` pool is defined in
 
 ---
 
-## GCP Terraform deployment (`terraform/`)
+## GCP Terraform deployment (`terraform/` + `gcp-deploy.json`)
 
-[`terraform/`](../terraform/) deploys the Cloud Run reconciler, CloudEvents
-broker, GitHub webhook ingress, and GCS-backed workqueue using
+[`terraform/`](../terraform/) is opted into `.github/workflows/deploy-gcp.yml`
+via [`gcp-deploy.json`](../gcp-deploy.json) and deploys the full stack using
 [`chainguard-dev/terraform-infra-common`](https://github.com/chainguard-dev/terraform-infra-common)
 and
 [`driftlessaf/terraform-infra-reconcilers`](https://github.com/driftlessaf/terraform-infra-reconcilers):
 
-- `networking`, `cloudevent-broker`, `github-events`, and
-  `authorize-private-service` (granting `cas`'s Workload Identity GSA
-  `roles/run.invoker` on the broker ingress) from `terraform-infra-common`.
-- `regional-go-reconciler` (building `cmd/gh-reconciler` with `ko` + GCS
-  workqueue) and two `cloudevents-workqueue` subscriptions from
-  `terraform-infra-reconcilers`: one for `dev.chainguard.github.pull_request` /
-  `check_run` (`extension_key = "pullrequesturl"`) and one for
-  `dev.ci-substrate.graph.finished` / `dev.ci-substrate.bes.invocation.finished`
-  (`extension_key = "workqueuekey"`, populated automatically by `cas` from
-  `build_metadata.WORKQUEUE_KEY` as the `ce-workqueuekey` CloudEvent header).
+- **Shared VPC & GKE Standard cluster** ([`gke.tf`](../terraform/gke.tf)):
+  `networking` and `gke` from `terraform-infra-common`, with the two-pool layout
+  required by Agent Substrate (`always-on` tainted `NoSchedule` for control
+  plane + `cas` + `ci-runner-base`, and spot `burst` autoscaling `0..4`).
+- **In-cluster `ci-substrate` & Agent Substrate** ([`k8s.tf`](../terraform/k8s.tf),
+  [`scripts/install-substrate-gke.sh`](../scripts/install-substrate-gke.sh)):
+  builds `cas`, `cascache`, `casfs-csi`, `pool`, and `runner` with `ko`,
+  deploys `cas` (with GKE Workload Identity, internal LoadBalancer for Cloud Run
+  Direct VPC egress, and `BES_WEBHOOK_AUTH=gcp`), `cascache`, `casfs-csi`, and
+  `pool`, and runs `install-substrate-gke.sh` to install `agent-substrate/substrate`,
+  `WorkerPool`s, `AccessPolicy`, `CSIDriverConfig`/`StorageClass`, and the
+  `ci-runner`, `ci-runner-env`, and `ci-bazel-driver` `ActorTemplate`s.
+- **Cloud Run reconciler & CloudEvents** ([`main.tf`](../terraform/main.tf)):
+  `cloudevent-broker`, `github-events`, and `authorize-private-service`
+  (granting `cas`'s Workload Identity GSA `roles/run.invoker` on the broker
+  ingress) from `terraform-infra-common`, plus `regional-go-reconciler`
+  (building `cmd/gh-reconciler` with `ko` + GCS workqueue) and two
+  `cloudevents-workqueue` subscriptions (`pullrequesturl` for GitHub events and
+  `workqueuekey` for `dev.ci-substrate.*` completion events) from
+  `terraform-infra-reconcilers`.
 
-The stack is **disabled by default** (`enable_reconciler = false` in
-[`terraform/variables.tf`](../terraform/variables.tf)) so `tofu plan` /
-`tofu apply` creates zero resources until opted in via
-[`terraform.tfvars.example`](../terraform/terraform.tfvars.example).
+Both `enable_cluster` and `enable_reconciler` default to `true` (and can be
+toggled independently in [`terraform/variables.tf`](../terraform/variables.tf)).
+
 
