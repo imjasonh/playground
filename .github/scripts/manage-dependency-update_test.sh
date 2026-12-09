@@ -45,6 +45,8 @@ echo '[package]' > worker/Cargo.toml
 echo '# v1' > worker/Cargo.lock
 echo 'channel = "1.0.0"' > worker/rust-toolchain.toml
 echo '# v1' > worker/uatu/Cargo.lock
+echo 'module worker/uatu' > worker/uatu/go.mod
+echo '# v1' > worker/uatu/go.sum
 echo '# v1' > worker/uatu/guest/Cargo.lock
 echo 'package.json' > worker/.gitignore
 echo 'fn main() {}' > worker/main.rs
@@ -93,6 +95,12 @@ echo '# v2' > worker/uatu/Cargo.lock
 echo '# v2' > worker/uatu/guest/Cargo.lock
 expect "uatu harness and guest lockfiles" true "$(detect)"
 expect "uatu harness and guest lockfiles staged" "M worker/uatu/Cargo.lock M worker/uatu/guest/Cargo.lock" "$(staged)"
+reset_tree
+
+echo 'module worker/uatu/v2' > worker/uatu/go.mod
+echo '# v2' > worker/uatu/go.sum
+expect "uatu Go module" true "$(detect)"
+expect "uatu Go module staged" "M worker/uatu/go.mod M worker/uatu/go.sum" "$(staged)"
 reset_tree
 
 echo 'channel = "1.1.0"' > worker/rust-toolchain.toml
