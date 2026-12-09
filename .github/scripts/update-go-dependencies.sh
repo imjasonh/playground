@@ -141,4 +141,34 @@ for module in "${modules[@]}"; do
   echo "::endgroup::"
 done
 
+# Nested uatu modules use local replacements, so reconcile them only after all
+# top-level modules have been updated.
+for modfile in */uatu/go.mod; do
+  [ -f "$modfile" ] || continue
+  module="${modfile%/go.mod}"
+  echo "::group::Reconcile and compile ${module}"
+  if (cd "$module" && go mod tidy); then
+    echo "- ✅ \`${module}\`: go mod tidy passed" >> "$GITHUB_STEP_SUMMARY"
+  else
+    result=failure
+    echo "::error title=Go mod tidy failed::${module}"
+    echo "- ❌ \`${module}\`: go mod tidy failed" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  if (cd "$module" && go test -exec /bin/true -run '^$' ./...); then
+    echo "- ✅ \`${module}\`: host tests compiled" >> "$GITHUB_STEP_SUMMARY"
+  else
+    result=failure
+    echo "::error title=Host test compilation failed::${module}"
+    echo "- ❌ \`${module}\`: host test compilation failed" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  if (cd "$module" && GOOS=wasip1 GOARCH=wasm go test -exec /bin/true -run '^$' ./...); then
+    echo "- ✅ \`${module}\`: WASI tests compiled" >> "$GITHUB_STEP_SUMMARY"
+  else
+    result=failure
+    echo "::error title=WASI test compilation failed::${module}"
+    echo "- ❌ \`${module}\`: WASI test compilation failed" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  echo "::endgroup::"
+done
+
 echo "result=${result}" >> "$GITHUB_OUTPUT"

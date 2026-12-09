@@ -896,6 +896,8 @@ jobs:
           bash .github/scripts/discover-esp32-apps_test.sh
           bash .github/scripts/discover-nescript_test.sh
           bash .github/scripts/discover-go-modules_test.sh
+          bash .github/scripts/manage-dependency-update_test.sh
+          bash .github/scripts/update-go-dependencies_test.sh
           bash .github/scripts/check-whbiab-web_test.sh
           bash .github/scripts/check-no-binaries_test.sh
           bash .github/scripts/install-playwright_test.sh

@@ -23,6 +23,8 @@ DEP_PATHSPECS=(
   ':(glob)*/rust/Cargo.lock'
   ':(glob)*/rust/rust-toolchain.toml'
   # uatu simulation harnesses and their Wasm guests (<app>/uatu/).
+  ':(glob)*/uatu/go.mod'
+  ':(glob)*/uatu/go.sum'
   ':(glob)*/uatu/Cargo.toml'
   ':(glob)*/uatu/Cargo.lock'
   ':(glob)*/uatu/guest/Cargo.toml'
