@@ -238,6 +238,63 @@ dbs:
 		}
 	})
 
+	// ${VAR:-default} uses VAR when it is set and non-empty, like a POSIX shell.
+	t.Run("ExpandEnvDefault", func(t *testing.T) {
+		t.Setenv("LITESTREAM_TEST_SET_0918", "/path/to/db")
+		t.Setenv("LITESTREAM_TEST_EMPTY_0918", "")
+		t.Setenv("LITESTREAM_TEST_UNSET_0918", "")
+		if err := os.Unsetenv("LITESTREAM_TEST_UNSET_0918"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PID", "not-the-process-id")
+
+		pid := strconv.Itoa(os.Getpid())
+		filename := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(filename, []byte(`
+dbs:
+  - path: ${LITESTREAM_TEST_SET_0918:-/fallback/db}
+    replicas:
+      - url: ${LITESTREAM_TEST_UNSET_0918:-file:///fallback}
+      - url: data/${LITESTREAM_TEST_UNSET_0918:-app}.db
+      - url: ${LITESTREAM_TEST_EMPTY_0918:-file:///empty-fallback}
+      - url: prefix/${LITESTREAM_TEST_UNSET_0918:-}/suffix
+      - url: ${LITESTREAM_TEST_UNSET_0918:-a:b:-c}
+      - url: file:///tmp/$PID/${PID}/${PID:-fallback}
+      - url: prefix/${:-default}/suffix
+`[1:]), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		config, err := main.ReadConfigFile(filename, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := config.DBs[0].Path, `/path/to/db`; got != want {
+			t.Errorf("DB.Path=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[0].URL, `file:///fallback`; got != want {
+			t.Errorf("Replica[0].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[1].URL, `data/app.db`; got != want {
+			t.Errorf("Replica[1].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[2].URL, `file:///empty-fallback`; got != want {
+			t.Errorf("Replica[2].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[3].URL, `prefix//suffix`; got != want {
+			t.Errorf("Replica[3].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[4].URL, `a:b:-c`; got != want {
+			t.Errorf("Replica[4].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[5].URL, "file:///tmp/"+pid+"/"+pid+"/"+pid; got != want {
+			t.Errorf("Replica[5].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[6].URL, "prefix/"+os.Getenv(":-default")+"/suffix"; got != want {
+			t.Errorf("Replica[6].URL=%q, want %q", got, want)
+		}
+	})
+
 	// Ensure environment variables are not expanded.
 	t.Run("NoExpandEnv", func(t *testing.T) {
 		os.Setenv("LITESTREAM_TEST_9847533", "s3://foo/bar")
@@ -3696,16 +3753,7 @@ func createSQLiteDB(t *testing.T, path string) {
 		t.Fatalf("failed to create directory %s: %v", dir, err)
 	}
 
-	file, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("failed to create file %s: %v", path, err)
-	}
-	defer file.Close()
-
-	// Write SQLite header
-	if _, err := file.Write([]byte("SQLite format 3\x00")); err != nil {
-		t.Fatalf("failed to write SQLite header: %v", err)
-	}
+	createWALSQLiteDB(t, path, "initial")
 }
 
 func TestNewS3ReplicaClientFromConfig(t *testing.T) {
