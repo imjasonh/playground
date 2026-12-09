@@ -2034,6 +2034,51 @@ func TestVFSFile_PollHydratedSnapshotShrinkTruncates(t *testing.T) {
 	}
 }
 
+func TestVFSFile_PollHydratedSnapshotShrinkDuringRead(t *testing.T) {
+	client := newMockReplicaClient()
+	prefix := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2, 3}, 'a')
+	prefix.info.Level = SnapshotLevel
+	client.addFixture(t, prefix)
+
+	f := NewVFSFile(client, "hydrated-reader.db", slog.Default())
+	f.hydrationPath = filepath.Join(t.TempDir(), "hydrated-reader.db")
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	waitForHydration(t, f)
+	if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := buildLTXFixtureRangeWithPages(t, 1, 6, 4096, []uint32{1, 2}, 'b')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, 4096)
+	for _, pgno := range []int{1, 3} {
+		if _, err := f.ReadAt(buf, int64(pgno-1)*4096); err != nil || buf[0] != 'a' {
+			t.Fatalf("active reader page %d=%q, err=%v", pgno, buf[0], err)
+		}
+	}
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ReadAt(buf, 0); err != nil || buf[0] != 'b' {
+		t.Fatalf("unlocked page 1=%q, err=%v", buf[0], err)
+	}
+	fi, err := os.Stat(f.hydrationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 8192 {
+		t.Fatalf("hydrated file size=%d, want 8192", fi.Size())
+	}
+}
+
 func TestVFSFile_HydrationCatchUpAcrossSnapshotAdoption(t *testing.T) {
 	client := newMockReplicaClient()
 	prefix := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2}, 'a')

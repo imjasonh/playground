@@ -2821,11 +2821,7 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 	if f.pendingShrink {
 		truncateIndex(f.index, f.pendingShrinkTo)
 		f.cache.Purge()
-<<<<<<< HEAD
 		f.logger.Debug("cache invalidated all pages", "truncatedTo", f.pendingShrinkTo)
-	}
-	if len(f.pending) > 0 {
-=======
 		if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) && f.commit > 0 {
 			if err := f.hydrator.Truncate(int64(f.commit) * int64(f.pageSize)); err != nil {
 				f.hydrationReady = false
@@ -2833,8 +2829,8 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 				hydrationErr = errors.Join(hydrationErr, fmt.Errorf("truncate hydration file: %w", err))
 			}
 		}
-	} else if len(f.pending) > 0 {
->>>>>>> acb9ec680f879b93bdb4ddf8d60ac7928f5d9c29
+	}
+	if len(f.pending) > 0 {
 		// Merge pending into index
 		count := len(f.pending)
 		mergePageIndexes(f.index, nil, f.pending, nil)
@@ -3100,28 +3096,17 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("poll L0: %w", err)
 	}
-<<<<<<< HEAD
-	if level0.shrunk {
-		shrunk, shrinkTo = true, level0.shrinkTo
-		baseCommit = level0.commit
-		newCommit = level0.commit
-		mergePageIndexes(combined, nil, level0.index, nil)
-	} else {
-		if len(level0.index) > 0 {
-			baseCommit = level0.commit
-=======
-	level1, err := f.pollLevel(ctx, 1, maxTXID1Snapshot, level0.commit, maxTXID1AnchoredSnapshot, maxTXID1CoveredSnapshot)
+	level1, err := f.pollLevel(ctx, 1, maxTXID1Snapshot, level0.commit, level0.maxTXID, maxTXID1AnchoredSnapshot, maxTXID1CoveredSnapshot)
 	gapErr, ok := errors.AsType[*pollGapError](err)
 	if err != nil && !ok {
 		return fmt.Errorf("poll L1: %w", err)
 	}
 	coveredTXID := max(pos.TXID, level0.maxTXID)
 	if gapErr != nil && coveredTXID > level1.maxTXID {
-		level1, err = f.pollLevel(ctx, 1, coveredTXID, level0.commit, false, coveredTXID)
+		level1, err = f.pollLevel(ctx, 1, coveredTXID, level0.commit, level0.maxTXID, false, coveredTXID)
 		gapErr, ok = errors.AsType[*pollGapError](err)
 		if err != nil && !ok {
 			return fmt.Errorf("poll L1: %w", err)
->>>>>>> acb9ec680f879b93bdb4ddf8d60ac7928f5d9c29
 		}
 	}
 	f.mu.Lock()
@@ -3144,49 +3129,44 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			if snapshotErr != nil {
 				return fmt.Errorf("snapshot header: %w", snapshotErr)
 			}
-			level0, err = f.pollLevel(ctx, 0, snapshot.MaxTXID, hdr.Commit, true, 0)
+			level0, err = f.pollLevel(ctx, 0, snapshot.MaxTXID, hdr.Commit, snapshot.MaxTXID, true, 0)
 			if err != nil {
 				return fmt.Errorf("poll L0 after snapshot: %w", err)
 			}
-			level1, err = f.pollLevel(ctx, 1, level0.maxTXID, level0.commit, false, level0.maxTXID)
+			level1, err = f.pollLevel(ctx, 1, level0.maxTXID, level0.commit, level0.maxTXID, false, level0.maxTXID)
 			level0.createdAt = latestTime(level0.createdAt, snapshot.CreatedAt)
 			level1.createdAt = latestTime(level1.createdAt, snapshot.CreatedAt)
 			combined = idx
 			newCommit = hdr.Commit
-			replaceIndex = true
+			if hdr.Commit < baseCommit {
+				shrunk, shrinkTo = true, hdr.Commit
+			}
 		}
 	}
-<<<<<<< HEAD
-
-	level1, err := f.pollLevel(ctx, 1, maxTXID1Snapshot, baseCommit, level0.maxTXID, maxTXID1AnchoredSnapshot, maxTXID1CoveredSnapshot)
 	if err != nil {
 		return fmt.Errorf("poll L1: %w", err)
 	}
+
+	if level0.shrunk {
+		if !shrunk || level0.shrinkTo < shrinkTo {
+			shrinkTo = level0.shrinkTo
+		}
+		shrunk = true
+		newCommit = level0.commit
+		truncateIndex(combined, level0.shrinkTo)
+	} else if len(level0.index) > 0 {
+		newCommit = level0.commit
+	}
+	mergePageIndexes(combined, nil, level0.index, nil)
 	if level1.shrunk && level1.maxTXID >= level0.maxTXID {
 		if !shrunk || level1.shrinkTo < shrinkTo {
 			shrinkTo = level1.shrinkTo
 		}
 		shrunk = true
-=======
-	if err != nil {
-		return fmt.Errorf("poll L1: %w", err)
-	}
-
-	if level0.replaceIndex {
-		replaceIndex = true
-		newCommit = level0.commit
-		combined = make(map[uint32]ltx.PageIndexElem)
-	} else if len(level0.index) > 0 && level0.commit > newCommit {
-		newCommit = level0.commit
-	}
-	mergePageIndexes(combined, nil, level0.index, nil)
-	if level1.replaceIndex && level1.maxTXID >= level0.maxTXID {
-		replaceIndex = true
->>>>>>> acb9ec680f879b93bdb4ddf8d60ac7928f5d9c29
 		newCommit = level1.commit
 		truncateIndex(combined, level1.shrinkTo)
 		mergePageIndexes(combined, nil, level1.index, nil)
-	} else if !replaceIndex || level1.maxTXID >= level0.maxTXID {
+	} else {
 		mergePageIndexes(combined, nil, level1.index, nil)
 		if level1.maxTXID >= level0.maxTXID && level1.commit > newCommit {
 			newCommit = level1.commit
@@ -3244,25 +3224,12 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	}
 	applied := make(map[uint32]ltx.PageIndexElem)
 	mergePageIndexes(target, baseline, combined, applied)
-<<<<<<< HEAD
 	for k, v := range applied {
 		// Invalidate cache if we're updating the main index
 		if targetIsMain {
 			f.cache.Remove(k)
 			f.clearSyncedPageWithIndexElemWithLock(k, v)
 			invalidateN++
-=======
-	if replaceIndex && targetIsMain {
-		f.cache.Purge()
-		invalidateN = len(applied)
-	} else {
-		for k := range applied {
-			// Invalidate cache if we're updating the main index
-			if targetIsMain {
-				f.cache.Remove(k)
-				invalidateN++
-			}
->>>>>>> acb9ec680f879b93bdb4ddf8d60ac7928f5d9c29
 		}
 	}
 	if invalidateN > 0 {
@@ -3294,13 +3261,15 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	f.logger.Debug("txid updated", "txid", f.pos.TXID.String(), "maxTXID1", f.maxTXID1.String())
 
 	// Apply updates to hydrated file if hydration is complete
-	if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) && len(applied) > 0 {
-		if err := f.hydrator.ApplyUpdates(ctx, applied); err != nil {
-			f.hydrationReady = false
-			f.hydrator.Disable()
-			return fmt.Errorf("apply hydration updates: %w", err)
+	if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) {
+		if len(applied) > 0 {
+			if err := f.hydrator.ApplyUpdates(ctx, applied); err != nil {
+				f.hydrationReady = false
+				f.hydrator.Disable()
+				return fmt.Errorf("apply hydration updates: %w", err)
+			}
 		}
-		if replaceIndex && targetIsMain && newCommit > 0 {
+		if shrunk && targetIsMain && commitUpdated && newCommit > 0 {
 			if err := f.hydrator.Truncate(int64(newCommit) * int64(f.pageSize)); err != nil {
 				f.hydrationReady = false
 				f.hydrator.Disable()
