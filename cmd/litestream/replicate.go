@@ -41,7 +41,8 @@ type ReplicateCommand struct {
 	Config Config
 
 	// MCP server
-	MCP *MCPServer
+	MCP      *MCPServer
+	mcpErrCh <-chan error
 
 	// Server for IPC control commands.
 	Server *litestream.Server
@@ -95,6 +96,8 @@ func (c *ReplicateCommand) runUntilStopped(ctx context.Context, signals <-chan o
 				} else {
 					slog.Info("replication complete, litestream shutting down")
 				}
+			case result = <-c.mcpErrCh:
+				sig = os.Interrupt
 			case sig = <-signals:
 			case <-ctx.Done():
 				result, sig = ctx.Err(), os.Interrupt
@@ -299,15 +302,6 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		}
 	}
 
-	// Start MCP server if enabled
-	if c.Config.MCPAddr != "" {
-		c.MCP, err = NewMCP(ctx, c.Config.ConfigPath)
-		if err != nil {
-			return err
-		}
-		go c.MCP.Start(c.Config.MCPAddr)
-	}
-
 	// Attempt restore for databases that need it (before creating DB objects)
 	for _, dbConfig := range c.Config.DBs {
 		if dbConfig.RestoreIfDBNotExists && dbConfig.Path != "" {
@@ -422,6 +416,36 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		if err := c.Server.Start(); err != nil {
 			slog.Warn("failed to start control server", "error", err)
 		}
+	}
+
+	// Start MCP server after c.Store is opened so managed-DB checks never race startup.
+	if c.Config.MCPAddr != "" {
+		store := c.Store
+		c.MCP, err = NewMCPWithOptions(ctx, MCPOptions{
+			ConfigPath:                 c.Config.ConfigPath,
+			AuthToken:                  c.Config.MCPAuthToken,
+			AllowUnauthenticatedRemote: c.Config.MCPAllowUnauthenticatedRemote,
+			AllowedRestoreDir:          c.Config.MCPAllowedRestoreDir,
+			PinConfig:                  c.Config.MCPAuthToken != "" || c.Config.MCPAllowUnauthenticatedRemote || !isLoopbackAddr(c.Config.MCPAddr),
+			ManagedDBPaths: func() []string {
+				dbs := store.DBs()
+				paths := make([]string, 0, len(dbs))
+				for _, db := range dbs {
+					paths = append(paths, db.Path())
+				}
+				return paths
+			},
+			WithUnmanagedDB: func(canonicalPath string, fn func() error) error {
+				return store.RunIfUnmanaged(canonicalPath, canonicalPathOrClean, fn)
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if err := c.MCP.Start(c.Config.MCPAddr); err != nil {
+			return fmt.Errorf("start MCP server: %w", err)
+		}
+		c.mcpErrCh = c.MCP.errCh
 	}
 
 	for _, entry := range watchables {
