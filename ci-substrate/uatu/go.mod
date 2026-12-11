@@ -14,7 +14,7 @@ require (
 	github.com/imjasonh/playground/uatu/go v0.0.0-00010101000000-000000000000
 	go.ate.dev/substrate v1.0.1
 	google.golang.org/genproto v0.0.0-20261208174415-ec42e8b014cb
-	google.golang.org/grpc v1.85.1
+	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )
 
