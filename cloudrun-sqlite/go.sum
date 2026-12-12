@@ -86,6 +86,8 @@ github.com/aws/aws-sdk-go-v2/service/sts v1.56.1 h1:qPglvwzK4FOvCm8sZGNJboohdZEb
 github.com/aws/aws-sdk-go-v2/service/sts v1.56.1/go.mod h1:4ahSZmLh0i3JnZlNIe8n6JyJTul+3aHLvXvi8MHspVQ=
 github.com/aws/smithy-go v1.29.0 h1:Ab/tU0YZ/n8dgnbV9LOit9rB1HXhL8/yNVt4akZLasc=
 github.com/aws/smithy-go v1.29.0/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
+github.com/aws/smithy-go v1.30.0 h1:D9Simm8hcDgzOd7Ai/IQxv3AUCEgFq6Ntfch56WNbOk=
+github.com/aws/smithy-go v1.30.0/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/census-instrumentation/opencensus-proto v0.2.1/go.mod h1:f6KPmirojxKA12rnyqOA5BBL4O983OfeGPqjHWSTneU=
@@ -194,6 +196,8 @@ github.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI
 github.com/mattn/go-sqlite3 v1.14.8/go.mod h1:NyWgC/yNuGj7Q9rpYnZvas74GogHl5/Z4A/KQRfk6bU=
 github.com/mattn/go-sqlite3 v1.14.53 h1:mnTM0owzUMrKuLo+0w51NUiB0ir2Fo7kFXlPt/l3BGs=
 github.com/mattn/go-sqlite3 v1.14.53/go.mod h1:6JTjA44L93a0QCyJef5YvlPoKXntQPjzWv5gtm9sB6w=
+github.com/mattn/go-sqlite3 v1.14.54 h1:7h104S6K1P+RSCcY/nQRhIsREhyQ6oVkpRwHzMg3lBc=
+github.com/mattn/go-sqlite3 v1.14.54/go.mod h1:6JTjA44L93a0QCyJef5YvlPoKXntQPjzWv5gtm9sB6w=
 github.com/minio/md5-simd v1.1.2 h1:Gdi1DZK69+ZVMoNHRXJyNcxrMA4dSxoYHZSQbirFg34=
 github.com/minio/md5-simd v1.1.2/go.mod h1:MzdKDxYpY2BT9XQFocsiZf/NKVtR7nkE4RoEpN+20RM=
 github.com/minio/minio-go/v7 v7.0.61 h1:87c+x8J3jxQ5VUGimV9oHdpjsAvy3fhneEBKuoKEVUI=
@@ -403,6 +407,8 @@ modernc.org/goabi0 v0.2.2 h1:Hm9e/GEs3hA9O9PPpwTjL8PfXD/XSvHnwbKT8c9Y17Y=
 modernc.org/goabi0 v0.2.2/go.mod h1:CEFRnnJhKvWT1c1JTI3Avm+tgOWbkOu5oPA8eH8LnMI=
 modernc.org/libc v1.83.1 h1:E1M+ON6QZgxbiZ9M5vjMgwnX5oEtsqKHcqXsSPkjzKs=
 modernc.org/libc v1.83.1/go.mod h1:KotfnXaTOLruHBR7QI7fWTth4qT5W8eE3adLdEk+Y1Q=
+modernc.org/libc v1.83.2 h1:0CvSYRWVUqWzTI+5m0p+APoF4KBDiNxTsGblM7eaHXs=
+modernc.org/libc v1.83.2/go.mod h1:qKB8Y1UYzzd5m2ui0iVY9vm5fqq2bP3+CoP1x6OySt8=
 modernc.org/mathutil v1.7.1 h1:GCZVGXdaN8gTqB1Mf/usp1Y/hSqgI2vAGGP4jZMCxOU=
 modernc.org/mathutil v1.7.1/go.mod h1:4p5IwJITfppl0G4sUEDtCr4DthTaT47/N3aT6MhfgJg=
 modernc.org/memory v1.13.2 h1:zkDWfM7xSaydXAIAVFsGQPAfPOKsxifwZ4oKVgx2LMc=
