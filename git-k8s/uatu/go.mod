@@ -12,7 +12,7 @@ replace (
 require (
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/imjasonh/playground/git-k8s v0.0.0-00010101000000-000000000000
-	github.com/imjasonh/playground/kube v0.0.0-20261210145541-ed20d6f3ae06
+	github.com/imjasonh/playground/kube v0.0.0-20261211154525-00b1b61bd5d8
 	github.com/imjasonh/playground/uatu-k8s v0.0.0-00010101000000-000000000000
 	github.com/imjasonh/playground/uatu/go v0.0.0-00010101000000-000000000000
 	k8s.io/api v0.37.4
@@ -40,7 +40,7 @@ require (
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-openapi/jsonpointer v1.0.4 // indirect
-	github.com/go-openapi/jsonreference v1.0.3 // indirect
+	github.com/go-openapi/jsonreference v1.0.4 // indirect
 	github.com/go-openapi/swag v0.29.3 // indirect
 	github.com/go-openapi/swag/cmdutils v0.29.3 // indirect
 	github.com/go-openapi/swag/conv v0.29.3 // indirect
@@ -100,7 +100,7 @@ require (
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/crypto v0.61.0 // indirect
-	golang.org/x/exp v0.0.0-20261210151726-b1bff2ab1152 // indirect
+	golang.org/x/exp v0.0.0-20261211212107-2c960c75c82f // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
