@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Export a compact binary STL from library_cover.scad (fast even on OpenSCAD 2021.01).
+"""Export compact binary STLs for the 3 flat-printed parts of library_cover.scad.
 
-OpenSCAD 2024+ with --backend=manifold can export library_cover.scad in one pass.
-On older CGAL-only OpenSCAD (e.g. 2021.01 on Ubuntu 24.04), unioning the high-detail
-woven buckram polyhedra in CGAL Nef takes >10 minutes. This helper exports the base
-geometry (spine, hinges, boards, debossed text, cradle) via OpenSCAD and appends the
-exact matching watertight buckram relief polyhedra into a single compact binary STL.
+Generates:
+  - <preset>_front_cover.stl        (Plate 1: flat, outer buckram & debossed title UP)
+  - <preset>_spine.stl              (Plate 1: flat, outer curved spine & hubs UP)
+  - <preset>_back_cover_cradle.stl  (Plate 2: flat, integrated snap-in cradle UP)
+
+On OpenSCAD 2021.01 (CGAL-only), unioning the high-detail buckram polyhedra on the
+front cover in CGAL Nef takes >10 minutes. This script exports the base geometry via
+OpenSCAD with strict --hardwarnings validation and appends the exact matching
+watertight plain-weave buckram polyhedra into a compact binary STL.
 """
 
 from __future__ import annotations
@@ -73,207 +77,147 @@ def tri_normal(
     return (nx / mag, ny / mag, nz / mag)
 
 
-def transform_pt(
-    pt: tuple[float, float, float],
-    tx: float,
-    ty: float,
-    tz: float,
-    rot_z_deg: float,
-    post_tx: float,
-    post_ty: float,
-    post_tz: float,
-) -> tuple[float, float, float]:
-    x, y, z = pt[0] + tx, pt[1] + ty, pt[2] + tz
-    rad = math.radians(rot_z_deg)
-    c, s = math.cos(rad), math.sin(rad)
-    rx = c * x - s * y
-    ry = s * x + c * y
-    return (rx + post_tx, ry + post_ty, z + post_tz)
-
-
-def buckram_panel_triangles(
-    w_y: float,
-    h_z: float,
+def buckram_panel_flat_triangles(
+    w_x: float,
+    h_y: float,
     pitch: float,
     depth: float,
-    flip_180: bool,
-    local_tx: float,
-    local_ty: float,
-    local_tz: float,
-    board_rot_z: float,
-    board_tx: float,
-    board_ty: float,
+    cx: float,
+    cy: float,
+    z_top_base: float,
 ) -> list[tuple[tuple[float, float, float], ...]]:
-    """Generate outward-facing CCW triangles matching buckram_relief_vertical() in library_cover.scad."""
+    """Generate outward-facing CCW triangles matching buckram_relief_flat() in library_cover.scad."""
     step = pitch / 2.0
-    ny = max(4, int(math.floor(w_y / step)))
-    nz = max(4, int(math.floor(h_z / step)))
-    dy = w_y / ny
-    dz = h_z / nz
-    x_back = -0.15
+    nx = max(4, int(math.floor(w_x / step)))
+    ny = max(4, int(math.floor(h_y / step)))
+    dx = w_x / nx
+    dy = h_y / ny
+    z_back = -0.15
 
-    def front_x(iy: int, iz: int) -> float:
-        if iy == 0 or iy == ny or iz == 0 or iz == nz:
+    def top_z(ix: int, iy: int) -> float:
+        if ix == 0 or ix == nx or iy == 0 or iy == ny:
             return 0.02
-        if iy % 2 == 0 and iz % 2 == 0:
+        if ix % 2 == 0 and iy % 2 == 0:
             return depth
-        if iy % 2 == 1 and iz % 2 == 1:
+        if ix % 2 == 1 and iy % 2 == 1:
             return depth * 0.88
         return 0.04
 
-    raw_front = [
-        (front_x(iy, iz), -w_y / 2.0 + iy * dy, -h_z / 2.0 + iz * dz)
-        for iz in range(nz + 1)
+    top_pts = [
+        (cx - w_x / 2.0 + ix * dx, cy - h_y / 2.0 + iy * dy, z_top_base + top_z(ix, iy))
         for iy in range(ny + 1)
+        for ix in range(nx + 1)
     ]
 
-    perim_front = (
-        [iy for iy in range(ny)]
-        + [iz * (ny + 1) + ny for iz in range(nz)]
-        + [nz * (ny + 1) + iy for iy in range(ny, 0, -1)]
-        + [iz * (ny + 1) for iz in range(nz, 0, -1)]
+    perim_top = (
+        [ix for ix in range(nx)]
+        + [iy * (nx + 1) + nx for iy in range(ny)]
+        + [ny * (nx + 1) + ix for ix in range(nx, 0, -1)]
+        + [iy * (nx + 1) for iy in range(ny, 0, -1)]
     )
-    n_front = len(raw_front)
-    n_perim = len(perim_front)
-    raw_back_perim = [(x_back, raw_front[idx][1], raw_front[idx][2]) for idx in perim_front]
-    raw_pts = raw_front + raw_back_perim + [(x_back, 0.0, 0.0)]
-    back_center = n_front + n_perim
+    n_top = len(top_pts)
+    n_perim = len(perim_top)
+    bot_perim_pts = [(top_pts[idx][0], top_pts[idx][1], z_top_base + z_back) for idx in perim_top]
+    pts = top_pts + bot_perim_pts + [(cx, cy, z_top_base + z_back)]
+    bot_center = n_top + n_perim
 
-    # Transform all points into world coordinates (optional 180-deg Z flip for back board)
-    pts: list[tuple[float, float, float]] = []
-    for px, py, pz in raw_pts:
-        if flip_180:
-            px, py = -px, -py
-        pts.append(
-            transform_pt(
-                (px, py, pz),
-                local_tx,
-                local_ty,
-                local_tz,
-                board_rot_z,
-                board_tx,
-                board_ty,
-                0.0,
-            )
-        )
-
-    # STL uses right-handed CCW outward normals (reverse of OpenSCAD's CW polyhedron winding)
+    # STL uses right-handed CCW outward normals
     tris: list[tuple[tuple[float, float, float], ...]] = []
 
-    for iz in range(nz):
-        for iy in range(ny):
-            v00 = iz * (ny + 1) + iy
+    for iy in range(ny):
+        for ix in range(nx):
+            v00 = iy * (nx + 1) + ix
             v10 = v00 + 1
-            v01 = (iz + 1) * (ny + 1) + iy
+            v01 = (iy + 1) * (nx + 1) + ix
             v11 = v01 + 1
-            tris.append((pts[v00], pts[v11], pts[v01]))
             tris.append((pts[v00], pts[v10], pts[v11]))
+            tris.append((pts[v00], pts[v11], pts[v01]))
 
     for k in range(n_perim):
         kn = (k + 1) % n_perim
-        f0, f1 = perim_front[k], perim_front[kn]
-        b0, b1 = n_front + k, n_front + kn
-        tris.append((pts[b0], pts[f1], pts[f0]))
-        tris.append((pts[b0], pts[b1], pts[f1]))
-        tris.append((pts[back_center], pts[b1], pts[b0]))
+        t0, t1 = perim_top[k], perim_top[kn]
+        b0, b1 = n_top + k, n_top + kn
+        tris.append((pts[b0], pts[t1], pts[t0]))
+        tris.append((pts[b0], pts[b1], pts[t1]))
+        tris.append((pts[bot_center], pts[b1], pts[b0]))
 
     return tris
 
 
-def generate_weave_triangles(
+def generate_front_weave_triangles(
     preset: str,
-    print_open_angle: float = 60.0,
     weave_pitch: float = 2.0,
     weave_depth: float = 0.30,
-    constrain_build_z: bool = True,
-    max_build_z: float = 180.0,
+    constrain_build_y: bool = True,
+    max_build_y: float = 180.0,
+    has_title: bool = True,
 ) -> list[tuple[tuple[float, float, float], ...]]:
-    dev_w, dev_h, dev_t = PRESETS[preset]
+    dev_w, dev_h, _dev_t = PRESETS[preset]
     fit_clear = 0.25
     cradle_wall = 2.0
     board_t = 3.2
     board_overhang_h = 4.0
     board_overhang_v_target = 3.5
     min_ledge_v = 1.8
-    barrel_r = 3.05
+    barrel_r = 2.45
     groove_gap = 0.55
     border_margin = 5.5
 
     cav_w = dev_w + 2 * fit_clear
     cav_h = dev_h + 2 * fit_clear
-    cav_t = dev_t + 2 * fit_clear
     raw_h = cav_h + 2 * (min_ledge_v + board_overhang_v_target)
-    board_h = min(raw_h, max_build_z - 0.8) if constrain_build_z else raw_h
+    board_h = min(raw_h, max_build_y - 0.8) if constrain_build_y else raw_h
 
     cradle_w = cav_w + 2 * cradle_wall
-    cradle_t = cav_t + 1.4
-    inner_book_t = cradle_t + 1.6
-    hinge_x = inner_book_t / 2.0 + board_t / 2.0
     board_w = cradle_w + board_overhang_h + 2.0
 
-    half_angle = print_open_angle / 2.0
-    center_y = -(board_w * math.cos(math.radians(half_angle))) / 2.0
+    # Matches translate([-(board_w - barrel_r) / 2, -board_h / 2, 0]) in part == "front"
+    tx = -(board_w - barrel_r) / 2.0
+    ty = -board_h / 2.0
 
-    y_start = barrel_r + groove_gap
-    panel_w = board_w - y_start
-    panel_cy = y_start + panel_w / 2.0
+    x_start = barrel_r + groove_gap
+    panel_w = board_w - x_start
+    panel_cx = x_start + panel_w / 2.0
     fw = panel_w - 2 * border_margin
     fh = board_h - 2 * border_margin
 
-    tris: list[tuple[tuple[float, float, float], ...]] = []
+    if not has_title:
+        return buckram_panel_flat_triangles(fw, fh, weave_pitch, weave_depth, tx + panel_cx, ty + board_h / 2.0, board_t)
 
-    # Front cover (+hinge_x, rot -half_angle): 4 panels framing title cartouche
+    tris: list[tuple[tuple[float, float, float], ...]] = []
     cart_w = min(panel_w * 0.68, 82.0) + 1.6
     cart_h = 26.0 + 1.6
-    z_frame_lo = border_margin
-    z_frame_hi = board_h - border_margin
-    z_cart_lo = board_h * 0.72 - cart_h / 2.0
-    z_cart_hi = board_h * 0.72 + cart_h / 2.0
+    y_frame_lo = border_margin
+    y_frame_hi = board_h - border_margin
+    y_cart_lo = board_h * 0.72 - cart_h / 2.0
+    y_cart_hi = board_h * 0.72 + cart_h / 2.0
     side_w = (fw - cart_w) / 2.0
 
-    h_bot = z_cart_lo - z_frame_lo
+    h_bot = y_cart_lo - y_frame_lo
     if h_bot > weave_pitch:
         tris.extend(
-            buckram_panel_triangles(
-                fw, h_bot, weave_pitch, weave_depth, False,
-                board_t / 2.0, panel_cy, z_frame_lo + h_bot / 2.0,
-                -half_angle, +hinge_x, center_y,
-            )
+            buckram_panel_flat_triangles(fw, h_bot, weave_pitch, weave_depth, tx + panel_cx, ty + y_frame_lo + h_bot / 2.0, board_t)
         )
-    h_top = z_frame_hi - z_cart_hi
+    h_top = y_frame_hi - y_cart_hi
     if h_top > weave_pitch:
         tris.extend(
-            buckram_panel_triangles(
-                fw, h_top, weave_pitch, weave_depth, False,
-                board_t / 2.0, panel_cy, z_cart_hi + h_top / 2.0,
-                -half_angle, +hinge_x, center_y,
-            )
+            buckram_panel_flat_triangles(fw, h_top, weave_pitch, weave_depth, tx + panel_cx, ty + y_cart_hi + h_top / 2.0, board_t)
         )
     if side_w > weave_pitch:
-        for sy in (-1.0, 1.0):
+        for sx in (-1.0, 1.0):
             tris.extend(
-                buckram_panel_triangles(
-                    side_w, cart_h, weave_pitch, weave_depth, False,
-                    board_t / 2.0, panel_cy + sy * (cart_w / 2.0 + side_w / 2.0), board_h * 0.72,
-                    -half_angle, +hinge_x, center_y,
+                buckram_panel_flat_triangles(
+                    side_w, cart_h, weave_pitch, weave_depth,
+                    tx + panel_cx + sx * (cart_w / 2.0 + side_w / 2.0), ty + board_h * 0.72, board_t,
                 )
             )
-
-    # Back cover (-hinge_x, rot +half_angle): full outer buckram panel
-    tris.extend(
-        buckram_panel_triangles(
-            fw, fh, weave_pitch, weave_depth, True,
-            -board_t / 2.0, panel_cy, board_h / 2.0,
-            +half_angle, -hinge_x, center_y,
-        )
-    )
     return tris
 
 
 def write_binary_stl(
     path: pathlib.Path,
     tris: list[tuple[tuple[float, float, float], ...]],
-    header_text: str = "Kindle Library Cover (OpenSCAD)",
+    header_text: str,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     header = header_text.encode("ascii", errors="ignore")[:80].ljust(80, b"\0")
@@ -294,42 +238,47 @@ def write_binary_stl(
             )
 
 
+def export_part(preset: str, part_name: str, out_path: pathlib.Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        raw_path = pathlib.Path(tmp) / f"{part_name}.stl"
+        subprocess.run(
+            [
+                "openscad",
+                "--check-parameters=true",
+                "--check-parameter-ranges=true",
+                "--hardwarnings",
+                "-o", str(raw_path),
+                "-D", f'part="{part_name}"',
+                "-D", 'mesh_mode="base"',
+                "-D", f'device_preset="{preset}"',
+                str(SCAD_PATH),
+            ],
+            check=True,
+        )
+        tris = read_stl_triangles(raw_path)
+
+    if part_name == "front":
+        tris.extend(generate_front_weave_triangles(preset))
+
+    write_binary_stl(out_path, tris, f"Kindle Library Cover ({preset} - {part_name})")
+    xs = [v[0] for t in tris for v in t]
+    ys = [v[1] for t in tris for v in t]
+    zs = [v[2] for t in tris for v in t]
+    print(
+        f"Wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB, {len(tris)} triangles) "
+        f"bbox={max(xs)-min(xs):.2f} x {max(ys)-min(ys):.2f} x {max(zs)-min(zs):.2f} mm (Z_min={min(zs):.2f})"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--preset", default="paperwhite_13", choices=sorted(PRESETS))
-    ap.add_argument("-o", "--output", type=pathlib.Path, required=True)
-    ap.add_argument("--base-stl", type=pathlib.Path, help="Reuse pre-exported base STL")
+    ap.add_argument("--out-dir", type=pathlib.Path, default=HERE / "stl")
     args = ap.parse_args()
 
-    if args.base_stl is not None:
-        base_tris = read_stl_triangles(args.base_stl)
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            base_path = pathlib.Path(tmp) / "base.stl"
-            subprocess.run(
-                [
-                    "openscad",
-                    "-o", str(base_path),
-                    "-D", 'pose="print"',
-                    "-D", 'part="base"',
-                    "-D", f'device_preset="{args.preset}"',
-                    str(SCAD_PATH),
-                ],
-                check=True,
-            )
-            base_tris = read_stl_triangles(base_path)
-
-    weave_tris = generate_weave_triangles(args.preset)
-    all_tris = base_tris + weave_tris
-    write_binary_stl(args.output, all_tris, f"Kindle Library Cover ({args.preset})")
-
-    xs = [v[0] for t in all_tris for v in t]
-    ys = [v[1] for t in all_tris for v in t]
-    zs = [v[2] for t in all_tris for v in t]
-    print(
-        f"Wrote {args.output} ({args.output.stat().st_size / 1e6:.2f} MB, {len(all_tris)} triangles)\n"
-        f"Bounding box: X={max(xs)-min(xs):.2f} mm, Y={max(ys)-min(ys):.2f} mm, Z={max(zs)-min(zs):.2f} mm (Z_min={min(zs):.2f})"
-    )
+    export_part(args.preset, "front", args.out_dir / f"{args.preset}_front_cover.stl")
+    export_part(args.preset, "back", args.out_dir / f"{args.preset}_back_cover_cradle.stl")
+    export_part(args.preset, "spine", args.out_dir / f"{args.preset}_spine.stl")
 
 
 if __name__ == "__main__":

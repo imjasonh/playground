@@ -1,35 +1,28 @@
 # Kindle Library Cover
 
 Parametric OpenSCAD model of a **library-bound hardcover** e-reader case that
-prints **upright as a single print-in-place piece** on a **Bambu Lab A1 mini**
-(180 × 180 × 180 mm) with no supports and no assembly hardware.
+prints **flat in 3 support-free pieces** on a **Bambu Lab A1 mini**
+(180 × 180 × 180 mm) and assembles with two lengths of standard **1.75 mm
+filament** as hinge pins inside the French grooves.
 
 Inspired by [NEDCC library binding guidelines](https://www.nedcc.org/free-resources/preservation-leaflets/7.-conservation-procedures/7.1-guidelines-for-library-binding),
 the model bakes the buckram texture, French-groove hinges, raised spine hubs,
-and debossed typography directly into the geometry rather than relying on slicer
-fuzzy-skin tricks.
+and parametric debossed typography directly into the geometry.
 
-## Features
+## Why 3 flat pieces + 1.75 mm filament pins?
 
-- **Single-piece print-in-place**: two vertical cylindrical French-groove hinges
-  (printed in XY for smooth rotation) connect the front cover, rounded spine,
-  and back cover.
-- **Bambu A1 mini fit (≤ 180 × 180 × 180 mm)**: stands upright in a 60° V-open
-  footprint (~155 × 135 mm) for rock-solid bed-slinger stability, with
-  `constrain_build_z = true` auto-clamping top/bottom board squares so total Z
-  stays ≤ 179.2 mm.
-- **100% support-free**: horizontal weft ribs, raised spine hubs, top cradle
-  corner stops, and fore-edge snap-clip cutouts all use 45° self-supporting
-  ramps.
-- **Baked-in library binding details**:
-  - Procedural woven buckram relief framed by a blind-stamped border
-  - Rounded spine with four raised false hubs, debossed spine title, and
-    recessed call-number label patch
-  - Debossed front-cover title plaque
-  - Recessed inner endpaper frame and optional 6 × 1.5 mm auto-wake magnet
-    pocket
-- **Integrated compliant cradle**: spine-side C-channel + two flexible
-  fore-edge snap-clip fingers + model-aware USB-C and power-button cutouts.
+- **Zero Z-wobble, zero supports, zero brim needed**: every piece is ≤ 12 mm
+  tall and rests dead-flat on `Z = 0`, fitting on **2 Bambu A1 mini plates**:
+  - **Plate 1**: Front Cover + Spine (`~169 × 179.2 × 8.5 mm`)
+  - **Plate 2**: Back Cover + Integrated Cradle (`~140 × 179.2 × 11.9 mm`)
+- **Impossible-to-fuse hinges**: horizontal 45° teardrop bores print
+  support-free and accept standard 1.75 mm filament pins for smooth 180°+
+  rotation.
+- **Crisp XY buckram & typography**: the front cover prints outer-face-up for
+  full XY nozzle resolution on the woven buckram relief and debossed lettering.
+- **Easy two-tone binding & fast iteration**: print the spine in a contrasting
+  color with zero AMS purge waste, or tweak cradle fit without reprinting the
+  front cover and spine.
 
 ## Device presets
 
@@ -43,63 +36,56 @@ fuzzy-skin tricks.
 | `kobo_clara` | Kobo Clara BW / Colour (2024) | 112.0 × 160.0 × 9.2 mm | Back (no rim cutout) |
 | `custom` | Any e-reader via `custom_w`, `custom_h`, `custom_t`, `custom_corner_r`, `custom_pwr_pos` | User-defined | Configurable |
 
+## Pre-generated STLs (Kindle Paperwhite 13th Gen / 2026)
+
+Ready to drop straight into Bambu Studio for the A1 mini:
+
+1. **Plate 1** (can be placed side-by-side on one 180 × 180 mm plate):
+   - [`stl/paperwhite_13_front_cover.stl`](stl/paperwhite_13_front_cover.stl)
+   - [`stl/paperwhite_13_spine.stl`](stl/paperwhite_13_spine.stl)
+2. **Plate 2**:
+   - [`stl/paperwhite_13_back_cover_cradle.stl`](stl/paperwhite_13_back_cover_cradle.stl)
+
 ## Usage
 
 Requires [OpenSCAD](https://openscad.org/) (2021.01+ with `Liberation Sans`
 installed, or override `font_name`).
 
 ```bash
-# Fast binary STL export (works quickly even on OpenSCAD 2021.01 CGAL)
-python3 export_stl.py --preset paperwhite_13 -o stl/kindle_paperwhite_13th_gen_library_cover.stl
+# Export all 3 binary STLs quickly (works fast even on OpenSCAD 2021.01 CGAL)
+python3 export_stl.py --preset paperwhite_13
 
-# Direct OpenSCAD export (recommended with OpenSCAD 2024+ --backend=manifold)
-openscad --backend=manifold -o kindle_paperwhite_13th_gen_library_cover.stl \
-  -D 'pose="print"' \
+# Direct OpenSCAD export with custom front/spine text (recommended with OpenSCAD 2024+ --backend=manifold)
+openscad --backend=manifold -o my_front.stl \
+  -D 'part="front"' \
   -D 'device_preset="paperwhite_13"' \
-  library_cover.scad
-
-# Export for Kindle Basic 2026 with custom spine/cover text
-openscad -o kindle_basic_2026.stl \
-  -D 'device_preset="kindle_2026"' \
-  -D 'spine_title="COLLECTED WORKS"' \
   -D 'cover_title="FIELD NOTES"' \
-  -D 'call_number_1="PS35"' \
-  -D 'call_number_2=".A12"' \
-  library_cover.scad
-
-# Custom e-reader dimensions on a larger 256 mm printer (full 3.5 mm vertical squares)
-openscad -o custom_reader.stl \
-  -D 'device_preset="custom"' \
-  -D 'custom_w=130.0' -D 'custom_h=178.0' -D 'custom_t=7.5' \
-  -D 'constrain_build_z=false' \
+  -D 'cover_subtitle="VOL. I"' \
   library_cover.scad
 ```
 
-For fast interactive preview in the OpenSCAD Customizer (`Window > Customizer`),
-set `enable_weave = false` while adjusting dimensions and text, then re-enable
-`enable_weave = true` before exporting the STL.
+Setting `cover_title = ""` and `cover_subtitle = ""` automatically hides the
+smooth title plaque so the woven buckram covers the entire front panel.
 
-## Pre-generated STL
+## Printing & assembly (Bambu A1 mini)
 
-A ready-to-slice STL for the **Kindle Paperwhite 13th Gen (2026)** is checked
-in at [`stl/kindle_paperwhite_13th_gen_library_cover.stl`](stl/kindle_paperwhite_13th_gen_library_cover.stl).
-
-## Printing tips (Bambu A1 mini)
-
-- **Orientation**: import as-is (`Z = 0` is the bottom edge of the book,
-  standing upright in a 60° V-open pose).
-- **Supports**: **Off** (all overhangs are ≤ 45°).
-- **Brim**: **Outer brim 5–8 mm** recommended for tall upright stability on a
-  bed-slinger.
+- **Orientation**: import all 3 STLs as-is (`Z = 0` flat on the bed).
+- **Supports**: **Off** (all overhangs and teardrop hinge bores are ≤ 45°).
+- **Brim**: **Off** (low-profile flat plates adhere cleanly on Textured PEI).
 - **Material & layer height**: Matte PLA or PETG, 0.4 mm nozzle, **0.16 mm**
   layer height, 3 walls, 15% gyroid infill.
-- **After printing**: gently flex both French-groove hinges along their length
-  to break the vertical hinge clearances free. Slide the Kindle's left edge into
-  the spine-side C-channel first, then press the right edge past the two
-  compliant fore-edge snap clips.
-- **Optional auto-wake magnet**: test polarity against the Kindle's sleep sensor
-  first, then press-fit or glue a 6 × 1.5 mm neodymium magnet into the circular
-  pocket on the inside of the front cover.
+- **Assembly (~2 minutes)**:
+  1. Align the front cover knuckles with the right side of the spine and push a
+     ~185 mm length of straight **1.75 mm filament** all the way through the
+     teardrop bores.
+  2. Repeat for the back cover + cradle on the left side of the spine.
+  3. Trim the filament ends flush and lightly mushroom each end with a warm
+     soldering iron (or a tiny dab of CA glue) so the pins stay captive.
+  4. Slide the Kindle's left edge into the spine-side C-channel first, then
+     press the right edge past the two compliant fore-edge snap clips.
+  5. *(Optional)* Test polarity against the Kindle's sleep sensor, then
+     press-fit or glue a 6 × 1.5 mm neodymium magnet into the circular pocket
+     on the inside of the front cover.
 
 ## Declared clearances & tuning (`profile_measured = false`)
 
@@ -109,17 +95,17 @@ The default clearances in `library_cover.scad` are **declared defaults** for a
 | Parameter | Default | Controls |
 |---|---|---|
 | `clearance_close` | `0.25 mm` | Per-side clearance inside the e-reader cradle |
-| `clearance_slide` | `0.30 mm` | Radial clearance inside the vertical print-in-place hinge barrels |
-| `hinge_clear_z` | `0.35 mm` | Vertical air gap between alternating hinge knuckles |
+| `clearance_slide` | `0.30 mm` | Radial clearance around the 1.75 mm filament hinge pins (`bore_d = 2.35 mm`) |
+| `hinge_clear_axial` | `0.40 mm` | Axial gap between alternating hinge knuckles |
 | `clearance_press` | `0.20 mm` | Diametral clearance on the 6 mm magnet pocket |
 | `xy_expansion` | `0.00 mm` | Global per-side horizontal expansion compensation |
 
-If the first test print feels slightly tight on the hinges or cradle, bump
-`xy_expansion=0.05` (or adjust `clearance_slide` / `clearance_close` directly
-via `-D`) and set `profile_measured = true` once dialed in.
+If the first test print feels slightly tight on the filament pins or cradle,
+bump `xy_expansion=0.05` (or adjust `clearance_slide` / `clearance_close` via
+`-D`) and set `profile_measured = true` once dialed in.
 
 ## Tests
 
 ```bash
-python3 kindle-cover/library_cover_test.py
+python3 kindle-cover/library_cover_test.py -v
 ```

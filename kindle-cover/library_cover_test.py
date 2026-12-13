@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Geometry and Bambu A1 mini build-volume tests for kindle-cover/library_cover.scad."""
+"""Geometry, Bambu A1 mini build-volume, and strict OpenSCAD tests for kindle-cover."""
 
 from __future__ import annotations
 
-import math
 import pathlib
 import re
 import shutil
@@ -14,7 +13,12 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCAD_PATH = HERE / "library_cover.scad"
-STL_PATH = HERE / "stl" / "kindle_paperwhite_13th_gen_library_cover.stl"
+STL_DIR = HERE / "stl"
+EXPECTED_STLS = (
+    "paperwhite_13_front_cover.stl",
+    "paperwhite_13_back_cover_cradle.stl",
+    "paperwhite_13_spine.stl",
+)
 
 A1_MINI_MAX_MM = 180.0
 
@@ -30,35 +34,42 @@ PRESETS = {
 }
 
 
-def compute_print_envelope(dev_w: float, dev_h: float, dev_t: float,
-                           print_open_angle: float = 60.0,
-                           constrain_build_z: bool = True) -> tuple[float, float, float]:
-    """Compute approximate (X, Y, Z) print bounding box matching library_cover.scad."""
+def compute_flat_plate_envelopes(
+    dev_w: float,
+    dev_h: float,
+    dev_t: float,
+    constrain_build_y: bool = True,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return ((plate1_x, plate1_y, plate1_z), (plate2_x, plate2_y, plate2_z))."""
     fit_clear = 0.25
     cradle_wall = 2.0
     board_t = 3.2
     board_overhang_h = 4.0
     board_overhang_v_target = 3.5
-    spine_crown = 2.4
-    spine_wall = 3.0
     min_ledge_v = 1.8
+    barrel_r = 2.45
+    groove_gap = 0.55
+    spine_wall = 3.0
+    spine_crown = 2.4
 
     cav_w = dev_w + 2 * fit_clear
     cav_h = dev_h + 2 * fit_clear
     cav_t = dev_t + 2 * fit_clear
     raw_h = cav_h + 2 * (min_ledge_v + board_overhang_v_target)
-    board_h = min(raw_h, A1_MINI_MAX_MM - 0.8) if constrain_build_z else raw_h
+    board_h = min(raw_h, A1_MINI_MAX_MM - 0.8) if constrain_build_y else raw_h
 
     cradle_w = cav_w + 2 * cradle_wall
     cradle_t = cav_t + 1.4
     inner_book_t = cradle_t + 1.6
-    hinge_x = inner_book_t / 2 + board_t / 2
+    spine_outer_w = inner_book_t + 2 * board_t
     board_w = cradle_w + board_overhang_h + 2.0
 
-    half_rad = math.radians(print_open_angle / 2)
-    x_span = 2 * (hinge_x + board_w * math.sin(half_rad) + board_t * math.cos(half_rad))
-    y_span = (spine_wall + spine_crown + 0.85) + board_w * math.cos(half_rad) + board_t * math.sin(half_rad)
-    return (x_span, y_span, board_h)
+    front_x = board_w + barrel_r
+    spine_x = spine_outer_w + 2 * barrel_r
+    plate1_x = front_x + spine_x + 8.0
+    plate1_z = barrel_r + groove_gap + spine_wall + spine_crown + 0.85
+    plate2_z = board_t + cradle_t
+    return ((plate1_x, board_h, plate1_z), (front_x, board_h, plate2_z))
 
 
 def stl_bounding_box(path: pathlib.Path) -> tuple[tuple[float, float, float], tuple[float, float, float], int]:
@@ -70,7 +81,6 @@ def stl_bounding_box(path: pathlib.Path) -> tuple[tuple[float, float, float], tu
             xs, ys, zs = [], [], []
             offset = 84
             for _ in range(tri_count):
-                # skip normal (12 bytes), read 3 vertices (9 floats)
                 verts = struct.unpack_from("<9f", data, offset + 12)
                 xs.extend((verts[0], verts[3], verts[6]))
                 ys.extend((verts[1], verts[4], verts[7]))
@@ -78,7 +88,6 @@ def stl_bounding_box(path: pathlib.Path) -> tuple[tuple[float, float, float], tu
                 offset += 50
             return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs)), tri_count
 
-    # Fallback: ASCII STL
     xs, ys, zs = [], [], []
     tri_count = 0
     for line in data.decode("utf-8", errors="replace").splitlines():
@@ -100,12 +109,16 @@ class LibraryCoverTests(unittest.TestCase):
             self.assertIn(f'"{preset}"', src, f"Missing preset {preset} in library_cover.scad")
         self.assertIn('"custom"', src)
 
-    def test_all_presets_fit_bambu_a1_mini(self) -> None:
+    def test_all_presets_fit_bambu_a1_mini_flat_plates(self) -> None:
         for name, (w, h, t, _r, _pwr) in PRESETS.items():
-            x, y, z = compute_print_envelope(w, h, t)
-            self.assertLessEqual(x, A1_MINI_MAX_MM, f"{name} X={x:.1f} exceeds A1 mini 180 mm")
-            self.assertLessEqual(y, A1_MINI_MAX_MM, f"{name} Y={y:.1f} exceeds A1 mini 180 mm")
-            self.assertLessEqual(z, A1_MINI_MAX_MM, f"{name} Z={z:.1f} exceeds A1 mini 180 mm")
+            plate1, plate2 = compute_flat_plate_envelopes(w, h, t)
+            for label, dims in (("plate1", plate1), ("plate2", plate2)):
+                for axis, val in zip(("X", "Y", "Z"), dims):
+                    self.assertLessEqual(
+                        val,
+                        A1_MINI_MAX_MM,
+                        f"{name} {label} {axis}={val:.1f} mm exceeds A1 mini 180 mm",
+                    )
 
     def test_paperwhite_13_uses_side_right_power_button(self) -> None:
         src = SCAD_PATH.read_text(encoding="utf-8")
@@ -113,18 +126,22 @@ class LibraryCoverTests(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertIn('"side_right"', m.group(1))
 
-    @unittest.skipUnless(STL_PATH.exists(), "Pre-generated STL not present")
-    def test_generated_stl_fits_bambu_a1_mini_and_rests_on_z0(self) -> None:
-        mins, maxs, tris = stl_bounding_box(STL_PATH)
-        size = tuple(maxs[i] - mins[i] for i in range(3))
-        self.assertGreater(tris, 1000, "STL has unexpectedly few triangles")
-        self.assertAlmostEqual(mins[2], 0.0, places=2, msg="Print must rest flat on Z = 0")
-        for axis, dim in zip(("X", "Y", "Z"), size):
-            self.assertLessEqual(
-                dim,
-                A1_MINI_MAX_MM,
-                f"Generated STL {axis}={dim:.2f} mm exceeds Bambu A1 mini 180 mm limit",
-            )
+    def test_generated_stls_fit_bambu_a1_mini_and_rest_on_z0(self) -> None:
+        for filename in EXPECTED_STLS:
+            path = STL_DIR / filename
+            if not path.exists():
+                self.skipTest(f"Pre-generated STL {filename} not present")
+            mins, maxs, tris = stl_bounding_box(path)
+            size = tuple(maxs[i] - mins[i] for i in range(3))
+            self.assertGreater(tris, 500, f"{filename} has unexpectedly few triangles")
+            self.assertAlmostEqual(mins[2], 0.0, places=2, msg=f"{filename} must rest flat on Z = 0")
+            self.assertLessEqual(size[2], 15.0, f"{filename} should print flat (Z <= 15 mm), got {size[2]:.2f}")
+            for axis, dim in zip(("X", "Y", "Z"), size):
+                self.assertLessEqual(
+                    dim,
+                    A1_MINI_MAX_MM,
+                    f"{filename} {axis}={dim:.2f} mm exceeds Bambu A1 mini 180 mm limit",
+                )
 
     @unittest.skipUnless(shutil.which("openscad") is not None, "openscad not installed")
     def test_openscad_strict_validation_all_presets(self) -> None:
@@ -138,8 +155,8 @@ class LibraryCoverTests(unittest.TestCase):
                         "--check-parameter-ranges=true",
                         "--hardwarnings",
                         "-o", str(echo_out),
-                        "-D", 'pose="print"',
-                        "-D", 'part="base"',
+                        "-D", 'part="plate_1"',
+                        "-D", 'mesh_mode="base"',
                         "-D", f'device_preset="{preset}"',
                         str(SCAD_PATH),
                     ],
