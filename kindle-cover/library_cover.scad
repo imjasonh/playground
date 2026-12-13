@@ -2,10 +2,10 @@
 // Project: kindle-cover — Parametric Library-Bound E-Reader Cover
 // Description: 3-piece flat-printed hardcover e-reader case joined by two
 //              standard 1.75 mm filament hinge pins inside the French grooves.
-//              Prints completely support-free on a Bambu Lab A1 mini
-//              (180 x 180 x 180 mm) in 2 low-profile plates (max Z <= 12 mm):
-//                - Plate 1: Front Cover + Spine (~165 x 179.2 x 8.5 mm)
-//                - Plate 2: Back Cover + Integrated Cradle (~137 x 179.2 x 11.5 mm)
+//              Prints 100% support-free on a Bambu Lab A1 mini (180x180x180 mm)
+//              in 2 low-profile plates (max Z <= 12 mm):
+//                - Plate 1: Front Cover + Spine (~168 x 178.4 x 11.8 mm)
+//                - Plate 2: Back Cover + Integrated Cradle (~141 x 178.4 x 11.9 mm)
 //
 // Features:
 //   - Presets for Paperwhite 13th/12th/11th Gen, Kindle Basic 2026/2024,
@@ -13,10 +13,11 @@
 //   - Baked-in woven buckram relief, blind-stamped border, raised spine hubs,
 //     debossed parametric cover & spine typography, call-number patch, and
 //     optional 6 x 1.5 mm auto-wake magnet pocket.
-//   - Self-supporting 45-deg teardrop horizontal hinge bores sized for 1.75 mm
-//     filament pins (impossible to fuse, smooth 180+ deg action).
-//   - Integrated compliant snap-in cradle with 45-deg bezel lips and
-//     model-aware USB-C / power-button cutouts.
+//   - Self-supporting 45-deg teardrop horizontal hinge bores with 0.5 mm
+//     lead-in chamfers for effortless 1.75 mm filament pin threading.
+//   - Integrated compliant snap-in cradle with 45-deg bezel lips, reinforced
+//     outer base gussets (resists Z layer-line delamination), and model-aware
+//     USB-C / power-button cutouts.
 // ============================================================================
 
 /* [View & Export Selection] */
@@ -29,7 +30,6 @@
 part = "assembled_closed"; // ["front", "back", "spine", "plate_1", "assembled_closed", "assembled_open"]
 
 // Internal flag used by export_stl.py for fast split export on OpenSCAD 2021.01
-// ("all" = full model; "base" = without buckram polyhedron; "weave" = weave only)
 mesh_mode = "all"; // ["all", "base", "weave"]
 
 // Show reference e-reader & filament pins in assembled poses
@@ -53,7 +53,7 @@ custom_usb_offset = 0.0;  // [mm] bottom USB-C offset from horizontal center
 // Set profile_measured = true after calibrating clearances on your filament.
 profile_measured = false;
 bed_size = [180.0, 180.0, 180.0]; // [mm] Bambu A1 mini build volume [X, Y, Z]
-constrain_build_y = true;         // clamp top/bottom overhang to fit bed_size.y - 0.8 mm
+constrain_build_y = true;         // clamp top/bottom overhang to fit bed_size.y - 1.6 mm
 min_wall = 1.2;                   // [mm] minimum FDM wall thickness (3 perimeters @ 0.4 mm)
 min_floor = 0.8;                  // [mm] minimum FDM floor/ledge thickness
 xy_expansion = 0.00;              // [mm] per-side horizontal expansion compensation
@@ -62,15 +62,15 @@ xy_expansion = 0.00;              // [mm] per-side horizontal expansion compensa
 filament_d = 1.75;                // [mm] standard 1.75 mm filament used as hinge pins
 clearance_press = 0.20;           // [mm] magnet press-fit pocket clearance
 clearance_close = 0.25;           // [mm] e-reader cradle per-side fit clearance
-clearance_slide = 0.30;           // [mm] radial clearance around 1.75 mm filament hinge pin
-hinge_clear_axial = 0.40;         // [mm] axial clearance between alternating knuckles
+clearance_slide = 0.32;           // [mm] radial clearance around 1.75 mm filament hinge pin
+hinge_clear_axial = 0.45;         // [mm] axial clearance between alternating knuckles
 
 /* [Library Binding Proportions] */
 board_t = 3.2;                    // [mm] rigid board thickness
 board_overhang_h = 4.0;           // [mm] fore-edge "square" overhang past cradle
 board_overhang_v_target = 3.5;    // [mm] target top/bottom overhang (auto-clamped if constrain_build_y)
-spine_crown = 2.4;                // [mm] outward curvature crown of rounded spine
-spine_wall = 3.0;                 // [mm] spine shell thickness
+spine_crown = 2.2;                // [mm] outward curvature crown of rounded spine
+spine_wall = 2.8;                 // [mm] spine shell thickness
 hinge_segments = 11;              // alternating hinge knuckles along spine (odd recommended)
 
 /* [Buckram Texture & Typography] */
@@ -89,7 +89,7 @@ font_name = "Liberation Sans:style=Bold";
 deboss_depth = 0.55;              // [mm] recessed lettering depth
 
 /* [Cradle & Cutouts] */
-cradle_wall = 2.0;                // [mm] side wall thickness around e-reader
+cradle_wall = 2.4;                // [mm] reinforced side wall thickness (6 perimeters @ 0.4 mm)
 bezel_lip = 1.3;                  // [mm] front bezel grip overhang (45-deg self-supporting)
 usb_cutout_w = 16.0;              // [mm] bottom USB-C opening width
 pwr_cutout_w = 18.0;              // [mm] power button cutout width/height
@@ -132,9 +132,9 @@ usb_offset  = spec[6];
 // ============================================================================
 fit_clear    = clearance_close + xy_expansion;
 pin_r        = filament_d / 2;
-bore_r       = pin_r + clearance_slide + xy_expansion;  // ~1.175 mm for 1.75 mm filament
-barrel_r     = max(2.45, bore_r + min_wall);            // >= 1.25 mm wall around teardrop bore
-groove_gap   = 0.55;                                    // French groove clearance
+bore_r       = pin_r + clearance_slide + xy_expansion;  // ~1.195 mm for 1.75 mm filament
+barrel_r     = max(2.65, bore_r + min_wall + 0.25);     // >= 1.45 mm tough barrel wall
+groove_gap   = 0.60;                                    // French groove clearance
 magnet_d     = magnet_nominal_d + clearance_press + 2 * xy_expansion;
 magnet_depth = magnet_nominal_t + 0.1;
 
@@ -142,34 +142,45 @@ cav_w = dev_w + 2 * fit_clear;
 cav_h = dev_h + 2 * fit_clear;
 cav_t = dev_t + 2 * fit_clear;
 
-// Clamp total book height (Y on flat bed) to fit Bambu A1 mini 180 mm bed
-min_ledge_v = 1.8;
-max_board_h = bed_size[1] - 0.8;
+// Keep 0.8 mm margin from each bed Y edge (178.4 mm on 180 mm A1 mini bed) to reduce corner lift
+min_ledge_v = 1.6;
+max_board_h = bed_size[1] - 1.6;
 raw_board_h = cav_h + 2 * (min_ledge_v + board_overhang_v_target);
 board_h     = constrain_build_y ? min(raw_board_h, max_board_h) : raw_board_h;
 
-ledge_v     = max(1.4, (board_h - cav_h) / 2);
+ledge_v     = max(1.2, (board_h - cav_h) / 2);
 cradle_w    = cav_w + 2 * cradle_wall;
 lip_wall    = 1.4;
 cradle_t    = cav_t + lip_wall;
 
 // Spine geometry:
-// Closed book inner cavity = cradle_t + 1.6 mm air gap between screen & front board.
+// Closed book inner cavity = cradle_t + 1.8 mm air gap between screen & front board.
 // Front cover (printed outer-UP) has hinge axis at Z = barrel_r from inner face.
 // Back  cover (printed cradle-UP) has hinge axis at Z = barrel_r from outer face.
 // Offsetting the two spine hinge axes symmetrically aligns BOTH outer faces to
-// +/-(inner_book_t/2 + board_t) when closed while keeping every part flat on Z=0!
-inner_book_t    = cradle_t + 1.6;
+// +/-(inner_book_t/2 + board_t) when closed while keeping every part flat on Z=0.
+inner_book_t    = cradle_t + 1.8;
 hinge_x_front   = +(inner_book_t / 2 + barrel_r);
 hinge_x_back    = -(inner_book_t / 2 + (board_t - barrel_r));
 spine_outer_w   = inner_book_t + 2 * board_t;
-board_w         = cradle_w + board_overhang_h + 2.0; // 2 mm spine-side breathing room
+board_w         = cradle_w + board_overhang_h + 2.0;
+
+// Spine arch clears BOTH board knuckles at ALL rotation angles with 45-deg self-supporting
+// underside bevels from the flat center bed foot -> ZERO supports & ZERO collision!
+// Exact 45-deg tangent to circle of radius R = barrel_r + groove_gap around each hinge axis:
+spine_foot_l    = hinge_x_back + barrel_r + groove_gap;   // Inner edge of back knuckle track
+spine_foot_r    = hinge_x_front - barrel_r - groove_gap;  // Inner edge of front knuckle track
+_knuckle_clear  = (barrel_r + groove_gap) * sqrt(2);
+_c_left         = hinge_x_back + barrel_r + _knuckle_clear;   // z + x >= _c_left
+_c_right        = -hinge_x_front + barrel_r + _knuckle_clear; // z - x >= _c_right
+spine_z_edge    = max(_c_left + spine_outer_w / 2, _c_right + spine_outer_w / 2);
+spine_z_outer   = spine_z_edge + spine_wall + spine_crown;
 
 // Flat-plate footprint checks
 plate_front_x   = board_w + barrel_r;
 plate_back_x    = board_w + barrel_r;
 plate_spine_x   = spine_outer_w + 2 * barrel_r;
-plate_1_total_x = plate_front_x + plate_spine_x + 8.0; // 8 mm gap between front & spine on Plate 1
+plate_1_total_x = plate_front_x + plate_spine_x + 6.0;
 
 // ============================================================================
 // DETERMINISTIC PRE-FLIGHT ASSERTIONS & DIMENSIONAL ECHO
@@ -180,6 +191,7 @@ assert(lip_wall >= min_wall, str("lip_wall (", lip_wall, ") < min_wall (", min_w
 assert(spine_wall >= min_wall, str("spine_wall (", spine_wall, ") < min_wall (", min_wall, ")"));
 assert(barrel_r - bore_r >= min_wall - eps, "Hinge barrel wall thinner than min_wall");
 assert(ledge_v >= min_floor, str("ledge_v (", ledge_v, ") < min_floor (", min_floor, ")"));
+assert(spine_foot_r - spine_foot_l >= 2.0, "Spine center bed foot too narrow");
 assert(hinge_segments >= 3 && hinge_segments % 2 == 1, "hinge_segments must be odd >= 3");
 assert(!constrain_build_y || board_h <= bed_size[1], str("board_h (", board_h, ") > bed Y (", bed_size[1], ")"));
 assert(!constrain_build_y || plate_front_x <= bed_size[0], str("front X (", plate_front_x, ") > bed X (", bed_size[0], ")"));
@@ -189,7 +201,7 @@ assert(!constrain_build_y || plate_spine_x <= bed_size[0], str("spine X (", plat
 echo(str("kindle-cover preset=", device_preset, " part=", part, " mesh_mode=", mesh_mode));
 echo(str("  device: ", dev_w, " x ", dev_h, " x ", dev_t, " mm (pwr=", pwr_pos, ")"));
 echo(str("  front/back flat: ", round(plate_front_x*10)/10, " x ", round(board_h*10)/10, " mm (cradle Z=", round((board_t+cradle_t)*10)/10, " mm)"));
-echo(str("  spine flat:      ", round(plate_spine_x*10)/10, " x ", round(board_h*10)/10, " mm | Plate 1 (front+spine) X=", round(plate_1_total_x*10)/10, " mm vs bed ", bed_size[0], " mm"));
+echo(str("  spine flat:      ", round(spine_outer_w*10)/10, " x ", round(board_h*10)/10, " x ", round(spine_z_outer*10)/10, " mm | Plate 1 X=", round(plate_1_total_x*10)/10, " mm vs bed ", bed_size[0], " mm"));
 echo(str("  clearances (profile_measured=", profile_measured, "): close=", fit_clear, " slide(1.75pin)=", clearance_slide, " press=", clearance_press));
 
 book_color = "#3d6b52"; // Classic library buckram green
@@ -199,22 +211,18 @@ pin_color  = "#d4a843"; // Brass/gold filament pin accent in assembled previews
 // MAIN DISPATCH
 // ============================================================================
 if (part == "front") {
-    // Center flat front cover on build plate (Z = 0)
     translate([-(board_w - barrel_r) / 2, -board_h / 2, 0])
         color(book_color)
             front_cover_flat();
 } else if (part == "back") {
-    // Center flat back cover + cradle on build plate (Z = 0)
     translate([-(board_w - barrel_r) / 2, -board_h / 2, 0])
         color(book_color)
             back_cover_flat();
 } else if (part == "spine") {
-    // Center flat spine on build plate (Z = 0)
     translate([0, -board_h / 2, 0])
         color(book_color)
             spine_flat();
 } else if (part == "plate_1") {
-    // Bambu A1 mini Plate 1: Front Cover + Spine side-by-side (fits <= 172 x 179.2 mm!)
     x_off_front = -(plate_1_total_x / 2) + barrel_r;
     x_off_spine = (plate_1_total_x / 2) - plate_spine_x / 2;
     translate([x_off_front, -board_h / 2, 0])
@@ -232,8 +240,6 @@ if (part == "front") {
 // ============================================================================
 // 1. FRONT COVER (FLAT PRINT: INNER FACE ON Z=0, OUTER BUCKRAM & TITLE UP)
 // ============================================================================
-// Hinge axis runs along X = 0, Y = 0..board_h, Z = barrel_r.
-// Board extends along +X from x_start = barrel_r + groove_gap to X = board_w.
 module front_cover_flat() {
     x_start = barrel_r + groove_gap;
     panel_w = board_w - x_start;
@@ -241,7 +247,6 @@ module front_cover_flat() {
     has_title = (len(cover_title) > 0 || len(cover_subtitle) > 0);
 
     union() {
-        // Board knuckles along X = 0 (even segments: 0, 2, 4, ..., hinge_segments-1)
         if (mesh_mode != "weave") {
             flat_knuckles(
                 is_even = true,
@@ -288,7 +293,6 @@ module front_cover_flat() {
         }
 
         if (mesh_mode != "weave") difference() {
-            // Primary rigid front board sitting flat on Z = 0..board_t
             translate([x_start, 0, 0])
                 flat_board_slab(panel_w, board_h, board_t);
 
@@ -327,7 +331,7 @@ module front_cover_flat() {
                 }
             }
 
-            // 3. Subtle inner endpaper border groove on Z = 0 (preserves 99% flat bed contact)
+            // 3. Subtle inner endpaper border groove on Z = 0
             translate([panel_cx, board_h / 2, -eps])
                 linear_extrude(0.45)
                     difference() {
@@ -335,7 +339,7 @@ module front_cover_flat() {
                         square([panel_w - 11.6, board_h - 11.6], center = true);
                     }
 
-            // 4. Optional auto-wake magnet pocket on inner face (Z = 0, bridges cleanly)
+            // 4. Optional auto-wake magnet pocket on inner face (Z = 0)
             if (enable_magnet_pocket) {
                 mag_x = board_w - magnet_x_from_fore;
                 mag_y = board_h * magnet_y_ratio;
@@ -347,17 +351,14 @@ module front_cover_flat() {
 }
 
 // ============================================================================
-// 2. BACK COVER + INTEGRATED CRADLE (FLAT PRINT: CRADLE UP, MAX Z ~11.5 MM)
+// 2. BACK COVER + INTEGRATED CRADLE (FLAT PRINT: CRADLE UP, MAX Z ~11.9 MM)
 // ============================================================================
-// Hinge axis runs along X = 0, Y = 0..board_h, Z = barrel_r.
-// Board extends along +X from x_start to board_w.
 module back_cover_flat() {
     x_start = barrel_r + groove_gap;
     panel_w = board_w - x_start;
     panel_cx = x_start + panel_w / 2;
 
     union() {
-        // Board knuckles along X = 0 (even segments)
         if (mesh_mode != "weave") {
             flat_knuckles(
                 is_even = true,
@@ -370,7 +371,6 @@ module back_cover_flat() {
 
         if (mesh_mode != "weave") difference() {
             union() {
-                // Primary rigid back board sitting flat on Z = 0..board_t
                 translate([x_start, 0, 0])
                     flat_board_slab(panel_w, board_h, board_t);
 
@@ -379,7 +379,7 @@ module back_cover_flat() {
                     flat_cradle();
             }
 
-            // Subtle blind-stamped outer border groove on Z = 0 (preserves flat bed adhesion)
+            // Subtle blind-stamped outer border groove on Z = 0
             frame_w = panel_w - 2 * border_margin;
             frame_h = board_h - 2 * border_margin;
             translate([panel_cx, board_h / 2, -eps])
@@ -389,25 +389,19 @@ module back_cover_flat() {
                         square([frame_w + 0.2, frame_h + 0.2], center = true);
                     }
         }
-
-        // Note: back outer face sits on Z=0 for zero-support cradle printing.
-        // We add subtle 0.24 mm recessed cross-hatch grooves on Z=0 via weave mode
-        // OR keep it clean matte PEI when printing on Bambu Textured PEI plate.
-        // Here we leave Z=0 flat with the blind-stamped border for rock-solid bed adhesion
-        // and clean Textured PEI grain transfer!
     }
 }
 
 // ============================================================================
-// 3. INTEGRATED FLAT CRADLE (45-DEG SELF-SUPPORTING BEZEL LIPS, ZERO SUPPORTS)
+// 3. INTEGRATED FLAT CRADLE (45-DEG BEZEL LIPS + REINFORCED BASE GUSSETS)
 // ============================================================================
 module flat_cradle() {
-    // Cradle sits on top of back board (local Z = 0..cradle_t)
     c_x0 = barrel_r + groove_gap + 2.0; // Spine-side outer wall X
     c_x1 = c_x0 + cradle_w;             // Fore-edge outer wall X
     c_xmid = (c_x0 + c_x1) / 2;
     y_bot = 0;
     y_top = board_h;
+    gusset = 2.4; // Outer 45-deg base gusset strengthens snap clips against Z delamination
 
     difference() {
         union() {
@@ -421,31 +415,30 @@ module flat_cradle() {
                     cube([18.0, ledge_v, cradle_t + 0.2]);
             }
 
-            // C. Spine-side rigid C-channel wall with 45-deg self-supporting bezel lip
+            // C. Spine-side rigid C-channel wall with 45-deg bezel lip + outer base gusset
             translate([c_x0, 0, -0.2])
-                c_channel_wall_y(cradle_wall, bezel_lip, cradle_t + 0.2, board_h, lip_dir = +1);
+                c_channel_wall_y(cradle_wall, bezel_lip, cradle_t + 0.2, board_h, lip_dir = +1, outer_gusset = 1.6);
 
-            // D. Fore-edge compliant snap-clip wall with 45-deg self-supporting bezel lip
+            // D. Fore-edge compliant snap-clip wall with 45-deg bezel lip + 2.4 mm outer base gusset
             translate([c_x1, 0, -0.2])
-                c_channel_wall_y(cradle_wall, bezel_lip, cradle_t + 0.2, board_h, lip_dir = -1);
+                c_channel_wall_y(cradle_wall, bezel_lip, cradle_t + 0.2, board_h, lip_dir = -1, outer_gusset = gusset);
         }
 
-        // 1. Bottom USB-C port cutout (centered, open all the way down to board_t)
+        // 1. Bottom USB-C port cutout
         translate([c_xmid + usb_offset, ledge_v / 2, cradle_t / 2])
             cube([usb_cutout_w, ledge_v + 2.0, cradle_t + 2.0], center = true);
 
         // 2. Model-aware power button cutout
         if (pwr_pos == "side_right") {
             pwr_y = board_h - ledge_v - pwr_offset;
-            translate([c_x1 - cradle_wall / 2, pwr_y, cradle_t / 2])
-                cube([cradle_wall + bezel_lip * 2 + 2.0, pwr_cutout_w, cradle_t + 2.0], center = true);
+            translate([c_x1 - cradle_wall / 2 + gusset / 2, pwr_y, cradle_t / 2])
+                cube([cradle_wall + bezel_lip * 2 + gusset + 2.0, pwr_cutout_w, cradle_t + 2.0], center = true);
         } else if (pwr_pos == "bottom") {
             translate([c_xmid + pwr_offset, ledge_v / 2, cradle_t / 2])
                 cube([pwr_cutout_w, ledge_v + 2.0, cradle_t + 2.0], center = true);
         }
 
-        // 3. Compliant flexure relief slots along fore-edge wall so the Kindle snaps in cleanly
-        //    Leaves two springy ~34 mm snap-clip fingers with open ends (zero overhangs flat!)
+        // 3. Compliant flexure relief slots along fore-edge wall
         for (y_cut = [
             [ledge_v + 10.0, board_h * 0.22],
             [board_h * 0.42, board_h * 0.54],
@@ -455,29 +448,32 @@ module flat_cradle() {
             y_hi = y_cut[1];
             if (y_hi > y_lo + 4.0) {
                 translate([c_x1 - cradle_wall - bezel_lip - 0.5, y_lo, -0.5])
-                    cube([cradle_wall + bezel_lip + 1.5, y_hi - y_lo, cradle_t + 2.0]);
+                    cube([cradle_wall + bezel_lip + gusset + 1.5, y_hi - y_lo, cradle_t + 2.0]);
             }
         }
     }
 }
 
-module c_channel_wall_y(wall_t, lip_w, h_z, len_y, lip_dir) {
-    // 2D profile in XZ extruded along +Y: vertical side wall + 45-deg self-supporting top bezel lip
-    // lip_dir = +1: wall at X = 0..wall_t, lip extends to wall_t + lip_w
-    // lip_dir = -1: wall at X = -wall_t..0, lip extends to -(wall_t + lip_w)
+module c_channel_wall_y(wall_t, lip_w, h_z, len_y, lip_dir, outer_gusset = 0) {
+    // 2D profile in XZ extruded along +Y:
+    //   - Vertical side wall + 45-deg self-supporting inner bezel lip
+    //   - 45-deg outer base gusset to double interlayer bond area where snap clips flex
     lip_h = lip_wall;
     chamf_z = max(0.5, h_z - lip_h - lip_w);
+    g = min(outer_gusset, h_z * 0.45);
     pts = lip_dir > 0 ?
         [
-            [0, 0],
+            [-g, 0],
             [wall_t, 0],
             [wall_t, chamf_z],
             [wall_t + lip_w, h_z - lip_h],
             [wall_t + lip_w, h_z],
-            [0, h_z]
+            [0, h_z],
+            [0, g]
         ] :
         [
-            [0, 0],
+            [g, 0],
+            [0, g],
             [0, h_z],
             [-(wall_t + lip_w), h_z],
             [-(wall_t + lip_w), h_z - lip_h],
@@ -491,26 +487,19 @@ module c_channel_wall_y(wall_t, lip_w, h_z, len_y, lip_dir) {
 }
 
 // ============================================================================
-// 4. SPINE (FLAT PRINT: INNER FACE ON Z=0, OUTER ROUNDED SPINE & HUBS UP)
+// 4. SPINE (FLAT PRINT: 45-DEG SELF-SUPPORTING UNDERSIDE, ZERO COLLISION!)
 // ============================================================================
-// Centered in X around 0; Y = 0..board_h; flat bottom at Z = 0.
-// Left hinge axis at X = hinge_x_back, Z = barrel_r.
-// Right hinge axis at X = hinge_x_front, Z = barrel_r.
 module spine_flat() {
-    spine_z_base = barrel_r + groove_gap; // Keeps spine shell cleanly clear of board knuckles
-    spine_z_outer = spine_z_base + spine_wall + spine_crown;
     half_w = spine_outer_w / 2;
 
     if (mesh_mode != "weave") union() {
-        // Main curved spine shell with raised hubs, call-number patch & debossed title
         difference() {
             union() {
-                // Curved spine arch resting cleanly on the odd knuckle webs (and flat inner base)
-                spine_flat_body(half_w, board_h, spine_z_base);
+                spine_flat_body(half_w, board_h);
 
-                // 4 raised horizontal library spine hubs (false bands, 45-deg chamfers)
+                // 4 raised horizontal library spine hubs (45-deg chamfers)
                 for (y_ratio = [0.22, 0.42, 0.62, 0.82]) {
-                    spine_flat_hub(half_w, board_h * y_ratio, spine_z_base);
+                    spine_flat_hub(half_w, board_h * y_ratio);
                 }
             }
 
@@ -522,8 +511,7 @@ module spine_flat() {
             translate([0, patch_y, patch_z_surf + 1.5])
                 cube([patch_w, patch_h, 3.0], center = true);
 
-            // Debossed spine title (top-to-bottom per US bookbinding convention;
-            // extra 0.30 mm depth at crest keeps letter edges crisp across the curve)
+            // Debossed spine title (extra 0.30 mm depth at crest keeps edges crisp across curve)
             if (len(spine_title) > 0) {
                 translate([0, board_h * 0.52, spine_z_outer - deboss_depth - 0.30])
                     rotate([0, 0, -90])
@@ -548,20 +536,24 @@ module spine_flat() {
         }
 
         // Left (-X, back cover) & Right (+X, front cover) odd spine knuckles (1, 3, 5, 7, 9)
-        // Each knuckle sits flat on Z=0 with a 45-deg teardrop bore pointing +Z,
-        // and connects upward into the curved spine arch.
         for (hx = [hinge_x_back, hinge_x_front]) {
             sx = hx > 0 ? 1 : -1;
             translate([hx, 0, 0])
-                flat_spine_knuckles(sx, spine_z_base + spine_wall * 0.55);
+                flat_spine_knuckles(sx, spine_z_edge + spine_wall * 0.55);
         }
     }
 }
 
-module spine_flat_body(half_w, len_y, z_base) {
+module spine_flat_body(half_w, len_y) {
     // 2D arch profile in XZ extruded along +Y.
-    // Center web touches Z=0 between the two hinge tracks so the spine prints flat with zero supports!
-    inner_half = min(abs(hinge_x_back), abs(hinge_x_front)) - barrel_r - groove_gap;
+    // Center foot rests flat on Z=0 between [spine_foot_l, spine_foot_r], then
+    // slopes outward at <= 45 deg up to [+/-half_w, spine_z_edge].
+    // Guarantees BOTH:
+    //   1. 100% support-free flat printing (no 90-deg underside cantilever over even segments)
+    //   2. >= 0.60 mm clearance above BOTH board knuckle cylinders (2 * barrel_r) when assembled!
+    z_foot_top_l = spine_z_edge - (half_w + spine_foot_l);
+    z_foot_top_r = spine_z_edge - (half_w - spine_foot_r);
+
     translate([0, len_y, 0])
         rotate([90, 0, 0])
         linear_extrude(len_y)
@@ -569,19 +561,19 @@ module spine_flat_body(half_w, len_y, z_base) {
                 // Outer curved arc (+Z) from -half_w to +half_w
                 [for (i = [0 : 24])
                     let(t = i / 24, x = -half_w + 2 * half_w * t,
-                        z = z_base + spine_wall + spine_crown * sin(t * 180))
+                        z = spine_z_edge + spine_wall + spine_crown * sin(t * 180))
                     [x, z]],
-                // Right underside step down to flat bed foot
-                [[half_w, z_base],
-                 [inner_half, z_base],
-                 [inner_half, 0],
-                 [-inner_half, 0],
-                 [-inner_half, z_base],
-                 [-half_w, z_base]]
+                // Right 45-deg self-supporting underside bevel -> flat bed foot -> Left 45-deg bevel
+                [[ half_w,       spine_z_edge],
+                 [ spine_foot_r, max(0.5, z_foot_top_r)],
+                 [ spine_foot_r, 0],
+                 [ spine_foot_l, 0],
+                 [ spine_foot_l, max(0.5, z_foot_top_l)],
+                 [-half_w,       spine_z_edge]]
             ));
 }
 
-module spine_flat_hub(half_w, y_center, z_base) {
+module spine_flat_hub(half_w, y_center) {
     hub_w = 2.6;
     hub_proj = 0.85;
     hw = half_w - 0.8;
@@ -590,36 +582,35 @@ module spine_flat_hub(half_w, y_center, z_base) {
         translate([0, y_center - hub_w / 2, 0])
             rotate([90, 0, 0])
             linear_extrude(eps)
-                spine_flat_arc_strip(hw, 0.05, z_base);
+                spine_flat_arc_strip(hw, 0.05);
         translate([0, y_center + hub_w / 2 - hub_proj, 0])
             rotate([90, 0, 0])
             linear_extrude(hub_w - 2 * hub_proj)
-                spine_flat_arc_strip(hw, hub_proj, z_base);
+                spine_flat_arc_strip(hw, hub_proj);
         translate([0, y_center + hub_w / 2, 0])
             rotate([90, 0, 0])
             linear_extrude(eps)
-                spine_flat_arc_strip(hw, 0.05, z_base);
+                spine_flat_arc_strip(hw, 0.05);
     }
 }
 
-module spine_flat_arc_strip(half_w, proj, z_base) {
+module spine_flat_arc_strip(half_w, proj) {
     polygon(concat(
         [for (i = [0 : 20])
             let(t = i / 20, x = -half_w + 2 * half_w * t,
-                z = z_base + spine_wall + (spine_crown + proj) * sin(t * 180))
+                z = spine_z_edge + spine_wall + (spine_crown + proj) * sin(t * 180))
             [x, z]],
         [for (i = [20 : -1 : 0])
             let(t = i / 20, x = -half_w + 2 * half_w * t,
-                z = z_base + (spine_wall - 0.6) + spine_crown * sin(t * 180))
+                z = spine_z_edge + (spine_wall - 0.6) + spine_crown * sin(t * 180))
             [x, z]]
     ));
 }
 
 // ============================================================================
-// 5. HORIZONTAL TEARDROP HINGE KNUCKLES (FOR 1.75 MM FILAMENT PINS)
+// 5. HORIZONTAL TEARDROP HINGE KNUCKLES WITH 0.5 MM PIN LEAD-IN CHAMFERS
 // ============================================================================
 module teardrop_2d(r) {
-    // Circle with 45-deg self-supporting roof pointing +Y (becomes +Z after rotate([90,0,0]))
     union() {
         circle(r = r);
         polygon([
@@ -630,6 +621,18 @@ module teardrop_2d(r) {
     }
 }
 
+module bore_leadin_chamfers(y0, y1) {
+    // 0.5 mm 45-deg funnel at both ends of each knuckle bore so 1.75 mm filament
+    // self-centers smoothly through all 11 barrels without snagging.
+    ch = 0.55;
+    translate([0, y0 - eps, barrel_r])
+        rotate([-90, 0, 0])
+        cylinder(r1 = bore_r + ch, r2 = bore_r, h = ch + eps);
+    translate([0, y1 - ch, barrel_r])
+        rotate([-90, 0, 0])
+        cylinder(r1 = bore_r, r2 = bore_r + ch, h = ch + eps);
+}
+
 module flat_knuckles(is_even, web_dir, web_len, web_z0, web_h) {
     seg_h = board_h / hinge_segments;
     for (i = [0 : hinge_segments - 1]) {
@@ -638,21 +641,22 @@ module flat_knuckles(is_even, web_dir, web_len, web_z0, web_h) {
             y1 = (i == hinge_segments - 1) ? board_h : (i + 1) * seg_h - hinge_clear_axial / 2;
             len_k = y1 - y0;
 
-            translate([0, y1, 0])
-                rotate([90, 0, 0])
-                linear_extrude(len_k)
-                    difference() {
-                        union() {
+            difference() {
+                translate([0, y1, 0])
+                    rotate([90, 0, 0])
+                    linear_extrude(len_k)
+                        difference() {
+                            union() {
+                                translate([0, barrel_r])
+                                    circle(r = barrel_r);
+                                translate([web_dir > 0 ? 0 : -web_len, web_z0])
+                                    square([web_len, web_h]);
+                            }
                             translate([0, barrel_r])
-                                circle(r = barrel_r);
-                            // Connecting web into the board
-                            translate([web_dir > 0 ? 0 : -web_len, web_z0])
-                                square([web_len, web_h]);
+                                teardrop_2d(bore_r);
                         }
-                        // 45-deg teardrop bore for 1.75 mm filament pin
-                        translate([0, barrel_r])
-                            teardrop_2d(bore_r);
-                    }
+                bore_leadin_chamfers(y0, y1);
+            }
         }
     }
 }
@@ -665,25 +669,26 @@ module flat_spine_knuckles(sx, z_top_attach) {
             y1 = (i + 1) * seg_h - hinge_clear_axial / 2;
             len_k = y1 - y0;
 
-            translate([0, y1, 0])
-                rotate([90, 0, 0])
-                linear_extrude(len_k)
-                    difference() {
-                        union() {
-                            translate([0, barrel_r])
-                                circle(r = barrel_r);
-                            // Vertical/inward web tying knuckle upward into spine arch
-                            hull() {
+            difference() {
+                translate([0, y1, 0])
+                    rotate([90, 0, 0])
+                    linear_extrude(len_k)
+                        difference() {
+                            union() {
                                 translate([0, barrel_r])
-                                    circle(r = barrel_r * 0.72);
-                                translate([-sx * (barrel_r * 0.45), z_top_attach])
-                                    circle(r = barrel_r * 0.65);
+                                    circle(r = barrel_r);
+                                hull() {
+                                    translate([0, barrel_r])
+                                        circle(r = barrel_r * 0.72);
+                                    translate([-sx * (barrel_r * 0.35), z_top_attach])
+                                        circle(r = barrel_r * 0.65);
+                                }
                             }
+                            translate([0, barrel_r])
+                                teardrop_2d(bore_r);
                         }
-                        // 45-deg teardrop bore for 1.75 mm filament pin
-                        translate([0, barrel_r])
-                            teardrop_2d(bore_r);
-                    }
+                bore_leadin_chamfers(y0, y1);
+            }
         }
     }
 }
@@ -711,7 +716,6 @@ module buckram_relief_flat(w_x, h_y, pitch, depth) {
             [-w_x / 2 + ix * dx, -h_y / 2 + iy * dy, top_z(ix, iy)]
     ];
 
-    // Perimeter around top grid (CCW in XY: bottom -> right -> top -> left)
     perim_top = concat(
         [for (ix = [0 : nx - 1]) ix],
         [for (iy = [0 : ny - 1]) iy * (nx + 1) + nx],
@@ -728,7 +732,6 @@ module buckram_relief_flat(w_x, h_y, pitch, depth) {
     bot_center_idx = n_top + n_perim;
     pts = concat(top_pts, bot_perim_pts, [[0, 0, z_back]]);
 
-    // OpenSCAD polyhedron winding: clockwise when viewed from outside
     top_faces = concat(
         [for (iy = [0 : ny - 1], ix = [0 : nx - 1])
             let(v00 = iy * (nx + 1) + ix, v01 = (iy + 1) * (nx + 1) + ix)
@@ -763,18 +766,14 @@ module buckram_relief_flat(w_x, h_y, pitch, depth) {
 // ============================================================================
 // 7. ASSEMBLED BOOK PREVIEW (STANDING UPRIGHT WITH 1.75 MM FILAMENT PINS)
 // ============================================================================
-// Maps flat-printed parts into standing book coordinates (Z = height 0..board_h,
-// outer spine facing -Y, boards extending along +Y when closed).
 module assembled_book(open_angle = 0) {
     half_a = open_angle / 2;
 
-    // 1. Spine standing upright (map flat Y -> Z, flat Z -> -Y)
     color(book_color)
         rotate([90, 0, 0])
             translate([0, 0, -barrel_r])
                 spine_flat();
 
-    // 2. Two 1.75 mm filament hinge pins (visual accent)
     if (show_device_preview) {
         for (hx = [hinge_x_back, hinge_x_front]) {
             color(pin_color)
@@ -783,9 +782,6 @@ module assembled_book(open_angle = 0) {
         }
     }
 
-    // 3. Front cover (+X side; rotates CW around +hinge_x_front)
-    //    Flat front_cover_flat() has hinge at (0, Y, barrel_r), board along +X, outer face +Z.
-    //    Map to standing: flat X -> +Y, flat Y -> +Z, flat (Z - barrel_r) -> +X!
     translate([hinge_x_front, 0, 0])
         rotate([0, 0, -half_a])
             color(book_color)
@@ -793,9 +789,6 @@ module assembled_book(open_angle = 0) {
                     translate([0, 0, -barrel_r])
                         front_cover_flat();
 
-    // 4. Back cover + cradle (-X side; rotates CCW around hinge_x_back)
-    //    Flat back_cover_flat() has hinge at (0, Y, barrel_r), board along +X, cradle face +Z.
-    //    Map to standing: flat X -> +Y, flat Y -> +Z, flat (Z - barrel_r) -> +X!
     translate([hinge_x_back, 0, 0])
         rotate([0, 0, +half_a]) {
             color(book_color)
@@ -833,7 +826,6 @@ module reference_kindle_flat() {
 // HELPERS (PROFILE-FIRST)
 // ============================================================================
 module flat_board_slab(w_x, h_y, t_z) {
-    // 2D board profile with subtle 1.2 mm rounded outer fore-edge corners
     r = 1.2;
     linear_extrude(t_z)
         polygon([

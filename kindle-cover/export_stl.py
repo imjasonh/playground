@@ -154,19 +154,19 @@ def generate_front_weave_triangles(
 ) -> list[tuple[tuple[float, float, float], ...]]:
     dev_w, dev_h, _dev_t = PRESETS[preset]
     fit_clear = 0.25
-    cradle_wall = 2.0
+    cradle_wall = 2.4
     board_t = 3.2
     board_overhang_h = 4.0
     board_overhang_v_target = 3.5
-    min_ledge_v = 1.8
-    barrel_r = 2.45
-    groove_gap = 0.55
+    min_ledge_v = 1.6
+    barrel_r = 2.65
+    groove_gap = 0.60
     border_margin = 5.5
 
     cav_w = dev_w + 2 * fit_clear
     cav_h = dev_h + 2 * fit_clear
     raw_h = cav_h + 2 * (min_ledge_v + board_overhang_v_target)
-    board_h = min(raw_h, max_build_y - 0.8) if constrain_build_y else raw_h
+    board_h = min(raw_h, max_build_y - 1.6) if constrain_build_y else raw_h
 
     cradle_w = cav_w + 2 * cradle_wall
     board_w = cradle_w + board_overhang_h + 2.0

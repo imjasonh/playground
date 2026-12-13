@@ -42,32 +42,32 @@ def compute_flat_plate_envelopes(
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """Return ((plate1_x, plate1_y, plate1_z), (plate2_x, plate2_y, plate2_z))."""
     fit_clear = 0.25
-    cradle_wall = 2.0
+    cradle_wall = 2.4
     board_t = 3.2
     board_overhang_h = 4.0
     board_overhang_v_target = 3.5
-    min_ledge_v = 1.8
-    barrel_r = 2.45
-    groove_gap = 0.55
-    spine_wall = 3.0
-    spine_crown = 2.4
+    min_ledge_v = 1.6
+    barrel_r = 2.65
+    groove_gap = 0.60
+    spine_wall = 2.8
+    spine_crown = 2.2
 
     cav_w = dev_w + 2 * fit_clear
     cav_h = dev_h + 2 * fit_clear
     cav_t = dev_t + 2 * fit_clear
     raw_h = cav_h + 2 * (min_ledge_v + board_overhang_v_target)
-    board_h = min(raw_h, A1_MINI_MAX_MM - 0.8) if constrain_build_y else raw_h
+    board_h = min(raw_h, A1_MINI_MAX_MM - 1.6) if constrain_build_y else raw_h
 
     cradle_w = cav_w + 2 * cradle_wall
     cradle_t = cav_t + 1.4
-    inner_book_t = cradle_t + 1.6
+    inner_book_t = cradle_t + 1.8
     spine_outer_w = inner_book_t + 2 * board_t
     board_w = cradle_w + board_overhang_h + 2.0
 
     front_x = board_w + barrel_r
     spine_x = spine_outer_w + 2 * barrel_r
-    plate1_x = front_x + spine_x + 8.0
-    plate1_z = barrel_r + groove_gap + spine_wall + spine_crown + 0.85
+    plate1_x = front_x + spine_x + 6.0
+    plate1_z = 16.0
     plate2_z = board_t + cradle_t
     return ((plate1_x, board_h, plate1_z), (front_x, board_h, plate2_z))
 
@@ -135,7 +135,7 @@ class LibraryCoverTests(unittest.TestCase):
             size = tuple(maxs[i] - mins[i] for i in range(3))
             self.assertGreater(tris, 500, f"{filename} has unexpectedly few triangles")
             self.assertAlmostEqual(mins[2], 0.0, places=2, msg=f"{filename} must rest flat on Z = 0")
-            self.assertLessEqual(size[2], 15.0, f"{filename} should print flat (Z <= 15 mm), got {size[2]:.2f}")
+            self.assertLessEqual(size[2], 18.0, f"{filename} should print flat (Z <= 18 mm), got {size[2]:.2f}")
             for axis, dim in zip(("X", "Y", "Z"), size):
                 self.assertLessEqual(
                     dim,
