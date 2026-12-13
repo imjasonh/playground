@@ -40,6 +40,9 @@ const (
 	DefaultShutdownSyncTimeout  = 30 * time.Second
 	DefaultShutdownSyncInterval = 500 * time.Millisecond
 
+	// Minimum interval between idle local LTX directory scans for metrics.
+	defaultLocalLTXMetricsInterval = 15 * time.Second
+
 	// Sync error backoff configuration.
 	// When sync errors occur repeatedly (e.g., disk full), backoff doubles each time.
 	DefaultSyncBackoffMax = 5 * time.Minute  // Maximum backoff between retries
@@ -129,6 +132,10 @@ type DB struct {
 	syncErrorNCounter           prometheus.Counter
 	syncSecondsCounter          prometheus.Counter
 	diskFullGauge               prometheus.Gauge
+	localLTXFilesGauge          prometheus.Gauge
+	localLTXBytesGauge          prometheus.Gauge
+	localLTXMetricsMu           sync.Mutex
+	lastLocalLTXMetricsAt       time.Time
 	checkpointNCounterVec       *prometheus.CounterVec
 	checkpointErrorNCounterVec  *prometheus.CounterVec
 	checkpointSecondsCounterVec *prometheus.CounterVec
@@ -382,9 +389,7 @@ func NewDB(path string) *DB {
 		return info, ok
 	}
 	db.compactor.CacheSetter = func(level int, info *ltx.FileInfo) {
-		db.maxLTXFileInfos.Lock()
-		defer db.maxLTXFileInfos.Unlock()
-		db.maxLTXFileInfos.m[level] = info
+		db.recordMaxLTXFile(level, info)
 	}
 	db.compactor.SourceGapHandler = func(srcLevel int, expectedMinTXID, actualMinTXID ltx.TXID) {
 		// Only L0 gaps are recoverable: the replica re-uploads the missing
@@ -418,6 +423,8 @@ func (db *DB) initMetrics() {
 	db.syncErrorNCounter = syncErrorNCounterVec.WithLabelValues(db.path)
 	db.syncSecondsCounter = syncSecondsCounterVec.WithLabelValues(db.path)
 	db.diskFullGauge = diskFullGaugeVec.WithLabelValues(db.path)
+	db.localLTXFilesGauge = localLTXFilesGaugeVec.WithLabelValues(db.path)
+	db.localLTXBytesGauge = localLTXBytesGaugeVec.WithLabelValues(db.path)
 	db.checkpointNCounterVec = checkpointNCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
 	db.checkpointErrorNCounterVec = checkpointErrorNCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
 	db.checkpointSecondsCounterVec = checkpointSecondsCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
@@ -460,6 +467,20 @@ func (db *DB) deleteMetrics() {
 	checkpointNCounterVec.DeletePartialMatch(labels)
 	checkpointErrorNCounterVec.DeletePartialMatch(labels)
 	checkpointSecondsCounterVec.DeletePartialMatch(labels)
+	localLTXFilesGaugeVec.DeletePartialMatch(labels)
+	localLTXBytesGaugeVec.DeletePartialMatch(labels)
+}
+
+// publishMetrics runs fn while holding dbMetricOwners if this DB's metrics are
+// still registered, preventing a late refresh from recreating series after Close.
+func (db *DB) publishMetrics(fn func()) bool {
+	dbMetricOwners.Lock()
+	defer dbMetricOwners.Unlock()
+	if !db.metricsRegistered {
+		return false
+	}
+	fn()
+	return true
 }
 
 // SetLogger updates the database logger and propagates to subsystems.
@@ -681,6 +702,111 @@ func (db *DB) deleteLocalLTXFile(level int, minTXID, maxTXID ltx.TXID) error {
 	return nil
 }
 
+// LTXStats holds aggregated statistics about LTX files.
+type LTXStats struct {
+	TotalFiles int64
+	TotalBytes int64
+	ByLevel    map[int]LTXLevelStats
+}
+
+// LTXLevelStats holds statistics for a single compaction level.
+type LTXLevelStats struct {
+	Files int64
+	Bytes int64
+}
+
+// LocalLTXStats returns statistics about local LTX files in the metadata directory.
+// Scans the LTX directory and aggregates file counts and sizes across all levels.
+func (db *DB) LocalLTXStats() (LTXStats, error) {
+	stats := LTXStats{ByLevel: make(map[int]LTXLevelStats)}
+
+	ltxDir := db.LTXDir()
+	entries, err := os.ReadDir(ltxDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return stats, nil
+	} else if err != nil {
+		return stats, fmt.Errorf("read ltx dir: %w", err)
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		// Skip non-numeric or non-canonical directories (e.g., "00", "-1").
+		level, err := strconv.Atoi(entry.Name())
+		if err != nil || level < 0 || strconv.Itoa(level) != entry.Name() {
+			continue
+		}
+
+		subdir := filepath.Join(ltxDir, entry.Name())
+		files, err := os.ReadDir(subdir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return stats, fmt.Errorf("read ltx level dir %d: %w", level, err)
+		}
+
+		var levelStats LTXLevelStats
+		for _, file := range files {
+			if file.IsDir() {
+				continue
+			}
+			if _, _, err := ltx.ParseFilename(file.Name()); err != nil {
+				continue // skip non-LTX files
+			}
+
+			info, err := file.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue // file removed concurrently by retention
+			} else if err != nil {
+				return stats, fmt.Errorf("stat ltx file %s: %w", file.Name(), err)
+			}
+
+			levelStats.Files++
+			levelStats.Bytes += info.Size()
+		}
+
+		if levelStats.Files > 0 {
+			stats.ByLevel[level] = levelStats
+			stats.TotalFiles += levelStats.Files
+			stats.TotalBytes += levelStats.Bytes
+		}
+	}
+
+	return stats, nil
+}
+
+// updateLocalLTXMetrics updates Prometheus metrics for local LTX files.
+func (db *DB) updateLocalLTXMetrics() {
+	stats, err := db.LocalLTXStats()
+	if err != nil {
+		db.Logger.Debug("failed to collect local LTX stats", "error", err)
+		return
+	}
+
+	db.publishMetrics(func() {
+		db.localLTXFilesGauge.Set(float64(stats.TotalFiles))
+		db.localLTXBytesGauge.Set(float64(stats.TotalBytes))
+	})
+}
+
+// maybeUpdateLocalLTXMetrics refreshes local LTX metrics outside execSem.
+// When synced is true it updates immediately; idle ticks are throttled.
+func (db *DB) maybeUpdateLocalLTXMetrics(synced bool) {
+	if !db.localLTXMetricsMu.TryLock() {
+		return
+	}
+	defer db.localLTXMetricsMu.Unlock()
+
+	if !synced && !db.lastLocalLTXMetricsAt.IsZero() && time.Since(db.lastLocalLTXMetricsAt) < defaultLocalLTXMetricsInterval {
+		return
+	}
+
+	db.updateLocalLTXMetrics()
+	db.lastLocalLTXMetricsAt = time.Now()
+}
+
 // MaxLTX returns the last LTX file written to level 0.
 func (db *DB) MaxLTX() (minTXID, maxTXID ltx.TXID, err error) {
 	ents, err := os.ReadDir(db.LTXLevelDir(0))
@@ -699,6 +825,107 @@ func (db *DB) MaxLTX() (minTXID, maxTXID ltx.TXID, err error) {
 		}
 	}
 	return minTXID, maxTXID, nil
+}
+
+// openLevel0Anchor opens the local L0 file with MaxTXID == maxTXID (either a
+// snapshot [1, maxTXID], including [1,1], or a [maxTXID, maxTXID] file for maxTXID > 1).
+func (db *DB) openLevel0Anchor(maxTXID ltx.TXID) (f *os.File, minTXID ltx.TXID, err error) {
+	minTXID = maxTXID
+	path := db.LTXPath(0, minTXID, maxTXID)
+	f, err = os.Open(path)
+	if errors.Is(err, os.ErrNotExist) && maxTXID > 1 {
+		minTXID = 1
+		path = db.LTXPath(0, minTXID, maxTXID)
+		f, err = os.Open(path)
+	}
+	if err != nil {
+		return nil, 0, NewLTXError("open", path, 0, uint64(minTXID), uint64(maxTXID), err)
+	}
+	return f, minTXID, nil
+}
+
+// uploadTarget resolves the local L0 file to upload for fromTXID and its
+// destination remote level: [1, k] snapshots (including the initial [1,1] base)
+// go to SnapshotLevel (L9); [k, k] files with k > 1 (increments and full
+// checkpoint-boundary images) go to L0. Returned maxTXID may exceed fromTXID
+// when a wider local snapshot subsumes it.
+func (db *DB) uploadTarget(fromTXID ltx.TXID) (minTXID, maxTXID ltx.TXID, remoteLevel int, err error) {
+	if _, err := os.Stat(db.LTXPath(0, 1, fromTXID)); err == nil {
+		return 1, fromTXID, SnapshotLevel, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, 0, 0, err
+	}
+	if _, err := os.Stat(db.LTXPath(0, fromTXID, fromTXID)); err == nil {
+		return fromTXID, fromTXID, 0, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, 0, 0, err
+	}
+
+	if k, err := db.currentSnapshotMaxTXID(); err != nil {
+		return 0, 0, 0, err
+	} else if k >= fromTXID {
+		return 1, k, SnapshotLevel, nil
+	}
+
+	path := db.LTXPath(0, fromTXID, fromTXID)
+	return 0, 0, 0, NewLTXError("open", path, 0, uint64(fromTXID), uint64(fromTXID), os.ErrNotExist)
+}
+
+// currentSnapshotMaxTXID returns the highest MaxTXID among local L0 snapshot
+// files ([1, k]), or 0 if none exist.
+func (db *DB) currentSnapshotMaxTXID() (ltx.TXID, error) {
+	ents, err := os.ReadDir(db.LTXLevelDir(0))
+	if err != nil {
+		return 0, err
+	}
+	var maxTXID ltx.TXID
+	for _, ent := range ents {
+		min, max, err := ltx.ParseFilename(ent.Name())
+		if err != nil {
+			continue
+		}
+		if min == 1 && max > maxTXID {
+			maxTXID = max
+		}
+	}
+	return maxTXID, nil
+}
+
+func (db *DB) reconcileLocalSnapshots(remoteTXID ltx.TXID) error {
+	entries, err := os.ReadDir(db.LTXLevelDir(0))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		minTXID, maxTXID, err := ltx.ParseFilename(entry.Name())
+		if err != nil || minTXID != 1 || maxTXID >= remoteTXID {
+			continue
+		}
+		if err := os.Remove(filepath.Join(db.LTXLevelDir(0), entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteSupersededLocalSnapshot removes the local staging copy of a sync-path
+// snapshot once the replica advances past it. Sync-path snapshots upload to L9
+// and are not cleaned up by EnforceL0RetentionByTime.
+func (db *DB) deleteSupersededLocalSnapshot(prevTXID, curMinTXID, curMaxTXID ltx.TXID) {
+	if prevTXID == 0 {
+		return
+	}
+	stalePath := db.LTXPath(0, 1, prevTXID)
+	if stalePath == db.LTXPath(0, curMinTXID, curMaxTXID) {
+		return
+	}
+	// Best-effort cleanup; reconcileLocalSnapshots removes leftovers on resume.
+	if err := os.Remove(stalePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		db.Logger.Debug("failed to remove superseded local snapshot file", "path", stalePath, "error", err)
+	}
 }
 
 // FileInfo returns the cached file stats for the database file when it was initialized.
@@ -802,9 +1029,8 @@ type SyncStatus struct {
 }
 
 // SyncStatus returns the current replication status of the database, comparing
-// the local transaction position against the remote replica position. It queries
-// remote L0 files from replica storage (reusing the cached L1 max TXID when
-// populated), so this method may perform I/O.
+// the local transaction position against the replica's calculated resume
+// position. This method may perform remote I/O.
 func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 	if db.Replica == nil {
 		return SyncStatus{}, fmt.Errorf("no replica configured")
@@ -1383,12 +1609,17 @@ func (db *DB) Sync(ctx context.Context) error {
 }
 
 func (db *DB) syncOnce(ctx context.Context, maxSyncWALBytes int64) (syncResult, error) {
-	if err := db.lockExec(ctx); err != nil {
-		return syncResult{}, err
+	result, err := func() (syncResult, error) {
+		if err := db.lockExec(ctx); err != nil {
+			return syncResult{}, err
+		}
+		defer db.execSem.Release(1)
+		return db.syncLocked(ctx, maxSyncWALBytes)
+	}()
+	if err == nil && !result.limited {
+		db.maybeUpdateLocalLTXMetrics(result.synced)
 	}
-	defer db.execSem.Release(1)
-
-	return db.syncLocked(ctx, maxSyncWALBytes)
+	return result, err
 }
 
 func (db *DB) lockExec(ctx context.Context) error {
@@ -1762,12 +1993,10 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 	return db.bumpLitestreamSeq(ctx)
 }
 
-// checkDatabaseBehindReplica detects when a database has been restored to an
-// earlier state and the replica has a higher TXID. This handles issue #781.
-//
-// If detected, it clears local L0 files and fetches the latest L0 LTX file
-// from the replica to establish a baseline. The next DB.sync() will detect
-// the mismatch and trigger a snapshot at the current database state.
+// checkDatabaseBehindReplica detects when local LTX state lags the replica's
+// durable head (e.g. after restoring to a fresh volume, issue #781). It stages
+// the remote head file (from L0 or L9) as the local L0 anchor and seeds the
+// replica position so the next sync continues the same lineage monotonically.
 func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	// Get database position from local L0 files
 	dbPos, err := db.Pos()
@@ -1775,22 +2004,23 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		return fmt.Errorf("get database position: %w", err)
 	}
 
-	// Get replica position from remote
-	replicaInfo, err := db.Replica.MaxLTXFileInfo(ctx, 0)
+	// Check both L0 and L9 so a snapshot-only replica head is not treated as empty.
+	headInfo, headLevel, err := db.Replica.remoteHead(ctx)
 	if err != nil {
-		return fmt.Errorf("get replica position: %w", err)
-	} else if replicaInfo.MaxTXID == 0 {
+		return fmt.Errorf("get replica head: %w", err)
+	} else if headInfo.MaxTXID == 0 {
 		return nil // No remote replica data yet
 	}
 
 	// Check if database is behind replica
-	if dbPos.TXID >= replicaInfo.MaxTXID {
+	if dbPos.TXID >= headInfo.MaxTXID {
 		return nil // Database is ahead or equal
 	}
 
 	db.Logger.Info("detected database behind replica",
 		"db_txid", dbPos.TXID,
-		"replica_txid", replicaInfo.MaxTXID)
+		"replica_txid", headInfo.MaxTXID,
+		"replica_level", headLevel)
 
 	// Clear local L0 files
 	l0Dir := db.LTXLevelDir(0)
@@ -1802,11 +2032,10 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		return fmt.Errorf("recreate L0 directory: %w", err)
 	}
 
-	// Fetch latest L0 LTX file from replica
-	minTXID, maxTXID := replicaInfo.MinTXID, replicaInfo.MaxTXID
-	reader, err := db.Replica.Client.OpenLTXFile(ctx, 0, minTXID, maxTXID, 0, 0)
+	minTXID, maxTXID := headInfo.MinTXID, headInfo.MaxTXID
+	reader, err := db.Replica.Client.OpenLTXFile(ctx, headLevel, minTXID, maxTXID, 0, 0)
 	if err != nil {
-		return fmt.Errorf("open remote L0 file: %w", err)
+		return fmt.Errorf("open remote head file: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -1822,7 +2051,7 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 
 	if _, err := io.Copy(tmpFile, reader); err != nil {
 		_ = tmpFile.Close()
-		return fmt.Errorf("copy L0 file: %w", err)
+		return fmt.Errorf("copy head file: %w", err)
 	}
 
 	if err := tmpFile.Sync(); err != nil {
@@ -1840,9 +2069,14 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	}
 	db.invalidatePosCache()
 
-	db.Logger.Info("fetched latest L0 file from replica",
+	// Seed replica position to the staged head; safe because L0 was just cleared
+	// down to this single anchor, avoiding re-uploading a snapshot head (k > 1).
+	db.Replica.SetPos(ltx.Pos{TXID: maxTXID})
+
+	db.Logger.Info("fetched replica head file",
 		"min_txid", minTXID,
-		"max_txid", maxTXID)
+		"max_txid", maxTXID,
+		"ltx_level", headLevel)
 
 	return nil
 }
@@ -1880,17 +2114,17 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 	}
 
 	// Determine last WAL offset we save from.
-	ltxPath := db.LTXPath(0, exec.pos.TXID, exec.pos.TXID)
-	ltxFile, err := os.Open(ltxPath)
+	ltxFile, minTXID, err := db.openLevel0Anchor(exec.pos.TXID)
 	if err != nil {
-		return info, NewLTXError("open", ltxPath, 0, uint64(exec.pos.TXID), uint64(exec.pos.TXID), err)
+		return info, err
 	}
 	defer func() { _ = ltxFile.Close() }()
 
 	dec := ltx.NewDecoder(ltxFile)
 	if err := dec.DecodeHeader(); err != nil {
 		// Decode failure indicates corruption
-		ltxErr := NewLTXError("decode", ltxPath, 0, uint64(exec.pos.TXID), uint64(exec.pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
+		ltxPath := db.LTXPath(0, minTXID, exec.pos.TXID)
+		ltxErr := NewLTXError("decode", ltxPath, 0, uint64(minTXID), uint64(exec.pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
 		return info, ltxErr
 	}
 	info.offset = dec.Header().WALOffset + dec.Header().WALSize
@@ -2118,9 +2352,7 @@ func (db *DB) applySyncResult(state *syncState, result syncResult) {
 		db.pos.Unlock()
 	}
 	if result.l0FileInfo != nil {
-		db.maxLTXFileInfos.Lock()
-		db.maxLTXFileInfos.m[0] = result.l0FileInfo
-		db.maxLTXFileInfos.Unlock()
+		db.recordMaxLTXFile(0, result.l0FileInfo)
 	}
 }
 
@@ -2164,10 +2396,7 @@ func (db *DB) applySyncExecutor(exec *syncExecutor, notify bool) {
 	}
 
 	if exec.l0FileInfo != nil {
-		db.maxLTXFileInfos.Lock()
-		info := *exec.l0FileInfo
-		db.maxLTXFileInfos.m[0] = &info
-		db.maxLTXFileInfos.Unlock()
+		db.recordMaxLTXFile(0, exec.l0FileInfo)
 	}
 
 	db.mu.Lock()
@@ -2215,7 +2444,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 			s.reason = info.reason
 		})
 
-	filename := db.LTXPath(0, txID, txID)
+	minTXID := txID
+	filename := db.LTXPath(0, minTXID, txID)
 
 	logArgs := []any{
 		"txid", txID.String(),
@@ -2398,7 +2628,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		Flags:     ltx.HeaderFlagNoChecksum,
 		PageSize:  uint32(db.pageSize),
 		Commit:    commit,
-		MinTXID:   txID,
+		MinTXID:   minTXID,
 		MaxTXID:   txID,
 		Timestamp: timestamp.UnixMilli(),
 		WALOffset: info.offset,
@@ -2524,12 +2754,16 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	}
 
 	result.synced = true
-	result.l0FileInfo = &ltx.FileInfo{
-		Level:     0,
-		MinTXID:   txID,
-		MaxTXID:   txID,
-		CreatedAt: time.Now(),
-		Size:      enc.N(),
+	// The initial image goes directly to L9. All later files, including
+	// checkpoint-boundary images, advance the L0 compaction cache.
+	if txID > 1 {
+		result.l0FileInfo = &ltx.FileInfo{
+			Level:     0,
+			MinTXID:   txID,
+			MaxTXID:   txID,
+			CreatedAt: time.Now(),
+			Size:      enc.N(),
+		}
 	}
 
 	encPos := enc.PostApplyPos()
@@ -2710,10 +2944,7 @@ func (db *DB) checkpoint(ctx context.Context, mode string, state *syncState) err
 	db.pos.value = &pos
 	db.pos.Unlock()
 	if exec.l0FileInfo != nil {
-		db.maxLTXFileInfos.Lock()
-		info := *exec.l0FileInfo
-		db.maxLTXFileInfos.m[0] = &info
-		db.maxLTXFileInfos.Unlock()
+		db.recordMaxLTXFile(0, exec.l0FileInfo)
 	}
 	return nil
 }
@@ -3108,16 +3339,16 @@ func (db *DB) snapshotWALEndOffset(pos ltx.Pos) (int64, error) {
 		return WALHeaderSize, nil
 	}
 
-	ltxPath := db.LTXPath(0, pos.TXID, pos.TXID)
-	f, err := os.Open(ltxPath)
+	f, minTXID, err := db.openLevel0Anchor(pos.TXID)
 	if err != nil {
-		return 0, NewLTXError("open", ltxPath, 0, uint64(pos.TXID), uint64(pos.TXID), err)
+		return 0, err
 	}
 	defer func() { _ = f.Close() }()
 
 	dec := ltx.NewDecoder(f)
 	if err := dec.DecodeHeader(); err != nil {
-		return 0, NewLTXError("decode", ltxPath, 0, uint64(pos.TXID), uint64(pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
+		ltxPath := db.LTXPath(0, minTXID, pos.TXID)
+		return 0, NewLTXError("decode", ltxPath, 0, uint64(minTXID), uint64(pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
 	}
 
 	// Compare WAL headers. If the WAL was restarted since this LTX file was
@@ -3272,8 +3503,8 @@ func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
 	return offset, maxOffset - offset
 }
 
-// Compact performs a compaction of the LTX file at the previous level into dstLevel.
-// Returns metadata for the published file even if cleanup fails. Returns
+// Compact compacts LTX files at the previous level into dstLevel.
+// Returns metadata for the last published file even if cleanup fails. Returns
 // ErrNoCompaction if no new files are available to be compacted.
 func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
 	if err := db.checkStartupReady(); err != nil {
@@ -3308,9 +3539,7 @@ func (db *DB) Snapshot(ctx context.Context) (info *ltx.FileInfo, err error) {
 		return info, err
 	}
 
-	db.maxLTXFileInfos.Lock()
-	db.maxLTXFileInfos.m[SnapshotLevel] = info
-	db.maxLTXFileInfos.Unlock()
+	db.recordMaxLTXFile(SnapshotLevel, info)
 
 	return info, nil
 }
@@ -3663,13 +3892,33 @@ func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 	return h.Sum64(), exec.pos, nil
 }
 
+// recordMaxLTXFile is the single writer for the maxLTXFileInfos cache.
+// It enforces two invariants:
+//   - Never cache an empty snapshot level (MaxTXID == 0), which would starve
+//     leveled compaction before the base snapshot finishes uploading to L9.
+//   - Never regress MaxTXID, since db.Snapshot and uploadLTXFile write L9
+//     concurrently without mutual serialization (resets clear the map).
+//
+// The info is copied so callers may reuse their pointer.
+func (db *DB) recordMaxLTXFile(level int, info *ltx.FileInfo) {
+	if info == nil || (level == SnapshotLevel && info.MaxTXID == 0) {
+		return
+	}
+	db.maxLTXFileInfos.Lock()
+	defer db.maxLTXFileInfos.Unlock()
+	if cur, ok := db.maxLTXFileInfos.m[level]; ok && info.MaxTXID < cur.MaxTXID {
+		return
+	}
+	cp := *info
+	db.maxLTXFileInfos.m[level] = &cp
+}
+
 // MaxLTXFileInfo returns the metadata for the last LTX file in a level.
 // If cached, it will returned the local copy. Otherwise, it fetches from the replica.
 func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, error) {
 	db.maxLTXFileInfos.Lock()
-	defer db.maxLTXFileInfos.Unlock()
-
 	info, ok := db.maxLTXFileInfos.m[level]
+	db.maxLTXFileInfos.Unlock()
 	if ok {
 		return *info, nil
 	}
@@ -3679,7 +3928,7 @@ func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, erro
 		return ltx.FileInfo{}, fmt.Errorf("cannot determine L%d max ltx file for %q: %w", level, db.Path(), err)
 	}
 
-	db.maxLTXFileInfos.m[level] = &remoteInfo
+	db.recordMaxLTXFile(level, &remoteInfo)
 	return remoteInfo, nil
 }
 
@@ -3736,6 +3985,10 @@ type RestoreOptions struct {
 	// IntegrityCheck specifies the level of integrity checking after restore.
 	// Zero value (IntegrityCheckNone) skips the check for backward compatibility.
 	IntegrityCheck IntegrityCheckMode
+
+	// OnRestored runs once before entering follow mode. It is called for both
+	// full restore and crash-recovery resume paths.
+	OnRestored func() error
 }
 
 // NewRestoreOptions returns a new instance of RestoreOptions with defaults.
@@ -3816,6 +4069,16 @@ var (
 	compactionVerifyErrorCounterVec = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "litestream_compaction_verify_error_count",
 		Help: "Number of post-compaction verification failures",
+	}, []string{"db"})
+	// Local LTX file metrics
+	localLTXFilesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "litestream_ltx_files",
+		Help: "Total number of LTX files in local metadata directory",
+	}, []string{"db"})
+
+	localLTXBytesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "litestream_ltx_bytes",
+		Help: "Total size of LTX files in local metadata directory",
 	}, []string{"db"})
 )
 
