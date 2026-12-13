@@ -6,7 +6,10 @@ from __future__ import annotations
 import math
 import pathlib
 import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -122,6 +125,33 @@ class LibraryCoverTests(unittest.TestCase):
                 A1_MINI_MAX_MM,
                 f"Generated STL {axis}={dim:.2f} mm exceeds Bambu A1 mini 180 mm limit",
             )
+
+    @unittest.skipUnless(shutil.which("openscad") is not None, "openscad not installed")
+    def test_openscad_strict_validation_all_presets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            echo_out = pathlib.Path(tmp) / "check.echo"
+            for preset in (*PRESETS.keys(), "custom"):
+                res = subprocess.run(
+                    [
+                        "openscad",
+                        "--check-parameters=true",
+                        "--check-parameter-ranges=true",
+                        "--hardwarnings",
+                        "-o", str(echo_out),
+                        "-D", 'pose="print"',
+                        "-D", 'part="base"',
+                        "-D", f'device_preset="{preset}"',
+                        str(SCAD_PATH),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"Strict OpenSCAD validation failed for preset={preset}:\n{res.stderr}",
+                )
+                self.assertNotIn("WARNING:", res.stderr, f"Warnings for preset={preset}:\n{res.stderr}")
 
 
 if __name__ == "__main__":

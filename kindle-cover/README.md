@@ -101,6 +101,23 @@ in at [`stl/kindle_paperwhite_13th_gen_library_cover.stl`](stl/kindle_paperwhite
   first, then press-fit or glue a 6 × 1.5 mm neodymium magnet into the circular
   pocket on the inside of the front cover.
 
+## Declared clearances & tuning (`profile_measured = false`)
+
+The default clearances in `library_cover.scad` are **declared defaults** for a
+0.4 mm nozzle (not yet measured on your specific printer/filament):
+
+| Parameter | Default | Controls |
+|---|---|---|
+| `clearance_close` | `0.25 mm` | Per-side clearance inside the e-reader cradle |
+| `clearance_slide` | `0.30 mm` | Radial clearance inside the vertical print-in-place hinge barrels |
+| `hinge_clear_z` | `0.35 mm` | Vertical air gap between alternating hinge knuckles |
+| `clearance_press` | `0.20 mm` | Diametral clearance on the 6 mm magnet pocket |
+| `xy_expansion` | `0.00 mm` | Global per-side horizontal expansion compensation |
+
+If the first test print feels slightly tight on the hinges or cradle, bump
+`xy_expansion=0.05` (or adjust `clearance_slide` / `clearance_close` directly
+via `-D`) and set `profile_measured = true` once dialed in.
+
 ## Tests
 
 ```bash
