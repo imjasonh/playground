@@ -181,6 +181,13 @@ impl DurableObject for RunCoordinatorDo {
                 self.save_state(&coord).await?;
                 Response::from_json(&action)
             }
+            (Method::Post, "/internal/grace") => {
+                let triggers = coord.check_grace_windows(now_ms);
+                if !triggers.is_empty() {
+                    self.save_state(&coord).await?;
+                }
+                Response::from_json(&triggers)
+            }
             (Method::Get, "/internal/metrics") => {
                 let snap = coord.metrics_snapshot(now_ms);
                 Response::from_json(&snap)
@@ -351,6 +358,22 @@ async fn handle_fetch(mut req: Request, env: Env, ctx: Context) -> Result<Respon
     match (method, path.as_str()) {
         (Method::Get, "/health") => Response::ok("ok"),
         (Method::Get, "/v1/metrics") => {
+            let mut grace_init = RequestInit::new();
+            grace_init.with_method(Method::Post);
+            if let Ok(grace_req) =
+                Request::new_with_init("https://do.internal/internal/grace", &grace_init)
+            {
+                if let Ok(mut grace_resp) = stub.fetch_with_request(grace_req).await {
+                    if let Ok(triggers) = grace_resp.json::<Vec<AggregateTrigger>>().await {
+                        for trigger in triggers {
+                            let env_clone = env.clone();
+                            ctx.wait_until(async move {
+                                let _ = run_outer_aggregation(&env_clone, trigger).await;
+                            });
+                        }
+                    }
+                }
+            }
             stub.fetch_with_str("https://do.internal/internal/metrics")
                 .await
         }

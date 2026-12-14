@@ -109,7 +109,23 @@ pub fn staleness_weight(current_step: u32, base_step: u32) -> Option<f32> {
     Some(1.0 / ((1 + tau) as f32))
 }
 
-/// Coordinate-wise staleness-weighted trimmed mean across contributor deltas.
+/// Decoupled DiLoCo dynamic token-weighted merging factor:
+/// `w_i = max(1, tokens_processed_i) / (1 + tau_i)` for `tau_i <= MAX_STALENESS_TAU`.
+///
+/// Allows heterogeneous learners (fast desktop GPUs vs. slower laptops/phones)
+/// to contribute proportionally to the actual tokens they processed without
+/// synchronizing speeds.
+pub fn effective_delta_weight(
+    current_step: u32,
+    base_step: u32,
+    tokens_processed: u64,
+) -> Option<f32> {
+    let stale = staleness_weight(current_step, base_step)?;
+    let tok = (tokens_processed.max(1) as f64) / 1024.0;
+    Some((tok as f32) * stale)
+}
+
+/// Coordinate-wise token- and staleness-weighted trimmed mean across contributor deltas.
 ///
 /// When `values.len() >= 4`, trims the single lowest and single highest values
 /// before computing the weighted average, rejecting corrupted or Byzantine
@@ -162,7 +178,7 @@ pub async fn aggregate_chunked<R: ChunkReader>(
     let mut active_deltas: Vec<(&DeltaRef, f32)> = Vec::new();
     let mut rejected_stale = 0usize;
     for d in &req.deltas {
-        if let Some(w) = staleness_weight(req.current_step, d.base_step) {
+        if let Some(w) = effective_delta_weight(req.current_step, d.base_step, d.tokens_processed) {
             active_deltas.push((d, w));
         } else {
             rejected_stale += 1;
@@ -383,6 +399,17 @@ mod tests {
             "patch[0]={}",
             patch[0]
         );
+    }
+
+    #[test]
+    fn token_weighted_merging_favors_faster_learners_proportionally() {
+        let w_fast = effective_delta_weight(5, 5, 4096).unwrap();
+        let w_slow = effective_delta_weight(5, 5, 1024).unwrap();
+        assert!((w_fast / w_slow - 4.0).abs() < 1e-5);
+
+        let mut samples = vec![(0.20, w_fast), (0.00, w_slow)];
+        let merged = trimmed_weighted_mean(&mut samples);
+        assert!((merged - 0.16).abs() < 1e-5, "got {merged}");
     }
 
     fn futures_block_on<F: std::future::Future>(fut: F) -> F::Output {

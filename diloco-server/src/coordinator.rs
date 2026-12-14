@@ -16,14 +16,32 @@ use crate::config::{ModelConfig, RecipeConfig};
 pub const LEASE_TIMEOUT_MS: u64 = 5 * 60 * 1000;
 /// Timeout after which an in-flight outer aggregation lock expires (2 minutes).
 pub const AGGREGATION_LOCK_TIMEOUT_MS: u64 = 2 * 60 * 1000;
-/// Outer aggregation quorum for `main` branch (`K = 16`).
+/// Outer aggregation target quorum for `main` branch (`K = 16`).
 pub const MAIN_AGGREGATION_K: usize = 16;
-/// Outer aggregation quorum for `canary` branch (`K = 4`).
+/// Outer aggregation target quorum for `canary` branch (`K = 4`).
 pub const CANARY_AGGREGATION_K: usize = 4;
+/// Minimum Decoupled DiLoCo quorum for `main` before the adaptive grace window starts.
+pub const MAIN_MIN_QUORUM: usize = 4;
+/// Minimum Decoupled DiLoCo quorum for `canary` before the adaptive grace window starts.
+pub const CANARY_MIN_QUORUM: usize = 2;
+/// Default adaptive grace window (15 seconds) once `min_quorum` is met.
+pub const DEFAULT_GRACE_WINDOW_MS: u64 = 15_000;
+/// Lower bound for adaptive grace window (5 seconds).
+pub const MIN_GRACE_WINDOW_MS: u64 = 5_000;
+/// Upper bound for adaptive grace window (45 seconds).
+pub const MAX_GRACE_WINDOW_MS: u64 = 45_000;
 /// Default canary traffic share (10%).
 pub const CANARY_TRAFFIC_PERCENT: u64 = 10;
 /// Default statistical noise margin (bpb drop per Mtok) required to promote a canary.
 pub const DEFAULT_NOISE_MARGIN_BPB_PER_MTOK: f64 = 0.0005;
+
+fn default_min_quorum() -> usize {
+    1
+}
+
+fn default_grace_window_ms() -> u64 {
+    DEFAULT_GRACE_WINDOW_MS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +69,14 @@ pub struct TrackState {
     pub pending_deltas: Vec<DeltaRef>,
     #[serde(default)]
     pub aggregating_since_ms: Option<u64>,
+    #[serde(default = "default_min_quorum")]
+    pub min_quorum: usize,
+    #[serde(default)]
+    pub quorum_reached_at_ms: Option<u64>,
+    #[serde(default = "default_grace_window_ms")]
+    pub grace_window_ms: u64,
+    #[serde(default)]
+    pub last_commit_at_ms: Option<u64>,
     pub total_tokens: u64,
     pub latest_val_bpb: f32,
     pub k_quorum: usize,
@@ -113,7 +139,9 @@ pub struct CommitResponse {
     pub accepted: bool,
     pub track: BranchTrack,
     pub pending_count: usize,
+    pub min_quorum: usize,
     pub k_quorum: usize,
+    pub grace_window_ms: u64,
     pub trigger: Option<AggregateTrigger>,
 }
 
@@ -195,6 +223,10 @@ pub struct MetricsSnapshot {
     pub main_step: u32,
     pub main_tokens: u64,
     pub main_val_bpb: f32,
+    pub main_pending_deltas: usize,
+    pub main_min_quorum: usize,
+    pub main_k_quorum: usize,
+    pub main_grace_window_ms: u64,
     pub main_recipe: RecipeConfig,
     pub active_nodes: usize,
     pub canary: Option<CanaryComparison>,
@@ -240,6 +272,10 @@ impl CoordinatorState {
                 momentum_r2_key: None,
                 pending_deltas: Vec::new(),
                 aggregating_since_ms: None,
+                min_quorum: if is_tiny { 2 } else { MAIN_MIN_QUORUM },
+                quorum_reached_at_ms: None,
+                grace_window_ms: DEFAULT_GRACE_WINDOW_MS,
+                last_commit_at_ms: None,
                 total_tokens: 0,
                 latest_val_bpb: initial_bpb,
                 k_quorum: if is_tiny { 4 } else { MAIN_AGGREGATION_K },
@@ -252,6 +288,10 @@ impl CoordinatorState {
                 momentum_r2_key: None,
                 pending_deltas: Vec::new(),
                 aggregating_since_ms: None,
+                min_quorum: if is_tiny { 1 } else { CANARY_MIN_QUORUM },
+                quorum_reached_at_ms: None,
+                grace_window_ms: DEFAULT_GRACE_WINDOW_MS,
+                last_commit_at_ms: None,
                 total_tokens: 0,
                 latest_val_bpb: initial_bpb,
                 k_quorum: if is_tiny { 2 } else { CANARY_AGGREGATION_K },
@@ -379,10 +419,24 @@ impl CoordinatorState {
                 accepted: false,
                 track: lease.track,
                 pending_count: track_state.pending_deltas.len(),
+                min_quorum: track_state.min_quorum,
                 k_quorum: track_state.k_quorum,
+                grace_window_ms: track_state.grace_window_ms,
                 trigger: None,
             });
         }
+
+        // Adapt grace window from observed inter-arrival cadence (EMA of 2x inter-arrival).
+        if let Some(prev_ms) = track_state.last_commit_at_ms {
+            let dt = now_ms.saturating_sub(prev_ms);
+            if dt > 0 {
+                let target = dt
+                    .saturating_mul(2)
+                    .clamp(MIN_GRACE_WINDOW_MS, MAX_GRACE_WINDOW_MS);
+                track_state.grace_window_ms = ((track_state.grace_window_ms * 3) + target) / 4;
+            }
+        }
+        track_state.last_commit_at_ms = Some(now_ms);
 
         track_state.total_tokens = track_state
             .total_tokens
@@ -399,14 +453,58 @@ impl CoordinatorState {
         });
 
         let pending_count = track_state.pending_deltas.len();
+        let min_quorum = track_state.min_quorum;
         let k_quorum = track_state.k_quorum;
+        let grace_window_ms = track_state.grace_window_ms;
+
+        if pending_count >= min_quorum && track_state.quorum_reached_at_ms.is_none() {
+            track_state.quorum_reached_at_ms = Some(now_ms);
+        }
+
+        let trigger = Self::maybe_trigger_track(track_state, now_ms);
+
+        Ok(CommitResponse {
+            accepted: true,
+            track: lease.track,
+            pending_count,
+            min_quorum,
+            k_quorum,
+            grace_window_ms,
+            trigger,
+        })
+    }
+
+    /// Check both tracks for elapsed Decoupled DiLoCo adaptive grace windows so
+    /// stragglers or low traffic never stall outer progress.
+    pub fn check_grace_windows(&mut self, now_ms: u64) -> Vec<AggregateTrigger> {
+        let mut triggers = Vec::new();
+        if let Some(t) = Self::maybe_trigger_track(&mut self.main, now_ms) {
+            triggers.push(t);
+        }
+        if let Some(t) = Self::maybe_trigger_track(&mut self.canary, now_ms) {
+            triggers.push(t);
+        }
+        triggers
+    }
+
+    fn maybe_trigger_track(track_state: &mut TrackState, now_ms: u64) -> Option<AggregateTrigger> {
         let lock_active = track_state
             .aggregating_since_ms
             .is_some_and(|ts| now_ms.saturating_sub(ts) < AGGREGATION_LOCK_TIMEOUT_MS);
-        let trigger = if pending_count >= k_quorum && !lock_active {
+        if lock_active {
+            return None;
+        }
+        let pending = track_state.pending_deltas.len();
+        let full_quorum = pending >= track_state.k_quorum;
+        let grace_elapsed = pending >= track_state.min_quorum
+            && track_state
+                .quorum_reached_at_ms
+                .is_some_and(|t0| now_ms.saturating_sub(t0) >= track_state.grace_window_ms);
+
+        if full_quorum || grace_elapsed {
             track_state.aggregating_since_ms = Some(now_ms);
             Some(AggregateTrigger {
-                track: lease.track,
+                track: track_state.track,
                 current_step: track_state.step,
                 outer_lr: track_state.recipe.outer_lr,
                 outer_momentum: track_state.recipe.outer_momentum,
@@ -416,15 +514,7 @@ impl CoordinatorState {
             })
         } else {
             None
-        };
-
-        Ok(CommitResponse {
-            accepted: true,
-            track: lease.track,
-            pending_count,
-            k_quorum,
-            trigger,
-        })
+        }
     }
 }
 
@@ -456,6 +546,12 @@ impl CoordinatorState {
                 .pending_deltas
                 .retain(|d| !req.consumed_lease_ids.iter().any(|id| id == &d.lease_id));
         }
+        track_state.quorum_reached_at_ms =
+            if track_state.pending_deltas.len() >= track_state.min_quorum {
+                Some(now_ms)
+            } else {
+                None
+            };
         if let Some(bpb) = req.eval_val_bpb {
             if bpb.is_finite() && bpb > 0.0 {
                 track_state.latest_val_bpb = bpb;
@@ -667,6 +763,10 @@ impl CoordinatorState {
             main_step: self.main.step,
             main_tokens: self.main.total_tokens,
             main_val_bpb: self.main.latest_val_bpb,
+            main_pending_deltas: self.main.pending_deltas.len(),
+            main_min_quorum: self.main.min_quorum,
+            main_k_quorum: self.main.k_quorum,
+            main_grace_window_ms: self.main.grace_window_ms,
             main_recipe: self.main.recipe.clone(),
             active_nodes,
             canary: self.compare_canary(),
@@ -856,5 +956,62 @@ mod tests {
         assert_eq!(state.main.pending_deltas.len(), 1);
         assert_eq!(state.main.pending_deltas[0].lease_id, leases[4].lease_id);
         assert!(state.main.aggregating_since_ms.is_none());
+    }
+
+    #[test]
+    fn adaptive_grace_window_triggers_aggregation_at_min_quorum() {
+        let mut state = CoordinatorState::new(ModelConfig::tiny_demo());
+        assert_eq!(state.main.min_quorum, 2);
+        assert_eq!(state.main.k_quorum, 4);
+
+        let l1 = state.issue_lease(
+            1_000,
+            &LeaseRequest {
+                worker_id: "fast-gpu".into(),
+            },
+        );
+        let l2 = state.issue_lease(
+            1_000,
+            &LeaseRequest {
+                worker_id: "slow-laptop".into(),
+            },
+        );
+
+        let c1 = state
+            .commit_delta(
+                2_000,
+                &CommitRequest {
+                    lease_id: l1.lease_id,
+                    tokens_processed: 4096,
+                    val_bpb_before: 2.8,
+                    val_bpb_after: 2.72,
+                },
+            )
+            .unwrap();
+        assert!(c1.trigger.is_none());
+
+        // 2nd commit reaches min_quorum (2) but not target k_quorum (4): starts grace window.
+        let c2 = state
+            .commit_delta(
+                4_000,
+                &CommitRequest {
+                    lease_id: l2.lease_id,
+                    tokens_processed: 1024,
+                    val_bpb_before: 2.8,
+                    val_bpb_after: 2.75,
+                },
+            )
+            .unwrap();
+        assert!(c2.trigger.is_none());
+        assert!(state.main.quorum_reached_at_ms.is_some());
+
+        // Before grace window elapses: no trigger.
+        assert!(state.check_grace_windows(4_000 + 1_000).is_empty());
+
+        // Once adaptive grace window elapses: triggers aggregation with the 2 ready deltas.
+        let grace = state.main.grace_window_ms;
+        let triggers = state.check_grace_windows(4_000 + grace);
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].deltas.len(), 2);
     }
 }
