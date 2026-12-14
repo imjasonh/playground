@@ -1,0 +1,99 @@
+//! Browser Wasm bindings for `../diloco`.
+//!
+//! Built with `cargo build --no-default-features --features browser-wasm --target wasm32-unknown-unknown`.
+
+use wasm_bindgen::prelude::*;
+
+use crate::config::{ModelConfig, RecipeConfig};
+use crate::model::Model;
+
+#[wasm_bindgen]
+pub struct BrowserTrainer {
+    base_weights: Vec<f32>,
+    model: Model,
+    current_step: u32,
+}
+
+#[wasm_bindgen]
+impl BrowserTrainer {
+    #[wasm_bindgen(constructor)]
+    pub fn new(preset: &str, seed: u64) -> Result<BrowserTrainer, JsValue> {
+        let cfg = match preset {
+            "production_65m" => ModelConfig::production_65m(),
+            _ => ModelConfig::tiny_demo(),
+        };
+        let model = Model::new_deterministic(cfg, seed).map_err(|e| JsValue::from_str(&e))?;
+        let base_weights = model.weights.clone();
+        Ok(Self {
+            base_weights,
+            model,
+            current_step: 0,
+        })
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.model.param_count()
+    }
+
+    pub fn export_base_checkpoint(&self) -> Vec<u8> {
+        self.model.encode_base_checkpoint(0)
+    }
+
+    pub fn load_base_checkpoint(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
+        let step = self
+            .model
+            .load_base_checkpoint(bytes)
+            .map_err(|e| JsValue::from_str(&e))?;
+        self.base_weights = self.model.weights.clone();
+        self.current_step = step;
+        Ok(step)
+    }
+
+    pub fn apply_patch(&mut self, patch_bytes: &[u8]) -> Result<u32, JsValue> {
+        let step = self
+            .model
+            .apply_patch(&self.base_weights, patch_bytes)
+            .map_err(|e| JsValue::from_str(&e))?;
+        self.current_step = step;
+        Ok(step)
+    }
+
+    /// Execute `recipe.inner_steps` local steps on `train_tokens` (uint16 LE bytes)
+    /// and return a JSON summary `{ stats, delta_base64_len }` while storing the
+    /// latest `int8` delta for upload.
+    pub fn run_round(
+        &mut self,
+        step: u32,
+        train_tokens: &[u16],
+        val_tokens: &[u16],
+        recipe_json: &str,
+        bytes_per_token: f32,
+    ) -> Result<Vec<u8>, JsValue> {
+        let recipe: RecipeConfig =
+            serde_json::from_str(recipe_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let (_stats, delta) = self
+            .model
+            .run_local_round(step, train_tokens, val_tokens, &recipe, bytes_per_token)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(delta)
+    }
+
+    pub fn evaluate_val_bpb(&self, val_tokens: &[u16], bytes_per_token: f32) -> f32 {
+        self.model.evaluate_val_bpb(val_tokens, bytes_per_token)
+    }
+
+    pub fn generate_text(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        temperature: f32,
+        seed: u64,
+    ) -> String {
+        let prompt_tokens: Vec<u16> = prompt.bytes().map(|b| b as u16).collect();
+        let out = self
+            .model
+            .generate_tokens(&prompt_tokens, max_new_tokens, temperature, seed);
+        let bytes: Vec<u8> = out.into_iter().map(|t| (t & 0xff) as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Crowdsourced Self-Improving DiLoCo</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Crowdsourced Self-Improving DiLoCo</h1>
+        <div class="subtitle">
+          Browser WebGPU + OPFS + int8 pseudo-gradients · Cloudflare DO/R2 · Autonomous Canary Autoresearch
+        </div>
+      </div>
+      <div class="toolbar">
+        <input id="worker-url" type="text" value="https://diloco.imjasonh.workers.dev" placeholder="Worker URL (clear for local simulator)" />
+        <button id="btn-connect">Connect</button>
+        <button id="toggle-contribute" class="primary">Start Contributing Compute</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="stats-grid">
+        <div class="card">
+          <div class="stat-label">Validation val_bpb</div>
+          <div class="stat-val" id="stat-bpb">—</div>
+          <div class="muted" id="stat-step">Step —</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">Total Tokens Trained</div>
+          <div class="stat-val" id="stat-tokens">—</div>
+          <div class="muted">FineWeb-Edu shards</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">Active Browser Nodes</div>
+          <div class="stat-val" id="stat-nodes">—</div>
+          <div class="muted" id="cap-webgpu">Checking WebGPU…</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">Local Rounds Contributed</div>
+          <div class="stat-val" id="stat-local-rounds">0</div>
+          <div class="muted" id="cap-wasm">Initializing worker…</div>
+        </div>
+      </section>
+
+      <section class="two-col">
+        <div class="card">
+          <h2>Live Global val_bpb Curve</h2>
+          <svg id="bpb-chart" viewBox="0 0 640 210" width="100%" height="210"></svg>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Canary Autoresearch Tracker (90/10 Split)</span>
+            <button id="btn-resolve-canary">Run Cron Ratchet</button>
+          </h2>
+          <div id="canary-box"></div>
+        </div>
+      </section>
+
+      <section class="two-col">
+        <div class="card">
+          <h2>Winning Recipe Commit Log</h2>
+          <div id="recipe-log"></div>
+        </div>
+        <div class="card">
+          <h2>Active Main Recipe (recipe.json)</h2>
+          <pre id="active-recipe">{}</pre>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Checkpoint Time-Lapse &amp; Local Playground</h2>
+        <div class="toolbar">
+          <input id="prompt-input" type="text" value="The transformer learns" />
+          <button id="btn-generate">Compare Milestones</button>
+        </div>
+        <div id="milestone-list" class="milestone-grid"></div>
+      </section>
+
+      <section class="card">
+        <h2>Contributor Worker Log</h2>
+        <div id="event-log"></div>
+      </section>
+    </main>
+
+    <script type="module" src="./src/app.mjs"></script>
+  </body>
+</html>

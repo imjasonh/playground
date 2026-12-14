@@ -24,6 +24,8 @@ playground/
 ├── cloudrun-sqlite/       # Go: SQLite on a Litestream replica for Cloud Run (VFS, Terraform, Cloud Run simulator)
 ├── gcp/                   # shared GitHub Workload Identity pool for Cloud Run deploys and Chrome Web Store publishing (not an app)
 ├── cold-climb/            # touch-first two-handle arcade game (JS + Node tests)
+├── diloco/                # crowdsourced self-improving DiLoCo browser contributor + live telemetry UI (OPFS + JS + Node tests)
+├── diloco-server/         # Rust Cloudflare Worker (DO/R2/Cron) + model core + chunked outer aggregator + offline autoresearch harness (not a Pages app)
 ├── droneski/              # FPV drone filming a downhill skier (JS + three.js + Node tests)
 ├── chrome-ai/             # chat with Chrome's built-in on-device model (Prompt API; JS + Node tests)
 ├── chrome-extension/      # Chrome extension (not a Pages app)
@@ -103,6 +105,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `artillery/` | yes | Turn-based artillery duel; JS modules, npm scripts, tests |
 | `cold-climb/` | yes | Touch-first arcade game; JS modules, npm scripts, tests |
 | `chrome-ai/` | yes | Chat with Chrome's built-in model through the Prompt API; JS modules, vendored marked and DOMPurify, tests |
+| `diloco/` | yes | Crowdsourced self-improving DiLoCo browser contributor + dashboard; OPFS, Web Worker, JS modules, Node tests |
 | `droneski/` | yes | FPV drone / downhill skier game; JS modules, vendored three.js, tests |
 | `esp-flash/` | yes | Web Serial / WebUSB ESP32 flasher; JS modules, vendored esptool-js, tests |
 | `kubescheduler-the-game/` | yes | Kubernetes scheduler game; JS modules, npm scripts, tests |
@@ -162,6 +165,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `uatu-pg/` | no | Rust library (PostgreSQL v3 simulator for uatu clusters); no `index.html` |
 | `uatu-k8s/` | no | Go library (deterministic in-memory Kubernetes API server for uatu clusters); no `index.html` |
 | `mapvelopes/` | no | Rust Cloudflare Worker; no `index.html` |
+| `diloco-server/` | no | Rust Cloudflare Worker (DO/R2/Cron) + model core + chunked outer aggregator + offline autoresearch harness for `diloco/`; no `index.html` |
 | `rails-server/` | no | Rust Cloudflare Worker (Durable Object) + Wasm engine + AI simulator for `rails/`; no `index.html` |
 | `its-not-jaws/` | no | Cursor SDK knower/guesser guessing harness; no `index.html` |
 | `nethack-agent/` | no | Cursor SDK terminal-game harness; no `index.html` |
