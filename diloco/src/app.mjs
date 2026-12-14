@@ -30,6 +30,8 @@ const state = {
   client: new LiveCoordinatorClient(DEFAULT_WORKER_URL),
   worker: null,
   contributing: false,
+  loopRunning: false,
+  cancelRetryWait: null,
   inFlightUpload: null,
   genSeq: 1,
   milestoneOutputs: new Map(),
@@ -119,15 +121,55 @@ function renderCurve(telemetry) {
   const w = 640;
   const h = 210;
   const pad = { top: 18, right: 20, bottom: 28, left: 48 };
-  const minBpb = Math.min(...pts.map((p) => p.val_bpb)) - 0.05;
-  const maxBpb = Math.max(...pts.map((p) => p.val_bpb)) + 0.05;
-  const maxTok = Math.max(1, ...pts.map((p) => p.total_tokens));
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
 
-  const xOf = (tok) => pad.left + (tok / maxTok) * (w - pad.left - pad.right);
+  const rawMinBpb = Math.min(...pts.map((p) => p.val_bpb));
+  const rawMaxBpb = Math.max(...pts.map((p) => p.val_bpb));
+  const bpbPad = Math.max(0.05, (rawMaxBpb - rawMinBpb) * 0.08);
+  const minBpb = Math.max(0, rawMinBpb - bpbPad);
+  const maxBpb = rawMaxBpb + bpbPad;
+  const midBpb = (minBpb + maxBpb) / 2;
+
+  const minTok = Math.min(...pts.map((p) => p.total_tokens));
+  const maxTok = Math.max(...pts.map((p) => p.total_tokens));
+  const tokSpan = maxTok - minTok;
+
+  const xOf = (p, idx) => {
+    if (tokSpan > 0) {
+      return pad.left + ((p.total_tokens - minTok) / tokSpan) * plotW;
+    }
+    if (pts.length > 1) {
+      return pad.left + (idx / (pts.length - 1)) * plotW;
+    }
+    return pad.left + plotW / 2;
+  };
   const yOf = (bpb) =>
-    pad.top + ((maxBpb - bpb) / Math.max(1e-4, maxBpb - minBpb)) * (h - pad.top - pad.bottom);
+    pad.top + ((maxBpb - bpb) / Math.max(1e-4, maxBpb - minBpb)) * plotH;
+
+  const midY = pad.top + plotH / 2;
+  const firstStep = pts[0].step;
+  const lastStep = pts[pts.length - 1].step;
+  const stepRangeLabel =
+    firstStep === lastStep ? `Step ${lastStep}` : `Steps ${firstStep}–${lastStep}`;
 
   const nodes = [
+    makeSvgEl("line", {
+      x1: pad.left,
+      y1: pad.top,
+      x2: w - pad.right,
+      y2: pad.top,
+      stroke: "#1e293b",
+      "stroke-dasharray": "3 3",
+    }),
+    makeSvgEl("line", {
+      x1: pad.left,
+      y1: midY,
+      x2: w - pad.right,
+      y2: midY,
+      stroke: "#1e293b",
+      "stroke-dasharray": "3 3",
+    }),
     makeSvgEl("line", {
       x1: pad.left,
       y1: h - pad.bottom,
@@ -142,11 +184,34 @@ function renderCurve(telemetry) {
       y2: h - pad.bottom,
       stroke: "#334155",
     }),
-    makeSvgEl("text", { x: 6, y: pad.top + 6, fill: "#94a3b8", "font-size": 11 }, maxBpb.toFixed(2)),
+    makeSvgEl("text", { x: 6, y: pad.top + 4, fill: "#94a3b8", "font-size": 11 }, maxBpb.toFixed(2)),
+    makeSvgEl("text", { x: 6, y: midY + 4, fill: "#64748b", "font-size": 11 }, midBpb.toFixed(2)),
     makeSvgEl("text", { x: 6, y: h - pad.bottom, fill: "#94a3b8", "font-size": 11 }, minBpb.toFixed(2)),
     makeSvgEl(
       "text",
-      { x: w - pad.right - 56, y: h - 6, fill: "#94a3b8", "font-size": 11 },
+      { x: pad.left, y: h - 6, fill: "#94a3b8", "font-size": 11 },
+      `${fmtNum(minTok)} tok`
+    ),
+    makeSvgEl(
+      "text",
+      {
+        x: pad.left + plotW / 2,
+        y: h - 6,
+        fill: "#64748b",
+        "font-size": 11,
+        "text-anchor": "middle",
+      },
+      stepRangeLabel
+    ),
+    makeSvgEl(
+      "text",
+      {
+        x: w - pad.right,
+        y: h - 6,
+        fill: "#94a3b8",
+        "font-size": 11,
+        "text-anchor": "end",
+      },
       `${fmtNum(maxTok)} tok`
     ),
   ];
@@ -155,20 +220,40 @@ function renderCurve(telemetry) {
     const d = pts
       .map(
         (p, i) =>
-          `${i === 0 ? "M" : "L"}${xOf(p.total_tokens).toFixed(1)},${yOf(p.val_bpb).toFixed(1)}`
+          `${i === 0 ? "M" : "L"}${xOf(p, i).toFixed(1)},${yOf(p.val_bpb).toFixed(1)}`
       )
       .join(" ");
     nodes.push(
-      makeSvgEl("path", { d, fill: "none", stroke: "#38bdf8", "stroke-width": 2.5 })
+      makeSvgEl("path", {
+        d,
+        fill: "none",
+        stroke: "#38bdf8",
+        "stroke-width": 2.2,
+        "stroke-linejoin": "round",
+      })
     );
   }
 
-  for (const p of pts) {
+  if (pts.length <= 40) {
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      nodes.push(
+        makeSvgEl("circle", {
+          cx: xOf(p, i).toFixed(1),
+          cy: yOf(p.val_bpb).toFixed(1),
+          r: 3,
+          fill: "#38bdf8",
+        })
+      );
+    }
+  } else {
+    const lastIdx = pts.length - 1;
+    const last = pts[lastIdx];
     nodes.push(
       makeSvgEl("circle", {
-        cx: xOf(p.total_tokens).toFixed(1),
-        cy: yOf(p.val_bpb).toFixed(1),
-        r: 3.5,
+        cx: xOf(last, lastIdx).toFixed(1),
+        cy: yOf(last.val_bpb).toFixed(1),
+        r: 4,
         fill: "#38bdf8",
       })
     );
@@ -513,25 +598,30 @@ async function runOneRound() {
 
   // Decoupled DiLoCo: overlap delta upload/commit with the next compute round.
   const uploadTask = (async () => {
-    const uploadRes = await state.client.uploadDelta(
-      lease.delta_upload_url,
-      roundResult.deltaBytes
-    );
-    const commitRes = await state.client.commitDelta({
-      lease_id: lease.lease_id,
-      track: lease.track,
-      tokens_processed: roundResult.tokensProcessed,
-      val_bpb_before: roundResult.valBpbBefore,
-      val_bpb_after: roundResult.valBpbAfter,
-    });
-    const minQ = commitRes.min_quorum ?? 1;
-    const shareMsg = commitRes.contributor
-      ? `, share ${commitRes.contributor.share_pct.toFixed(2)}% (#${commitRes.contributor.rank})`
-      : "";
-    logEvent(
-      `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, val_bpb ${roundResult.valBpbBefore.toFixed(3)}→${roundResult.valBpbAfter.toFixed(3)}, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${shareMsg})`
-    );
-    await refreshMetrics();
+    try {
+      const uploadRes = await state.client.uploadDelta(
+        lease.delta_upload_url,
+        roundResult.deltaBytes
+      );
+      const commitRes = await state.client.commitDelta({
+        lease_id: lease.lease_id,
+        track: lease.track,
+        tokens_processed: roundResult.tokensProcessed,
+        val_bpb_before: roundResult.valBpbBefore,
+        val_bpb_after: roundResult.valBpbAfter,
+      });
+      const minQ = commitRes.min_quorum ?? 1;
+      const shareMsg = commitRes.contributor
+        ? `, share ${commitRes.contributor.share_pct.toFixed(2)}% (#${commitRes.contributor.rank})`
+        : "";
+      logEvent(
+        `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, val_bpb ${roundResult.valBpbBefore.toFixed(3)}→${roundResult.valBpbAfter.toFixed(3)}, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${shareMsg})`
+      );
+      await refreshMetrics();
+    } catch (err) {
+      setConnectionStatus(false, err.message);
+      logEvent(`Background upload/commit failed (continuing): ${err.message}`);
+    }
   })();
 
   if (state.inFlightUpload) {
@@ -540,27 +630,68 @@ async function runOneRound() {
   state.inFlightUpload = uploadTask;
 }
 
+function waitForRetry(delayMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+      }
+      state.cancelRetryWait = null;
+      resolve();
+    };
+    const onOnline = () => {
+      logEvent("Network back online — resuming contribution immediately.");
+      finish();
+    };
+    const timer = setTimeout(finish, delayMs);
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline, { once: true });
+    }
+    state.cancelRetryWait = finish;
+  });
+}
+
 async function contributeLoop() {
-  while (state.contributing) {
-    try {
-      await runOneRound();
-    } catch (err) {
-      setConnectionStatus(false, err.message);
-      logEvent(`Round failed: ${err.message}`);
-      state.contributing = false;
-      el("toggle-contribute").textContent = "Start Contributing Compute";
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 400));
+  if (state.loopRunning) {
+    return;
   }
-  if (state.inFlightUpload) {
-    try {
-      await state.inFlightUpload;
-    } catch (err) {
-      setConnectionStatus(false, err.message);
-      logEvent(`Background commit failed: ${err.message}`);
+  state.loopRunning = true;
+  let consecutiveFailures = 0;
+
+  try {
+    while (state.contributing) {
+      try {
+        await runOneRound();
+        if (consecutiveFailures > 0) {
+          consecutiveFailures = 0;
+          setConnectionStatus(true);
+          logEvent("Connection recovered — contributing normally.");
+        }
+        await waitForRetry(400);
+      } catch (err) {
+        consecutiveFailures += 1;
+        const backoffMs = Math.min(30_000, 1000 * 2 ** (consecutiveFailures - 1));
+        const backoffSec = (backoffMs / 1000).toFixed(0);
+        setConnectionStatus(
+          false,
+          `${err.message} — retrying in ${backoffSec}s (attempt #${consecutiveFailures})`
+        );
+        logEvent(`Round failed (retrying in ${backoffSec}s): ${err.message}`);
+        await waitForRetry(backoffMs);
+      }
     }
-    state.inFlightUpload = null;
+    if (state.inFlightUpload) {
+      await state.inFlightUpload;
+      state.inFlightUpload = null;
+    }
+  } finally {
+    state.loopRunning = false;
   }
 }
 
@@ -589,6 +720,8 @@ function init() {
       : "Start Contributing Compute";
     if (state.contributing) {
       contributeLoop();
+    } else if (state.cancelRetryWait) {
+      state.cancelRetryWait();
     }
   });
 
