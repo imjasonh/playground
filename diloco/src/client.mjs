@@ -10,6 +10,16 @@ async function readErrorBody(res) {
   }
 }
 
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+async function fetchWithTimeout(url, options = {}) {
+  const init = { ...options };
+  if (!init.signal && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    init.signal = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);
+  }
+  return fetch(url, init);
+}
+
 export class LiveCoordinatorClient {
   constructor(baseUrl) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
@@ -17,7 +27,7 @@ export class LiveCoordinatorClient {
 
   async getMetrics(workerId = null) {
     const query = workerId ? `?worker_id=${encodeURIComponent(workerId)}` : "";
-    const res = await fetch(`${this.baseUrl}/v1/metrics${query}`);
+    const res = await fetchWithTimeout(`${this.baseUrl}/v1/metrics${query}`);
     if (!res.ok) {
       throw new Error(`GET /v1/metrics failed (${res.status})${await readErrorBody(res)}`);
     }
@@ -25,7 +35,7 @@ export class LiveCoordinatorClient {
   }
 
   async requestLease(workerId) {
-    const res = await fetch(`${this.baseUrl}/v1/lease`, {
+    const res = await fetchWithTimeout(`${this.baseUrl}/v1/lease`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ worker_id: workerId }),
@@ -40,7 +50,7 @@ export class LiveCoordinatorClient {
     const url = uploadPath.startsWith("http")
       ? uploadPath
       : `${this.baseUrl}${uploadPath}`;
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: "PUT",
       headers: { "Content-Type": "application/octet-stream" },
       body: deltaBytes,
@@ -52,7 +62,7 @@ export class LiveCoordinatorClient {
   }
 
   async commitDelta(payload) {
-    const res = await fetch(`${this.baseUrl}/v1/commit`, {
+    const res = await fetchWithTimeout(`${this.baseUrl}/v1/commit`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -65,7 +75,7 @@ export class LiveCoordinatorClient {
 
   async fetchArtifact(path) {
     const url = path.startsWith("http") ? path : `${this.baseUrl}${path}`;
-    const res = await fetch(url);
+    const res = await fetchWithTimeout(url);
     if (!res.ok) {
       throw new Error(`GET ${path} failed (${res.status})${await readErrorBody(res)}`);
     }
@@ -73,7 +83,7 @@ export class LiveCoordinatorClient {
   }
 
   async triggerCron(forceResolve = false) {
-    const res = await fetch(`${this.baseUrl}/v1/cron`, {
+    const res = await fetchWithTimeout(`${this.baseUrl}/v1/cron`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force_resolve: forceResolve }),
