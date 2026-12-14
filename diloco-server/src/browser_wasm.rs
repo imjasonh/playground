@@ -58,6 +58,22 @@ impl BrowserTrainer {
         Ok(step)
     }
 
+    pub fn restore_base_weights_warm(&mut self) -> Result<(), JsValue> {
+        self.model
+            .restore_weights_warm(&self.base_weights)
+            .map_err(|e| JsValue::from_str(&e))?;
+        self.current_step = 0;
+        Ok(())
+    }
+
+    pub fn inner_step_count(&self) -> u32 {
+        self.model.inner_step_count
+    }
+
+    pub fn streaming_fragments(&self) -> usize {
+        self.model.config.num_layers + 1
+    }
+
     /// Execute `recipe.inner_steps` local steps on `train_tokens` (uint16 LE bytes)
     /// and return a JSON summary `{ stats, delta_base64_len }` while storing the
     /// latest `int8` delta for upload.

@@ -8,15 +8,18 @@ export class BrowserTrainer {
     evaluate_val_bpb(val_tokens: Uint16Array | number[], bytes_per_token: number): number;
     export_base_checkpoint(): Uint8Array;
     generate_text(prompt: string, max_new_tokens: number, temperature: number, seed: bigint): string;
+    inner_step_count(): number;
     load_base_checkpoint(bytes: Uint8Array | number[]): number;
     constructor(preset: string, seed: bigint);
     param_count(): number;
+    restore_base_weights_warm(): void;
     /**
      * Execute `recipe.inner_steps` local steps on `train_tokens` (uint16 LE bytes)
      * and return a JSON summary `{ stats, delta_base64_len }` while storing the
      * latest `int8` delta for upload.
      */
     run_round(step: number, train_tokens: Uint16Array | number[], val_tokens: Uint16Array | number[], recipe_json: string, bytes_per_token: number): Uint8Array;
+    streaming_fragments(): number;
 }
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
@@ -28,10 +31,13 @@ export interface InitOutput {
     readonly browsertrainer_evaluate_val_bpb: (a: number, b: number, c: number, d: number) => number;
     readonly browsertrainer_export_base_checkpoint: (a: number) => [number, number];
     readonly browsertrainer_generate_text: (a: number, b: number, c: number, d: number, e: number, f: bigint) => [number, number];
+    readonly browsertrainer_inner_step_count: (a: number) => number;
     readonly browsertrainer_load_base_checkpoint: (a: number, b: number, c: number) => [number, number, number];
     readonly browsertrainer_new: (a: number, b: number, c: bigint) => [number, number, number];
     readonly browsertrainer_param_count: (a: number) => number;
+    readonly browsertrainer_restore_base_weights_warm: (a: number) => [number, number];
     readonly browsertrainer_run_round: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly browsertrainer_streaming_fragments: (a: number) => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

@@ -15,6 +15,7 @@ pub mod coordinator;
 pub mod corpus;
 pub mod model;
 pub mod quant;
+pub mod streaming;
 
 #[cfg(all(target_arch = "wasm32", feature = "worker"))]
 pub mod worker_do;

@@ -55,5 +55,7 @@ pub fn candidate_recipe() -> RecipeConfig {
         outer_lr: 0.7,
         outer_momentum: 0.9,
         shard_difficulty_mix: 0.5,
+        warm_inner_optimizer: true,
+        interleaved_fragments: true,
     }
 }
