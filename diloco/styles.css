@@ -42,10 +42,10 @@ header h1 {
   gap: 0.6rem;
 }
 
-.demo-banner {
-  background: rgba(245, 158, 11, 0.16);
-  border-bottom: 1px solid rgba(251, 191, 36, 0.5);
-  color: #fde68a;
+.error-banner {
+  background: rgba(239, 68, 68, 0.16);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.55);
+  color: #fecaca;
   padding: 0.75rem 1.5rem;
   display: flex;
   flex-wrap: wrap;
@@ -55,13 +55,18 @@ header h1 {
   font-size: 0.875rem;
 }
 
-.demo-banner[hidden] {
+.error-banner[hidden] {
   display: none;
 }
 
-.demo-banner strong {
-  color: #fbbf24;
+.error-banner strong {
+  color: #f87171;
   margin-right: 0.5rem;
+}
+
+.pill-err {
+  background: rgba(239, 68, 68, 0.2);
+  color: #f87171;
 }
 
 .subtitle {
