@@ -212,3 +212,27 @@ pre {
 
 .log-row { padding: 0.2rem 0; border-bottom: 1px solid #162032; }
 .muted { color: var(--muted); font-size: 0.85rem; }
+
+.leaderboard-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.leaderboard-table th,
+.leaderboard-table td {
+  text-align: left;
+  padding: 0.45rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.leaderboard-table th {
+  color: var(--muted);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.leaderboard-row-me {
+  background: rgba(56, 189, 248, 0.1);
+}

@@ -22,8 +22,9 @@ export class LiveCoordinatorClient {
     this.baseUrl = baseUrl.replace(/\/$/, "");
   }
 
-  async getMetrics() {
-    const res = await fetch(`${this.baseUrl}/v1/metrics`);
+  async getMetrics(workerId = null) {
+    const query = workerId ? `?worker_id=${encodeURIComponent(workerId)}` : "";
+    const res = await fetch(`${this.baseUrl}/v1/metrics${query}`);
     if (!res.ok) {
       throw new Error(`GET /v1/metrics failed: ${res.status}`);
     }
@@ -181,9 +182,33 @@ export class LocalSimulatorClient {
       { tag: "v1.1", step: 6, total_tokens: 74_000_000, val_bpb: 2.18, patch_r2_key: "models/main/delta_6.bin" },
       { tag: "v1.2", step: 12, total_tokens: 148_500_000, val_bpb: 1.94, patch_r2_key: "models/main/delta_12.bin" },
     ];
+    this.leaseOwners = new Map();
+    this.contributors = new Map([
+      ["node-a91f0c", { worker_id: "node-a91f0c", rounds_committed: 42, tokens_processed: 52_400_000, last_seen_ms: Date.now() - 45_000 }],
+      ["node-3c8e21", { worker_id: "node-3c8e21", rounds_committed: 31, tokens_processed: 38_100_000, last_seen_ms: Date.now() - 120_000 }],
+      ["node-7b2d44", { worker_id: "node-7b2d44", rounds_committed: 19, tokens_processed: 22_900_000, last_seen_ms: Date.now() - 210_000 }],
+    ]);
   }
 
-  async getMetrics() {
+  _rankedLeaderboard() {
+    const sorted = [...this.contributors.values()].sort(
+      (a, b) => b.tokens_processed - a.tokens_processed || a.worker_id.localeCompare(b.worker_id)
+    );
+    const sumContrib = sorted.reduce((acc, c) => acc + c.tokens_processed, 0);
+    const total = Math.max(sumContrib, this.mainTokens);
+    return sorted.map((c, idx) => ({
+      rank: idx + 1,
+      worker_id: c.worker_id,
+      rounds_committed: c.rounds_committed,
+      tokens_processed: c.tokens_processed,
+      share_pct: total > 0 ? (c.tokens_processed / total) * 100 : 0,
+      last_seen_ms: c.last_seen_ms,
+    }));
+  }
+
+  async getMetrics(workerId = null) {
+    const ranked = this._rankedLeaderboard();
+    const me = workerId ? ranked.find((e) => e.worker_id === workerId) || null : null;
     return {
       model_version: "v1",
       param_count: 65_069_760,
@@ -196,6 +221,9 @@ export class LocalSimulatorClient {
       main_grace_window_ms: 15_000,
       main_recipe: { ...this.mainRecipe },
       active_nodes: this.activeNodes,
+      total_contributors: ranked.length,
+      leaderboard: ranked.slice(0, 20),
+      me,
       canary: this.canary ? { ...this.canary } : null,
       telemetry: [...this.telemetry],
       recipe_log: [...this.recipeLog],
@@ -208,8 +236,10 @@ export class LocalSimulatorClient {
     const isCanary = this.canary && seq % 10 === 0;
     const track = isCanary ? "canary" : "main";
     const shardId = isCanary ? seq * 2 + 1 : seq * 2;
+    const leaseId = `sim-lease-${String(seq).padStart(6, "0")}`;
+    this.leaseOwners.set(leaseId, workerId);
     return {
-      lease_id: `sim-lease-${String(seq).padStart(6, "0")}`,
+      lease_id: leaseId,
       worker_id: workerId,
       track,
       base_step: this.mainStep,
@@ -233,7 +263,9 @@ export class LocalSimulatorClient {
     }
     // Synthetic uint16 shard
     const tokens = new Uint16Array(256);
-    for (let i = 0; i < tokens.length; i++) tokens[i] = (i * 17 + 31) % 256;
+    for (let i = 0; i < tokens.length; i++) {
+      tokens[i] = (i * 17 + 31) % 256;
+    }
     return new Uint8Array(tokens.buffer);
   }
 
@@ -243,6 +275,19 @@ export class LocalSimulatorClient {
 
   async commitDelta(payload) {
     const tokens = payload.tokens_processed || 131_072;
+    const owner = this.leaseOwners.get(payload.lease_id) || "node-anon";
+    this.leaseOwners.delete(payload.lease_id);
+    const prev = this.contributors.get(owner) || {
+      worker_id: owner,
+      rounds_committed: 0,
+      tokens_processed: 0,
+      last_seen_ms: Date.now(),
+    };
+    prev.rounds_committed += 1;
+    prev.tokens_processed += tokens;
+    prev.last_seen_ms = Date.now();
+    this.contributors.set(owner, prev);
+
     const gain = Math.max(0.002, (payload.val_bpb_before - payload.val_bpb_after) * 0.25);
     if (this.canary && payload.track === "canary") {
       this.pendingCanary++;
@@ -251,7 +296,8 @@ export class LocalSimulatorClient {
       if (this.canary.canary_tokens_window >= 20_000_000) {
         this.canary.ready_to_resolve = true;
       }
-      return { accepted: true, track: "canary", pending_count: this.pendingCanary, k_quorum: 4 };
+      const contributor = this._rankedLeaderboard().find((e) => e.worker_id === owner) || null;
+      return { accepted: true, track: "canary", pending_count: this.pendingCanary, min_quorum: 2, k_quorum: 4, contributor };
     }
     this.pendingMain++;
     this.mainTokens += tokens * 16;
@@ -270,7 +316,8 @@ export class LocalSimulatorClient {
     if (this.canary) {
       this.canary.main_tokens_window += tokens * 16;
     }
-    return { accepted: true, track: "main", pending_count: this.pendingMain, k_quorum: 16 };
+    const contributor = this._rankedLeaderboard().find((e) => e.worker_id === owner) || null;
+    return { accepted: true, track: "main", pending_count: this.pendingMain, min_quorum: 4, k_quorum: 16, contributor };
   }
 
   async resolveCanary() {

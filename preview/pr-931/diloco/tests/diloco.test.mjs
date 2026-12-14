@@ -80,9 +80,14 @@ test("LocalSimulatorClient completes lease, delta upload, commit, and canary rat
     val_bpb_after: 1.91,
   });
   assert.equal(commit.accepted, true);
+  assert.equal(commit.contributor.worker_id, "test-worker");
+  assert.equal(commit.contributor.rounds_committed, 1);
+  assert.ok(commit.contributor.share_pct > 0);
 
   const resolved = await sim.resolveCanary();
   assert.equal(resolved.outcome, "promoted");
-  const m1 = await sim.getMetrics();
+  const m1 = await sim.getMetrics("test-worker");
   assert.equal(m1.main_step, m0.main_step + 1);
+  assert.equal(m1.me.worker_id, "test-worker");
+  assert.ok(m1.leaderboard.length >= 4);
 });
