@@ -30,6 +30,8 @@ const state = {
   client: new LiveCoordinatorClient(DEFAULT_WORKER_URL),
   worker: null,
   contributing: false,
+  loopRunning: false,
+  cancelRetryWait: null,
   inFlightUpload: null,
   genSeq: 1,
   milestoneOutputs: new Map(),
@@ -596,25 +598,30 @@ async function runOneRound() {
 
   // Decoupled DiLoCo: overlap delta upload/commit with the next compute round.
   const uploadTask = (async () => {
-    const uploadRes = await state.client.uploadDelta(
-      lease.delta_upload_url,
-      roundResult.deltaBytes
-    );
-    const commitRes = await state.client.commitDelta({
-      lease_id: lease.lease_id,
-      track: lease.track,
-      tokens_processed: roundResult.tokensProcessed,
-      val_bpb_before: roundResult.valBpbBefore,
-      val_bpb_after: roundResult.valBpbAfter,
-    });
-    const minQ = commitRes.min_quorum ?? 1;
-    const shareMsg = commitRes.contributor
-      ? `, share ${commitRes.contributor.share_pct.toFixed(2)}% (#${commitRes.contributor.rank})`
-      : "";
-    logEvent(
-      `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, val_bpb ${roundResult.valBpbBefore.toFixed(3)}→${roundResult.valBpbAfter.toFixed(3)}, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${shareMsg})`
-    );
-    await refreshMetrics();
+    try {
+      const uploadRes = await state.client.uploadDelta(
+        lease.delta_upload_url,
+        roundResult.deltaBytes
+      );
+      const commitRes = await state.client.commitDelta({
+        lease_id: lease.lease_id,
+        track: lease.track,
+        tokens_processed: roundResult.tokensProcessed,
+        val_bpb_before: roundResult.valBpbBefore,
+        val_bpb_after: roundResult.valBpbAfter,
+      });
+      const minQ = commitRes.min_quorum ?? 1;
+      const shareMsg = commitRes.contributor
+        ? `, share ${commitRes.contributor.share_pct.toFixed(2)}% (#${commitRes.contributor.rank})`
+        : "";
+      logEvent(
+        `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, val_bpb ${roundResult.valBpbBefore.toFixed(3)}→${roundResult.valBpbAfter.toFixed(3)}, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${shareMsg})`
+      );
+      await refreshMetrics();
+    } catch (err) {
+      setConnectionStatus(false, err.message);
+      logEvent(`Background upload/commit failed (continuing): ${err.message}`);
+    }
   })();
 
   if (state.inFlightUpload) {
@@ -623,27 +630,68 @@ async function runOneRound() {
   state.inFlightUpload = uploadTask;
 }
 
+function waitForRetry(delayMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+      }
+      state.cancelRetryWait = null;
+      resolve();
+    };
+    const onOnline = () => {
+      logEvent("Network back online — resuming contribution immediately.");
+      finish();
+    };
+    const timer = setTimeout(finish, delayMs);
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline, { once: true });
+    }
+    state.cancelRetryWait = finish;
+  });
+}
+
 async function contributeLoop() {
-  while (state.contributing) {
-    try {
-      await runOneRound();
-    } catch (err) {
-      setConnectionStatus(false, err.message);
-      logEvent(`Round failed: ${err.message}`);
-      state.contributing = false;
-      el("toggle-contribute").textContent = "Start Contributing Compute";
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 400));
+  if (state.loopRunning) {
+    return;
   }
-  if (state.inFlightUpload) {
-    try {
-      await state.inFlightUpload;
-    } catch (err) {
-      setConnectionStatus(false, err.message);
-      logEvent(`Background commit failed: ${err.message}`);
+  state.loopRunning = true;
+  let consecutiveFailures = 0;
+
+  try {
+    while (state.contributing) {
+      try {
+        await runOneRound();
+        if (consecutiveFailures > 0) {
+          consecutiveFailures = 0;
+          setConnectionStatus(true);
+          logEvent("Connection recovered — contributing normally.");
+        }
+        await waitForRetry(400);
+      } catch (err) {
+        consecutiveFailures += 1;
+        const backoffMs = Math.min(30_000, 1000 * 2 ** (consecutiveFailures - 1));
+        const backoffSec = (backoffMs / 1000).toFixed(0);
+        setConnectionStatus(
+          false,
+          `${err.message} — retrying in ${backoffSec}s (attempt #${consecutiveFailures})`
+        );
+        logEvent(`Round failed (retrying in ${backoffSec}s): ${err.message}`);
+        await waitForRetry(backoffMs);
+      }
     }
-    state.inFlightUpload = null;
+    if (state.inFlightUpload) {
+      await state.inFlightUpload;
+      state.inFlightUpload = null;
+    }
+  } finally {
+    state.loopRunning = false;
   }
 }
 
@@ -672,6 +720,8 @@ function init() {
       : "Start Contributing Compute";
     if (state.contributing) {
       contributeLoop();
+    } else if (state.cancelRetryWait) {
+      state.cancelRetryWait();
     }
   });
 
