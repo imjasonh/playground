@@ -76,7 +76,6 @@ function makeFakeWasm() {
   let rounds = 0;
 
   class BrowserTrainer {
-    constructor() {}
     load_base_checkpoint() {
       loads += 1;
       return 0;
