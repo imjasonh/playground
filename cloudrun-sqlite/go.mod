@@ -9,7 +9,7 @@ require (
 	github.com/benbjohnson/litestream v0.5.20
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/fsouza/fake-gcs-server v1.47.3
-	github.com/mattn/go-sqlite3 v1.14.54
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/prometheus/client_golang v1.25.0
 	github.com/psanford/sqlite3vfs v0.0.0-20260519004904-f9180fa2acc9
 	github.com/sethvargo/go-envconfig v1.4.3

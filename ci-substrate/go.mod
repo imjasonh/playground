@@ -9,7 +9,7 @@ require (
 	github.com/container-storage-interface/spec v1.14.0
 	github.com/google/uuid v1.6.0
 	github.com/hanwen/go-fuse/v2 v2.12.1
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/sethvargo/go-envconfig v1.4.3
 	go.ate.dev/substrate v1.0.1
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.73.0

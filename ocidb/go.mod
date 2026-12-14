@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/google/go-containerregistry v0.22.1
 	github.com/imjasonh/playground/wehadababyitsaboy/go v0.0.0
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	github.com/values-conflict/go-sqlite-fdw v0.0.0
