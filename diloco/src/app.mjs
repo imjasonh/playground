@@ -1,6 +1,9 @@
 // Public Live Dashboard & Browser Contributor UI for Self-Improving DiLoCo.
+// Connects directly to the Cloudflare Worker (`diloco-server`) and runs real
+// Rust Wasm training + real autoregressive inference from R2 checkpoints.
+// Fails loudly whenever the backend or Wasm runtime encounters an error.
 
-import { LiveCoordinatorClient, LocalSimulatorClient } from "./client.mjs";
+import { LiveCoordinatorClient } from "./client.mjs";
 
 export const DEFAULT_WORKER_URL = "https://diloco.imjasonh.workers.dev";
 
@@ -23,12 +26,12 @@ function loadOrCreateWorkerId() {
 }
 
 const state = {
-  mode: "live", // "live" | "sim"
   workerUrl: DEFAULT_WORKER_URL,
   client: new LiveCoordinatorClient(DEFAULT_WORKER_URL),
   worker: null,
   contributing: false,
   inFlightUpload: null,
+  genSeq: 1,
   workerId: typeof window !== "undefined" ? loadOrCreateWorkerId() : "node-local0",
   metrics: null,
 };
@@ -78,6 +81,27 @@ function logEvent(msg) {
   log.prepend(row);
   while (log.children.length > 40) {
     log.lastChild.remove();
+  }
+}
+
+function setConnectionStatus(ok, errorMessage = "") {
+  const pill = el("mode-pill");
+  const banner = el("error-banner");
+  const detail = el("error-banner-detail");
+  if (pill) {
+    if (ok) {
+      pill.className = "pill pill-good";
+      pill.textContent = "LIVE WORKER";
+    } else {
+      pill.className = "pill pill-err";
+      pill.textContent = "BACKEND ERROR";
+    }
+  }
+  if (banner) {
+    banner.hidden = ok;
+  }
+  if (detail && !ok) {
+    detail.textContent = errorMessage || `Could not reach ${state.workerUrl}`;
   }
 }
 
@@ -213,6 +237,31 @@ function renderLeaderboard(m) {
   box.replaceChildren(table);
 }
 
+function renderMilestoneCards(milestones, outputsByTag = null) {
+  const msEl = el("milestone-list");
+  if (!msEl) {
+    return;
+  }
+  if (!milestones || milestones.length === 0) {
+    msEl.replaceChildren(makeEl("p", "muted", "No saved milestone checkpoints yet."));
+    return;
+  }
+  const cards = milestones.map((ms) => {
+    const card = makeEl("div", "milestone-card");
+    const head = makeEl("div", "milestone-head");
+    head.append(
+      makeEl("strong", "", ms.tag),
+      makeEl("span", "", `Step ${Number(ms.step)} · ${Number(ms.val_bpb).toFixed(2)} bpb`)
+    );
+    const outputText =
+      outputsByTag?.get(ms.tag) ??
+      'Click "Compare Milestones" to run real Wasm inference on this R2 checkpoint.';
+    card.append(head, makeEl("p", "sample-text", outputText));
+    return card;
+  });
+  msEl.replaceChildren(...cards);
+}
+
 function renderMetrics(m) {
   state.metrics = m;
   el("stat-bpb").textContent = Number(m.main_val_bpb).toFixed(4);
@@ -302,37 +351,18 @@ function renderMetrics(m) {
     logEl.replaceChildren(...items);
   }
 
-  const msEl = el("milestone-list");
-  const prompt = el("prompt-input").value || "The transformer learns";
-  const cards = (m.milestones || []).map((ms) => {
-    const card = makeEl("div", "milestone-card");
-    const head = makeEl("div", "milestone-head");
-    head.append(
-      makeEl("strong", "", ms.tag),
-      makeEl("span", "", `Step ${Number(ms.step)} · ${Number(ms.val_bpb).toFixed(2)} bpb`)
-    );
-    card.append(head, makeEl("p", "sample-text", sampleGenerationForBpb(prompt, ms.val_bpb)));
-    return card;
-  });
-  msEl.replaceChildren(...cards);
-}
-
-function sampleGenerationForBpb(prompt, bpb) {
-  if (bpb > 2.6) {
-    return `${prompt} thq zrm a-e on.. xk 01 wq mmm [untrained random init]`;
-  }
-  if (bpb > 2.1) {
-    return `${prompt} patterns in language and predicts common words across short windows.`;
-  }
-  return `${prompt} structured reasoning from crowdsourced WebGPU nodes using int8 pseudo-gradients and autonomous canary recipes.`;
+  renderMilestoneCards(m.milestones);
 }
 
 async function refreshMetrics() {
   try {
     const m = await state.client.getMetrics(state.workerId);
+    setConnectionStatus(true);
     renderMetrics(m);
   } catch (err) {
-    logEvent(`Metrics refresh error: ${err.message}`);
+    setConnectionStatus(false, err.message);
+    logEvent(`Backend error: ${err.message}`);
+    throw err;
   }
 }
 
@@ -349,14 +379,78 @@ function checkWorkerHasBase(version) {
   });
 }
 
+async function generateFromCheckpoint(version, patchKey, isBase, prompt) {
+  const hasBase = await checkWorkerHasBase(version);
+  const baseUrl = `/v1/artifacts/models/base_${version}.bin`;
+  const [baseBytes, patchBytes] = await Promise.all([
+    hasBase ? Promise.resolve(new Uint8Array(0)) : state.client.fetchArtifact(baseUrl),
+    !isBase && patchKey
+      ? state.client.fetchArtifact(`/v1/artifacts/${patchKey}`)
+      : Promise.resolve(new Uint8Array(0)),
+  ]);
+
+  const requestId = state.genSeq++;
+  return new Promise((resolve, reject) => {
+    const onMsg = (ev) => {
+      if (ev.data.type === "generate_complete" && ev.data.requestId === requestId) {
+        state.worker.removeEventListener("message", onMsg);
+        resolve(ev.data.text);
+      } else if (ev.data.type === "generate_error" && ev.data.requestId === requestId) {
+        state.worker.removeEventListener("message", onMsg);
+        reject(new Error(ev.data.message));
+      }
+    };
+    state.worker.addEventListener("message", onMsg);
+    state.worker.postMessage(
+      {
+        type: "generate",
+        requestId,
+        version,
+        baseBytes: baseBytes.buffer,
+        patchBytes: patchBytes.buffer,
+        prompt,
+        maxNewTokens: 80,
+        temperature: 0.7,
+        seed: 42,
+      },
+      [baseBytes.buffer, patchBytes.buffer]
+    );
+  });
+}
+
+async function runMilestoneInference() {
+  if (!state.metrics?.milestones?.length) {
+    logEvent("No milestones loaded yet — connect to the live Worker first.");
+    return;
+  }
+  const prompt = el("prompt-input").value || "The transformer learns";
+  const version = state.metrics.model_version || "tiny-v1";
+  const outputs = new Map();
+  for (const ms of state.metrics.milestones) {
+    outputs.set(ms.tag, "Running real Wasm inference on R2 checkpoint…");
+  }
+  renderMilestoneCards(state.metrics.milestones, outputs);
+
+  for (const ms of state.metrics.milestones) {
+    try {
+      const isBase = ms.step === 0 || ms.patch_r2_key.includes("base_");
+      const text = await generateFromCheckpoint(version, ms.patch_r2_key, isBase, prompt);
+      outputs.set(ms.tag, text);
+    } catch (err) {
+      outputs.set(ms.tag, `Inference failed: ${err.message}`);
+      logEvent(`Milestone ${ms.tag} inference failed: ${err.message}`);
+    }
+    renderMilestoneCards(state.metrics.milestones, outputs);
+  }
+}
+
 async function runOneRound() {
   const lease = await state.client.requestLease(state.workerId);
-  const version = state.metrics?.model_version || "v1";
+  const version = state.metrics?.model_version || "tiny-v1";
   logEvent(
     `Leased ${lease.lease_id} [${lease.track.toUpperCase()}] shard #${lease.shard_id} (H=${lease.recipe.inner_steps}, lr=${lease.recipe.inner_lr})`
   );
 
-  // Only fetch base_<version>.bin over the network on an OPFS cache miss.
   const hasBase = await checkWorkerHasBase(version);
   const [baseBytes, patchBytes, shardBytes, valBytes] = await Promise.all([
     hasBase ? Promise.resolve(new Uint8Array(0)) : state.client.fetchArtifact(lease.base_url),
@@ -391,8 +485,7 @@ async function runOneRound() {
     );
   });
 
-  // Decoupled DiLoCo: overlap delta upload/commit with the next compute round
-  // so browser learners never stall waiting on R2 or outer aggregation.
+  // Decoupled DiLoCo: overlap delta upload/commit with the next compute round.
   const uploadTask = (async () => {
     const uploadRes = await state.client.uploadDelta(
       lease.delta_upload_url,
@@ -410,7 +503,7 @@ async function runOneRound() {
       ? `, share ${commitRes.contributor.share_pct.toFixed(2)}% (#${commitRes.contributor.rank})`
       : "";
     logEvent(
-      `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${shareMsg})`
+      `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, val_bpb ${roundResult.valBpbBefore.toFixed(3)}→${roundResult.valBpbAfter.toFixed(3)}, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${shareMsg})`
     );
     await refreshMetrics();
   })();
@@ -426,6 +519,7 @@ async function contributeLoop() {
     try {
       await runOneRound();
     } catch (err) {
+      setConnectionStatus(false, err.message);
       logEvent(`Round failed: ${err.message}`);
       state.contributing = false;
       el("toggle-contribute").textContent = "Start Contributing Compute";
@@ -437,6 +531,7 @@ async function contributeLoop() {
     try {
       await state.inFlightUpload;
     } catch (err) {
+      setConnectionStatus(false, err.message);
       logEvent(`Background commit failed: ${err.message}`);
     }
     state.inFlightUpload = null;
@@ -452,7 +547,10 @@ function init() {
       if (capWasm) {
         capWasm.textContent = ev.data.wasmLoaded
           ? "Rust Wasm loaded"
-          : "JS/OPFS runtime active";
+          : `Wasm load failed: ${ev.data.wasmError || "unknown"}`;
+      }
+      if (!ev.data.wasmLoaded) {
+        logEvent(`Wasm initialization failed: ${ev.data.wasmError || "unknown"}`);
       }
     }
   });
@@ -483,60 +581,49 @@ function init() {
       }
       await refreshMetrics();
     } catch (err) {
+      setConnectionStatus(false, err.message);
       logEvent(`Cron tick error: ${err.message}`);
     }
   });
 
-  el("btn-connect").addEventListener("click", async () => {
-    const url = el("worker-url").value.trim();
-    if (url) {
-      state.mode = "live";
-      state.workerUrl = url;
-      state.client = new LiveCoordinatorClient(url);
-      logEvent(`Switched to Live Coordinator: ${url}`);
-    } else {
-      state.mode = "sim";
-      state.client = new LocalSimulatorClient();
-      logEvent("Switched to Local Simulator mode");
+  async function connectToUrl(url) {
+    const trimmed = url.trim();
+    if (!trimmed) {
+      setConnectionStatus(false, "Worker URL is required.");
+      logEvent("Connect failed: Worker URL cannot be empty.");
+      return;
     }
-    await refreshMetrics();
+    state.workerUrl = trimmed;
+    state.client = new LiveCoordinatorClient(trimmed);
+    try {
+      await refreshMetrics();
+      logEvent(`Connected to Live Coordinator: ${state.workerUrl}`);
+    } catch {
+      // refreshMetrics already surfaced the error loudly in the banner and log.
+    }
+  }
+
+  el("btn-connect").addEventListener("click", async () => {
+    await connectToUrl(el("worker-url").value);
   });
 
+  const retryBtn = el("btn-retry-live");
+  if (retryBtn) {
+    retryBtn.addEventListener("click", async () => {
+      const target = el("worker-url").value.trim() || DEFAULT_WORKER_URL;
+      el("worker-url").value = target;
+      await connectToUrl(target);
+    });
+  }
+
   el("btn-generate").addEventListener("click", () => {
-    if (state.metrics) {
-      renderMetrics(state.metrics);
-    }
+    runMilestoneInference();
   });
 
   const params = new URLSearchParams(window.location.search);
   const initialUrl = (params.get("worker") ?? el("worker-url").value ?? DEFAULT_WORKER_URL).trim();
   el("worker-url").value = initialUrl;
-  if (initialUrl) {
-    state.mode = "live";
-    state.workerUrl = initialUrl;
-    state.client = new LiveCoordinatorClient(initialUrl);
-  } else {
-    state.mode = "sim";
-    state.workerUrl = "";
-    state.client = new LocalSimulatorClient();
-  }
-
-  state.client
-    .getMetrics(state.workerId)
-    .then((m) => {
-      renderMetrics(m);
-      if (state.mode === "live") {
-        logEvent(`Connected to Live Coordinator: ${state.workerUrl}`);
-      }
-    })
-    .catch(async (err) => {
-      logEvent(
-        `Could not reach ${state.workerUrl} (${err.message}); falling back to Local Simulator`
-      );
-      state.mode = "sim";
-      state.client = new LocalSimulatorClient();
-      await refreshMetrics();
-    });
+  connectToUrl(initialUrl);
 }
 
 if (typeof document !== "undefined") {
