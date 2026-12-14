@@ -221,6 +221,7 @@ pre {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 0.75rem;
+  min-width: 0;
 }
 
 .milestone-head {
@@ -231,9 +232,13 @@ pre {
 }
 
 .sample-text {
-  font-size: 0.85rem;
+  font-size: 0.82rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   color: var(--text);
   margin: 0.5rem 0 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
 }
 
 #event-log {

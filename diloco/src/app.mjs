@@ -32,6 +32,7 @@ const state = {
   contributing: false,
   inFlightUpload: null,
   genSeq: 1,
+  milestoneOutputs: new Map(),
   workerId: typeof window !== "undefined" ? loadOrCreateWorkerId() : "node-local0",
   metrics: null,
 };
@@ -237,7 +238,24 @@ function renderLeaderboard(m) {
   box.replaceChildren(table);
 }
 
-function renderMilestoneCards(milestones, outputsByTag = null) {
+function displayedMilestones(m) {
+  const list = [...(m?.milestones || [])];
+  if (m?.main_patch_r2_key) {
+    const alreadyListed = list.some((ms) => ms.patch_r2_key === m.main_patch_r2_key);
+    if (!alreadyListed) {
+      list.push({
+        tag: "Latest",
+        step: m.main_step,
+        total_tokens: m.main_tokens,
+        val_bpb: m.main_val_bpb,
+        patch_r2_key: m.main_patch_r2_key,
+      });
+    }
+  }
+  return list;
+}
+
+function renderMilestoneCards(milestones, outputsByTag = state.milestoneOutputs) {
   const msEl = el("milestone-list");
   if (!msEl) {
     return;
@@ -351,7 +369,7 @@ function renderMetrics(m) {
     logEl.replaceChildren(...items);
   }
 
-  renderMilestoneCards(m.milestones);
+  renderMilestoneCards(displayedMilestones(m), state.milestoneOutputs);
 }
 
 async function refreshMetrics() {
@@ -419,28 +437,28 @@ async function generateFromCheckpoint(version, patchKey, isBase, prompt) {
 }
 
 async function runMilestoneInference() {
-  if (!state.metrics?.milestones?.length) {
+  const milestones = displayedMilestones(state.metrics);
+  if (milestones.length === 0) {
     logEvent("No milestones loaded yet — connect to the live Worker first.");
     return;
   }
-  const prompt = el("prompt-input").value || "The transformer learns";
+  const prompt = el("prompt-input").value || "Distributed low-communication ";
   const version = state.metrics.model_version || "tiny-v1";
-  const outputs = new Map();
-  for (const ms of state.metrics.milestones) {
-    outputs.set(ms.tag, "Running real Wasm inference on R2 checkpoint…");
+  for (const ms of milestones) {
+    state.milestoneOutputs.set(ms.tag, "Running real Wasm inference on R2 checkpoint…");
   }
-  renderMilestoneCards(state.metrics.milestones, outputs);
+  renderMilestoneCards(milestones, state.milestoneOutputs);
 
-  for (const ms of state.metrics.milestones) {
+  for (const ms of milestones) {
     try {
       const isBase = ms.step === 0 || ms.patch_r2_key.includes("base_");
       const text = await generateFromCheckpoint(version, ms.patch_r2_key, isBase, prompt);
-      outputs.set(ms.tag, text);
+      state.milestoneOutputs.set(ms.tag, text);
     } catch (err) {
-      outputs.set(ms.tag, `Inference failed: ${err.message}`);
+      state.milestoneOutputs.set(ms.tag, `Inference failed: ${err.message}`);
       logEvent(`Milestone ${ms.tag} inference failed: ${err.message}`);
     }
-    renderMilestoneCards(state.metrics.milestones, outputs);
+    renderMilestoneCards(displayedMilestones(state.metrics), state.milestoneOutputs);
   }
 }
 
