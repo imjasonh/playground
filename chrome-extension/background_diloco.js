@@ -5,6 +5,8 @@
 // in the side panel. Keeps all state in chrome.storage.local under "diloco"
 // and survives transient network errors without disabling itself.
 
+import initWasm, { BrowserTrainer } from "./vendor/diloco_wasm/diloco_server.js";
+
 export const DILOCO_ALARM = "diloco-compute";
 export const DILOCO_STORAGE_KEY = "diloco";
 export const DILOCO_WORKER_URL = "https://diloco.imjasonh.workers.dev";
@@ -71,13 +73,12 @@ async function fetchWithTimeout(fetchImpl, url, options = {}) {
 }
 
 async function defaultLoadWasm(api) {
-  const mod = await import("./vendor/diloco_wasm/diloco_server.js");
   const wasmUrl =
     api && api.runtime && typeof api.runtime.getURL === "function"
       ? api.runtime.getURL("vendor/diloco_wasm/diloco_server_bg.wasm")
       : undefined;
-  await mod.default(wasmUrl);
-  return mod;
+  await initWasm(wasmUrl);
+  return { BrowserTrainer };
 }
 
 export function startDiloco(api, deps = {}) {
