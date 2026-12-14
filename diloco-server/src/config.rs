@@ -163,6 +163,10 @@ impl ModelConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Mutable training hyperparameters leased to browser contributors and mutated
 /// by the Tier 2 online `autoresearch` canary controller.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,6 +181,10 @@ pub struct RecipeConfig {
     pub outer_lr: f32,
     pub outer_momentum: f32,
     pub shard_difficulty_mix: f32,
+    #[serde(default = "default_true")]
+    pub warm_inner_optimizer: bool,
+    #[serde(default = "default_true")]
+    pub interleaved_fragments: bool,
 }
 
 impl Default for RecipeConfig {
@@ -192,6 +200,8 @@ impl Default for RecipeConfig {
             outer_lr: 0.7,
             outer_momentum: 0.9,
             shard_difficulty_mix: 0.5,
+            warm_inner_optimizer: true,
+            interleaved_fragments: true,
         }
     }
 }
@@ -213,6 +223,8 @@ impl RecipeConfig {
                 outer_lr: 0.8,
                 outer_momentum: 0.9,
                 shard_difficulty_mix: 0.5,
+                warm_inner_optimizer: true,
+                interleaved_fragments: true,
             }
         } else {
             Self::default()

@@ -356,6 +356,12 @@ async fn handle_fetch(mut req: Request, env: Env, ctx: Context) -> Result<Respon
     let stub = coordinator_stub(&env)?;
 
     match (method, path.as_str()) {
+        (Method::Get, "/") => {
+            let mut resp = Response::empty()?.with_status(302);
+            resp.headers_mut()
+                .set("Location", "https://imjasonh.github.io/playground/diloco/")?;
+            Ok(resp)
+        }
         (Method::Get, "/health") => Response::ok("ok"),
         (Method::Get, "/v1/metrics") => {
             let mut grace_init = RequestInit::new();

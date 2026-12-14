@@ -16,28 +16,28 @@ use crate::quant::{
 
 /// Parameter slice offsets for a single transformer block.
 #[derive(Debug, Clone, Copy)]
-struct LayerOffsets {
-    norm1: usize,
-    wq: usize,
-    wk: usize,
-    wv: usize,
-    wo: usize,
-    norm2: usize,
-    w_gate: usize,
-    w_up: usize,
-    w_down: usize,
+pub struct LayerOffsets {
+    pub norm1: usize,
+    pub wq: usize,
+    pub wk: usize,
+    pub wv: usize,
+    pub wo: usize,
+    pub norm2: usize,
+    pub w_gate: usize,
+    pub w_up: usize,
+    pub w_down: usize,
 }
 
 #[derive(Debug, Clone)]
-struct ParamLayout {
-    embed: usize,
-    layers: Vec<LayerOffsets>,
-    final_norm: usize,
-    total: usize,
+pub struct ParamLayout {
+    pub embed: usize,
+    pub layers: Vec<LayerOffsets>,
+    pub final_norm: usize,
+    pub total: usize,
 }
 
 impl ParamLayout {
-    fn from_config(cfg: &ModelConfig) -> Self {
+    pub fn from_config(cfg: &ModelConfig) -> Self {
         let d = cfg.hidden_dim;
         let kv = cfg.kv_dim();
         let mlp = cfg.mlp_hidden_dim;
@@ -111,7 +111,7 @@ pub struct Model {
     pub weights: Vec<f32>,
     opt_m: Vec<f32>,
     opt_v: Vec<f32>,
-    inner_step_count: u32,
+    pub inner_step_count: u32,
 }
 
 impl Model {
@@ -174,6 +174,10 @@ impl Model {
 
     /// Apply a cumulative `delta_t.bin` (`fp16`) patch on top of `base_weights`
     /// (`theta_t = base_v1 + patch_t`).
+    ///
+    /// Following Streaming DiLoCo ("Warm Inner Optimizers"), this updates only
+    /// model parameters while keeping local AdamW/Lion moment buffers (`opt_m`,
+    /// `opt_v`, `inner_step_count`) intact across outer synchronizations.
     pub fn apply_patch(&mut self, base_weights: &[f32], patch_bytes: &[u8]) -> Result<u32, String> {
         if base_weights.len() != self.weights.len() {
             return Err("base_weights length mismatch".into());
@@ -194,8 +198,17 @@ impl Model {
         {
             *dst = base + p;
         }
-        self.reset_inner_optimizer();
         Ok(hdr.step)
+    }
+
+    /// Restore `base_weights` into `self.weights` without resetting warm inner
+    /// optimizer buffers (used for Step-0 checkpoint inference).
+    pub fn restore_weights_warm(&mut self, base_weights: &[f32]) -> Result<(), String> {
+        if base_weights.len() != self.weights.len() {
+            return Err("base_weights length mismatch".into());
+        }
+        self.weights.copy_from_slice(base_weights);
+        Ok(())
     }
 
     pub fn reset_inner_optimizer(&mut self) {
@@ -1163,5 +1176,37 @@ mod tests {
             generated.contains("sat on the"),
             "expected greedy generation to learn sequence continuation, got: {generated:?}"
         );
+    }
+
+    #[test]
+    fn warm_inner_optimizer_preserved_across_patch_sync() {
+        let cfg = ModelConfig::tiny_demo();
+        let mut model = Model::new_deterministic(cfg, 7).unwrap();
+        let base_w = model.weights.clone();
+        let tokens: Vec<u16> = crate::corpus::VAL_TEXT
+            .as_bytes()
+            .iter()
+            .map(|&b| b as u16)
+            .collect();
+        let recipe = RecipeConfig {
+            inner_lr: 5e-3,
+            inner_steps: 4,
+            ..RecipeConfig::default()
+        };
+        model
+            .run_local_round(0, &tokens, &tokens, &recipe, 1.0)
+            .unwrap();
+        assert_eq!(model.inner_step_count, 4);
+        let m_before = model.opt_m.clone();
+        let v_before = model.opt_v.clone();
+        assert!(v_before.iter().any(|&x| x > 0.0));
+
+        let patch_vec = vec![0.001f32; base_w.len()];
+        let patch_bytes = crate::quant::encode_fp16_blob(crate::quant::MAGIC_PATCH, 1, &patch_vec);
+        let step = model.apply_patch(&base_w, &patch_bytes).unwrap();
+        assert_eq!(step, 1);
+        assert_eq!(model.inner_step_count, 4);
+        assert_eq!(model.opt_m, m_before);
+        assert_eq!(model.opt_v, v_before);
     }
 }
