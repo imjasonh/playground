@@ -10,11 +10,13 @@ import {
   MAGIC_PATCH,
 } from "../src/quant.mjs";
 import { OpfsCheckpointStore } from "../src/opfs.mjs";
-import { LocalSimulatorClient } from "../src/client.mjs";
+import { LiveCoordinatorClient } from "../src/client.mjs";
 
 test("fp16 base and int8 delta wire formats round-trip cleanly", () => {
   const weights = new Float32Array(130);
-  for (let i = 0; i < weights.length; i++) weights[i] = (i - 65) * 0.004;
+  for (let i = 0; i < weights.length; i++) {
+    weights[i] = (i - 65) * 0.004;
+  }
 
   const baseBlob = encodeFp16Blob(MAGIC_BASE, 0, weights);
   const { header, weights: decoded } = decodeFp16Blob(baseBlob, MAGIC_BASE);
@@ -60,34 +62,31 @@ test("OPFS checkpoint store caches base_v1.bin and applies delta_t.bin in-place"
   assert.ok(Math.abs(patched.weights[3] - -0.3) < 0.005);
 });
 
-test("LocalSimulatorClient completes lease, delta upload, commit, and canary ratchet", async () => {
-  const sim = new LocalSimulatorClient();
-  const m0 = await sim.getMetrics();
-  assert.equal(m0.param_count, 65_069_760);
+test("LiveCoordinatorClient sends worker_id and fails loudly on HTTP 500", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, method: init?.method || "GET" });
+    if (String(url).includes("/v1/metrics")) {
+      return new Response(JSON.stringify({ main_step: 2, me: { worker_id: "node-abc123", rank: 1, share_pct: 100 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response("boom", { status: 500 });
+  };
 
-  const lease = await sim.requestLease("test-worker");
-  assert.ok(lease.lease_id.startsWith("sim-lease-"));
+  try {
+    const client = new LiveCoordinatorClient("https://diloco.imjasonh.workers.dev");
+    const m = await client.getMetrics("node-abc123");
+    assert.equal(m.main_step, 2);
+    assert.equal(calls[0].url, "https://diloco.imjasonh.workers.dev/v1/metrics?worker_id=node-abc123");
 
-  const delta = sim.buildLocalDelta(lease.base_step, sim.baseWeights, sim.baseWeights, 3.0);
-  const up = await sim.uploadDelta(lease.delta_upload_url, delta);
-  assert.equal(up.uploaded, true);
-
-  const commit = await sim.commitDelta({
-    lease_id: lease.lease_id,
-    track: lease.track,
-    tokens_processed: 131_072,
-    val_bpb_before: 1.94,
-    val_bpb_after: 1.91,
-  });
-  assert.equal(commit.accepted, true);
-  assert.equal(commit.contributor.worker_id, "test-worker");
-  assert.equal(commit.contributor.rounds_committed, 1);
-  assert.ok(commit.contributor.share_pct > 0);
-
-  const resolved = await sim.resolveCanary();
-  assert.equal(resolved.outcome, "promoted");
-  const m1 = await sim.getMetrics("test-worker");
-  assert.equal(m1.main_step, m0.main_step + 1);
-  assert.equal(m1.me.worker_id, "test-worker");
-  assert.ok(m1.leaderboard.length >= 4);
+    await assert.rejects(
+      () => client.requestLease("node-abc123"),
+      /POST \/v1\/lease failed \(500\): boom/
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
