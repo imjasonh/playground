@@ -7,17 +7,25 @@ on:
   # Useful after bulk-closes where some pull_request closed webhooks were dropped.
   workflow_dispatch: {}
 
-# Production, preview, and cleanup workflows all update the same branch.
-concurrency:
-  group: gh-pages-publish
-  cancel-in-progress: false
-
 permissions:
   contents: write
   pull-requests: read
 
 jobs:
   cleanup:
+    # When a PR is merged into the default branch, deploy.yml runs on the push
+    # to main and already prunes closed-PR previews via prune-orphaned-previews.sh.
+    # Keeping concurrency at the job level ensures skipped runs never enter the
+    # gh-pages-publish concurrency queue (which only holds 1 running + 1 pending
+    # job) and evict/cancel a pending production deploy.
+    if: >-
+      github.event_name != 'pull_request' ||
+      !github.event.pull_request.merged ||
+      github.event.pull_request.base.ref != github.event.repository.default_branch
+    # Production, preview, and cleanup workflows all update the same branch.
+    concurrency:
+      group: gh-pages-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       # The scripts and template used to regenerate the root index live on the
