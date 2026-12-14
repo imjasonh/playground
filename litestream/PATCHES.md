@@ -13,8 +13,6 @@ and make its writes cheaper. Each one is meant for upstream.
 | Commit | Change | Upstream |
 |---|---|---|
 | `bb5a2cdc` | Merge #1293: polls compare remote commits with the installed page index, and synced pages stay in an overlay until a poll installs them | [#1293](https://github.com/benbjohnson/litestream/pull/1293), closed ([#1629](https://github.com/benbjohnson/litestream/pull/1629) merged the unsynced-growth poll fix) |
-| `f59dddd2` | Compare commits by TXID when looking for a shrink | Not proposed |
-| `5d832c37` | Truncate the page index when the database shrinks | Not proposed |
 | `b4dff65e` | Interleaving tests for the VFS | Not proposed |
 | `f9801067` | Keep written pages cached when the poller installs them | Not proposed |
 | `f9b60a91` | `VFS.ConflictCheckInterval`, which skips the conflict-check LIST while a writer's position is fresh | Not proposed; pairs with conditional L0 uploads below |
@@ -83,8 +81,7 @@ listing and upload happens relative to writes, syncs, and reads. Every page
 read is compared with the last version written. The race detector reports
 none of these bugs, because every access happens under the VFS mutex.
 
-- Six named tests replay the races in
-  [What each change covers](#what-each-change-covers).
+- Six named tests replay write-mode poll, compaction, and shrink races.
 - `TestInterleaveRandom` and `TestInterleaveRandomShrink` run 200 random
   schedules each, or 50 with `-short`; the second mixes in transactions that
   shrink the database. To run more, set `LITEVFS_INTERLEAVE_SEEDS`. To replay
@@ -106,33 +103,15 @@ released version and on `main`. Each change covers a different race:
   installed, instead of `f.commit`, which already counts unsynced pages. On
   `main` alone, a poll that races a sync sees a "commit shrink" and replaces
   the whole index with one L0 file's pages. #1293 last merged `main` at
-  `b052aad`, and #1455, #1506, #1478, and #1549 touched `vfs.go` since. The
-  conflicts resolve to #1293's sync semantics and `main`'s L1 handling: a
-  sync doesn't publish the page index or move `pos`, because mixing `main`'s
-  publish-at-sync with #1293's poller makes the poller re-read the writer's
-  own files as a shrink; `pollReplicaClient` takes `pos`, the
-  installed-index high-water mark, and the L1 anchor in one critical
-  section; and `Lock` uses #1549's per-replica `lastSyncedTXID` without
-  moving `pos`.
-- The TXID check: `main` (#1478) ignores an L1 file that ends before the L0
-  position, but when one poll finds two new L1 files and the database grew
-  after the first, the older file's smaller commit still looked like a
-  shrink. The poller replaced the index with those files' pages and dropped
-  every page they don't contain. That takes two L1 compactions between
-  polls; with polls and L1 compactions both every 30 seconds, it happens
-  when they finish in a different order than in the previous period.
-- Shrink truncation: with `auto_vacuum`, a `DELETE` shrinks the database and
-  writes only the pages it changes, and Litestream replicates it as one file
-  with a smaller commit. The VFS replaced the page index with the pages of
-  the files from the shrink on, which is right only when the transaction
-  rewrote every page that remains, as `VACUUM` does. A reader on `main` took
-  the written pages for the whole database, and with #1293 it failed with
-  `page not found`, which SQLite reports as `database disk image is
-  malformed`. The writer's `FileSize` stayed at the old size, because
-  `Truncate` left index entries past the new end, and a cold start kept
-  those pages, because `buildIndexMap` merged every file without truncating.
-  An L1 file compacted from L0 files older than a shrink can reach a poll
-  after the shrink, so each poll also drops entries past its commit.
+  `b052aad`, and #1455, #1506, #1478, #1549, and #1707 touched `vfs.go` since.
+  The conflicts resolve to #1293's sync semantics and `main`'s L1 and shrink
+  handling: a sync doesn't publish the page index or move `pos`, because mixing
+  `main`'s publish-at-sync with #1293's poller makes the poller re-read the
+  writer's own files as a shrink; `pollReplicaClient` takes `pos`, the
+  installed-index high-water mark, and the L1 anchor in one critical section;
+  `commitTXID` keeps older polls from resurrecting pages past a newer local
+  truncation or rewinding `f.commit` before a synced write is polled; and
+  `Lock` uses #1549's per-replica `lastSyncedTXID` without moving `pos`.
 - Cached written pages: a poll that installs a page this file uploaded
   dropped it from the synced overlay, so the next read downloaded it again.
   An entry at the same TXID holds the same bytes, so the page moves into the
@@ -150,12 +129,6 @@ released version and on `main`. Each change covers a different race:
 - The #1293 merge: `TestVFSFile_WriteModeCompactionPollKeepsNewerPage`
   expected a sync to update the page index itself, which only `main`'s sync
   does. It checks that a read returns the new page instead.
-- Shrink truncation: `TestVFSFile_PendingIndexReplacementRemovesStalePages`
-  checked the `pendingReplace` flag and now checks `pendingShrink` and
-  `pendingShrinkTo`. `TestVFSFile_PollReplacementEvictsSyncedByVisibleState`
-  shrinks the database to 2 pages with a file that writes only page 1, and
-  asserted that page 2 then left the page index. Page 2 keeps its entry from
-  the writer's earlier file, so the test now expects the index to cover it.
 
 `go test -tags vfs ./cmd/litestream-vfs` fails four
 `TestHydration_E2E_SQLiteCLI` tests here with or without the patches; they

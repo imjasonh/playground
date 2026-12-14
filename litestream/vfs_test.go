@@ -367,16 +367,11 @@ func TestVFSFile_PendingIndexReplacementRemovesStalePages(t *testing.T) {
 	if _, ok := f.index[4]; !ok {
 		t.Fatalf("expected stale page to remain in main index while lock is held")
 	}
-<<<<<<< HEAD
-	if !f.pendingShrink || f.pendingShrinkTo != 2 {
-		t.Fatalf("expected a pending shrink to 2 pages, got %v to %d", f.pendingShrink, f.pendingShrinkTo)
-=======
 	if f.pendingShrinkCommit != 2 {
 		t.Fatalf("expected pending shrink commit=2, got %d", f.pendingShrinkCommit)
 	}
 	if f.pendingReplace {
 		t.Fatalf("expected incremental shrink not to set full pending replacement flag")
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 	}
 	f.mu.Unlock()
 

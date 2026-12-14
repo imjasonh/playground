@@ -627,24 +627,6 @@ type VFSFile struct {
 	name       string
 	replicaURL string
 
-<<<<<<< HEAD
-	pos              ltx.Pos  // Last TXID read from level 0 or 1
-	maxTXID1         ltx.TXID // Last TXID read from level 1
-	maxTXID1Anchored bool
-	maxTXID1Covered  ltx.TXID
-	index            map[uint32]ltx.PageIndexElem
-	pending          map[uint32]ltx.PageIndexElem
-	pendingShrink    bool                       // the database shrank while a reader held the index
-	pendingShrinkTo  uint32                     // smallest commit of that shrink; Unlock truncates the index to it
-	cache            *lru.Cache[uint32, []byte] // LRU cache for page data
-	targetTime       *time.Time                 // Target view time; nil means latest
-	latestLTXTime    time.Time                  // Timestamp of most recent LTX file
-	lastPollSuccess  time.Time                  // Time of last successful poll
-	lockType         sqlite3vfs.LockType        // Current lock state
-	pageSize         uint32
-	commit           uint32
-	commitTXID       ltx.TXID
-=======
 	pos                 ltx.Pos  // Last TXID read from level 0 or 1
 	maxTXID1            ltx.TXID // Last TXID read from level 1
 	maxTXID1Anchored    bool
@@ -661,8 +643,7 @@ type VFSFile struct {
 	lockType            sqlite3vfs.LockType        // Current lock state
 	pageSize            uint32
 	commit              uint32
-	remoteCommit        uint32 // Commit of the last LTX file read or written; excludes dirty pages
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
+	commitTXID          ltx.TXID
 
 	nextIdleSnapshotCheck time.Time
 
@@ -1816,16 +1797,11 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	f.hydrationReady = false
 	f.index = index
 	f.commit = commit
-	f.remoteCommit = commit
 	f.pending = make(map[uint32]ltx.PageIndexElem)
-<<<<<<< HEAD
-	f.pendingShrink = false
-	f.synced = make(map[uint32]TPage)
-=======
 	f.pendingReplace = false
 	f.pendingCommit = 0
 	f.pendingShrinkCommit = 0
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
+	f.synced = make(map[uint32]TPage)
 	f.pos = pos
 	f.maxTXID1 = maxTXID1
 	f.maxTXID1Anchored = maxTXID1Anchored
@@ -1834,7 +1810,6 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	} else {
 		f.maxTXID1Covered = 0
 	}
-	f.commit = commit
 	f.commitTXID = pos.TXID
 	if len(infos) > 0 {
 		f.latestLTXTime = infos[len(infos)-1].CreatedAt
@@ -1878,12 +1853,8 @@ func mergePageIndexes(dst, baseline, src, applied map[uint32]ltx.PageIndexElem) 
 	}
 }
 
-<<<<<<< HEAD
-// buildIndexMap constructs a lookup of pgno to LTX file offsets.
-=======
 // buildIndexMap constructs a lookup of pgno to LTX file offsets and returns
 // the committed page count of the final LTX file.
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map[uint32]ltx.PageIndexElem, uint32, error) {
 	index := make(map[uint32]ltx.PageIndexElem)
 	var commit uint32
@@ -1894,8 +1865,6 @@ func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map
 		idx, err := FetchPageIndex(ctx, f.client, info)
 		if err != nil {
 			return nil, 0, fmt.Errorf("fetch page index: %w", err)
-<<<<<<< HEAD
-=======
 		}
 
 		hdr, err := FetchLTXHeader(ctx, f.client, info)
@@ -1905,7 +1874,6 @@ func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map
 
 		if hdr.Commit < commit {
 			prunePageIndex(index, hdr.Commit)
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		}
 
 		// Replace pages in overall index with new pages.
@@ -1913,16 +1881,6 @@ func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map
 			f.logger.Debug("adding page index", "page", k, "elem", v)
 		}
 		mergePageIndexes(index, nil, idx, nil)
-<<<<<<< HEAD
-		hdr, err := FetchLTXHeader(ctx, f.client, info)
-		if err != nil {
-			return nil, 0, fmt.Errorf("fetch header: %w", err)
-		}
-		if hdr.Commit < commit {
-			truncateIndex(index, hdr.Commit)
-		}
-=======
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		commit = hdr.Commit
 	}
 
@@ -2114,12 +2072,23 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 		f.mu.Unlock()
 		return 0, err
 	}
-<<<<<<< HEAD
 	if ok {
 		n = copy(p, overlayData[pageOffset:])
 		f.mu.Unlock()
 		f.logger.Debug("local overlay page hit", "overlay_source", source, "page", pgno, "txid", sourceTXID, "n", n)
-=======
+
+		// Update the first page to pretend like we are in journal mode.
+		if off == 0 && len(p) >= 28 {
+			p[18], p[19] = 0x01, 0x01
+			_, _ = rand.Read(p[24:28])
+		}
+
+		f.reportPageRead(PageReadOverlay, start)
+		return n, nil
+	}
+	elem, hasElem, missing := f.indexElemForReadLocked(pgno, snapshot)
+	hidden := snapshot && f.shadowHasLocked(pgno)
+	writeEnabled := f.writeEnabled // capture while holding lock to avoid data race
 	hydrator := f.hydrator
 	var useHydrator, releaseApplyRLock bool
 	if hydrator != nil && hydrator.Complete() {
@@ -2136,37 +2105,13 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 	}
 	f.mu.Unlock()
 
+	// If hydration complete, read from local file. It does not contain the
+	// transaction being uploaded; synced pages were checked above.
 	if useHydrator {
 		if releaseApplyRLock {
 			defer hydrator.applyMu.RUnlock()
 		}
-		return hydrator.ReadAt(p, off)
-	}
-
-	// Check cache (cache is thread-safe)
-	if data, ok := f.cache.Get(pgno); ok {
-		n = copy(p, data[pageOffset:])
-		f.logger.Debug("cache hit", "page", pgno, "n", n)
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
-
-		// Update the first page to pretend like we are in journal mode.
-		if off == 0 && len(p) >= 28 {
-			p[18], p[19] = 0x01, 0x01
-			_, _ = rand.Read(p[24:28])
-		}
-
-		f.reportPageRead(PageReadOverlay, start)
-		return n, nil
-	}
-	elem, hasElem, missing := f.indexElemForReadLocked(pgno, snapshot)
-	hidden := snapshot && f.shadowHasLocked(pgno)
-	writeEnabled := f.writeEnabled // capture while holding lock to avoid data race
-	f.mu.Unlock()
-
-	// If hydration complete, read from local file. It does not contain the
-	// transaction being uploaded; synced pages were checked above.
-	if f.hydrator != nil && f.hydrator.Complete() {
-		n, err = f.hydrator.ReadAt(p, off)
+		n, err = hydrator.ReadAt(p, off)
 		if err == nil {
 			f.reportPageRead(PageReadHydrated, start)
 		}
@@ -2379,15 +2324,6 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 	// Apply write to page
 	n = copy(page[pageOffset:], b)
 
-<<<<<<< HEAD
-	// Update commit count if this extends the database
-	if pgno > f.commit {
-		f.commit = pgno
-	}
-	f.commitTXID = f.pendingTXID
-
-=======
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 	// Write to buffer for durability (this updates f.dirty with the offset)
 	if err := f.writeToBuffer(pgno, page); err != nil {
 		f.logger.Error("failed to write to buffer", "error", err)
@@ -2398,6 +2334,7 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 	if pgno > f.commit {
 		f.commit = pgno
 	}
+	f.commitTXID = f.pendingTXID
 
 	f.logger.Debug("wrote to dirty page", "pgno", pgno, "offset", pageOffset, "len", n, "commit", f.commit)
 	return n, nil
@@ -2466,20 +2403,11 @@ func (f *VFSFile) Truncate(size int64) error {
 			delete(f.dirty, pgno)
 		}
 	}
-<<<<<<< HEAD
 	for pgno := range f.synced {
 		if pgno > newCommit {
 			delete(f.synced, pgno)
 		}
 	}
-	for pgno := range f.index {
-		if pgno > newCommit {
-			f.cache.Remove(pgno)
-		}
-	}
-	truncateIndex(f.index, newCommit)
-	truncateIndex(f.pending, newCommit)
-=======
 	if newCommit < f.commit {
 		prunePageIndexAndCache(f.index, f.cache, newCommit)
 		for pgno, elem := range f.pending {
@@ -2491,7 +2419,6 @@ func (f *VFSFile) Truncate(size int64) error {
 			f.pendingCommit = newCommit
 		}
 	}
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 
 	f.commit = newCommit
 	f.commitTXID = f.pendingTXID
@@ -3176,13 +3103,10 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 	}
 
 	// Copy pending index to main index and invalidate affected pages in cache.
-<<<<<<< HEAD
-	if f.pendingShrink {
-		truncateIndex(f.index, f.pendingShrinkTo)
-=======
 	if f.pendingCommit > 0 {
-		if len(f.dirty) == 0 {
+		if len(f.dirty) == 0 && (!f.writeEnabled || f.pos.TXID >= f.commitTXID) {
 			f.commit = f.pendingCommit
+			f.commitTXID = f.pos.TXID
 		}
 		f.pendingCommit = 0
 	}
@@ -3192,9 +3116,11 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 		f.index = f.pending
 		f.logger.Debug("cache invalidated all pages", "count", count)
 		// Invalidate entire cache since we replaced the index
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		f.cache.Purge()
-		f.logger.Debug("cache invalidated all pages", "truncatedTo", f.pendingShrinkTo)
+		for k, v := range f.index {
+			f.clearSyncedPageWithIndexElemWithLock(k, v)
+		}
+		f.clearSyncedPagesBeyondCommitWithLock(f.commit)
 		if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) && f.commit > 0 {
 			if err := f.hydrator.Truncate(int64(f.commit) * int64(f.pageSize)); err != nil {
 				f.hydrationReady = false
@@ -3202,21 +3128,19 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 				hydrationErr = errors.Join(hydrationErr, fmt.Errorf("truncate hydration file: %w", err))
 			}
 		}
-<<<<<<< HEAD
-	}
-	if len(f.pending) > 0 {
-=======
 	} else if f.pendingShrinkCommit > 0 || len(f.pending) > 0 {
 		if f.pendingShrinkCommit > 0 {
 			prunePageIndexAndCache(f.index, f.cache, f.pendingShrinkCommit)
 		}
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		// Merge pending into index
 		count := len(f.pending)
 		mergePageIndexes(f.index, nil, f.pending, nil)
 		for k, v := range f.pending {
 			f.cache.Remove(k)
 			f.clearSyncedPageWithIndexElemWithLock(k, v)
+		}
+		if f.pendingShrinkCommit > 0 {
+			f.clearSyncedPagesBeyondCommitWithLock(f.commit)
 		}
 		f.logger.Debug("cache invalidated pages", "count", count)
 		if f.pendingShrinkCommit > 0 && f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) && f.commit > 0 {
@@ -3227,16 +3151,9 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 			}
 		}
 	}
-	if f.pendingShrink {
-		f.clearSyncedPagesBeyondCommitWithLock(f.commit)
-	}
 	f.pending = make(map[uint32]ltx.PageIndexElem)
-<<<<<<< HEAD
-	f.pendingShrink = false
-=======
 	f.pendingReplace = false
 	f.pendingShrinkCommit = 0
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 
 	if f.hydrationReady {
 		f.hydrationReady = false
@@ -3478,29 +3395,24 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 
 	f.logger.Debug("polling replica client", "txid", pos.TXID.String())
 
-<<<<<<< HEAD
 	combined := make(map[uint32]ltx.PageIndexElem)
 
 	newCommit := baseCommit
-	shrunk := false
-	var shrinkTo uint32
+	replaceIndex := false
 
-	level0, err := f.pollLevel(ctx, 0, pos.TXID, baseCommit, pos.TXID, true, 0)
-=======
 	var snapshotInfo *ltx.FileInfo
 	level0, err := f.pollLevel(ctx, 0, pos.TXID, baseCommit, true, 0)
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 	if err != nil {
 		return fmt.Errorf("poll L0: %w", err)
 	}
-	level1, err := f.pollLevel(ctx, 1, maxTXID1Snapshot, level0.commit, level0.maxTXID, maxTXID1AnchoredSnapshot, maxTXID1CoveredSnapshot)
+	level1, err := f.pollLevel(ctx, 1, maxTXID1Snapshot, level0.commit, maxTXID1AnchoredSnapshot, maxTXID1CoveredSnapshot)
 	gapErr, ok := errors.AsType[*pollGapError](err)
 	if err != nil && !ok {
 		return fmt.Errorf("poll L1: %w", err)
 	}
 	coveredTXID := max(pos.TXID, level0.maxTXID)
 	if gapErr != nil && coveredTXID > level1.maxTXID {
-		level1, err = f.pollLevel(ctx, 1, coveredTXID, level0.commit, level0.maxTXID, false, coveredTXID)
+		level1, err = f.pollLevel(ctx, 1, coveredTXID, level0.commit, false, coveredTXID)
 		gapErr, ok = errors.AsType[*pollGapError](err)
 		if err != nil && !ok {
 			return fmt.Errorf("poll L1: %w", err)
@@ -3526,44 +3438,24 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			if snapshotErr != nil {
 				return fmt.Errorf("snapshot header: %w", snapshotErr)
 			}
-			level0, err = f.pollLevel(ctx, 0, snapshot.MaxTXID, hdr.Commit, snapshot.MaxTXID, true, 0)
+			level0, err = f.pollLevel(ctx, 0, snapshot.MaxTXID, hdr.Commit, true, 0)
 			if err != nil {
 				return fmt.Errorf("poll L0 after snapshot: %w", err)
 			}
-			level1, err = f.pollLevel(ctx, 1, level0.maxTXID, level0.commit, level0.maxTXID, false, level0.maxTXID)
+			level1, err = f.pollLevel(ctx, 1, level0.maxTXID, level0.commit, false, level0.maxTXID)
 			level0.createdAt = latestTime(level0.createdAt, snapshot.CreatedAt)
 			level1.createdAt = latestTime(level1.createdAt, snapshot.CreatedAt)
 			infoCopy := snapshot
 			snapshotInfo = &infoCopy
 			combined = idx
 			newCommit = hdr.Commit
-			if hdr.Commit < baseCommit {
-				shrunk, shrinkTo = true, hdr.Commit
-			}
+			replaceIndex = true
 		}
 	}
 	if err != nil {
 		return fmt.Errorf("poll L1: %w", err)
 	}
 
-<<<<<<< HEAD
-	if level0.shrunk {
-		if !shrunk || level0.shrinkTo < shrinkTo {
-			shrinkTo = level0.shrinkTo
-		}
-		shrunk = true
-		newCommit = level0.commit
-		truncateIndex(combined, level0.shrinkTo)
-	} else if len(level0.index) > 0 {
-		newCommit = level0.commit
-	}
-	mergePageIndexes(combined, nil, level0.index, nil)
-	if level1.shrunk && level1.maxTXID >= level0.maxTXID {
-		if !shrunk || level1.shrinkTo < shrinkTo {
-			shrinkTo = level1.shrinkTo
-		}
-		shrunk = true
-=======
 	var shrinkCommit uint32
 	if level0.replaceIndex {
 		replaceIndex = true
@@ -3583,13 +3475,9 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	if level1.replaceIndex && level1.maxTXID >= level0.maxTXID {
 		replaceIndex = true
 		shrinkCommit = 0
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		newCommit = level1.commit
-		truncateIndex(combined, level1.shrinkTo)
+		combined = make(map[uint32]ltx.PageIndexElem)
 		mergePageIndexes(combined, nil, level1.index, nil)
-<<<<<<< HEAD
-	} else {
-=======
 	} else if !replaceIndex || level1.maxTXID >= level0.maxTXID {
 		if len(level1.shrinks) > 0 {
 			pruneInvalidatedByShrinks(combined, level1.shrinks)
@@ -3603,7 +3491,6 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		if level1.maxTXID < level0.maxTXID && newCommit > 0 {
 			prunePageIndex(level1.index, newCommit)
 		}
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		mergePageIndexes(combined, nil, level1.index, nil)
 		if level1.maxTXID >= level0.maxTXID && (level1.shrinkCommit > 0 || level1.commit > newCommit) {
 			newCommit = level1.commit
@@ -3628,21 +3515,14 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		return nil
 	}
 
-<<<<<<< HEAD
-	applyTXID := level0.maxTXID
-	if level1.maxTXID > applyTXID {
-		applyTXID = level1.maxTXID
-	}
-=======
 	newTXID := max(level0.maxTXID, level1.maxTXID)
 	advanced := newTXID > pos.TXID
 
-	// Preserve an unsynced local truncation against older L1 repoints.
-	if f.writeEnabled && !advanced && f.commit < newCommit {
+	// Preserve a newer local truncation against older polls and L1 repoints.
+	if f.writeEnabled && ((!advanced && f.commit < newCommit) || newTXID < f.commitTXID) {
 		prunePageIndex(combined, f.commit)
 	}
 
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 	// Apply updates and invalidate cache entries for updated pages
 	invalidateN := 0
 	target := f.index
@@ -3654,20 +3534,6 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			baseline = f.index
 		}
 		targetIsMain = false
-<<<<<<< HEAD
-	}
-	if shrunk {
-		if targetIsMain {
-			truncateIndex(f.index, shrinkTo)
-			f.cache.Purge()
-		} else {
-			// A reader keeps the pages it can see until Unlock truncates.
-			if !f.pendingShrink || shrinkTo < f.pendingShrinkTo {
-				f.pendingShrinkTo = shrinkTo
-			}
-			f.pendingShrink = true
-			truncateIndex(f.pending, shrinkTo)
-=======
 	} else {
 		f.pendingReplace = false
 		f.pendingCommit = 0
@@ -3698,59 +3564,51 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			if !f.pendingReplace {
 				f.pendingShrinkCommit = minNonZeroCommit(f.pendingShrinkCommit, shrinkCommit)
 			}
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		}
-	}
-	// No page past the commit at applyTXID exists, but an L1 file compacted
-	// from L0 files older than a shrink still lists the pages it removed.
-	truncateIndex(combined, newCommit)
-	if f.writeEnabled && applyTXID < f.commitTXID {
-		// The writer's own pages are newer than these files. If it shrank
-		// the database since, the pages past its commit are gone.
-		truncateIndex(combined, f.commit)
 	}
 	applied := make(map[uint32]ltx.PageIndexElem)
 	mergePageIndexes(target, baseline, combined, applied)
-	for k, v := range applied {
-		// Invalidate cache if we're updating the main index
-		if targetIsMain {
-			f.cache.Remove(k)
+	if replaceIndex && targetIsMain {
+		f.cache.Purge()
+		for k, v := range applied {
 			f.clearSyncedPageWithIndexElemWithLock(k, v)
-			invalidateN++
+		}
+		invalidateN = len(applied)
+	} else {
+		for k, v := range applied {
+			// Invalidate cache if we're updating the main index
+			if targetIsMain {
+				f.cache.Remove(k)
+				f.clearSyncedPageWithIndexElemWithLock(k, v)
+				invalidateN++
+			}
 		}
 	}
 	if invalidateN > 0 {
 		f.logger.Debug("cache invalidated pages due to new ltx files", "count", invalidateN)
 	}
 
-<<<<<<< HEAD
-	commitUpdated := false
-	if (shrunk || len(combined) > 0) && (!f.writeEnabled || applyTXID >= f.commitTXID) {
-		f.commit = newCommit
-		f.commitTXID = applyTXID
-		commitUpdated = true
-	}
-	if shrunk && targetIsMain && commitUpdated {
-		f.clearSyncedPagesBeyondCommitWithLock(f.commit)
-=======
 	f.pos.TXID = newTXID
-	if advanced && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) {
+	commitUpdated := false
+	if advanced && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) && (!f.writeEnabled || newTXID >= f.commitTXID) {
 		if targetIsMain {
 			if len(f.dirty) == 0 && (replaceIndex || shrinkCommit > 0 || newCommit > f.commit) {
 				f.commit = newCommit
+				f.commitTXID = newTXID
+				commitUpdated = true
 			}
 		} else {
 			f.pendingCommit = newCommit
 		}
-		f.remoteCommit = newCommit
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
+	}
+	if (replaceIndex || shrinkCommit > 0) && targetIsMain && commitUpdated {
+		f.clearSyncedPagesBeyondCommitWithLock(f.commit)
 	}
 	if level0.maxTXID > level1.maxTXID {
 		f.latestLTXTime = latestTime(f.latestLTXTime, level0.createdAt)
 	} else {
 		f.latestLTXTime = latestTime(f.latestLTXTime, level1.createdAt)
 	}
-	f.pos.TXID = applyTXID
 
 	if f.pos.TXID > pos.TXID || level1.maxTXID > maxTXID1Snapshot {
 		f.nextIdleSnapshotCheck = time.Time{}
@@ -3760,26 +3618,9 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	f.maxTXID1Covered = level1.coveredTXID
 	f.logger.Debug("txid updated", "txid", f.pos.TXID.String(), "maxTXID1", f.maxTXID1.String())
 
-<<<<<<< HEAD
-	// Apply updates to hydrated file if hydration is complete
-	if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) {
-		if len(applied) > 0 {
-			if err := f.hydrator.ApplyUpdates(ctx, applied); err != nil {
-				f.hydrationReady = false
-				f.hydrator.Disable()
-				return fmt.Errorf("apply hydration updates: %w", err)
-			}
-		}
-		if shrunk && targetIsMain && commitUpdated && newCommit > 0 {
-			if err := f.hydrator.Truncate(int64(newCommit) * int64(f.pageSize)); err != nil {
-				f.hydrationReady = false
-				f.hydrator.Disable()
-				return fmt.Errorf("truncate hydration file: %w", err)
-			}
-=======
 	hydrator := f.hydrator
 	var truncateSize int64
-	if hydrator != nil && (hydrator.Complete() || f.hydrationReady) && (replaceIndex || shrinkCommit > 0) && targetIsMain && newCommit > 0 {
+	if hydrator != nil && (hydrator.Complete() || f.hydrationReady) && (replaceIndex || shrinkCommit > 0) && targetIsMain && (!f.writeEnabled || commitUpdated) && newCommit > 0 {
 		truncateSize = int64(newCommit) * int64(f.pageSize)
 	}
 	applyHydration := hydrator != nil && (hydrator.Complete() || f.hydrationReady) && (len(applied) > 0 || truncateSize > 0)
@@ -3820,7 +3661,6 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			f.hydrationReady = false
 			f.mu.Unlock()
 			return fmt.Errorf("truncate hydration file: %w", truncateErr)
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		}
 	}
 
@@ -3850,15 +3690,6 @@ type commitShrink struct {
 }
 
 type pollLevelResult struct {
-<<<<<<< HEAD
-	maxTXID     ltx.TXID
-	index       map[uint32]ltx.PageIndexElem
-	commit      uint32
-	shrunk      bool   // a file's commit was smaller than the one before it
-	shrinkTo    uint32 // smallest such commit; pages past it are gone
-	anchored    bool
-	coveredTXID ltx.TXID
-=======
 	maxTXID      ltx.TXID
 	index        map[uint32]ltx.PageIndexElem
 	infos        []*ltx.FileInfo
@@ -3868,12 +3699,10 @@ type pollLevelResult struct {
 	shrinks      []commitShrink
 	anchored     bool
 	coveredTXID  ltx.TXID
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 	// createdAt is the CreatedAt of the newest LTX file applied; zero if none.
 	createdAt time.Time
 }
 
-<<<<<<< HEAD
 func (f *VFSFile) clearSyncedPageWithIndexElemWithLock(pgno uint32, elem ltx.PageIndexElem) {
 	page, ok := f.synced[pgno]
 	if ok && elem.MaxTXID >= page.txid {
@@ -3890,28 +3719,20 @@ func (f *VFSFile) clearSyncedPagesBeyondCommitWithLock(commit uint32) {
 	for pgno := range f.synced {
 		if pgno > commit {
 			delete(f.synced, pgno)
-=======
-func pruneInvalidatedByShrinks(index map[uint32]ltx.PageIndexElem, shrinks []commitShrink) {
-	for pgno, elem := range index {
-		for _, s := range shrinks {
-			if pgno > s.commit && elem.MaxTXID <= s.txid {
-				delete(index, pgno)
-				break
-			}
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 		}
 	}
 }
 
-<<<<<<< HEAD
 // indexCommitWithLock returns the page high-water represented by the installed
 // page index state. Dirty pages and f.commit are intentionally excluded.
 // Caller must hold f.mu.
 func (f *VFSFile) indexCommitWithLock() uint32 {
 	var commit uint32
-	for pgno := range f.index {
-		if pgno > commit && (!f.pendingShrink || pgno <= f.pendingShrinkTo) {
-			commit = pgno
+	if !f.pendingReplace {
+		for pgno := range f.index {
+			if pgno > commit && (f.pendingShrinkCommit == 0 || pgno <= f.pendingShrinkCommit) {
+				commit = pgno
+			}
 		}
 	}
 	for pgno := range f.pending {
@@ -3922,22 +3743,25 @@ func (f *VFSFile) indexCommitWithLock() uint32 {
 	return commit
 }
 
-// truncateIndex removes the entries for pages past commit.
-func truncateIndex(index map[uint32]ltx.PageIndexElem, commit uint32) {
-	for pgno := range index {
-		if pgno > commit {
-=======
+func pruneInvalidatedByShrinks(index map[uint32]ltx.PageIndexElem, shrinks []commitShrink) {
+	for pgno, elem := range index {
+		for _, s := range shrinks {
+			if pgno > s.commit && elem.MaxTXID <= s.txid {
+				delete(index, pgno)
+				break
+			}
+		}
+	}
+}
+
 func prunePageIndex(index map[uint32]ltx.PageIndexElem, maxPgno uint32) {
 	for pgno := range index {
 		if pgno > maxPgno {
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 			delete(index, pgno)
 		}
 	}
 }
 
-<<<<<<< HEAD
-=======
 func prunePageIndexAndCache(index map[uint32]ltx.PageIndexElem, cache *lru.Cache[uint32, []byte], maxPgno uint32) int {
 	pruned := 0
 	for pgno := range index {
@@ -3962,12 +3786,9 @@ func minNonZeroCommit(a, b uint32) uint32 {
 	return b
 }
 
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 // pollLevel fetches LTX files for a specific level and returns the highest TXID seen,
-// any index updates, the latest commit value, and whether the database shrank.
-// baseCommit is the page count as of baseTXID. A file that ends before
-// baseTXID is older than that page count, so its smaller commit isn't a shrink.
-func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID, baseCommit uint32, baseTXID ltx.TXID, anchored bool, coveredTXID ltx.TXID) (pollLevelResult, error) {
+// any index updates, the latest commit value, and if the index should be replaced.
+func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID, baseCommit uint32, anchored bool, coveredTXID ltx.TXID) (pollLevelResult, error) {
 	result := pollLevelResult{
 		maxTXID:     prevMaxTXID,
 		index:       make(map[uint32]ltx.PageIndexElem),
@@ -3975,7 +3796,7 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 		anchored:    anchored,
 		coveredTXID: coveredTXID,
 	}
-	lastCommit, lastCommitTXID := baseCommit, baseTXID
+	lastCommit := baseCommit
 
 	poll := func(seek ltx.TXID) (*ltx.FileInfo, bool, error) {
 		itr, err := f.client.LTXFiles(ctx, level, seek, false)
@@ -4029,20 +3850,6 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 				return nil, applied, fmt.Errorf("fetch header: %w", err)
 			}
 
-<<<<<<< HEAD
-			if info.MaxTXID >= lastCommitTXID {
-				// A shrink drops the pages past the new commit. The file
-				// holds only the pages its transactions wrote, so every
-				// other page keeps its entry.
-				if hdr.Commit < lastCommit {
-					if !result.shrunk || hdr.Commit < result.shrinkTo {
-						result.shrinkTo = hdr.Commit
-					}
-					result.shrunk = true
-					truncateIndex(result.index, hdr.Commit)
-				}
-				lastCommit, lastCommitTXID = hdr.Commit, info.MaxTXID
-=======
 			if hdr.IsSnapshot() {
 				result.replaceIndex = true
 				result.shrinkCommit = 0
@@ -4055,8 +3862,8 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 				if !result.replaceIndex {
 					result.shrinkCommit = minNonZeroCommit(result.shrinkCommit, hdr.Commit)
 				}
->>>>>>> 2906f7802a44e75d5897925aad161b5dc94df2e3
 			}
+			lastCommit = hdr.Commit
 			result.commit = hdr.Commit
 
 			for k, v := range idx {
