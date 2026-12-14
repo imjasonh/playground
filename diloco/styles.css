@@ -194,6 +194,16 @@ h2 {
   background: linear-gradient(90deg, #0284c7, #34d399);
 }
 
+.canary-note {
+  margin: 0.7rem 0 0;
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.canary-note-ready {
+  color: #a7f3d0;
+}
+
 pre {
   background: #0f172a;
   padding: 0.75rem;

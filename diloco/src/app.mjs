@@ -383,13 +383,19 @@ function renderMetrics(m) {
   renderLeaderboard(m);
 
   const canaryBox = el("canary-box");
+  const ratchetBtn = el("btn-resolve-canary");
+  const nowUtcMin = new Date().getUTCMinutes();
+  const nextCronMin = nowUtcMin < 45 ? 45 - nowUtcMin : 60 - nowUtcMin;
+  const cronEta = nextCronMin <= 1 ? "< 1 min" : `~${nextCronMin} min`;
+
   if (m.canary) {
     const c = m.canary;
     const windowTarget = m.model_version?.startsWith("tiny") ? 256_000 : 20_000_000;
     const pct = Math.min(100, Math.round((c.canary_tokens_window / windowTarget) * 100));
     const delta = c.canary_efficiency - c.main_efficiency;
+    const winning = delta > 0.0005;
     let badge = "WITHIN NOISE";
-    if (delta > 0.0005) {
+    if (winning) {
       badge = "WINNING";
     } else if (delta < -0.0005) {
       badge = "TRAILING";
@@ -401,7 +407,7 @@ function renderMetrics(m) {
       document.createTextNode(": "),
       makeEl("code", "", c.mutation_summary),
       document.createTextNode(" "),
-      makeEl("span", `pill ${delta > 0.0005 ? "pill-good" : "pill-muted"}`, badge)
+      makeEl("span", `pill ${winning ? "pill-good" : "pill-muted"}`, badge)
     );
 
     const grid = makeEl("div", "canary-grid");
@@ -421,13 +427,39 @@ function renderMetrics(m) {
     fill.style.width = `${pct}%`;
     bar.append(fill);
 
-    canaryBox.replaceChildren(header, grid, bar);
+    const ready = Boolean(c.ready_to_resolve) || pct >= 100;
+    const note = makeEl("p", ready ? "canary-note canary-note-ready" : "canary-note muted");
+    if (ready && winning) {
+      note.textContent = `Eval complete — auto-promotes to main on the next Cron Trigger in ${cronEta}, or click "Promote Canary Now" to apply immediately.`;
+      if (ratchetBtn) {
+        ratchetBtn.textContent = "Promote Canary Now";
+        ratchetBtn.className = "primary";
+      }
+    } else if (ready) {
+      note.textContent = `Eval complete — auto-reverts on the next Cron Trigger in ${cronEta}, or click "Revert Canary Now" to discard and move on immediately.`;
+      if (ratchetBtn) {
+        ratchetBtn.textContent = "Revert Canary Now";
+        ratchetBtn.className = "";
+      }
+    } else {
+      note.textContent = `Collecting canary tokens (${pct}% of window). No action needed — auto-evaluates on the Cron Trigger (${cronEta}) once full, or click "Resolve Early" to decide now.`;
+      if (ratchetBtn) {
+        ratchetBtn.textContent = "Resolve Early";
+        ratchetBtn.className = "";
+      }
+    }
+
+    canaryBox.replaceChildren(header, grid, bar, note);
   } else {
+    if (ratchetBtn) {
+      ratchetBtn.textContent = "Start Experiment Now";
+      ratchetBtn.className = "";
+    }
     canaryBox.replaceChildren(
       makeEl(
         "p",
         "muted",
-        'No active canary experiment. Click "Run Cron Ratchet" or wait for the next 45-min Cron Trigger.'
+        `No active canary experiment. Next experiment starts automatically on the Cron Trigger in ${cronEta}, or click "Start Experiment Now".`
       )
     );
   }
