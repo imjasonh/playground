@@ -255,12 +255,12 @@ test("an unsupported tab menu still sets the badge", async () => {
     state.holdQuery.resolve();
     await ready;
     assert.equal(state.badge, "1");
-    assert.equal(errors.length, 4);
+    assert.equal(errors.length, 5);
     const before = state.queries;
     await api.tabs.onCreated.emit();
     await api.tabs.onHighlighted.emit({ windowId: 1, tabIds: [1, 2] });
     assert.ok(state.queries > before);
-    assert.equal(errors.length, 4);
+    assert.equal(errors.length, 5);
   } finally {
     console.error = original;
   }

@@ -430,9 +430,85 @@ chrome.storage.onChanged.addListener((changes, area) => {
       setStatus(errorText(error), true);
     });
   }
+  if (area === "local" && changes.diloco) {
+    renderDilocoState(changes.diloco.newValue);
+  }
 });
 
+const dilocoCheckbox = document.getElementById("diloco-enabled");
+const dilocoStatus = document.getElementById("diloco-status");
+
+function formatTokens(n) {
+  if (n >= 1e6) {
+    return `${(n / 1e6).toFixed(2)}M`;
+  }
+  if (n >= 1e3) {
+    return `${(n / 1e3).toFixed(1)}K`;
+  }
+  return String(n);
+}
+
+function renderDilocoState(state) {
+  if (!dilocoCheckbox || !dilocoStatus) {
+    return;
+  }
+  const s = state && typeof state === "object" ? state : {};
+  const enabled = s.enabled === true;
+  dilocoCheckbox.checked = enabled;
+  dilocoStatus.classList.toggle("error", Boolean(s.lastError));
+
+  if (!enabled) {
+    dilocoStatus.textContent = s.rounds
+      ? `Paused · ${s.rounds} rounds (${formatTokens(s.tokens || 0)} tok)`
+      : "Off";
+    return;
+  }
+  if (s.lastError) {
+    dilocoStatus.textContent = `Retrying on next wake: ${s.lastError}`;
+    return;
+  }
+  const parts = [s.running ? "Training now" : "Active (every 1m)"];
+  if (s.rounds) {
+    parts.push(`${s.rounds} rounds`);
+    parts.push(`${formatTokens(s.tokens || 0)} tok`);
+  }
+  if (typeof s.lastValBpb === "number") {
+    parts.push(`val_bpb ${s.lastValBpb.toFixed(2)}`);
+  }
+  if (typeof s.rank === "number" && typeof s.sharePct === "number") {
+    parts.push(`#${s.rank} (${s.sharePct.toFixed(1)}%)`);
+  }
+  dilocoStatus.textContent = parts.join(" · ");
+}
+
+if (dilocoCheckbox) {
+  dilocoCheckbox.addEventListener("change", async () => {
+    const enabled = dilocoCheckbox.checked;
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        target: "diloco",
+        type: "set-enabled",
+        enabled,
+      });
+      if (resp && resp.state) {
+        renderDilocoState(resp.state);
+      }
+    } catch (error) {
+      if (dilocoStatus) {
+        dilocoStatus.textContent = errorText(error);
+        dilocoStatus.classList.add("error");
+      }
+    }
+  });
+}
+
+async function loadDilocoState() {
+  const { diloco } = await chrome.storage.local.get("diloco");
+  renderDilocoState(diloco);
+}
+
 async function openPanel() {
+  await loadDilocoState();
   const state = await refreshButton(true);
   if (await showSaved()) {
     return;
