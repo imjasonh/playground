@@ -42,7 +42,7 @@
         <div class="card">
           <div class="stat-label">Total Tokens Trained</div>
           <div class="stat-val" id="stat-tokens">—</div>
-          <div class="muted">FineWeb-Edu shards</div>
+          <div class="muted">Live corpus shards</div>
         </div>
         <div class="card">
           <div class="stat-label">Active Browser Nodes</div>
@@ -93,7 +93,12 @@
       <section class="card">
         <h2>Checkpoint Time-Lapse &amp; Local Playground</h2>
         <div class="toolbar">
-          <input id="prompt-input" type="text" value="Distributed low-communication " />
+          <input id="prompt-input" type="text" value="Distributed training lets " />
+          <select id="temp-select" aria-label="Sampling temperature">
+            <option value="0.0">Greedy (T=0.0)</option>
+            <option value="0.4" selected>Focused (T=0.4)</option>
+            <option value="0.8">Creative (T=0.8)</option>
+          </select>
           <button type="button" id="btn-generate">Compare Milestones</button>
         </div>
         <div id="milestone-list" class="milestone-grid"></div>
