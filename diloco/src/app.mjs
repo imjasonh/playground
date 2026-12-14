@@ -119,15 +119,55 @@ function renderCurve(telemetry) {
   const w = 640;
   const h = 210;
   const pad = { top: 18, right: 20, bottom: 28, left: 48 };
-  const minBpb = Math.min(...pts.map((p) => p.val_bpb)) - 0.05;
-  const maxBpb = Math.max(...pts.map((p) => p.val_bpb)) + 0.05;
-  const maxTok = Math.max(1, ...pts.map((p) => p.total_tokens));
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
 
-  const xOf = (tok) => pad.left + (tok / maxTok) * (w - pad.left - pad.right);
+  const rawMinBpb = Math.min(...pts.map((p) => p.val_bpb));
+  const rawMaxBpb = Math.max(...pts.map((p) => p.val_bpb));
+  const bpbPad = Math.max(0.05, (rawMaxBpb - rawMinBpb) * 0.08);
+  const minBpb = Math.max(0, rawMinBpb - bpbPad);
+  const maxBpb = rawMaxBpb + bpbPad;
+  const midBpb = (minBpb + maxBpb) / 2;
+
+  const minTok = Math.min(...pts.map((p) => p.total_tokens));
+  const maxTok = Math.max(...pts.map((p) => p.total_tokens));
+  const tokSpan = maxTok - minTok;
+
+  const xOf = (p, idx) => {
+    if (tokSpan > 0) {
+      return pad.left + ((p.total_tokens - minTok) / tokSpan) * plotW;
+    }
+    if (pts.length > 1) {
+      return pad.left + (idx / (pts.length - 1)) * plotW;
+    }
+    return pad.left + plotW / 2;
+  };
   const yOf = (bpb) =>
-    pad.top + ((maxBpb - bpb) / Math.max(1e-4, maxBpb - minBpb)) * (h - pad.top - pad.bottom);
+    pad.top + ((maxBpb - bpb) / Math.max(1e-4, maxBpb - minBpb)) * plotH;
+
+  const midY = pad.top + plotH / 2;
+  const firstStep = pts[0].step;
+  const lastStep = pts[pts.length - 1].step;
+  const stepRangeLabel =
+    firstStep === lastStep ? `Step ${lastStep}` : `Steps ${firstStep}–${lastStep}`;
 
   const nodes = [
+    makeSvgEl("line", {
+      x1: pad.left,
+      y1: pad.top,
+      x2: w - pad.right,
+      y2: pad.top,
+      stroke: "#1e293b",
+      "stroke-dasharray": "3 3",
+    }),
+    makeSvgEl("line", {
+      x1: pad.left,
+      y1: midY,
+      x2: w - pad.right,
+      y2: midY,
+      stroke: "#1e293b",
+      "stroke-dasharray": "3 3",
+    }),
     makeSvgEl("line", {
       x1: pad.left,
       y1: h - pad.bottom,
@@ -142,11 +182,34 @@ function renderCurve(telemetry) {
       y2: h - pad.bottom,
       stroke: "#334155",
     }),
-    makeSvgEl("text", { x: 6, y: pad.top + 6, fill: "#94a3b8", "font-size": 11 }, maxBpb.toFixed(2)),
+    makeSvgEl("text", { x: 6, y: pad.top + 4, fill: "#94a3b8", "font-size": 11 }, maxBpb.toFixed(2)),
+    makeSvgEl("text", { x: 6, y: midY + 4, fill: "#64748b", "font-size": 11 }, midBpb.toFixed(2)),
     makeSvgEl("text", { x: 6, y: h - pad.bottom, fill: "#94a3b8", "font-size": 11 }, minBpb.toFixed(2)),
     makeSvgEl(
       "text",
-      { x: w - pad.right - 56, y: h - 6, fill: "#94a3b8", "font-size": 11 },
+      { x: pad.left, y: h - 6, fill: "#94a3b8", "font-size": 11 },
+      `${fmtNum(minTok)} tok`
+    ),
+    makeSvgEl(
+      "text",
+      {
+        x: pad.left + plotW / 2,
+        y: h - 6,
+        fill: "#64748b",
+        "font-size": 11,
+        "text-anchor": "middle",
+      },
+      stepRangeLabel
+    ),
+    makeSvgEl(
+      "text",
+      {
+        x: w - pad.right,
+        y: h - 6,
+        fill: "#94a3b8",
+        "font-size": 11,
+        "text-anchor": "end",
+      },
       `${fmtNum(maxTok)} tok`
     ),
   ];
@@ -155,20 +218,40 @@ function renderCurve(telemetry) {
     const d = pts
       .map(
         (p, i) =>
-          `${i === 0 ? "M" : "L"}${xOf(p.total_tokens).toFixed(1)},${yOf(p.val_bpb).toFixed(1)}`
+          `${i === 0 ? "M" : "L"}${xOf(p, i).toFixed(1)},${yOf(p.val_bpb).toFixed(1)}`
       )
       .join(" ");
     nodes.push(
-      makeSvgEl("path", { d, fill: "none", stroke: "#38bdf8", "stroke-width": 2.5 })
+      makeSvgEl("path", {
+        d,
+        fill: "none",
+        stroke: "#38bdf8",
+        "stroke-width": 2.2,
+        "stroke-linejoin": "round",
+      })
     );
   }
 
-  for (const p of pts) {
+  if (pts.length <= 40) {
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      nodes.push(
+        makeSvgEl("circle", {
+          cx: xOf(p, i).toFixed(1),
+          cy: yOf(p.val_bpb).toFixed(1),
+          r: 3,
+          fill: "#38bdf8",
+        })
+      );
+    }
+  } else {
+    const lastIdx = pts.length - 1;
+    const last = pts[lastIdx];
     nodes.push(
       makeSvgEl("circle", {
-        cx: xOf(p.total_tokens).toFixed(1),
-        cy: yOf(p.val_bpb).toFixed(1),
-        r: 3.5,
+        cx: xOf(last, lastIdx).toFixed(1),
+        cy: yOf(last.val_bpb).toFixed(1),
+        r: 4,
         fill: "#38bdf8",
       })
     );
