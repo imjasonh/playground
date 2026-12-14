@@ -82,12 +82,16 @@ header h1 {
   align-items: center;
 }
 
-input[type="text"] {
+input[type="text"],
+select {
   background: #0f172a;
   border: 1px solid var(--border);
   color: var(--text);
   padding: 0.45rem 0.7rem;
   border-radius: 6px;
+}
+
+input[type="text"] {
   min-width: 240px;
 }
 

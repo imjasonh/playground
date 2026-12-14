@@ -12,6 +12,7 @@
 pub mod aggregator;
 pub mod config;
 pub mod coordinator;
+pub mod corpus;
 pub mod model;
 pub mod quant;
 

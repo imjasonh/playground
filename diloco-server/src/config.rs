@@ -55,18 +55,18 @@ impl ModelConfig {
         }
     }
 
-    /// Compact byte-level configuration (~18K parameters) used for instant
-    /// browser demos, unit tests, and CI smoke tests.
+    /// Compact byte-level configuration (~53K parameters) used for live
+    /// browser training demos, unit tests, and CI smoke tests.
     pub fn tiny_demo() -> Self {
         Self {
-            version: "tiny-v1".to_string(),
+            version: "tiny-v2".to_string(),
             num_layers: 2,
-            hidden_dim: 32,
+            hidden_dim: 48,
             num_heads: 4,
             num_kv_heads: 2,
-            mlp_hidden_dim: 64,
+            mlp_hidden_dim: 96,
             vocab_size: 256,
-            seq_len: 32,
+            seq_len: 48,
             micro_batch_size: 2,
             activation_checkpointing: false,
             rope_theta_x10: 100_000,
@@ -197,6 +197,28 @@ impl Default for RecipeConfig {
 }
 
 impl RecipeConfig {
+    /// Model-appropriate baseline recipe: larger inner LR and shorter inner
+    /// rounds for compact browser models (`tiny-*`), and conservative DiLoCo
+    /// defaults for the 65M model.
+    pub fn default_for_model(cfg: &ModelConfig) -> Self {
+        if cfg.version.starts_with("tiny") {
+            Self {
+                recipe_id: format!("recipe-{}-baseline", cfg.version),
+                inner_optimizer: InnerOptimizer::AdamW,
+                inner_lr: 6e-3,
+                weight_decay: 0.01,
+                inner_steps: 16,
+                grad_clip: 1.0,
+                quant_clip_sigma: 3.0,
+                outer_lr: 0.8,
+                outer_momentum: 0.9,
+                shard_difficulty_mix: 0.5,
+            }
+        } else {
+            Self::default()
+        }
+    }
+
     /// Clamp and validate hyperparameters so mutated recipes cannot destabilize
     /// contributor tabs or produce NaNs.
     pub fn validate(&self) -> Result<(), String> {
