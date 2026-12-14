@@ -4,7 +4,10 @@
 //! Only compiled for `wasm32` when the `worker` feature is enabled.
 
 use async_trait::async_trait;
-use worker::*;
+use worker::{
+    durable_object, event, Bucket, Context, DurableObject, Env, Error, Method, Range, Request,
+    RequestInit, Response, Result, ScheduleContext, ScheduledEvent, State, Stub,
+};
 
 use crate::aggregator::{
     aggregate_chunked, default_chunk_params, ChunkReader, OuterAggregateRequest,

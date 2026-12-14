@@ -153,7 +153,12 @@ function renderMetrics(m) {
     const windowTarget = m.model_version?.startsWith("tiny") ? 256_000 : 20_000_000;
     const pct = Math.min(100, Math.round((c.canary_tokens_window / windowTarget) * 100));
     const delta = c.canary_efficiency - c.main_efficiency;
-    const badge = delta > 0.0005 ? "WINNING" : delta < -0.0005 ? "TRAILING" : "WITHIN NOISE";
+    let badge = "WITHIN NOISE";
+    if (delta > 0.0005) {
+      badge = "WINNING";
+    } else if (delta < -0.0005) {
+      badge = "TRAILING";
+    }
 
     const header = makeEl("div", "canary-header");
     header.append(
