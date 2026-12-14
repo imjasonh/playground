@@ -71,11 +71,11 @@ async function ensureTrainerWithBase(version, baseBytes) {
   const preset = version.startsWith("tiny") ? "tiny_demo" : "production_65m";
   if (!wasmTrainer || wasmLoadedVersion !== version) {
     wasmTrainer = new mod.BrowserTrainer(preset, 42n);
+    const rawBase = await opfs.getBytes(`base_${version}.bin`);
+    if (rawBase) {
+      wasmTrainer.load_base_checkpoint(rawBase);
+    }
     wasmLoadedVersion = version;
-  }
-  const rawBase = await opfs.getBytes(`base_${version}.bin`);
-  if (rawBase) {
-    wasmTrainer.load_base_checkpoint(rawBase);
   }
   return { trainer: wasmTrainer, cacheHit: baseRes.cacheHit };
 }
@@ -101,6 +101,8 @@ self.onmessage = async (event) => {
       const patchU8 = patchBytes && patchBytes.byteLength > 0 ? new Uint8Array(patchBytes) : null;
       if (patchU8) {
         trainer.apply_patch(patchU8);
+      } else {
+        trainer.restore_base_weights_warm();
       }
 
       const shardU8 = new Uint8Array(shardBytes);
@@ -137,6 +139,8 @@ self.onmessage = async (event) => {
           usingOpfs: opfs.usingOpfs,
           stepsExecuted: effectiveSteps,
           tokensProcessed: effectiveSteps * seqLen,
+          innerStepCount: trainer.inner_step_count(),
+          streamingFragments: trainer.streaming_fragments(),
           valBpbBefore,
           valBpbAfter,
           deltaBytes,
@@ -156,6 +160,8 @@ self.onmessage = async (event) => {
       const { trainer } = await ensureTrainerWithBase(version, baseBytes);
       if (patchBytes && patchBytes.byteLength > 0) {
         trainer.apply_patch(new Uint8Array(patchBytes));
+      } else {
+        trainer.restore_base_weights_warm();
       }
       const text = trainer.generate_text(
         prompt,

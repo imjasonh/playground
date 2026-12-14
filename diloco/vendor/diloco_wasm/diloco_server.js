@@ -70,6 +70,13 @@ export class BrowserTrainer {
         }
     }
     /**
+     * @returns {number}
+     */
+    inner_step_count() {
+        const ret = wasm.browsertrainer_inner_step_count(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @param {Uint8Array | number[]} bytes
      * @returns {number}
      */
@@ -104,6 +111,12 @@ export class BrowserTrainer {
     param_count() {
         const ret = wasm.browsertrainer_param_count(this.__wbg_ptr);
         return ret >>> 0;
+    }
+    restore_base_weights_warm() {
+        const ret = wasm.browsertrainer_restore_base_weights_warm(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * Execute `recipe.inner_steps` local steps on `train_tokens` (uint16 LE bytes)
@@ -140,6 +153,13 @@ export class BrowserTrainer {
         var v6 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         return v6;
+    }
+    /**
+     * @returns {number}
+     */
+    streaming_fragments() {
+        const ret = wasm.browsertrainer_streaming_fragments(this.__wbg_ptr);
+        return ret >>> 0;
     }
 }
 if (Symbol.dispose) BrowserTrainer.prototype[Symbol.dispose] = BrowserTrainer.prototype.free;

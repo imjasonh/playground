@@ -614,8 +614,11 @@ async function runOneRound() {
       const shareMsg = commitRes.contributor
         ? `, share ${commitRes.contributor.share_pct.toFixed(2)}% (#${commitRes.contributor.rank})`
         : "";
+      const warmMsg = roundResult.innerStepCount
+        ? `, warm AdamW #${roundResult.innerStepCount}`
+        : "";
       logEvent(
-        `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, val_bpb ${roundResult.valBpbBefore.toFixed(3)}→${roundResult.valBpbAfter.toFixed(3)}, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${shareMsg})`
+        `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, val_bpb ${roundResult.valBpbBefore.toFixed(3)}→${roundResult.valBpbAfter.toFixed(3)}, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${warmMsg}${shareMsg})`
       );
       await refreshMetrics();
     } catch (err) {
