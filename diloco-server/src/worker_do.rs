@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use worker::{
-    durable_object, event, Bucket, Context, DurableObject, Env, Error, Method, Range, Request,
-    RequestInit, Response, Result, ScheduleContext, ScheduledEvent, State, Stub,
+    durable_object, event, Bucket, Context, DurableObject, Env, Error, Headers, Method, Range,
+    Request, RequestInit, Response, Result, ScheduleContext, ScheduledEvent, State, Stub,
 };
 
 use crate::aggregator::{
@@ -223,8 +223,12 @@ fn coordinator_stub(env: &Env) -> Result<Stub> {
     ns.id_from_name(COORDINATOR_DO_NAME)?.get_stub()
 }
 
-fn with_cors(mut resp: Response) -> Result<Response> {
-    let headers = resp.headers_mut();
+async fn with_cors(mut resp: Response) -> Result<Response> {
+    let status = resp.status_code();
+    let headers = Headers::new();
+    for (k, v) in resp.headers().entries() {
+        let _ = headers.set(&k, &v);
+    }
     headers.set("Access-Control-Allow-Origin", "*")?;
     headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")?;
     headers.set("Access-Control-Allow-Headers", "Content-Type, Range")?;
@@ -232,7 +236,13 @@ fn with_cors(mut resp: Response) -> Result<Response> {
         "Access-Control-Expose-Headers",
         "Content-Length, Content-Range",
     )?;
-    Ok(resp)
+    if status == 204 {
+        return Ok(Response::empty()?.with_status(204).with_headers(headers));
+    }
+    let bytes = resp.bytes().await?;
+    Ok(Response::from_bytes(bytes)?
+        .with_status(status)
+        .with_headers(headers))
 }
 
 async fn run_outer_aggregation(env: &Env, trigger: AggregateTrigger) -> Result<()> {
@@ -526,7 +536,7 @@ pub async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         Ok(r) => r,
         Err(err) => Response::error(format!("internal error: {err}"), 500)?,
     };
-    with_cors(resp)
+    with_cors(resp).await
 }
 
 /// Cloudflare Worker Cron Trigger: runs Tier 2 online `autoresearch` every 45 minutes.

@@ -90,10 +90,19 @@ impl BrowserTrainer {
         seed: u64,
     ) -> String {
         let prompt_tokens: Vec<u16> = prompt.bytes().map(|b| b as u16).collect();
+        let prompt_len = prompt_tokens.len();
         let out = self
             .model
             .generate_tokens(&prompt_tokens, max_new_tokens, temperature, seed);
-        let bytes: Vec<u8> = out.into_iter().map(|t| (t & 0xff) as u8).collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        let mut s = prompt.to_string();
+        for tok in out.into_iter().skip(prompt_len) {
+            let b = (tok & 0xff) as u8;
+            if b == b'\n' || (0x20..=0x7e).contains(&b) {
+                s.push(b as char);
+            } else {
+                s.push('.');
+            }
+        }
+        s
     }
 }

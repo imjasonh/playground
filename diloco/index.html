@@ -9,17 +9,28 @@
   <body>
     <header>
       <div>
-        <h1>Crowdsourced Self-Improving DiLoCo</h1>
+        <div class="title-row">
+          <h1>Crowdsourced Self-Improving DiLoCo</h1>
+          <span id="mode-pill" class="pill pill-muted">CONNECTING…</span>
+        </div>
         <div class="subtitle">
           Browser WebGPU + OPFS + int8 pseudo-gradients · Cloudflare DO/R2 · Autonomous Canary Autoresearch
         </div>
       </div>
       <div class="toolbar">
-        <input id="worker-url" type="text" value="https://diloco.imjasonh.workers.dev" placeholder="Worker URL (clear for local simulator)" />
+        <input id="worker-url" type="text" value="https://diloco.imjasonh.workers.dev" placeholder="Cloudflare Worker URL" />
         <button type="button" id="btn-connect">Connect</button>
         <button type="button" id="toggle-contribute" class="primary">Start Contributing Compute</button>
       </div>
     </header>
+
+    <div id="error-banner" class="error-banner" hidden>
+      <div>
+        <strong>BACKEND UNREACHABLE</strong>
+        <span id="error-banner-detail">Could not connect to the Cloudflare Worker.</span>
+      </div>
+      <button type="button" id="btn-retry-live">Retry</button>
+    </div>
 
     <main>
       <section class="stats-grid">
