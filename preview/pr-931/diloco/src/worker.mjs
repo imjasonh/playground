@@ -34,7 +34,9 @@ async function detectCapabilities() {
 
   try {
     wasmModule = await import("../wasm/diloco_server.js");
-    if (wasmModule?.default) await wasmModule.default();
+    if (wasmModule?.default) {
+      await wasmModule.default();
+    }
   } catch {
     wasmModule = null;
   }
@@ -136,10 +138,14 @@ self.onmessage = async (event) => {
         if (!wasmTrainer || wasmLoadedVersion !== version) {
           wasmTrainer = new wasmModule.BrowserTrainer(preset, 42n);
           const rawBase = await opfs.getBytes(`base_${version}.bin`);
-          if (rawBase) wasmTrainer.load_base_checkpoint(rawBase);
+          if (rawBase) {
+            wasmTrainer.load_base_checkpoint(rawBase);
+          }
           wasmLoadedVersion = version;
         }
-        if (patchU8) wasmTrainer.apply_patch(patchU8);
+        if (patchU8) {
+          wasmTrainer.apply_patch(patchU8);
+        }
 
         const trainTokens = new Uint16Array(
           shardU8.buffer,

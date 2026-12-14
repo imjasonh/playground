@@ -24,7 +24,9 @@ export class LiveCoordinatorClient {
 
   async getMetrics() {
     const res = await fetch(`${this.baseUrl}/v1/metrics`);
-    if (!res.ok) throw new Error(`GET /v1/metrics failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`GET /v1/metrics failed: ${res.status}`);
+    }
     return res.json();
   }
 
@@ -34,7 +36,9 @@ export class LiveCoordinatorClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ worker_id: workerId }),
     });
-    if (!res.ok) throw new Error(`POST /v1/lease failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`POST /v1/lease failed: ${res.status}`);
+    }
     return res.json();
   }
 
@@ -47,7 +51,9 @@ export class LiveCoordinatorClient {
       headers: { "Content-Type": "application/octet-stream" },
       body: deltaBytes,
     });
-    if (!res.ok) throw new Error(`PUT delta failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`PUT delta failed: ${res.status}`);
+    }
     return res.json();
   }
 
@@ -57,14 +63,18 @@ export class LiveCoordinatorClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) throw new Error(`POST /v1/commit failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`POST /v1/commit failed: ${res.status}`);
+    }
     return res.json();
   }
 
   async fetchArtifact(path) {
     const url = path.startsWith("http") ? path : `${this.baseUrl}${path}`;
     const res = await fetch(url);
-    if (!res.ok) throw new Error(`GET ${path} failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`GET ${path} failed: ${res.status}`);
+    }
     return new Uint8Array(await res.arrayBuffer());
   }
 
@@ -74,7 +84,9 @@ export class LiveCoordinatorClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ recipe, mutation_summary: mutationSummary }),
     });
-    if (!res.ok) throw new Error(`POST /v1/canary/start failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`POST /v1/canary/start failed: ${res.status}`);
+    }
     return res.json();
   }
 
@@ -84,7 +96,9 @@ export class LiveCoordinatorClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force }),
     });
-    if (!res.ok) throw new Error(`POST /v1/canary/resolve failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`POST /v1/canary/resolve failed: ${res.status}`);
+    }
     return res.json();
   }
 
@@ -94,7 +108,9 @@ export class LiveCoordinatorClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force_resolve: forceResolve }),
     });
-    if (!res.ok) throw new Error(`POST /v1/cron failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`POST /v1/cron failed: ${res.status}`);
+    }
     return res.json();
   }
 }
@@ -254,7 +270,9 @@ export class LocalSimulatorClient {
   }
 
   async resolveCanary() {
-    if (!this.canary) return null;
+    if (!this.canary) {
+      return null;
+    }
     const promoted = this.canary.canary_efficiency > this.canary.main_efficiency + 0.0005;
     if (promoted) {
       this.mainRecipe = { ...this.canary.recipe };

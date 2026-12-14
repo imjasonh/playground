@@ -4,6 +4,7 @@ import { LiveCoordinatorClient, LocalSimulatorClient } from "./client.mjs";
 
 export const DEFAULT_WORKER_URL = "https://diloco.imjasonh.workers.dev";
 
+const SVG_NS = "http://www.w3.org/2000/svg";
 const el = (id) => document.getElementById(id);
 
 const state = {
@@ -17,38 +18,63 @@ const state = {
   metrics: null,
 };
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function fmtNum(n) {
+  if (n >= 1e9) {
+    return `${(n / 1e9).toFixed(2)}B`;
+  }
+  if (n >= 1e6) {
+    return `${(n / 1e6).toFixed(2)}M`;
+  }
+  if (n >= 1e3) {
+    return `${(n / 1e3).toFixed(1)}K`;
+  }
+  return String(n);
 }
 
-function fmtNum(n) {
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
-  return String(n);
+function makeEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) {
+    node.className = className;
+  }
+  if (text !== undefined) {
+    node.textContent = text;
+  }
+  return node;
+}
+
+function makeSvgEl(tag, attrs, text) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    node.setAttribute(k, String(v));
+  }
+  if (text !== undefined) {
+    node.textContent = text;
+  }
+  return node;
 }
 
 function logEvent(msg) {
   const log = el("event-log");
-  if (!log) return;
+  if (!log) {
+    return;
+  }
   const ts = new Date().toLocaleTimeString();
-  const row = document.createElement("div");
-  row.className = "log-row";
-  row.textContent = `[${ts}] ${msg}`;
+  const row = makeEl("div", "log-row", `[${ts}] ${msg}`);
   log.prepend(row);
-  while (log.children.length > 40) log.lastChild.remove();
+  while (log.children.length > 40) {
+    log.lastChild.remove();
+  }
 }
 
 function renderCurve(telemetry) {
   const svg = el("bpb-chart");
-  if (!svg || !telemetry || telemetry.length === 0) return;
+  if (!svg || !telemetry || telemetry.length === 0) {
+    return;
+  }
   const pts = telemetry.filter((p) => p.track === "main");
-  if (pts.length === 0) return;
+  if (pts.length === 0) {
+    return;
+  }
 
   const w = 640;
   const h = 210;
@@ -57,34 +83,58 @@ function renderCurve(telemetry) {
   const maxBpb = Math.max(...pts.map((p) => p.val_bpb)) + 0.05;
   const maxTok = Math.max(1, ...pts.map((p) => p.total_tokens));
 
-  const xOf = (tok) =>
-    pad.left + (tok / maxTok) * (w - pad.left - pad.right);
+  const xOf = (tok) => pad.left + (tok / maxTok) * (w - pad.left - pad.right);
   const yOf = (bpb) =>
     pad.top + ((maxBpb - bpb) / Math.max(1e-4, maxBpb - minBpb)) * (h - pad.top - pad.bottom);
 
-  const path =
-    pts.length > 1
-      ? `<path d="${pts
-          .map((p, i) => `${i === 0 ? "M" : "L"}${xOf(p.total_tokens).toFixed(1)},${yOf(p.val_bpb).toFixed(1)}`)
-          .join(" ")}" fill="none" stroke="#38bdf8" stroke-width="2.5" />`
-      : "";
+  const nodes = [
+    makeSvgEl("line", {
+      x1: pad.left,
+      y1: h - pad.bottom,
+      x2: w - pad.right,
+      y2: h - pad.bottom,
+      stroke: "#334155",
+    }),
+    makeSvgEl("line", {
+      x1: pad.left,
+      y1: pad.top,
+      x2: pad.left,
+      y2: h - pad.bottom,
+      stroke: "#334155",
+    }),
+    makeSvgEl("text", { x: 6, y: pad.top + 6, fill: "#94a3b8", "font-size": 11 }, maxBpb.toFixed(2)),
+    makeSvgEl("text", { x: 6, y: h - pad.bottom, fill: "#94a3b8", "font-size": 11 }, minBpb.toFixed(2)),
+    makeSvgEl(
+      "text",
+      { x: w - pad.right - 56, y: h - 6, fill: "#94a3b8", "font-size": 11 },
+      `${fmtNum(maxTok)} tok`
+    ),
+  ];
 
-  const circles = pts
-    .map(
-      (p) =>
-        `<circle cx="${xOf(p.total_tokens).toFixed(1)}" cy="${yOf(p.val_bpb).toFixed(1)}" r="3.5" fill="#38bdf8" />`
-    )
-    .join("");
+  if (pts.length > 1) {
+    const d = pts
+      .map(
+        (p, i) =>
+          `${i === 0 ? "M" : "L"}${xOf(p.total_tokens).toFixed(1)},${yOf(p.val_bpb).toFixed(1)}`
+      )
+      .join(" ");
+    nodes.push(
+      makeSvgEl("path", { d, fill: "none", stroke: "#38bdf8", "stroke-width": 2.5 })
+    );
+  }
 
-  svg.innerHTML = `
-    <line x1="${pad.left}" y1="${h - pad.bottom}" x2="${w - pad.right}" y2="${h - pad.bottom}" stroke="#334155" />
-    <line x1="${pad.left}" y1="${pad.top}" x2="${pad.left}" y2="${h - pad.bottom}" stroke="#334155" />
-    <text x="6" y="${pad.top + 6}" fill="#94a3b8" font-size="11">${maxBpb.toFixed(2)}</text>
-    <text x="6" y="${h - pad.bottom}" fill="#94a3b8" font-size="11">${minBpb.toFixed(2)}</text>
-    <text x="${w - pad.right - 56}" y="${h - 6}" fill="#94a3b8" font-size="11">${escapeHtml(fmtNum(maxTok))} tok</text>
-    ${path}
-    ${circles}
-  `;
+  for (const p of pts) {
+    nodes.push(
+      makeSvgEl("circle", {
+        cx: xOf(p.total_tokens).toFixed(1),
+        cy: yOf(p.val_bpb).toFixed(1),
+        r: 3.5,
+        fill: "#38bdf8",
+      })
+    );
+  }
+
+  svg.replaceChildren(...nodes);
 }
 
 function renderMetrics(m) {
@@ -104,47 +154,79 @@ function renderMetrics(m) {
     const pct = Math.min(100, Math.round((c.canary_tokens_window / windowTarget) * 100));
     const delta = c.canary_efficiency - c.main_efficiency;
     const badge = delta > 0.0005 ? "WINNING" : delta < -0.0005 ? "TRAILING" : "WITHIN NOISE";
-    canaryBox.innerHTML = `
-      <div class="canary-header">
-        <strong>${escapeHtml(c.experiment_id)}</strong>: <code>${escapeHtml(c.mutation_summary)}</code>
-        <span class="pill ${delta > 0.0005 ? "pill-good" : "pill-muted"}">${badge}</span>
-      </div>
-      <div class="canary-grid">
-        <div><span class="label">Main Efficiency</span><div class="val">${c.main_efficiency.toFixed(4)} bpb/Mtok</div></div>
-        <div><span class="label">Canary Efficiency</span><div class="val">${c.canary_efficiency.toFixed(4)} bpb/Mtok</div></div>
-        <div><span class="label">Eval Window</span><div class="val">${escapeHtml(fmtNum(c.canary_tokens_window))} / ${escapeHtml(fmtNum(windowTarget))} (${pct}%)</div></div>
-      </div>
-      <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
-    `;
+
+    const header = makeEl("div", "canary-header");
+    header.append(
+      makeEl("strong", "", c.experiment_id),
+      document.createTextNode(": "),
+      makeEl("code", "", c.mutation_summary),
+      document.createTextNode(" "),
+      makeEl("span", `pill ${delta > 0.0005 ? "pill-good" : "pill-muted"}`, badge)
+    );
+
+    const grid = makeEl("div", "canary-grid");
+    const cells = [
+      ["Main Efficiency", `${c.main_efficiency.toFixed(4)} bpb/Mtok`],
+      ["Canary Efficiency", `${c.canary_efficiency.toFixed(4)} bpb/Mtok`],
+      ["Eval Window", `${fmtNum(c.canary_tokens_window)} / ${fmtNum(windowTarget)} (${pct}%)`],
+    ];
+    for (const [label, value] of cells) {
+      const cell = makeEl("div");
+      cell.append(makeEl("span", "label", label), makeEl("div", "val", value));
+      grid.append(cell);
+    }
+
+    const bar = makeEl("div", "progress-bar");
+    const fill = makeEl("div", "progress-fill");
+    fill.style.width = `${pct}%`;
+    bar.append(fill);
+
+    canaryBox.replaceChildren(header, grid, bar);
   } else {
-    canaryBox.innerHTML = `<p class="muted">No active canary experiment. Click "Run Cron Ratchet" or wait for the next 45-min Cron Trigger.</p>`;
+    canaryBox.replaceChildren(
+      makeEl(
+        "p",
+        "muted",
+        'No active canary experiment. Click "Run Cron Ratchet" or wait for the next 45-min Cron Trigger.'
+      )
+    );
   }
 
   const logEl = el("recipe-log");
-  logEl.innerHTML =
-    (m.recipe_log || [])
-      .map(
-        (r) => `
-      <div class="commit-item">
-        <span class="pill ${r.outcome === "promoted" ? "pill-good" : "pill-warn"}">${escapeHtml(r.outcome)}</span>
-        <strong>${escapeHtml(r.experiment_id)}</strong>
-        <code>${escapeHtml(r.mutation_summary)}</code>
-        <span class="muted">main ${r.main_efficiency.toFixed(4)} vs canary ${r.canary_efficiency.toFixed(4)} bpb/Mtok</span>
-      </div>`
-      )
-      .join("") || `<p class="muted">No resolved experiments yet.</p>`;
+  const logEntries = m.recipe_log || [];
+  if (logEntries.length === 0) {
+    logEl.replaceChildren(makeEl("p", "muted", "No resolved experiments yet."));
+  } else {
+    const items = logEntries.map((r) => {
+      const item = makeEl("div", "commit-item");
+      item.append(
+        makeEl("span", `pill ${r.outcome === "promoted" ? "pill-good" : "pill-warn"}`, r.outcome),
+        makeEl("strong", "", r.experiment_id),
+        makeEl("code", "", r.mutation_summary),
+        makeEl(
+          "span",
+          "muted",
+          `main ${r.main_efficiency.toFixed(4)} vs canary ${r.canary_efficiency.toFixed(4)} bpb/Mtok`
+        )
+      );
+      return item;
+    });
+    logEl.replaceChildren(...items);
+  }
 
   const msEl = el("milestone-list");
   const prompt = el("prompt-input").value || "The transformer learns";
-  msEl.innerHTML = (m.milestones || [])
-    .map(
-      (ms) => `
-      <div class="milestone-card">
-        <div class="milestone-head"><strong>${escapeHtml(ms.tag)}</strong> <span>Step ${Number(ms.step)} · ${Number(ms.val_bpb).toFixed(2)} bpb</span></div>
-        <p class="sample-text">${escapeHtml(sampleGenerationForBpb(prompt, ms.val_bpb))}</p>
-      </div>`
-    )
-    .join("");
+  const cards = (m.milestones || []).map((ms) => {
+    const card = makeEl("div", "milestone-card");
+    const head = makeEl("div", "milestone-head");
+    head.append(
+      makeEl("strong", "", ms.tag),
+      makeEl("span", "", `Step ${Number(ms.step)} · ${Number(ms.val_bpb).toFixed(2)} bpb`)
+    );
+    card.append(head, makeEl("p", "sample-text", sampleGenerationForBpb(prompt, ms.val_bpb)));
+    return card;
+  });
+  msEl.replaceChildren(...cards);
 }
 
 function sampleGenerationForBpb(prompt, bpb) {
@@ -269,7 +351,9 @@ function init() {
     el("toggle-contribute").textContent = state.contributing
       ? "Stop Contributing"
       : "Start Contributing Compute";
-    if (state.contributing) contributeLoop();
+    if (state.contributing) {
+      contributeLoop();
+    }
   });
 
   el("btn-resolve-canary").addEventListener("click", async () => {
@@ -307,7 +391,9 @@ function init() {
   });
 
   el("btn-generate").addEventListener("click", () => {
-    if (state.metrics) renderMetrics(state.metrics);
+    if (state.metrics) {
+      renderMetrics(state.metrics);
+    }
   });
 
   const params = new URLSearchParams(window.location.search);
