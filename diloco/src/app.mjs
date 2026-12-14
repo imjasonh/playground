@@ -397,7 +397,7 @@ function checkWorkerHasBase(version) {
   });
 }
 
-async function generateFromCheckpoint(version, patchKey, isBase, prompt) {
+async function generateFromCheckpoint(version, patchKey, isBase, prompt, temperature) {
   const hasBase = await checkWorkerHasBase(version);
   const baseUrl = `/v1/artifacts/models/base_${version}.bin`;
   const [baseBytes, patchBytes] = await Promise.all([
@@ -428,7 +428,7 @@ async function generateFromCheckpoint(version, patchKey, isBase, prompt) {
         patchBytes: patchBytes.buffer,
         prompt,
         maxNewTokens: 80,
-        temperature: 0.7,
+        temperature,
         seed: 42,
       },
       [baseBytes.buffer, patchBytes.buffer]
@@ -442,8 +442,10 @@ async function runMilestoneInference() {
     logEvent("No milestones loaded yet — connect to the live Worker first.");
     return;
   }
-  const prompt = el("prompt-input").value || "Distributed low-communication ";
-  const version = state.metrics.model_version || "tiny-v1";
+  const prompt = el("prompt-input").value || "Distributed training lets ";
+  const tempRaw = Number.parseFloat(el("temp-select")?.value ?? "0.4");
+  const temperature = Number.isFinite(tempRaw) ? tempRaw : 0.4;
+  const version = state.metrics.model_version || "tiny-v2";
   for (const ms of milestones) {
     state.milestoneOutputs.set(ms.tag, "Running real Wasm inference on R2 checkpoint…");
   }
@@ -452,7 +454,13 @@ async function runMilestoneInference() {
   for (const ms of milestones) {
     try {
       const isBase = ms.step === 0 || ms.patch_r2_key.includes("base_");
-      const text = await generateFromCheckpoint(version, ms.patch_r2_key, isBase, prompt);
+      const text = await generateFromCheckpoint(
+        version,
+        ms.patch_r2_key,
+        isBase,
+        prompt,
+        temperature
+      );
       state.milestoneOutputs.set(ms.tag, text);
     } catch (err) {
       state.milestoneOutputs.set(ms.tag, `Inference failed: ${err.message}`);
@@ -464,7 +472,7 @@ async function runMilestoneInference() {
 
 async function runOneRound() {
   const lease = await state.client.requestLease(state.workerId);
-  const version = state.metrics?.model_version || "tiny-v1";
+  const version = state.metrics?.model_version || "tiny-v2";
   logEvent(
     `Leased ${lease.lease_id} [${lease.track.toUpperCase()}] shard #${lease.shard_id} (H=${lease.recipe.inner_steps}, lr=${lease.recipe.inner_lr})`
   );

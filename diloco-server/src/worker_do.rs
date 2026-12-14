@@ -17,8 +17,8 @@ use crate::coordinator::{AggregateTrigger, CommitRequest, CoordinatorState, Leas
 use crate::model::Model;
 use crate::quant::{BinaryHeader, HEADER_BYTES, MAGIC_DELTA, QUANT_BLOCK_BYTES, QUANT_BLOCK_SIZE};
 
-const STATE_STORAGE_KEY: &str = "coordinator_state_v1";
-const COORDINATOR_DO_NAME: &str = "global-run-v1";
+const STATE_STORAGE_KEY: &str = "coordinator_state_v2";
+const COORDINATOR_DO_NAME: &str = "global-run-v2";
 const BUCKET_BINDING: &str = "DILOCO_BUCKET";
 const DO_BINDING: &str = "RUN_COORDINATOR";
 
@@ -27,23 +27,6 @@ fn active_model_config(env: &Env) -> ModelConfig {
         Ok(v) if v.to_string() == "production_65m" => ModelConfig::production_65m(),
         _ => ModelConfig::tiny_demo(),
     }
-}
-
-/// Deterministic synthetic `uint16` token shard used to auto-bootstrap an empty
-/// R2 bucket in `tiny_demo` mode so fresh Cloudflare Worker deployments work
-/// immediately out of the box.
-fn synthetic_shard_bytes(seed_tag: &str, num_tokens: usize) -> Vec<u8> {
-    let corpus = b"Distributed low-communication training lets browser contributors train language models using WebGPU, OPFS checkpoints, and int8 pseudo-gradients. ";
-    let mut hash: usize = 5381;
-    for b in seed_tag.bytes() {
-        hash = hash.wrapping_mul(33).wrapping_add(b as usize);
-    }
-    let mut out = Vec::with_capacity(num_tokens * 2);
-    for i in 0..num_tokens {
-        let tok = corpus[(i + hash) % corpus.len()] as u16;
-        out.extend_from_slice(&tok.to_le_bytes());
-    }
-    out
 }
 
 /// R2 byte-range reader backing [`aggregate_chunked`] inside the Worker's
@@ -270,13 +253,15 @@ async fn run_outer_aggregation(env: &Env, trigger: AggregateTrigger) -> Result<(
         .map_err(Error::RustError)?;
 
     let patch_key = format!(
-        "models/{}/delta_{}.bin",
+        "models/{}/{}/delta_{}.bin",
         trigger.track.as_str(),
+        cfg.version,
         result.new_step
     );
     let mom_key = format!(
-        "models/{}/momentum_{}.bin",
+        "models/{}/{}/momentum_{}.bin",
         trigger.track.as_str(),
+        cfg.version,
         result.new_step
     );
 
@@ -293,13 +278,7 @@ async fn run_outer_aggregation(env: &Env, trigger: AggregateTrigger) -> Result<(
             }
             let base_w = model.weights.clone();
             if model.apply_patch(&base_w, &result.patch_bytes).is_ok() {
-                let val_bytes = synthetic_shard_bytes("shards/val.bin", 128);
-                let val_tokens: Vec<u16> = val_bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
+                let val_tokens = crate::corpus::val_tokens();
                 Some(model.evaluate_val_bpb(&val_tokens, 1.0))
             } else {
                 None
@@ -334,8 +313,8 @@ async fn run_outer_aggregation(env: &Env, trigger: AggregateTrigger) -> Result<(
     Ok(())
 }
 
-/// Auto-provision `base_tiny-v1.bin` and synthetic `shards/*.bin` into an empty
-/// R2 bucket when `MODEL_PRESET != "production_65m"`.
+/// Auto-provision `base_<version>.bin` and corpus `shards/<version>/*.bin` into
+/// an empty R2 bucket when `MODEL_PRESET != "production_65m"`.
 async fn maybe_bootstrap_artifact(
     env: &Env,
     bucket: &Bucket,
@@ -352,9 +331,15 @@ async fn maybe_bootstrap_artifact(
         bucket.put(key, bytes.clone()).execute().await?;
         return Ok(Some(bytes));
     }
-    if key == "shards/val.bin" || (key.starts_with("shards/fw_") && key.ends_with(".bin")) {
-        let num_tokens = if key == "shards/val.bin" { 128 } else { 512 };
-        let bytes = synthetic_shard_bytes(key, num_tokens);
+    let val_key = format!("shards/{}/val.bin", cfg.version);
+    if key == val_key {
+        let bytes = crate::corpus::val_shard_bytes();
+        bucket.put(key, bytes.clone()).execute().await?;
+        return Ok(Some(bytes));
+    }
+    let shard_prefix = format!("shards/{}/fw_", cfg.version);
+    if key.starts_with(&shard_prefix) && key.ends_with(".bin") {
+        let bytes = crate::corpus::train_shard_bytes(key, 1024);
         bucket.put(key, bytes.clone()).execute().await?;
         return Ok(Some(bytes));
     }

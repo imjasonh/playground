@@ -283,8 +283,8 @@ pub struct CoordinatorState {
 impl CoordinatorState {
     pub fn new(model_config: ModelConfig) -> Self {
         let is_tiny = model_config.version.starts_with("tiny");
-        let baseline = RecipeConfig::default();
-        let initial_bpb = 2.85f32;
+        let baseline = RecipeConfig::default_for_model(&model_config);
+        let initial_bpb = (model_config.vocab_size as f32).log2();
         let version = model_config.version.clone();
         Self {
             model_config,
@@ -371,9 +371,10 @@ impl CoordinatorState {
         };
 
         let shard_id = self.allocate_shard(track);
-        let shard_r2_key = format!("shards/fw_{shard_id:05}.bin");
+        let version = self.model_config.version.clone();
+        let shard_r2_key = format!("shards/{version}/fw_{shard_id:05}.bin");
         let lease_id = format!("lease-{seq:08}");
-        let delta_r2_key = format!("deltas/{}/{lease_id}.bin", track.as_str());
+        let delta_r2_key = format!("deltas/{}/{version}/{lease_id}.bin", track.as_str());
 
         let track_state = self.track_state(track);
         let base_step = track_state.step;
@@ -404,13 +405,10 @@ impl CoordinatorState {
             track,
             base_step,
             shard_id,
-            base_url: format!(
-                "/v1/artifacts/models/base_{}.bin",
-                self.model_config.version
-            ),
+            base_url: format!("/v1/artifacts/models/base_{version}.bin"),
             patch_url,
             shard_url: format!("/v1/artifacts/{shard_r2_key}"),
-            val_url: "/v1/artifacts/shards/val.bin".to_string(),
+            val_url: format!("/v1/artifacts/shards/{version}/val.bin"),
             delta_upload_url: format!("/v1/deltas/{lease_id}"),
             recipe,
             expires_at_ms,
@@ -627,8 +625,14 @@ impl CoordinatorState {
             self.telemetry.drain(0..drain);
         }
 
-        // Save permanent WSD milestone snapshots on `main` every 50 steps (and step 1).
-        if track == BranchTrack::Main && (new_step == 1 || new_step.is_multiple_of(50)) {
+        // Save permanent WSD milestone snapshots on `main` (early checkpoints for
+        // tiny demos plus every 50 steps thereafter).
+        let is_tiny = self.model_config.version.starts_with("tiny");
+        let save_milestone = track == BranchTrack::Main
+            && (new_step == 1
+                || new_step.is_multiple_of(50)
+                || (is_tiny && matches!(new_step, 5 | 15 | 30)));
+        if save_milestone {
             let idx = self.milestones.len() + 1;
             self.milestones.push(MilestoneCheckpoint {
                 tag: format!("{}.{idx}", self.model_config.version),

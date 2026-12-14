@@ -116,13 +116,13 @@ self.onmessage = async (event) => {
         Math.floor(valU8.byteLength / 2)
       );
 
-      // Keep local browser rounds responsive on tiny_demo while honoring recipe hyperparams.
+      // Honor leased recipe hyperparameters directly (cap only extreme values on tiny models).
       const effectiveSteps = version.startsWith("tiny")
-        ? Math.min(recipe.inner_steps || 16, 16)
+        ? Math.min(recipe.inner_steps || 16, 48)
         : recipe.inner_steps || 64;
       const runRecipe = { ...recipe, inner_steps: effectiveSteps };
       const bpt = version.startsWith("tiny") ? 1.0 : 3.8;
-      const seqLen = version.startsWith("tiny") ? 32 : 512;
+      const seqLen = version.startsWith("tiny") ? 48 : 512;
 
       const valBpbBefore = trainer.evaluate_val_bpb(valTokens, bpt);
       const deltaBytes = new Uint8Array(

@@ -410,27 +410,39 @@ impl Model {
         }
 
         struct LayerCache {
+            x: Vec<f32>,
+            n1: Vec<f32>,
+            inv_rms1: Vec<f32>,
+            q: Vec<f32>,
+            k: Vec<f32>,
+            v: Vec<f32>,
+            probs: Vec<f32>,
+            attn_out: Vec<f32>,
             resid1: Vec<f32>,
             n2: Vec<f32>,
+            inv_rms2: Vec<f32>,
             gate: Vec<f32>,
             up: Vec<f32>,
             swiglu: Vec<f32>,
         }
 
+        let kv = self.config.kv_dim();
+        let hd = self.config.head_dim();
+        let n_heads = self.config.num_heads;
+        let n_kv = self.config.num_kv_heads;
+        let gqa_group = n_heads / n_kv;
+        let rope_theta = self.config.rope_theta();
+        let attn_scale = 1.0 / (hd as f32).sqrt();
+
         let mut caches = Vec::with_capacity(self.layout.layers.len());
         for &l in &self.layout.layers {
-            let kv = self.config.kv_dim();
-            let hd = self.config.head_dim();
-            let n_heads = self.config.num_heads;
-            let n_kv = self.config.num_kv_heads;
-            let gqa_group = n_heads / n_kv;
-            let rope_theta = self.config.rope_theta();
-
+            let x_in = h.clone();
             let mut n1 = vec![0.0f32; t * d];
+            let mut inv_rms1 = vec![0.0f32; t];
             let g1 = &self.weights[l.norm1..l.norm1 + d];
             for pos in 0..t {
-                rmsnorm_into(
-                    &h[pos * d..(pos + 1) * d],
+                inv_rms1[pos] = rmsnorm_into(
+                    &x_in[pos * d..(pos + 1) * d],
                     g1,
                     &mut n1[pos * d..(pos + 1) * d],
                 );
@@ -447,8 +459,8 @@ impl Model {
             apply_rope(&mut q, t, n_heads, hd, rope_theta);
             apply_rope(&mut k, t, n_kv, hd, rope_theta);
 
-            let scale = 1.0 / (hd as f32).sqrt();
             let mut attn_out = vec![0.0f32; t * d];
+            let mut probs = vec![0.0f32; n_heads * t * t];
             let mut scores = vec![0.0f32; t];
             for h_idx in 0..n_heads {
                 let kv_idx = h_idx / gqa_group;
@@ -457,7 +469,7 @@ impl Model {
                     let mut max_s = f32::NEG_INFINITY;
                     for (prev, slot) in scores.iter_mut().enumerate().take(pos + 1) {
                         let k_off = prev * kv + kv_idx * hd;
-                        let s = dot(&q[q_off..q_off + hd], &k[k_off..k_off + hd]) * scale;
+                        let s = dot(&q[q_off..q_off + hd], &k[k_off..k_off + hd]) * attn_scale;
                         *slot = s;
                         if s > max_s {
                             max_s = s;
@@ -470,8 +482,10 @@ impl Model {
                     }
                     let inv = 1.0 / sum_exp.max(1e-12);
                     let out_off = pos * d + h_idx * hd;
+                    let prob_base = (h_idx * t + pos) * t;
                     for (prev, &score) in scores.iter().enumerate().take(pos + 1) {
                         let p = score * inv;
+                        probs[prob_base + prev] = p;
                         let v_off = prev * kv + kv_idx * hd;
                         for j in 0..hd {
                             attn_out[out_off + j] += p * vv[v_off + j];
@@ -482,13 +496,14 @@ impl Model {
             let proj = matmul(&attn_out, t, d, wo, d);
             let mut resid1 = vec![0.0f32; t * d];
             for i in 0..t * d {
-                resid1[i] = h[i] + proj[i];
+                resid1[i] = x_in[i] + proj[i];
             }
 
             let mut n2 = vec![0.0f32; t * d];
+            let mut inv_rms2 = vec![0.0f32; t];
             let g2 = &self.weights[l.norm2..l.norm2 + d];
             for pos in 0..t {
-                rmsnorm_into(
+                inv_rms2[pos] = rmsnorm_into(
                     &resid1[pos * d..(pos + 1) * d],
                     g2,
                     &mut n2[pos * d..(pos + 1) * d],
@@ -511,8 +526,17 @@ impl Model {
                 next_h[i] = resid1[i] + down[i];
             }
             caches.push(LayerCache {
+                x: x_in,
+                n1,
+                inv_rms1,
+                q,
+                k,
+                v: vv,
+                probs,
+                attn_out,
                 resid1,
                 n2,
+                inv_rms2,
                 gate,
                 up,
                 swiglu,
@@ -576,25 +600,21 @@ impl Model {
 
         // Backward through final RMSNorm
         let mut dh = vec![0.0f32; t * d];
-        for pos in 0..t {
-            let x = &h[pos * d..(pos + 1) * d];
-            let dy = &d_normed[pos * d..(pos + 1) * d];
-            let inv_rms = final_inv_rms[pos];
-            let mut dot_gx = 0.0f32;
-            for j in 0..d {
-                grads[self.layout.final_norm + j] += dy[j] * x[j] * inv_rms;
-                dot_gx += dy[j] * gf[j] * x[j];
-            }
-            let coeff = dot_gx * inv_rms * inv_rms * inv_rms / (d as f32);
-            for j in 0..d {
-                dh[pos * d + j] = dy[j] * gf[j] * inv_rms - x[j] * coeff;
-            }
-        }
+        rmsnorm_backward_add(
+            &h,
+            gf,
+            &final_inv_rms,
+            &d_normed,
+            &mut grads[self.layout.final_norm..self.layout.final_norm + d],
+            &mut dh,
+        );
 
-        // Backward through transformer blocks (SwiGLU MLP + residual path)
+        // Backward through transformer blocks (full SwiGLU MLP + full causal GQA attention + RoPE)
+        let mut dp_buf = vec![0.0f32; t];
         for (layer_idx, &l) in self.layout.layers.iter().enumerate().rev() {
             let cache = &caches[layer_idx];
-            // d_w_down += swiglu^T @ dh; d_swiglu = dh @ w_down^T
+
+            // 1. SwiGLU MLP backward: d_w_down += swiglu^T @ dh; d_swiglu = dh @ w_down^T
             let w_down = &self.weights[l.w_down..l.w_down + mlp * d];
             let mut d_swiglu = vec![0.0f32; t * mlp];
             for pos in 0..t {
@@ -612,7 +632,6 @@ impl Model {
                 }
             }
 
-            // SwiGLU derivative: y = silu(gate) * up
             let mut d_gate = vec![0.0f32; t * mlp];
             let mut d_up = vec![0.0f32; t * mlp];
             for i in 0..t * mlp {
@@ -624,7 +643,6 @@ impl Model {
                 d_gate[i] = d_swiglu[i] * cache.up[i] * d_silu;
             }
 
-            // d_w_gate, d_w_up, d_n2
             let w_gate = &self.weights[l.w_gate..l.w_gate + d * mlp];
             let w_up = &self.weights[l.w_up..l.w_up + d * mlp];
             let mut d_n2 = vec![0.0f32; t * d];
@@ -647,17 +665,116 @@ impl Model {
                 }
             }
 
-            // Residual skip + norm2 gradient
+            // 2. Exact RMSNorm2 backward + residual skip -> d_resid1
+            let mut d_resid1 = dh;
             let g2 = &self.weights[l.norm2..l.norm2 + d];
+            rmsnorm_backward_add(
+                &cache.resid1,
+                g2,
+                &cache.inv_rms2,
+                &d_n2,
+                &mut grads[l.norm2..l.norm2 + d],
+                &mut d_resid1,
+            );
+
+            // 3. Attention output projection backward: proj = attn_out @ wo
+            let wo = &self.weights[l.wo..l.wo + d * d];
+            let mut d_attn_out = vec![0.0f32; t * d];
             for pos in 0..t {
-                let r1 = &cache.resid1[pos * d..(pos + 1) * d];
-                let dy = &d_n2[pos * d..(pos + 1) * d];
-                let inv_rms = inv_rms_slice(r1);
-                for j in 0..d {
-                    grads[l.norm2 + j] += dy[j] * r1[j] * inv_rms;
-                    dh[pos * d + j] += dy[j] * g2[j] * inv_rms;
+                let dr_row = &d_resid1[pos * d..(pos + 1) * d];
+                let ao_row = &cache.attn_out[pos * d..(pos + 1) * d];
+                let dao_row = &mut d_attn_out[pos * d..(pos + 1) * d];
+                for i in 0..d {
+                    let wo_row = &wo[i * d..(i + 1) * d];
+                    dao_row[i] = dot(dr_row, wo_row);
+                    let g_off = l.wo + i * d;
+                    let aoi = ao_row[i];
+                    for j in 0..d {
+                        grads[g_off + j] += aoi * dr_row[j];
+                    }
                 }
             }
+
+            // 4. Causal GQA softmax attention backward -> d_q, d_k, d_v
+            let mut d_q = vec![0.0f32; t * d];
+            let mut d_k = vec![0.0f32; t * kv];
+            let mut d_v = vec![0.0f32; t * kv];
+            for h_idx in 0..n_heads {
+                let kv_idx = h_idx / gqa_group;
+                for pos in 0..t {
+                    let out_off = pos * d + h_idx * hd;
+                    let dao = &d_attn_out[out_off..out_off + hd];
+                    let prob_base = (h_idx * t + pos) * t;
+                    let mut dot_p_dp = 0.0f32;
+                    for (prev, dp_slot) in dp_buf.iter_mut().enumerate().take(pos + 1) {
+                        let p = cache.probs[prob_base + prev];
+                        let v_off = prev * kv + kv_idx * hd;
+                        let dp = dot(dao, &cache.v[v_off..v_off + hd]);
+                        *dp_slot = dp;
+                        dot_p_dp += p * dp;
+                        for j in 0..hd {
+                            d_v[v_off + j] += p * dao[j];
+                        }
+                    }
+                    let q_off = pos * d + h_idx * hd;
+                    for (prev, &dp) in dp_buf.iter().enumerate().take(pos + 1) {
+                        let p = cache.probs[prob_base + prev];
+                        let d_score = p * (dp - dot_p_dp) * attn_scale;
+                        let k_off = prev * kv + kv_idx * hd;
+                        for j in 0..hd {
+                            d_q[q_off + j] += d_score * cache.k[k_off + j];
+                            d_k[k_off + j] += d_score * cache.q[k_off + j];
+                        }
+                    }
+                }
+            }
+
+            // 5. Inverse RoPE backward on d_q and d_k
+            apply_rope_backward(&mut d_q, t, n_heads, hd, rope_theta);
+            apply_rope_backward(&mut d_k, t, n_kv, hd, rope_theta);
+
+            // 6. Q, K, V projection backward -> d_wq, d_wk, d_wv, d_n1
+            let wq = &self.weights[l.wq..l.wq + d * d];
+            let wk = &self.weights[l.wk..l.wk + d * kv];
+            let wv = &self.weights[l.wv..l.wv + d * kv];
+            let mut d_n1 = vec![0.0f32; t * d];
+            for pos in 0..t {
+                let n1_row = &cache.n1[pos * d..(pos + 1) * d];
+                let dq_row = &d_q[pos * d..(pos + 1) * d];
+                let dk_row = &d_k[pos * kv..(pos + 1) * kv];
+                let dv_row = &d_v[pos * kv..(pos + 1) * kv];
+                let dn1_row = &mut d_n1[pos * d..(pos + 1) * d];
+                for i in 0..d {
+                    let wq_row = &wq[i * d..(i + 1) * d];
+                    let wk_row = &wk[i * kv..(i + 1) * kv];
+                    let wv_row = &wv[i * kv..(i + 1) * kv];
+                    dn1_row[i] = dot(dq_row, wq_row) + dot(dk_row, wk_row) + dot(dv_row, wv_row);
+                    let xi = n1_row[i];
+                    let off_q = l.wq + i * d;
+                    for j in 0..d {
+                        grads[off_q + j] += xi * dq_row[j];
+                    }
+                    let off_k = l.wk + i * kv;
+                    let off_v = l.wv + i * kv;
+                    for j in 0..kv {
+                        grads[off_k + j] += xi * dk_row[j];
+                        grads[off_v + j] += xi * dv_row[j];
+                    }
+                }
+            }
+
+            // 7. Exact RMSNorm1 backward + residual skip -> dh for previous layer
+            let mut d_x = d_resid1;
+            let g1 = &self.weights[l.norm1..l.norm1 + d];
+            rmsnorm_backward_add(
+                &cache.x,
+                g1,
+                &cache.inv_rms1,
+                &d_n1,
+                &mut grads[l.norm1..l.norm1 + d],
+                &mut d_x,
+            );
+            dh = d_x;
         }
 
         // Accumulate input embedding gradients
@@ -853,6 +970,35 @@ fn rmsnorm_into(x: &[f32], g: &[f32], out: &mut [f32]) -> f32 {
     inv
 }
 
+/// Exact analytical backward pass for RMSNorm, accumulating into `d_g` and `d_x_acc`.
+fn rmsnorm_backward_add(
+    x: &[f32],
+    g: &[f32],
+    inv_rms: &[f32],
+    d_out: &[f32],
+    d_g: &mut [f32],
+    d_x_acc: &mut [f32],
+) {
+    let d = g.len();
+    let inv_d = 1.0 / (d.max(1) as f32);
+    for (pos, &inv) in inv_rms.iter().enumerate() {
+        let base = pos * d;
+        let x_row = &x[base..base + d];
+        let do_row = &d_out[base..base + d];
+        let mut dot_dog_x = 0.0f32;
+        for j in 0..d {
+            let dog = do_row[j] * g[j];
+            dot_dog_x += dog * x_row[j];
+            d_g[j] += do_row[j] * x_row[j] * inv;
+        }
+        let coeff = inv * inv * inv_d * dot_dog_x;
+        let dx_row = &mut d_x_acc[base..base + d];
+        for j in 0..d {
+            dx_row[j] += inv * (do_row[j] * g[j] - x_row[j] * coeff);
+        }
+    }
+}
+
 fn matmul(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; m * n];
     for row in 0..m {
@@ -887,6 +1033,26 @@ fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, theta: f
     }
 }
 
+/// Inverse (transpose) RoPE rotation for backpropagating `d_q` and `d_k`.
+fn apply_rope_backward(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, theta: f32) {
+    let half = head_dim / 2;
+    let stride = n_heads * head_dim;
+    for pos in 0..t {
+        for h in 0..n_heads {
+            let base = pos * stride + h * head_dim;
+            for i in 0..half {
+                let freq = 1.0 / theta.powf((2 * i) as f32 / (head_dim as f32));
+                let angle = (pos as f32) * freq;
+                let (sin, cos) = angle.sin_cos();
+                let y0 = x[base + i];
+                let y1 = x[base + half + i];
+                x[base + i] = y0 * cos + y1 * sin;
+                x[base + half + i] = -y0 * sin + y1 * cos;
+            }
+        }
+    }
+}
+
 fn cross_entropy_nats(logits: &[f32], target: usize) -> f32 {
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum_exp: f32 = logits.iter().map(|&x| (x - max_l).exp()).sum();
@@ -898,25 +1064,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiny_model_converges_on_synthetic_shard() {
-        let cfg = ModelConfig::tiny_demo();
+    fn analytical_gradients_match_finite_differences() {
+        let cfg = ModelConfig {
+            version: "gradcheck".to_string(),
+            num_layers: 2,
+            hidden_dim: 8,
+            num_heads: 2,
+            num_kv_heads: 1,
+            mlp_hidden_dim: 16,
+            vocab_size: 16,
+            seq_len: 8,
+            micro_batch_size: 1,
+            activation_checkpointing: false,
+            rope_theta_x10: 100_000,
+        };
+        let mut model = Model::new_deterministic(cfg, 123).unwrap();
+        let inputs = [1u16, 4, 2, 7, 3, 5];
+        let targets = [4u16, 2, 7, 3, 5, 9];
+        let (_, grads) = model.loss_and_grad(&inputs, &targets);
+
+        let l0 = model.layout.layers[0];
+        let l1 = model.layout.layers[1];
+        let probe_indices = [
+            model.layout.embed + 10,
+            l0.norm1 + 3,
+            l0.wq + 2 * 8 + 5,
+            l0.wk + 6,
+            l0.wv + 3 * 4 + 1,
+            l0.wo + 4 * 8 + 3,
+            l0.norm2 + 1,
+            l0.w_gate + 2 * 16 + 7,
+            l0.w_up + 5 * 16 + 3,
+            l0.w_down + 6 * 8 + 2,
+            l1.wq + 3 * 8 + 1,
+            l1.wk + 2 * 4 + 3,
+            l1.wv + 4,
+            l1.wo + 6,
+            model.layout.final_norm + 4,
+        ];
+
+        let eps = 1e-3f32;
+        for idx in probe_indices {
+            let orig = model.weights[idx];
+            model.weights[idx] = orig + eps;
+            let (loss_plus, _) = model.loss_and_grad(&inputs, &targets);
+            model.weights[idx] = orig - eps;
+            let (loss_minus, _) = model.loss_and_grad(&inputs, &targets);
+            model.weights[idx] = orig;
+            let num_grad = (loss_plus - loss_minus) / (2.0 * eps);
+            let ana_grad = grads[idx];
+            let err = (num_grad - ana_grad).abs();
+            let scale = num_grad.abs().max(ana_grad.abs()).max(1.0);
+            assert!(
+                err / scale < 2e-2,
+                "gradcheck mismatch at idx={idx}: analytical={ana_grad} numerical={num_grad} err={err}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_model_learns_sequence_order() {
+        let cfg = ModelConfig {
+            version: "seq-test".to_string(),
+            num_layers: 2,
+            hidden_dim: 24,
+            num_heads: 4,
+            num_kv_heads: 2,
+            mlp_hidden_dim: 48,
+            vocab_size: 128,
+            seq_len: 32,
+            micro_batch_size: 1,
+            activation_checkpointing: false,
+            rope_theta_x10: 100_000,
+        };
         let mut model = Model::new_deterministic(cfg, 42).unwrap();
-        let text = b"diloco browser training converges on repeated patterns. ".repeat(12);
+        let text = b"the cat sat on the mat. ".repeat(12);
         let tokens: Vec<u16> = text.iter().map(|&b| b as u16).collect();
         let recipe = RecipeConfig {
-            inner_lr: 1e-2,
-            inner_steps: 12,
+            inner_lr: 2e-2,
+            inner_steps: 90,
             ..RecipeConfig::default()
         };
         let (stats, delta) = model
-            .run_local_round(0, &tokens, &tokens[..64], &recipe, 1.0)
+            .run_local_round(0, &tokens, &tokens[..48], &recipe, 1.0)
             .unwrap();
         assert!(
-            stats.val_bpb_after < stats.val_bpb_before,
-            "expected val_bpb to drop: before={} after={}",
+            stats.val_bpb_after < 0.8,
+            "expected val_bpb to drop well below 0.8 with full attention backprop: before={} after={}",
             stats.val_bpb_before,
             stats.val_bpb_after
         );
         assert!(!delta.is_empty());
+
+        let prompt: Vec<u16> = b"the cat ".iter().map(|&b| b as u16).collect();
+        let gen = model.generate_tokens(&prompt, 14, 0.0, 1);
+        let generated: String = gen.iter().map(|&t| (t as u8) as char).collect();
+        assert!(
+            generated.contains("sat on the"),
+            "expected greedy generation to learn sequence continuation, got: {generated:?}"
+        );
     }
 }
