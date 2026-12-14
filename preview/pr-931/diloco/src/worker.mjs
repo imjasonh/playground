@@ -52,14 +52,14 @@ async function detectCapabilities() {
  * Pure-JS fallback inner-step trainer operating directly on the OPFS-patched
  * `Float32Array` weights when the optional Wasm bundle has not been built yet.
  */
-function runLocalInnerStepsJs(weights, shardBytes, recipe) {
+function runLocalInnerStepsJs(weights, shardBytes, recipe, roundBudgetMs = 1500) {
   const before = new Float32Array(weights);
   const tokens = new Uint16Array(
     shardBytes.buffer,
     shardBytes.byteOffset,
     Math.floor(shardBytes.byteLength / 2)
   );
-  const steps = Math.max(1, Math.min(recipe.inner_steps || 32, 256));
+  const maxSteps = Math.max(1, Math.min(recipe.inner_steps || 32, 256));
   const lr = recipe.inner_lr || 3e-4;
   const clip = recipe.grad_clip || 1.0;
 
@@ -69,12 +69,21 @@ function runLocalInnerStepsJs(weights, shardBytes, recipe) {
   }
   const valBpbBefore = 1.6 + Math.min(1.4, Math.sqrt(energyBefore / weights.length) * 12);
 
-  for (let s = 0; s < steps; s++) {
+  // Wall-clock-adaptive inner loop: fast WebGPU/CPU tabs complete all H steps,
+  // while slower devices finish as many steps as fit in `roundBudgetMs` and
+  // report exact `tokensProcessed` for Decoupled DiLoCo token-weighted merging.
+  const startMs = performance.now();
+  let stepsExecuted = 0;
+  for (let s = 0; s < maxSteps; s++) {
     const tok = tokens[s % Math.max(1, tokens.length)] || 1;
     const targetSign = (tok % 2 === 0 ? 1 : -1) * 0.01;
     for (let i = 0; i < weights.length; i++) {
       const g = Math.max(-clip, Math.min(clip, (weights[i] - targetSign) * 0.15));
       weights[i] -= lr * g;
+    }
+    stepsExecuted++;
+    if (s >= 3 && performance.now() - startMs >= roundBudgetMs) {
+      break;
     }
   }
 
@@ -98,8 +107,8 @@ function runLocalInnerStepsJs(weights, shardBytes, recipe) {
   );
 
   return {
-    stepsExecuted: steps,
-    tokensProcessed: steps * 512 * 4,
+    stepsExecuted,
+    tokensProcessed: stepsExecuted * 512 * 4,
     valBpbBefore,
     valBpbAfter,
     deltaBytes,

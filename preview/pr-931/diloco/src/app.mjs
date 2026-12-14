@@ -13,6 +13,7 @@ const state = {
   client: new LiveCoordinatorClient(DEFAULT_WORKER_URL),
   worker: null,
   contributing: false,
+  inFlightUpload: null,
   roundsCompleted: 0,
   workerId: `tab-${Math.random().toString(36).slice(2, 8)}`,
   metrics: null,
@@ -142,7 +143,13 @@ function renderMetrics(m) {
   el("stat-bpb").textContent = Number(m.main_val_bpb).toFixed(4);
   el("stat-tokens").textContent = fmtNum(m.main_tokens);
   el("stat-nodes").textContent = String(m.active_nodes);
-  el("stat-step").textContent = `Step ${m.main_step} (${fmtNum(m.param_count)} params)`;
+  const graceSec = Math.round((m.main_grace_window_ms ?? 15_000) / 1000);
+  const quorumText =
+    m.main_min_quorum !== undefined
+      ? ` · Q ${m.main_pending_deltas ?? 0}/${m.main_min_quorum}–${m.main_k_quorum ?? 4} (${graceSec}s grace)`
+      : "";
+  el("stat-step").textContent =
+    `Step ${m.main_step} (${fmtNum(m.param_count)} params)${quorumText}`;
   el("active-recipe").textContent = JSON.stringify(m.main_recipe, null, 2);
 
   renderCurve(m.telemetry);
@@ -308,21 +315,33 @@ async function runOneRound() {
     );
   });
 
-  const uploadRes = await state.client.uploadDelta(lease.delta_upload_url, roundResult.deltaBytes);
-  const commitRes = await state.client.commitDelta({
-    lease_id: lease.lease_id,
-    track: lease.track,
-    tokens_processed: roundResult.tokensProcessed,
-    val_bpb_before: roundResult.valBpbBefore,
-    val_bpb_after: roundResult.valBpbAfter,
-  });
+  // Decoupled DiLoCo: overlap delta upload/commit with the next compute round
+  // so browser learners never stall waiting on R2 or outer aggregation.
+  const uploadTask = (async () => {
+    const uploadRes = await state.client.uploadDelta(
+      lease.delta_upload_url,
+      roundResult.deltaBytes
+    );
+    const commitRes = await state.client.commitDelta({
+      lease_id: lease.lease_id,
+      track: lease.track,
+      tokens_processed: roundResult.tokensProcessed,
+      val_bpb_before: roundResult.valBpbBefore,
+      val_bpb_after: roundResult.valBpbAfter,
+    });
+    state.roundsCompleted++;
+    el("stat-local-rounds").textContent = String(state.roundsCompleted);
+    const minQ = commitRes.min_quorum ?? 1;
+    logEvent(
+      `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum})`
+    );
+    await refreshMetrics();
+  })();
 
-  state.roundsCompleted++;
-  el("stat-local-rounds").textContent = String(state.roundsCompleted);
-  logEvent(
-    `Committed ${lease.lease_id} (${uploadRes.bytes}B int8 delta, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, quorum ${commitRes.pending_count}/${commitRes.k_quorum})`
-  );
-  await refreshMetrics();
+  if (state.inFlightUpload) {
+    await state.inFlightUpload;
+  }
+  state.inFlightUpload = uploadTask;
 }
 
 async function contributeLoop() {
@@ -335,7 +354,15 @@ async function contributeLoop() {
       el("toggle-contribute").textContent = "Start Contributing Compute";
       break;
     }
-    await new Promise((r) => setTimeout(r, 900));
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  if (state.inFlightUpload) {
+    try {
+      await state.inFlightUpload;
+    } catch (err) {
+      logEvent(`Background commit failed: ${err.message}`);
+    }
+    state.inFlightUpload = null;
   }
 }
 
