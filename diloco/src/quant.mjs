@@ -28,9 +28,13 @@ export function f32ToF16(val) {
     return frac === 0 ? sign | 0x7c00 : sign | 0x7e00 | (frac >>> 13);
   }
   const newExp = exp - 127 + 15;
-  if (newExp >= 31) return sign | 0x7c00;
+  if (newExp >= 31) {
+    return sign | 0x7c00;
+  }
   if (newExp <= 0) {
-    if (newExp < -10) return sign;
+    if (newExp < -10) {
+      return sign;
+    }
     const mant = (frac | 0x00800000) >>> (14 - newExp);
     return sign | (mant & 0x03ff);
   }
@@ -92,7 +96,9 @@ export function decodeHeader(bytes, expectedMagic) {
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint32(8, true);
-  if (version !== 1) throw new Error(`unsupported format version: ${version}`);
+  if (version !== 1) {
+    throw new Error(`unsupported format version: ${version}`);
+  }
   const step = view.getUint32(12, true);
   const paramCount = Number(view.getBigUint64(16, true));
   return { magic, version, step, paramCount };
@@ -140,7 +146,9 @@ export function quantizeDeltaInt8(step, delta, clipSigma = 3.0) {
     let maxAbs = 0;
     for (let i = start; i < end; i++) {
       const c = Math.abs(Math.max(-clipBound, Math.min(clipBound, delta[i])));
-      if (c > maxAbs) maxAbs = c;
+      if (c > maxAbs) {
+        maxAbs = c;
+      }
     }
     const scaleF16 = f32ToF16(maxAbs > 0 ? maxAbs / 127 : 0);
     const effScale = f16ToF32(scaleF16);
@@ -168,8 +176,9 @@ export function dequantizeDeltaInt8(bytes) {
   for (let b = 0; b < numBlocks; b++) {
     const base = HEADER_BYTES + b * QUANT_BLOCK_BYTES;
     const scale = f16ToF32(view.getUint16(base, true));
-    for (let i = 0; i < QUANT_BLOCK_SIZE && idx < n; i++, idx++) {
+    for (let i = 0; i < QUANT_BLOCK_SIZE && idx < n; i++) {
       out[idx] = view.getInt8(base + 2 + i) * scale;
+      idx++;
     }
   }
   return { header, delta: out };
