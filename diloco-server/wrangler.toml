@@ -1,0 +1,56 @@
+# Cloudflare Workers configuration for the Crowdsourced DiLoCo Coordinator.
+#
+# Deployed to Cloudflare by `deploy-workers.yml` on pushes to `main`.
+# `provision-worker-r2.py` automatically creates the R2 bucket if it doesn't exist.
+name = "diloco"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-06-16"
+
+[build]
+command = "bash scripts/worker-build.sh"
+
+# Checkpoints (`models/base_v1.bin`, `models/{main,canary}/delta_t.bin`),
+# FineWeb-Edu shards (`shards/fw_00000.bin`, `shards/val.bin`), and contributor
+# `int8` pseudo-gradient deltas (`deltas/{main,canary}/lease-*.bin`).
+[[r2_buckets]]
+binding = "DILOCO_BUCKET"
+bucket_name = "diloco-training-artifacts"
+
+# Single authoritative coordinator Durable Object managing leases, 90/10
+# main/canary routing, aggregation quorums, and online autoresearch state.
+[durable_objects]
+bindings = [
+  { name = "RUN_COORDINATOR", class_name = "RunCoordinatorDo" },
+]
+
+[[migrations]]
+tag = "v1"
+# SQLite-backed Durable Objects work on every Workers plan.
+new_sqlite_classes = ["RunCoordinatorDo"]
+
+# Tier 2 Online Autoresearch Cron Trigger: runs every 45 minutes to fork main
+# weights into a canary experiment or resolve/ratchet a completed evaluation window.
+[triggers]
+crons = ["*/45 * * * *"]
+
+[limits]
+cpu_ms = 300000
+
+[vars]
+# Switch to "production_65m" once FineWeb-Edu shards and base_v1.bin are uploaded to R2.
+MODEL_PRESET = "tiny_demo"
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
+[observability.issues]
+enabled = true
