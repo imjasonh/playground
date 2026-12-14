@@ -7,6 +7,13 @@ on:
   # Useful after bulk-closes where some pull_request closed webhooks were dropped.
   workflow_dispatch: {}
 
+# Per-ref workflow-level concurrency (keeps skipped merged-PR runs out of the
+# shared gh-pages-publish queue; jobs.cleanup acquires gh-pages-publish only
+# when it actually runs).
+concurrency:
+  group: cleanup-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: read
