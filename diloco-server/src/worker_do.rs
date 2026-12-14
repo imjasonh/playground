@@ -189,7 +189,12 @@ impl DurableObject for RunCoordinatorDo {
                 Response::from_json(&triggers)
             }
             (Method::Get, "/internal/metrics") => {
-                let snap = coord.metrics_snapshot(now_ms);
+                let viewer_id = req.url().ok().and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "worker_id")
+                        .map(|(_, v)| v.into_owned())
+                });
+                let snap = coord.metrics_snapshot(now_ms, viewer_id.as_deref());
                 Response::from_json(&snap)
             }
             _ => Response::error("not found", 404),
@@ -374,8 +379,15 @@ async fn handle_fetch(mut req: Request, env: Env, ctx: Context) -> Result<Respon
                     }
                 }
             }
-            stub.fetch_with_str("https://do.internal/internal/metrics")
-                .await
+            let metrics_url = match req
+                .url()
+                .ok()
+                .and_then(|u| u.query().map(|q| q.to_string()))
+            {
+                Some(q) if !q.is_empty() => format!("https://do.internal/internal/metrics?{q}"),
+                _ => "https://do.internal/internal/metrics".to_string(),
+            };
+            stub.fetch_with_str(&metrics_url).await
         }
         (Method::Post, "/v1/lease") => {
             let body = req.text().await?;

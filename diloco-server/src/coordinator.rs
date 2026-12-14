@@ -135,6 +135,24 @@ pub struct AggregateTrigger {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContributorStats {
+    pub worker_id: String,
+    pub rounds_committed: u64,
+    pub tokens_processed: u64,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaderboardEntry {
+    pub rank: usize,
+    pub worker_id: String,
+    pub rounds_committed: u64,
+    pub tokens_processed: u64,
+    pub share_pct: f64,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitResponse {
     pub accepted: bool,
     pub track: BranchTrack,
@@ -143,6 +161,7 @@ pub struct CommitResponse {
     pub k_quorum: usize,
     pub grace_window_ms: u64,
     pub trigger: Option<AggregateTrigger>,
+    pub contributor: Option<LeaderboardEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +248,9 @@ pub struct MetricsSnapshot {
     pub main_grace_window_ms: u64,
     pub main_recipe: RecipeConfig,
     pub active_nodes: usize,
+    pub total_contributors: usize,
+    pub leaderboard: Vec<LeaderboardEntry>,
+    pub me: Option<LeaderboardEntry>,
     pub canary: Option<CanaryComparison>,
     pub telemetry: Vec<TelemetryPoint>,
     pub recipe_log: Vec<RecipeCommitLogEntry>,
@@ -244,6 +266,8 @@ pub struct CoordinatorState {
     pub canary: TrackState,
     pub active_canary: Option<CanaryExperiment>,
     pub leases: BTreeMap<String, ActiveLease>,
+    #[serde(default)]
+    pub contributors: BTreeMap<String, ContributorStats>,
     pub next_lease_seq: u64,
     pub next_shard_id: u32,
     pub next_experiment_seq: u32,
@@ -298,6 +322,7 @@ impl CoordinatorState {
             },
             active_canary: None,
             leases: BTreeMap::new(),
+            contributors: BTreeMap::new(),
             next_lease_seq: 1,
             next_shard_id: 0,
             next_experiment_seq: 1,
@@ -412,17 +437,24 @@ impl CoordinatorState {
             .remove(&req.lease_id)
             .ok_or_else(|| format!("unknown or expired lease: {}", req.lease_id))?;
 
+        let worker_id = lease.worker_id.clone();
         let track_state = self.track_state_mut(lease.track);
         let tau = track_state.step.saturating_sub(lease.base_step);
         if tau > MAX_STALENESS_TAU {
+            let pending_count = track_state.pending_deltas.len();
+            let min_quorum = track_state.min_quorum;
+            let k_quorum = track_state.k_quorum;
+            let grace_window_ms = track_state.grace_window_ms;
+            let contributor = self.contributor_entry(&worker_id);
             return Ok(CommitResponse {
                 accepted: false,
                 track: lease.track,
-                pending_count: track_state.pending_deltas.len(),
-                min_quorum: track_state.min_quorum,
-                k_quorum: track_state.k_quorum,
-                grace_window_ms: track_state.grace_window_ms,
+                pending_count,
+                min_quorum,
+                k_quorum,
+                grace_window_ms,
                 trigger: None,
+                contributor,
             });
         }
 
@@ -438,9 +470,11 @@ impl CoordinatorState {
         }
         track_state.last_commit_at_ms = Some(now_ms);
 
-        track_state.total_tokens = track_state
-            .total_tokens
-            .saturating_add(req.tokens_processed);
+        // Server-enforced per-round token ceiling so clients cannot inflate leaderboard scores.
+        let max_round_tokens = (track_state.recipe.inner_steps as u64).max(1) * 512 * 8;
+        let credited_tokens = req.tokens_processed.clamp(1, max_round_tokens);
+
+        track_state.total_tokens = track_state.total_tokens.saturating_add(credited_tokens);
         if req.val_bpb_after.is_finite() && req.val_bpb_after > 0.0 {
             // Smooth noisy single-shard reports with an EMA.
             track_state.latest_val_bpb = 0.8 * track_state.latest_val_bpb + 0.2 * req.val_bpb_after;
@@ -449,7 +483,7 @@ impl CoordinatorState {
             lease_id: lease.lease_id,
             r2_key: lease.delta_r2_key,
             base_step: lease.base_step,
-            tokens_processed: req.tokens_processed,
+            tokens_processed: credited_tokens,
         });
 
         let pending_count = track_state.pending_deltas.len();
@@ -463,6 +497,22 @@ impl CoordinatorState {
 
         let trigger = Self::maybe_trigger_track(track_state, now_ms);
 
+        // Credit the anonymous contributor server-side inside DO state.
+        let entry = self
+            .contributors
+            .entry(worker_id.clone())
+            .or_insert_with(|| ContributorStats {
+                worker_id: worker_id.clone(),
+                rounds_committed: 0,
+                tokens_processed: 0,
+                last_seen_ms: now_ms,
+            });
+        entry.rounds_committed = entry.rounds_committed.saturating_add(1);
+        entry.tokens_processed = entry.tokens_processed.saturating_add(credited_tokens);
+        entry.last_seen_ms = now_ms;
+
+        let contributor = self.contributor_entry(&worker_id);
+
         Ok(CommitResponse {
             accepted: true,
             track: lease.track,
@@ -471,6 +521,7 @@ impl CoordinatorState {
             k_quorum,
             grace_window_ms,
             trigger,
+            contributor,
         })
     }
 
@@ -751,12 +802,59 @@ impl CoordinatorState {
         (r, summary)
     }
 
-    pub fn metrics_snapshot(&self, now_ms: u64) -> MetricsSnapshot {
+    /// Compute sorted anonymous contributor leaderboard with server-verified share %.
+    pub fn ranked_leaderboard(&self) -> Vec<LeaderboardEntry> {
+        let mut sorted: Vec<&ContributorStats> = self.contributors.values().collect();
+        sorted.sort_by(|a, b| {
+            b.tokens_processed
+                .cmp(&a.tokens_processed)
+                .then_with(|| a.worker_id.cmp(&b.worker_id))
+        });
+        let total_tokens: u64 = sorted.iter().map(|c| c.tokens_processed).sum::<u64>().max(
+            self.main
+                .total_tokens
+                .saturating_add(self.canary.total_tokens),
+        );
+
+        sorted
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let share_pct = if total_tokens > 0 {
+                    ((c.tokens_processed as f64) / (total_tokens as f64)) * 100.0
+                } else {
+                    0.0
+                };
+                LeaderboardEntry {
+                    rank: idx + 1,
+                    worker_id: c.worker_id.clone(),
+                    rounds_committed: c.rounds_committed,
+                    tokens_processed: c.tokens_processed,
+                    share_pct,
+                    last_seen_ms: c.last_seen_ms,
+                }
+            })
+            .collect()
+    }
+
+    pub fn contributor_entry(&self, worker_id: &str) -> Option<LeaderboardEntry> {
+        self.ranked_leaderboard()
+            .into_iter()
+            .find(|e| e.worker_id == worker_id)
+    }
+
+    pub fn metrics_snapshot(&self, now_ms: u64, viewer_worker_id: Option<&str>) -> MetricsSnapshot {
         let active_nodes = self
             .leases
             .values()
             .filter(|l| l.expires_at_ms > now_ms)
             .count();
+        let all_ranked = self.ranked_leaderboard();
+        let total_contributors = all_ranked.len();
+        let me =
+            viewer_worker_id.and_then(|id| all_ranked.iter().find(|e| e.worker_id == id).cloned());
+        let leaderboard = all_ranked.into_iter().take(20).collect();
+
         MetricsSnapshot {
             model_version: self.model_config.version.clone(),
             param_count: self.model_config.param_count(),
@@ -769,6 +867,9 @@ impl CoordinatorState {
             main_grace_window_ms: self.main.grace_window_ms,
             main_recipe: self.main.recipe.clone(),
             active_nodes,
+            total_contributors,
+            leaderboard,
+            me,
             canary: self.compare_canary(),
             telemetry: self.telemetry.clone(),
             recipe_log: self.recipe_log.clone(),
@@ -1013,5 +1114,65 @@ mod tests {
         let triggers = state.check_grace_windows(4_000 + grace);
         assert_eq!(triggers.len(), 1);
         assert_eq!(triggers[0].deltas.len(), 2);
+    }
+
+    #[test]
+    fn contributor_leaderboard_tracks_share_and_clamps_spoofed_tokens() {
+        let mut state = CoordinatorState::new(ModelConfig::tiny_demo());
+        let l1 = state.issue_lease(
+            1_000,
+            &LeaseRequest {
+                worker_id: "node-alpha".into(),
+            },
+        );
+        let l2 = state.issue_lease(
+            1_000,
+            &LeaseRequest {
+                worker_id: "node-beta".into(),
+            },
+        );
+
+        let c1 = state
+            .commit_delta(
+                2_000,
+                &CommitRequest {
+                    lease_id: l1.lease_id,
+                    tokens_processed: 10_000,
+                    val_bpb_before: 2.8,
+                    val_bpb_after: 2.75,
+                },
+            )
+            .unwrap();
+        let me1 = c1.contributor.unwrap();
+        assert_eq!(me1.rank, 1);
+        assert!((me1.share_pct - 100.0).abs() < 1e-5);
+
+        // Attempt to spoof u64::MAX tokens: server clamps to per-round ceiling.
+        let c2 = state
+            .commit_delta(
+                3_000,
+                &CommitRequest {
+                    lease_id: l2.lease_id,
+                    tokens_processed: u64::MAX,
+                    val_bpb_before: 2.8,
+                    val_bpb_after: 2.74,
+                },
+            )
+            .unwrap();
+        let max_round = (state.main.recipe.inner_steps as u64) * 512 * 8;
+        let me2 = c2.contributor.unwrap();
+        assert_eq!(me2.tokens_processed, max_round);
+        assert_eq!(me2.rank, 1);
+
+        let snap = state.metrics_snapshot(4_000, Some("node-alpha"));
+        assert_eq!(snap.total_contributors, 2);
+        assert_eq!(snap.leaderboard.len(), 2);
+        assert_eq!(snap.leaderboard[0].worker_id, "node-beta");
+        assert_eq!(snap.leaderboard[1].worker_id, "node-alpha");
+        let alpha = snap.me.unwrap();
+        assert_eq!(alpha.rank, 2);
+        assert_eq!(alpha.tokens_processed, 10_000);
+        let expected_pct = (10_000.0 / ((10_000 + max_round) as f64)) * 100.0;
+        assert!((alpha.share_pct - expected_pct).abs() < 1e-4);
     }
 }

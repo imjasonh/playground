@@ -7,6 +7,21 @@ export const DEFAULT_WORKER_URL = "https://diloco.imjasonh.workers.dev";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const el = (id) => document.getElementById(id);
 
+function loadOrCreateWorkerId() {
+  const key = "diloco_worker_id";
+  try {
+    const existing = window.localStorage.getItem(key);
+    if (existing && /^node-[a-z0-9]{6,}$/i.test(existing)) {
+      return existing;
+    }
+    const fresh = `node-${Math.random().toString(36).slice(2, 8)}`;
+    window.localStorage.setItem(key, fresh);
+    return fresh;
+  } catch {
+    return `node-${Math.random().toString(36).slice(2, 8)}`;
+  }
+}
+
 const state = {
   mode: "live", // "live" | "sim"
   workerUrl: DEFAULT_WORKER_URL,
@@ -14,8 +29,7 @@ const state = {
   worker: null,
   contributing: false,
   inFlightUpload: null,
-  roundsCompleted: 0,
-  workerId: `tab-${Math.random().toString(36).slice(2, 8)}`,
+  workerId: typeof window !== "undefined" ? loadOrCreateWorkerId() : "node-local0",
   metrics: null,
 };
 
@@ -138,6 +152,67 @@ function renderCurve(telemetry) {
   svg.replaceChildren(...nodes);
 }
 
+function renderLeaderboard(m) {
+  const box = el("leaderboard-box");
+  const summary = el("leaderboard-summary");
+  if (!box) {
+    return;
+  }
+  const entries = m.leaderboard || [];
+  if (summary) {
+    summary.textContent = `${m.total_contributors ?? entries.length} anonymous contributors`;
+  }
+
+  const shareEl = el("stat-share");
+  const rankEl = el("stat-rank");
+  if (shareEl && rankEl) {
+    if (m.me) {
+      shareEl.textContent = `${m.me.share_pct.toFixed(2)}%`;
+      rankEl.textContent = `Rank #${m.me.rank} · ${fmtNum(m.me.tokens_processed)} tok · ${m.me.rounds_committed} rounds (${state.workerId})`;
+    } else {
+      shareEl.textContent = "0.00%";
+      rankEl.textContent = `ID ${state.workerId} · contribute a round to rank`;
+    }
+  }
+
+  if (entries.length === 0) {
+    box.replaceChildren(
+      makeEl("p", "muted", "No committed rounds yet. Start contributing to claim Rank #1.")
+    );
+    return;
+  }
+
+  const table = makeEl("table", "leaderboard-table");
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["Rank", "Anonymous Node", "Share", "Tokens", "Rounds"]) {
+    headRow.append(makeEl("th", "", label));
+  }
+  thead.append(headRow);
+
+  const tbody = document.createElement("tbody");
+  for (const entry of entries) {
+    const isMe = entry.worker_id === state.workerId;
+    const row = makeEl("tr", isMe ? "leaderboard-row-me" : "");
+    row.append(makeEl("td", "", `#${entry.rank}`));
+
+    const idCell = document.createElement("td");
+    idCell.append(makeEl("code", "", entry.worker_id));
+    if (isMe) {
+      idCell.append(document.createTextNode(" "), makeEl("span", "pill pill-good", "YOU"));
+    }
+    row.append(
+      idCell,
+      makeEl("td", "", `${entry.share_pct.toFixed(2)}%`),
+      makeEl("td", "", fmtNum(entry.tokens_processed)),
+      makeEl("td", "", String(entry.rounds_committed))
+    );
+    tbody.append(row);
+  }
+  table.append(thead, tbody);
+  box.replaceChildren(table);
+}
+
 function renderMetrics(m) {
   state.metrics = m;
   el("stat-bpb").textContent = Number(m.main_val_bpb).toFixed(4);
@@ -153,6 +228,7 @@ function renderMetrics(m) {
   el("active-recipe").textContent = JSON.stringify(m.main_recipe, null, 2);
 
   renderCurve(m.telemetry);
+  renderLeaderboard(m);
 
   const canaryBox = el("canary-box");
   if (m.canary) {
@@ -253,7 +329,7 @@ function sampleGenerationForBpb(prompt, bpb) {
 
 async function refreshMetrics() {
   try {
-    const m = await state.client.getMetrics();
+    const m = await state.client.getMetrics(state.workerId);
     renderMetrics(m);
   } catch (err) {
     logEvent(`Metrics refresh error: ${err.message}`);
@@ -329,11 +405,12 @@ async function runOneRound() {
       val_bpb_before: roundResult.valBpbBefore,
       val_bpb_after: roundResult.valBpbAfter,
     });
-    state.roundsCompleted++;
-    el("stat-local-rounds").textContent = String(state.roundsCompleted);
     const minQ = commitRes.min_quorum ?? 1;
+    const shareMsg = commitRes.contributor
+      ? `, share ${commitRes.contributor.share_pct.toFixed(2)}% (#${commitRes.contributor.rank})`
+      : "";
     logEvent(
-      `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum})`
+      `Committed ${lease.lease_id} (${uploadRes.bytes}B int8, ${roundResult.stepsExecuted} steps / ${fmtNum(roundResult.tokensProcessed)} tok, OPFS ${roundResult.cacheHit ? "HIT" : "MISS"}, Q ${commitRes.pending_count}/${minQ}–${commitRes.k_quorum}${shareMsg})`
     );
     await refreshMetrics();
   })();
@@ -371,9 +448,12 @@ function init() {
   state.worker.addEventListener("message", (ev) => {
     if (ev.data.type === "capabilities") {
       el("cap-webgpu").textContent = ev.data.webgpuInfo;
-      el("cap-wasm").textContent = ev.data.wasmLoaded
-        ? "Rust Wasm loaded"
-        : "JS/OPFS runtime active";
+      const capWasm = el("cap-wasm");
+      if (capWasm) {
+        capWasm.textContent = ev.data.wasmLoaded
+          ? "Rust Wasm loaded"
+          : "JS/OPFS runtime active";
+      }
     }
   });
   state.worker.postMessage({ type: "init" });
@@ -442,7 +522,7 @@ function init() {
   }
 
   state.client
-    .getMetrics()
+    .getMetrics(state.workerId)
     .then((m) => {
       renderMetrics(m);
       if (state.mode === "live") {
