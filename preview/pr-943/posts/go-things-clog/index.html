@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Things I Like: slog and clog · Posts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="alternate" type="application/rss+xml" title="Posts" href="../feed.xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=Source+Sans+3:ital,wght@0,400;0,600;1,400&display=swap">
+<style>
+:root {
+  color-scheme: light dark;
+  --font-text: "Source Serif 4", Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+  --font-ui: "Source Sans 3", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --bg: #f7f5f0;
+  --ink: #1b1a17;
+  --muted: #5a564e;
+  --meta-updated: #8f887c;
+  --rule: #e4e0d8;
+  --link: #1d4ed8;
+  --link-hover: #1e3a8a;
+  --code-bg: #ece8e0;
+  --quote: #3f3c36;
+  --alert-bg: #efebe3;
+  --alert-border: #c9c3b6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1916;
+    --ink: #f2efe8;
+    --muted: #b7b1a6;
+    --meta-updated: #7a756c;
+    --rule: #3a3731;
+    --link: #93c5fd;
+    --link-hover: #bfdbfe;
+    --code-bg: #26231e;
+    --quote: #d8d2c6;
+    --alert-bg: #24211c;
+    --alert-border: #4a453c;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(1.125rem, 1.06rem + 0.3vw, 1.25rem);
+  font-weight: 400;
+  line-height: 1.6;
+  letter-spacing: normal;
+  color: var(--ink);
+  background: var(--bg);
+}
+main {
+  width: min(65ch, 100%);
+  margin: 0 auto;
+  padding: clamp(2.25rem, 7vw, 5rem) clamp(1.25rem, 5vw, 2.25rem) 5rem;
+}
+a {
+  color: var(--link);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+a:hover { color: var(--link-hover); }
+a:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 3px;
+}
+.crumbs {
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+  margin: 0 0 2.75rem;
+}
+.crumbs a { color: var(--muted); }
+.crumbs a:hover { color: var(--link); }
+h1 {
+  font-family: var(--font-text);
+  font-optical-sizing: auto;
+  font-size: clamp(2rem, 1.5rem + 2vw, 3rem);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.2;
+  text-wrap: balance;
+  margin: 0 0 0.5rem;
+}
+.meta {
+  margin: 0.85rem 0 0;
+  font-family: var(--font-ui);
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.meta .updated { color: var(--meta-updated); }
+
+  article header {
+    margin-bottom: 2.4rem;
+    padding-bottom: 1.6rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .body {
+    overflow-wrap: break-word;
+    hanging-punctuation: first;
+    hyphens: auto;
+  }
+  .body > *:first-child { margin-top: 0; }
+  .body h2, .body h3, .body h4 {
+    font-optical-sizing: auto;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    text-wrap: balance;
+    margin: 1.5em 0 0.5em;
+  }
+  .body h2 { font-size: 1.5em; }
+  .body h3 { font-size: 1.25em; }
+  .body h4 { font-size: 1.125em; }
+  .body p, .body ul, .body ol { margin: 0 0 1em; }
+  .body li { margin: 0.28em 0; }
+  .body li::marker { color: var(--muted); }
+  .body img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 1.6em auto;
+    border-radius: 2px;
+  }
+  .body .mermaid-diagram {
+    margin: 1.6em 0;
+    text-align: center;
+  }
+  .body .mermaid-diagram img {
+    margin: 0 auto;
+    background: #fff;
+    padding: 0.75rem;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+  }
+  .body .mermaid-diagram-large a {
+    display: inline-block;
+    max-width: 100%;
+    cursor: zoom-in;
+  }
+  .body .mermaid-diagram figcaption {
+    margin-top: 0.45em;
+    font-family: var(--font-ui);
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+  .body code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.86em;
+    background: var(--code-bg);
+    padding: 0.12em 0.34em;
+    border-radius: 4px;
+    hyphens: none;
+  }
+  .body pre {
+    overflow: auto;
+    padding: 1em 1.1em;
+    background: var(--code-bg);
+    margin: 0 0 1.2em;
+    font-size: 0.9em;
+    line-height: 1.45;
+    border-radius: 6px;
+  }
+  .body pre code { background: none; padding: 0; }
+  .body blockquote {
+    margin: 0 0 1.15em;
+    padding: 0.15em 0 0.15em 1.05em;
+    border-left: 2px solid var(--rule);
+    color: var(--quote);
+  }
+  .body blockquote p:last-child { margin-bottom: 0; }
+  .body hr {
+    border: 0;
+    border-top: 1px solid var(--rule);
+    margin: 2.1em 0;
+  }
+  .alert {
+    margin: 0 0 1.2em;
+    padding: 1em 1.1em;
+    background: var(--alert-bg);
+    border: 1px solid var(--alert-border);
+    border-radius: 8px;
+    font-style: normal;
+    hyphens: none;
+  }
+  .alert-label {
+    margin: 0 0 0.4em;
+    font-family: var(--font-ui);
+    font-size: 0.82rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+  }
+  .alert p:last-child { margin-bottom: 0; }
+</style>
+</head><body>
+<main>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <a href="../../">Playground</a>
+    · <a href="../">Posts</a>
+    · <a href="../feed.xml">RSS</a>
+  </nav>
+  <article>
+    <header>
+      <h1>Go Things I Like: <code>slog</code> and <code>clog</code></h1>
+      <p class="meta"><span class="published">Published August 9, 2024</span></p>
+
+    </header>
+    <div class="body">
+<p>In 2023, Go 1.21 added the <code>log/slog</code> package. You can read all about it <a href="https://go.dev/blog/slog">on the Go blog</a> and in <a href="https://pkg.go.dev/log/slog">the godoc</a>.</p>
+<p><code>slog</code> improves on the venerable <a href="https://pkg.go.dev/log"><code>log</code></a> package by adding "structured logging", where you can attach arbitrary key/values to loggers.</p>
+<pre><code class="language-go">logger.With("url", r.URL).Info("got request to URL")
+</code></pre>
+<p>When this line gets logged, it will have the url attached in a structured way, and the log message will be marked as being <code>Info</code> as opposed to <code>Warn</code> or <code>Error</code> or <code>Debug</code>. The <code>logger</code> at the logging callsite doesn't have to know how the log handler will surface that structured value, or whether the handler will emit anything at all for certain levels. This makes it easy to log <em>more</em> than you actually want at the callsite, then control whether to actually log it once at the top of your program.</p>
+<p>There are two built-in log handlers, <a href="https://pkg.go.dev/log/slog#TextHandler"><code>TextHandler</code></a> and <a href="https://pkg.go.dev/log/slog#JSONHandler"><code>JSONHandler</code></a>, which emit logs in regular text and JSON-encoded values, respectively. Since it's an interface, you can implement your own handler to emit however and in whatever format you want, but text and JSON are the most common.</p>
+<p><code>TextHandler</code> looks like this:</p>
+<pre><code>time=2009-11-10T23:00:00.000Z level=INFO msg="got request to URL" url=https://www.google.com
+</code></pre>
+<p><code>JSONHandler</code> looks like this:</p>
+<pre><code>{"time":"2009-11-10T23:00:00Z","level":"INFO","msg":"got request to URL","url":"https://www.google.com"}
+</code></pre>
+<p>Before <code>slog</code> was in the Go standard library, there was <a href="https://github.com/uber-go/zap"><code>uber-go/zap</code></a>, and <a href="https://github.com/sirupsen/logrus"><code>siprupsen/logrus</code></a> and a few others, that had the same goal. I'm really glad they adopted structured logging into the standard library, and in typical Go team fashion, it's an insanely small but powerful package. I like it enough to write about it here.</p>
+<h2>Missing Context</h2>
+<p>Coming from <code>zap</code> and <code>logrus</code>, the first thing I immediately wanted was a way to stuff my logger into a <code>context.Context</code>, and pull it back out again when I wanted to write a log message. I'm a little surprised <code>slog</code> didn't come with this, but 🤷‍♂️ that's their choice. Decisions like that are how you end up with an insanely small and powerful package.</p>
+<p>But, I wanted contextual logging anyway. And luckily, <a href="https://github.com/wlynch"><strong>@wlynch</strong></a> did too. He started the delightfully-named <a href="https://github.com/chainguard-dev/clog"><code>clog</code></a>.</p>
+<pre><code class="language-go">func main() {
+	ctx := context.Background()
+	f(ctx)
+}
+
+func f(ctx context.Context) {
+	clog.FromContext(ctx).Info("you are in f")
+}
+</code></pre>
+<p>This avoids needing a global logger (🤢) and the need to pass a <code>logger</code> to each and every method, alongside your <code>ctx</code>.</p>
+<p>Having a logger in your context means you can <em>add</em> structured context to your logs, and pass that down through your program alongside the rest of your context.</p>
+<pre><code class="language-go">func f(ctx context.Context) {
+	log := clog.FromContext(ctx).With("inside", "f")
+	log.Info("you are in f")
+	ctx = clog.WithLogger(log)
+	g(ctx)
+}
+</code></pre>
+<p>With this, anything inside <code>g</code> that uses the logger inside the context, also gets <code>inside=f</code> added to its structured logs. This can be useful when reading logs, since you can tell whether <code>g</code> was called via <code>f</code> versus another method, or called directly.</p>
+<p>There's a lot more to <code>clog</code>, but even just having context-awareness was enough to make me want to migrate everything we had from our previous structured logging package to <code>slog</code> and <code>clog</code>.</p>
+<hr>
+<p>There is a <code>Context</code>-aware version of <code>slog.Info</code> et al, called <a href="https://pkg.go.dev/log/slog#InfoContext"><code>slog.InfoContext</code></a> appropriately enough. This takes a <code>context.Context</code> which gets passed to the handler's <code>Handle</code> method, where a custom handler implementation could extract values from that context and add them as attributes. This is ...<em>fine</em>..., but it precludes using the built-in handler implementations, and it's just sort of ...clunky. I prefer using <code>clog</code> to pass around a normal Logger. I'm open to hearing why that's wrong though.</p>
+<h2>How Very Ungoogley of You!</h2>
+<p>When you log <code>With</code> something, you can see the extra context in the log output, and use <code>grep</code> to filter your logs. But where structured logging <em>really</em> shines is when your logs end up in a managed logging solution. Being a GCP fanboy, I'm talking about Cloud Logging.</p>
+<p>When you log something basically anywhere in GCP, it gets transparently collected and written to Cloud Logging. If what you're writing happens to be JSON, GCP parses it, and you can filter on the structured values in the UI and CLI. It's ✨magical✨.</p>
+<p><code>slog</code> has a built-in JSON handler, which writes logs to stderr in JSON form, but it didn't go quite far enough to be optimally useful for GCP Logging, which treats some fields as special in their logging solution. Namely, in GCP, the field <code>message</code> gets treated as the main message of the log, and there's a <code>logging.googleapis.com/sourceLocation</code> field that GCP uses to map log lines to the line of source code that logged it. These were slightly incompatible with the decisions <code>slog</code> made about naming these fields. There's also more log severity levels in GCP than there are in <code>slog</code> by default.</p>
+<p>But that's okay, that's nothing we can't fix with a little adapter package! And so, <a href="https://github.com/chainguard-dev/clog/tree/main/gcp"><code>clog/gcp</code></a> was born. Using this log handler adapts your logs into the form that GCP expects. All your logging callsites can just keep doing <code>log.Infof</code>, and the logger will take care of massaging those logs into the optimal form for GCP. If you're building a CLI, you can use <code>slog</code>'s built-in <code>TextHandler</code> and your callsites are unchanged.</p>
+<p>I even added a <code>clog/gcp/init</code> package that can be underscore-imported to set the GCP logger as the default, so leveling up your GCP logging game in Go is just one <code>import</code> line at the top of your <code>package main</code>.</p>
+<pre><code>import _ "github.com/chainguard-dev/clog/gcp/init"
+</code></pre>
+<p>All of <code>clog</code>'s GCP-aware features were originated in <a href="https://github.com/remko/cloudrun-slog">https://github.com/remko/cloudrun-slog</a>, which we forked and modified nearly beyond recognition, but the basic idea was <a href="https://github.com/remko"><strong>@remko</strong></a>'s. Great stuff.</p>
+<h2>But wait, there's more!</h2>
+<p>After migrating everything to <code>clog</code> we found a few more missing pieces of <code>slog</code> -- again, more a testament to their conservatism than an indictment of their imagination!</p>
+<p><a href="https://pkg.go.dev/github.com/chainguard-dev/clog/slag"><code>slag</code></a>: a simple package to adapt <code>flag</code> to let you specify a slog level as a command-line flag. From the docs:</p>
+<pre><code class="language-go">func main() {
+	var level slag.Level
+	flag.Var(&amp;level, "log-level", "log level")
+	flag.Parse()
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &amp;slog.HandlerOptions{Level: &amp;level})))
+}
+</code></pre>
+<p>This lets you do <code>go run ./cmd/server --log-level=debug</code> or <code>--log-level=warn</code> to tweak the verbosity of your logs.</p>
+<p><a href="https://pkg.go.dev/github.com/chainguard-dev/clog/slogtest"><code>slogtest</code></a>: a package to adapt <code>*testing.T</code> logs to <code>clog</code> contexts, so all the contextual debug logs you emit in your methods under test get reported to your unit tests:</p>
+<pre><code class="language-go">func TestExample(t *testing.T) {
+	ctx := slogtest.Context(t)
+	f(ctx)
+}
+</code></pre>
+<p>...produces...</p>
+<pre><code>=== RUN   TestExample
+	slogtest.go:24: level=INFO source=/path/to/example_test.go:13 msg="you are in f" inside=f
+</code></pre>
+<p>(This one has nothing to do with <code>clog</code>, but) <a href="https://github.com/charmbracelet/log?tab=readme-ov-file#slog-handler"><code>charmbracelet/log</code></a> is also compatible with <code>slog</code>, for easy colorful CLI logs. It's like <code>TextHandler</code> but just a little better, if you're willing to take on the dependency.</p>
+<pre><code>package main
+
+import (
+	"log/slog"
+	"github.com/charmbracelet/log"
+)
+
+func main() {
+	slog.SetDefault(slog.New(log.NewWithOptions(os.Stderr, log.Options{ReportTimestamp: true})))
+
+	...
+	clog.FromContext(ctx).With("foo", "bar").Infof("hello world")
+}
+</code></pre>
+<p>...produces...</p>
+<pre><code>2009/11/10 23:00:00 INFO hello world foo=bar
+</code></pre>
+<p>(but with color, you'll just have to trust me)</p>
+<hr>
+<p>These are simple little adapters that make day-to-day life building distributed systems and CLIs in Go more pleasant, and more maintainable. I'm really happy with how they've turned out.</p>
+<p>Oh! And did I mention, <a href="https://github.com/chainguard-dev/clog/blob/main/go.mod"><code>clog</code> has zero dependencies outside of the standard library</a>? That one's a little bonus for all the folks who read all the way to the bottom.</p>
+<p>Anyway, <code>clog</code> is great. Use <code>clog</code>. Tell your friends.</p>
+    </div>
+  </article>
+</main>
+<script>
+  for (const fig of document.querySelectorAll('.mermaid-diagram:not(.mermaid-diagram-large)')) {
+    const img = fig.querySelector('img');
+    if (!img) continue;
+    const check = () => {
+      const logicalWidth = parseInt(img.getAttribute('width') || '0', 10) || img.naturalWidth;
+      if (logicalWidth > 0 && img.getBoundingClientRect().width + 4 < logicalWidth) {
+        const a = document.createElement('a');
+        a.href = img.getAttribute('src') || img.src;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.title = 'Open full-size diagram in a new tab';
+        img.replaceWith(a);
+        a.appendChild(img);
+        fig.classList.add('mermaid-diagram-large');
+      }
+    };
+    if (img.complete) check();
+    else img.addEventListener('load', check, { once: true });
+  }
+</script>
+<script src="../whbiab.js" data-app="posts-go-things-clog"></script>
+</body></html>
