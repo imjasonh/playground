@@ -82,6 +82,7 @@ test("the store zip is the extension package and the listing images match the st
   assert.deepEqual(names, [
     "analysis.js",
     "background.js",
+    "background_diloco.js",
     "background_insights.js",
     "base64.js",
     "clipboard.js",
@@ -99,6 +100,8 @@ test("the store zip is the extension package and the listing images match the st
     "selection.js",
     "tab_insights.js",
     "tab_urls.js",
+    "vendor/diloco_wasm/diloco_server.js",
+    "vendor/diloco_wasm/diloco_server_bg.wasm",
   ]);
 
   const manifest = JSON.parse(files.get("manifest.json").toString("utf8"));
@@ -132,6 +135,7 @@ test("the store zip is the extension package and the listing images match the st
   assert.equal("default_popup" in manifest.action, false);
   assert.equal(manifest.background.service_worker, "background.js");
   assert.equal(manifest.background.type, "module");
+  assert.match(manifest.content_security_policy.extension_pages, /'wasm-unsafe-eval'/);
 
   const background = files.get("background.js").toString("utf8");
   assert.match(background, /start\(chrome\)/);
