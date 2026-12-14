@@ -9,7 +9,10 @@
   <body>
     <header>
       <div>
-        <h1>Crowdsourced Self-Improving DiLoCo</h1>
+        <div class="title-row">
+          <h1>Crowdsourced Self-Improving DiLoCo</h1>
+          <span id="mode-pill" class="pill pill-muted">CONNECTING…</span>
+        </div>
         <div class="subtitle">
           Browser WebGPU + OPFS + int8 pseudo-gradients · Cloudflare DO/R2 · Autonomous Canary Autoresearch
         </div>
@@ -20,6 +23,14 @@
         <button type="button" id="toggle-contribute" class="primary">Start Contributing Compute</button>
       </div>
     </header>
+
+    <div id="mode-banner" class="demo-banner" hidden>
+      <div>
+        <strong>LOCAL DEMO MODE (SIMULATED DATA)</strong>
+        <span id="mode-banner-detail">Showing pre-seeded sample metrics locally in your browser. Nothing is being sent to Cloudflare.</span>
+      </div>
+      <button type="button" id="btn-retry-live">Retry Live Worker</button>
+    </div>
 
     <main>
       <section class="stats-grid">

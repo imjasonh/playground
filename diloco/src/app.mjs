@@ -487,20 +487,72 @@ function init() {
     }
   });
 
-  el("btn-connect").addEventListener("click", async () => {
-    const url = el("worker-url").value.trim();
-    if (url) {
-      state.mode = "live";
-      state.workerUrl = url;
-      state.client = new LiveCoordinatorClient(url);
-      logEvent(`Switched to Live Coordinator: ${url}`);
-    } else {
+  function updateModeIndicator(mode, reason = "") {
+    const pill = el("mode-pill");
+    const banner = el("mode-banner");
+    const detail = el("mode-banner-detail");
+    if (pill) {
+      if (mode === "live") {
+        pill.className = "pill pill-good";
+        pill.textContent = "LIVE WORKER";
+      } else {
+        pill.className = "pill pill-warn";
+        pill.textContent = "LOCAL DEMO MODE";
+      }
+    }
+    if (banner) {
+      banner.hidden = mode === "live";
+    }
+    if (detail && mode !== "live") {
+      detail.textContent = reason
+        ? `${reason} — showing simulated local data in your browser (nothing is sent to Cloudflare).`
+        : "Showing simulated local data in your browser (nothing is sent to Cloudflare).";
+    }
+  }
+
+  async function connectToUrl(url) {
+    const trimmed = url.trim();
+    if (!trimmed) {
+      state.mode = "sim";
+      state.workerUrl = "";
+      state.client = new LocalSimulatorClient();
+      updateModeIndicator("sim", "Local Simulator selected");
+      logEvent("Switched to Local Demo Mode (simulated data)");
+      await refreshMetrics();
+      return;
+    }
+
+    state.mode = "live";
+    state.workerUrl = trimmed;
+    state.client = new LiveCoordinatorClient(trimmed);
+    try {
+      const m = await state.client.getMetrics(state.workerId);
+      updateModeIndicator("live");
+      renderMetrics(m);
+      logEvent(`Connected to Live Coordinator: ${state.workerUrl}`);
+    } catch (err) {
+      logEvent(
+        `Could not reach ${state.workerUrl} (${err.message}); falling back to Local Demo Mode`
+      );
       state.mode = "sim";
       state.client = new LocalSimulatorClient();
-      logEvent("Switched to Local Simulator mode");
+      updateModeIndicator("sim", `Could not reach ${trimmed} (${err.message})`);
+      await refreshMetrics();
     }
-    await refreshMetrics();
+  }
+
+  el("btn-connect").addEventListener("click", async () => {
+    await connectToUrl(el("worker-url").value);
   });
+
+  const retryBtn = el("btn-retry-live");
+  if (retryBtn) {
+    retryBtn.addEventListener("click", async () => {
+      const target = el("worker-url").value.trim() || DEFAULT_WORKER_URL;
+      el("worker-url").value = target;
+      await connectToUrl(target);
+    });
+  }
 
   el("btn-generate").addEventListener("click", () => {
     if (state.metrics) {
@@ -511,32 +563,7 @@ function init() {
   const params = new URLSearchParams(window.location.search);
   const initialUrl = (params.get("worker") ?? el("worker-url").value ?? DEFAULT_WORKER_URL).trim();
   el("worker-url").value = initialUrl;
-  if (initialUrl) {
-    state.mode = "live";
-    state.workerUrl = initialUrl;
-    state.client = new LiveCoordinatorClient(initialUrl);
-  } else {
-    state.mode = "sim";
-    state.workerUrl = "";
-    state.client = new LocalSimulatorClient();
-  }
-
-  state.client
-    .getMetrics(state.workerId)
-    .then((m) => {
-      renderMetrics(m);
-      if (state.mode === "live") {
-        logEvent(`Connected to Live Coordinator: ${state.workerUrl}`);
-      }
-    })
-    .catch(async (err) => {
-      logEvent(
-        `Could not reach ${state.workerUrl} (${err.message}); falling back to Local Simulator`
-      );
-      state.mode = "sim";
-      state.client = new LocalSimulatorClient();
-      await refreshMetrics();
-    });
+  connectToUrl(initialUrl);
 }
 
 if (typeof document !== "undefined") {
