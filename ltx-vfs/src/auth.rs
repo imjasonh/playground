@@ -138,6 +138,18 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+impl AuthError {
+    /// Prefixes the message with `source`, keeping the variant.
+    fn context(self, source: &str) -> Self {
+        match self {
+            Self::MissingCredentials(m) => Self::MissingCredentials(format!("{source}: {m}")),
+            Self::InvalidCredentials(m) => Self::InvalidCredentials(format!("{source}: {m}")),
+            Self::TokenExchange(m) => Self::TokenExchange(format!("{source}: {m}")),
+            Self::Signing(m) => Self::Signing(format!("{source}: {m}")),
+        }
+    }
+}
+
 /// Trait implemented by any object-store authentication strategy.
 ///
 /// Implement this trait to plug in custom auth mechanisms (for example,
@@ -182,12 +194,9 @@ pub struct AccessToken {
     pub expires_at_secs: Option<u64>,
 }
 
-impl AccessToken {
-    pub fn is_fresh(&self, now_secs: u64, refresh_margin_secs: u64) -> bool {
-        match self.expires_at_secs {
-            None => true,
-            Some(exp) => now_secs.saturating_add(refresh_margin_secs) < exp,
-        }
+impl Expiring for AccessToken {
+    fn expires_at_secs(&self) -> Option<u64> {
+        self.expires_at_secs
     }
 }
 
@@ -241,19 +250,100 @@ impl TokenProvider for StaticTokenProvider {
     }
 }
 
+trait Expiring: Clone {
+    fn expires_at_secs(&self) -> Option<u64>;
+
+    fn is_fresh(&self, now_secs: u64, margin_secs: u64) -> bool {
+        self.expires_at_secs()
+            .is_none_or(|exp| now_secs.saturating_add(margin_secs) < exp)
+    }
+}
+
+/// One cached token or set of credentials, refreshed `margin_secs` before it
+/// expires.
+struct Cache<V> {
+    margin_secs: u64,
+    value: Mutex<Option<V>>,
+}
+
+impl<V: Expiring> Cache<V> {
+    fn new(margin_secs: u64) -> Self {
+        Self {
+            margin_secs,
+            value: Mutex::new(None),
+        }
+    }
+
+    /// Returns the cached value, or calls `fetch` when it is due for refresh.
+    /// The lock is held across `fetch`, so concurrent callers share one
+    /// refresh. When the refresh fails, a value that hasn't expired yet is
+    /// still returned.
+    fn get(
+        &self,
+        now_secs: u64,
+        fetch: impl FnOnce() -> Result<V, AuthError>,
+    ) -> Result<V, AuthError> {
+        let mut guard = self.value.lock().expect("credential cache mutex");
+        if let Some(v) = guard
+            .as_ref()
+            .filter(|v| v.is_fresh(now_secs, self.margin_secs))
+        {
+            return Ok(v.clone());
+        }
+        match fetch() {
+            Ok(v) => Ok(guard.insert(v).clone()),
+            Err(e) => guard
+                .as_ref()
+                .filter(|v| v.is_fresh(now_secs, 0))
+                .cloned()
+                .ok_or(e),
+        }
+    }
+
+    /// Reports whether [`Cache::get`] would return without fetching. It
+    /// doesn't wait for a refresh in progress, because async transports call
+    /// it on a runtime thread.
+    fn has_fresh(&self, now_secs: u64) -> bool {
+        self.value.try_lock().is_ok_and(|v| {
+            v.as_ref()
+                .is_some_and(|v| v.is_fresh(now_secs, self.margin_secs))
+        })
+    }
+}
+
+/// Returns the first value that `get` produces from `providers`. A provider
+/// that has credentials configured but fails to use them stops the chain, as
+/// in the Google and AWS SDKs, so a broken credentials file doesn't fall
+/// through to a metadata server.
+fn first_configured<P: ?Sized, V>(
+    providers: &[Arc<P>],
+    name: impl Fn(&P) -> &'static str,
+    get: impl Fn(&P) -> Result<V, AuthError>,
+) -> Result<V, AuthError> {
+    let mut missing = Vec::new();
+    for provider in providers {
+        match get(provider) {
+            Ok(v) => return Ok(v),
+            Err(AuthError::MissingCredentials(m)) => {
+                missing.push(format!("{}: {m}", name(provider)));
+            }
+            Err(e) => return Err(e.context(name(provider))),
+        }
+    }
+    Err(AuthError::MissingCredentials(missing.join("; ")))
+}
+
 /// Caching wrapper around any [`TokenProvider`] with a configurable refresh margin.
 pub struct CachedTokenProvider {
     inner: Arc<dyn TokenProvider>,
-    refresh_margin_secs: u64,
-    cached: Mutex<Option<AccessToken>>,
+    cache: Cache<AccessToken>,
 }
 
 impl CachedTokenProvider {
     pub fn new(inner: Arc<dyn TokenProvider>, refresh_margin_secs: u64) -> Self {
         Self {
             inner,
-            refresh_margin_secs,
-            cached: Mutex::new(None),
+            cache: Cache::new(refresh_margin_secs),
         }
     }
 }
@@ -264,27 +354,17 @@ impl TokenProvider for CachedTokenProvider {
     }
 
     fn access_token(&self, now_secs: u64) -> Result<AccessToken, AuthError> {
-        let mut guard = self.cached.lock().expect("CachedTokenProvider mutex");
-        if let Some(tok) = guard.as_ref() {
-            if tok.is_fresh(now_secs, self.refresh_margin_secs) {
-                return Ok(tok.clone());
-            }
-        }
-        let fresh = self.inner.access_token(now_secs)?;
-        *guard = Some(fresh.clone());
-        Ok(fresh)
+        self.cache
+            .get(now_secs, || self.inner.access_token(now_secs))
     }
 
     fn may_block(&self, now_secs: u64) -> bool {
-        let guard = self.cached.lock().expect("CachedTokenProvider mutex");
-        match guard.as_ref() {
-            Some(tok) if tok.is_fresh(now_secs, self.refresh_margin_secs) => false,
-            _ => self.inner.may_block(now_secs),
-        }
+        !self.cache.has_fresh(now_secs) && self.inner.may_block(now_secs)
     }
 }
 
-/// Tries a sequence of [`TokenProvider`] implementations until one succeeds.
+/// Tries a sequence of [`TokenProvider`] implementations until one has
+/// credentials.
 pub struct ChainTokenProvider {
     providers: Vec<Arc<dyn TokenProvider>>,
 }
@@ -301,14 +381,7 @@ impl TokenProvider for ChainTokenProvider {
     }
 
     fn access_token(&self, now_secs: u64) -> Result<AccessToken, AuthError> {
-        let mut errors = Vec::new();
-        for provider in &self.providers {
-            match provider.access_token(now_secs) {
-                Ok(tok) => return Ok(tok),
-                Err(e) => errors.push(format!("{}: {e}", provider.name())),
-            }
-        }
-        Err(AuthError::MissingCredentials(errors.join("; ")))
+        first_configured(&self.providers, |p| p.name(), |p| p.access_token(now_secs))
     }
 
     fn may_block(&self, now_secs: u64) -> bool {
@@ -353,12 +426,9 @@ pub struct S3Credentials {
     pub expires_at_secs: Option<u64>,
 }
 
-impl S3Credentials {
-    pub fn is_fresh(&self, now_secs: u64, refresh_margin_secs: u64) -> bool {
-        match self.expires_at_secs {
-            None => true,
-            Some(exp) => now_secs.saturating_add(refresh_margin_secs) < exp,
-        }
+impl Expiring for S3Credentials {
+    fn expires_at_secs(&self) -> Option<u64> {
+        self.expires_at_secs
     }
 }
 
@@ -379,16 +449,14 @@ pub trait S3CredentialProvider: Send + Sync {
 /// temporary credentials `refresh_margin_secs` before they expire.
 pub struct CachedS3CredentialProvider {
     inner: Arc<dyn S3CredentialProvider>,
-    refresh_margin_secs: u64,
-    cached: Mutex<Option<S3Credentials>>,
+    cache: Cache<S3Credentials>,
 }
 
 impl CachedS3CredentialProvider {
     pub fn new(inner: Arc<dyn S3CredentialProvider>, refresh_margin_secs: u64) -> Self {
         Self {
             inner,
-            refresh_margin_secs,
-            cached: Mutex::new(None),
+            cache: Cache::new(refresh_margin_secs),
         }
     }
 }
@@ -399,34 +467,17 @@ impl S3CredentialProvider for CachedS3CredentialProvider {
     }
 
     fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError> {
-        let mut guard = self
-            .cached
-            .lock()
-            .expect("CachedS3CredentialProvider mutex");
-        if let Some(c) = guard.as_ref() {
-            if c.is_fresh(now_secs, self.refresh_margin_secs) {
-                return Ok(c.clone());
-            }
-        }
-        let fresh = self.inner.credentials(now_secs)?;
-        *guard = Some(fresh.clone());
-        Ok(fresh)
+        self.cache
+            .get(now_secs, || self.inner.credentials(now_secs))
     }
 
     fn may_block(&self, now_secs: u64) -> bool {
-        let guard = self
-            .cached
-            .lock()
-            .expect("CachedS3CredentialProvider mutex");
-        match guard.as_ref() {
-            Some(c) if c.is_fresh(now_secs, self.refresh_margin_secs) => false,
-            _ => self.inner.may_block(now_secs),
-        }
+        !self.cache.has_fresh(now_secs) && self.inner.may_block(now_secs)
     }
 }
 
 /// Tries a sequence of [`S3CredentialProvider`] implementations until one
-/// succeeds.
+/// has credentials.
 pub struct ChainS3CredentialProvider {
     providers: Vec<Arc<dyn S3CredentialProvider>>,
 }
@@ -443,22 +494,7 @@ impl S3CredentialProvider for ChainS3CredentialProvider {
     }
 
     fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError> {
-        let mut errors = Vec::new();
-        for provider in &self.providers {
-            match provider.credentials(now_secs) {
-                Ok(c) => return Ok(c),
-                // A configured source that fails stops the chain, as in the
-                // AWS SDKs, so a broken profile doesn't fall through to IMDS.
-                Err(e @ (AuthError::InvalidCredentials(_) | AuthError::TokenExchange(_))) => {
-                    return Err(AuthError::TokenExchange(format!(
-                        "{}: {e}",
-                        provider.name()
-                    )))
-                }
-                Err(e) => errors.push(format!("{}: {e}", provider.name())),
-            }
-        }
-        Err(AuthError::MissingCredentials(errors.join("; ")))
+        first_configured(&self.providers, |p| p.name(), |p| p.credentials(now_secs))
     }
 
     fn may_block(&self, now_secs: u64) -> bool {
@@ -1255,6 +1291,114 @@ mod tests {
         auth.authorize(&mut req3, 1_250).expect("auth3");
         assert_eq!(req3.header("Authorization"), Some("Bearer tok-2"));
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct FailingTokenProvider(AuthError);
+
+    impl TokenProvider for FailingTokenProvider {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+
+        fn access_token(&self, _now_secs: u64) -> Result<AccessToken, AuthError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn cached_token_survives_a_failed_refresh_until_it_expires() {
+        struct OnceThenFail(AtomicUsize);
+        impl TokenProvider for OnceThenFail {
+            fn name(&self) -> &'static str {
+                "once"
+            }
+            fn access_token(&self, now_secs: u64) -> Result<AccessToken, AuthError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(AuthError::TokenExchange("HTTP 503".to_string()));
+                }
+                Ok(AccessToken {
+                    token: "tok".to_string(),
+                    expires_at_secs: Some(now_secs + 300),
+                })
+            }
+        }
+        let cached = CachedTokenProvider::new(Arc::new(OnceThenFail(AtomicUsize::new(0))), 60);
+        assert_eq!(cached.access_token(1_000).expect("first").token, "tok");
+        assert_eq!(cached.access_token(1_250).expect("stale").token, "tok");
+        assert_eq!(
+            cached.access_token(1_300).expect_err("expired"),
+            AuthError::TokenExchange("HTTP 503".to_string())
+        );
+    }
+
+    #[test]
+    fn may_block_does_not_wait_for_a_refresh_in_progress() {
+        struct Gated(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl TokenProvider for Gated {
+            fn name(&self) -> &'static str {
+                "gated"
+            }
+            fn access_token(&self, _now_secs: u64) -> Result<AccessToken, AuthError> {
+                self.0.lock().expect("gate").recv().expect("open gate");
+                Ok(AccessToken {
+                    token: "tok".to_string(),
+                    expires_at_secs: None,
+                })
+            }
+            fn may_block(&self, _now_secs: u64) -> bool {
+                true
+            }
+        }
+        let (open, gate) = std::sync::mpsc::channel();
+        let cached = Arc::new(CachedTokenProvider::new(
+            Arc::new(Gated(Mutex::new(gate))),
+            60,
+        ));
+        let refresh = std::thread::spawn({
+            let cached = Arc::clone(&cached);
+            move || cached.access_token(0).expect("token")
+        });
+        while cached.cache.value.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        assert!(cached.may_block(0));
+        open.send(()).expect("open");
+        assert_eq!(refresh.join().expect("join").token, "tok");
+        assert!(!cached.may_block(0));
+    }
+
+    #[test]
+    fn chain_stops_at_a_configured_provider_that_fails_and_keeps_its_error() {
+        let next = Arc::new(CountingTokenProvider {
+            calls: AtomicUsize::new(0),
+            ttl: 300,
+        });
+        let chain = |first: AuthError| {
+            ChainTokenProvider::new(vec![
+                Arc::new(FailingTokenProvider(first)),
+                next.clone() as Arc<dyn TokenProvider>,
+            ])
+        };
+        let err = chain(AuthError::TokenExchange("HTTP 503".to_string()))
+            .access_token(0)
+            .expect_err("transient");
+        assert_eq!(
+            err,
+            AuthError::TokenExchange("failing: HTTP 503".to_string())
+        );
+        let err = chain(AuthError::InvalidCredentials("bad JSON".to_string()))
+            .access_token(0)
+            .expect_err("invalid");
+        assert_eq!(
+            err,
+            AuthError::InvalidCredentials("failing: bad JSON".to_string())
+        );
+        assert_eq!(next.calls.load(Ordering::SeqCst), 0);
+
+        let tok = chain(AuthError::MissingCredentials("unset".to_string()))
+            .access_token(0)
+            .expect("falls through");
+        assert_eq!(tok.token, "tok-1");
     }
 
     #[cfg(feature = "cloud")]

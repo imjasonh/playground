@@ -1356,10 +1356,10 @@ mod tests {
             ("AWS_CONTAINER_CREDENTIALS_FULL_URI", ecs_uri.as_str()),
         ]));
         let err = chain.credentials(NOW).expect_err("sts failure");
-        let msg = err.to_string();
         assert!(
-            msg.contains("s3-web-identity") && msg.contains("HTTP 400"),
-            "{msg}"
+            matches!(err, AuthError::InvalidCredentials(ref m)
+                if m.contains("s3-web-identity") && m.contains("HTTP 400")),
+            "{err:?}"
         );
     }
 }
