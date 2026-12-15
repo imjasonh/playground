@@ -32,75 +32,24 @@ pub struct DataPoint {
     pub doubles: Vec<f64>,
 }
 
+#[rustfmt::skip]
 const READS: [(&str, Counter, Labels); 16] = [
-    (
-        "tier1_header_reads",
-        Counter::PageReads,
-        Labels::tier1(PageKind::Header),
-    ),
-    (
-        "tier1_interior_reads",
-        Counter::PageReads,
-        Labels::tier1(PageKind::Interior),
-    ),
-    (
-        "tier1_leaf_reads",
-        Counter::PageReads,
-        Labels::tier1(PageKind::Leaf),
-    ),
-    (
-        "tier2_reads",
-        Counter::PageReads,
-        Labels::tier(CacheTier::Tier2),
-    ),
-    (
-        "origin_range_reads",
-        Counter::PageReads,
-        Labels::tier(CacheTier::Origin),
-    ),
+    ("tier1_header_reads", Counter::PageReads, Labels::tier1(PageKind::Header)),
+    ("tier1_interior_reads", Counter::PageReads, Labels::tier1(PageKind::Interior)),
+    ("tier1_leaf_reads", Counter::PageReads, Labels::tier1(PageKind::Leaf)),
+    ("tier2_reads", Counter::PageReads, Labels::tier(CacheTier::Tier2)),
+    ("origin_range_reads", Counter::PageReads, Labels::tier(CacheTier::Origin)),
     ("xfetch_hits", Counter::XfetchHits, Labels::NONE),
     ("xread_copies", Counter::XreadCopies, Labels::NONE),
-    (
-        "prefetch_fetched_bytes",
-        Counter::PrefetchBytesFetched,
-        Labels::NONE,
-    ),
-    (
-        "prefetch_consumed_bytes",
-        Counter::PrefetchBytesConsumed,
-        Labels::NONE,
-    ),
+    ("prefetch_fetched_bytes", Counter::PrefetchBytesFetched, Labels::NONE),
+    ("prefetch_consumed_bytes", Counter::PrefetchBytesConsumed, Labels::NONE),
     ("checksum_failures", Counter::ChecksumFailures, Labels::NONE),
-    (
-        "store_get",
-        Counter::StoreRequests,
-        Labels::op(StoreOp::Get),
-    ),
-    (
-        "store_get_range",
-        Counter::StoreRequests,
-        Labels::op(StoreOp::GetRange),
-    ),
-    (
-        "store_head",
-        Counter::StoreRequests,
-        Labels::op(StoreOp::Head),
-    ),
-    (
-        "store_put",
-        Counter::StoreRequests,
-        Labels::op(StoreOp::Put),
-    ),
-    (
-        "store_delete",
-        Counter::StoreRequests,
-        Labels::op(StoreOp::Delete),
-    ),
-    (
-        "store_list",
-        Counter::StoreRequests,
-        Labels::op(StoreOp::List),
-    ),
+    ("store_get", Counter::StoreRequests, Labels::op(StoreOp::Get)),
+    ("store_get_range", Counter::StoreRequests, Labels::op(StoreOp::GetRange)),
+    ("store_head", Counter::StoreRequests, Labels::op(StoreOp::Head)),
+    ("store_put", Counter::StoreRequests, Labels::op(StoreOp::Put)),
+    ("store_delete", Counter::StoreRequests, Labels::op(StoreOp::Delete)),
+    ("store_list", Counter::StoreRequests, Labels::op(StoreOp::List)),
 ];
 
 const WRITES: [(&str, Counter); 10] = [
