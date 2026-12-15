@@ -23,12 +23,12 @@ use tokio::net::TcpListener;
     about = "Serve one ltx-vfs database over HTTP and gRPC"
 )]
 struct Args {
-    /// Object-storage bucket URI (`gs://bucket[/prefix]`, `s3://bucket[/prefix]`,
-    /// `memory://`) or local directory path.
+    /// Bucket URI (`gs://bucket[/prefix]`, `s3://bucket[/prefix]`, or
+    /// `memory://`) or a directory.
     #[arg(long, env = "LTX_BUCKET")]
     bucket: String,
 
-    /// Database tenant prefix inside the bucket.
+    /// Database ID in the bucket.
     #[arg(long, env = "LTX_DB", default_value = "app")]
     db: String,
 
@@ -67,7 +67,9 @@ fn random_node_id() -> String {
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     };
     #[cfg(unix)]
     let terminate = async {
@@ -119,7 +121,7 @@ async fn run(args: Args) -> Result<(), String> {
     };
     let node_id = cfg.node_id.clone();
     let advertise_url = cfg.advertise_url.clone();
-    let service = LtxService::open(cfg, store).map_err(|err| err.to_string())?;
+    let service = LtxService::open(cfg, store).map_err(|err| format!("open database: {err}"))?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, args.port))
         .await
         .map_err(|err| format!("listen on port {}: {err}", args.port))?;
