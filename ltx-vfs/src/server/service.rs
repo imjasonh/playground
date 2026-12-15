@@ -6,6 +6,7 @@ use crate::engine::LtxDatabase;
 use crate::pagemap::LeaseDoc;
 use crate::protocol::add_forwarding_hop;
 use crate::protocol::forwarded_through;
+use crate::protocol::parse_min_txid;
 use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
 use crate::protocol::QueryRequest;
@@ -71,15 +72,22 @@ impl fmt::Display for QueryFailure {
 
 impl std::error::Error for QueryFailure {}
 
-/// What a query carries besides its body: the protocol's request headers.
-#[derive(Debug, Clone, Default)]
-pub struct QueryContext {
+/// The protocol's request headers.
+struct QueryContext {
     /// The value of [`MIN_TXID_HEADER`], or 0.
-    pub min_txid: u64,
-    /// The value of [`FORWARDED_HEADER`].
-    pub forwarded_by: Option<String>,
-    /// The parsed [`TRACEPARENT_HEADER`].
-    pub trace: Option<TraceContext>,
+    min_txid: u64,
+    forwarded_by: Option<String>,
+    trace: Option<TraceContext>,
+}
+
+impl QueryContext {
+    fn parse<'h>(header: impl Fn(&str) -> Option<&'h str>) -> Result<Self, String> {
+        Ok(Self {
+            min_txid: parse_min_txid(header(MIN_TXID_HEADER))?,
+            forwarded_by: header(FORWARDED_HEADER).map(str::to_string),
+            trace: header(TRACEPARENT_HEADER).and_then(TraceContext::parse),
+        })
+    }
 }
 
 struct Job {
@@ -304,11 +312,19 @@ impl LtxService {
     }
 
     /// Runs `request` here, or forwards it to the node that holds the lease.
-    pub async fn query(
+    /// `header` returns the value of a request header.
+    pub(super) async fn query<'h>(
         &self,
         request: QueryRequest,
-        cx: QueryContext,
+        header: impl Fn(&str) -> Option<&'h str>,
     ) -> Result<QueryResponse, QueryFailure> {
+        let cx = QueryContext::parse(header).map_err(|message| {
+            QueryFailure::new(
+                ErrorCode::BadRequest,
+                message,
+                self.db.known_txid(request.branch()),
+            )
+        })?;
         if forwarded_through(cx.forwarded_by.as_deref(), &self.node_id) {
             return Err(QueryFailure::new(
                 ErrorCode::LoopDetected,

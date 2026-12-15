@@ -480,3 +480,19 @@ async fn grpc_query_matches_the_json_protocol() {
     assert_eq!(status_error_code(&status), Some(ErrorCode::StaleRead));
     assert_eq!(metadata_txid(status.metadata()), Some(txid));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_bad_min_txid_carries_the_error_code_and_txid() {
+    let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
+    let created = sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
+    let mut client = QueryClient::connect(node.url.clone()).await.unwrap();
+
+    let mut request = grpc_request("SELECT 1", None);
+    request
+        .metadata_mut()
+        .insert(MIN_TXID_HEADER, "x".parse().unwrap());
+    let status = client.query(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status_error_code(&status), Some(ErrorCode::BadRequest));
+    assert_eq!(metadata_txid(status.metadata()), Some(created.txid));
+}

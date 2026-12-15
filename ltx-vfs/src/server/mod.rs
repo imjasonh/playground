@@ -15,7 +15,6 @@ mod tests;
 pub use http::HEALTH_PATH;
 pub use service::DatabaseHandle;
 pub use service::LtxService;
-pub use service::QueryContext;
 pub use service::QueryFailure;
 
 use crate::protocol::QUERY_PATH;

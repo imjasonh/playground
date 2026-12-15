@@ -8,16 +8,10 @@
 
 use crate::engine::SqlValue;
 use crate::protocol;
-use crate::protocol::parse_min_txid;
 use crate::protocol::ErrorCode;
-use crate::protocol::TraceContext;
 use crate::protocol::WireValue;
-use crate::protocol::FORWARDED_HEADER;
-use crate::protocol::MIN_TXID_HEADER;
-use crate::protocol::TRACEPARENT_HEADER;
 use crate::protocol::TXID_HEADER;
 use crate::server::service::LtxService;
-use crate::server::service::QueryContext;
 use crate::server::service::QueryFailure;
 use axum::body::Body;
 use axum::extract::Request;
@@ -195,26 +189,13 @@ impl UnaryService<proto::QueryRequest> for QueryMethod {
     fn call(&mut self, request: tonic::Request<proto::QueryRequest>) -> Self::Future {
         let service = self.0.clone();
         Box::pin(async move {
-            let header = |name: &str| {
-                request
-                    .metadata()
-                    .get(name)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string)
-            };
-            let min_txid = parse_min_txid(header(MIN_TXID_HEADER).as_deref())
-                .map_err(tonic::Status::invalid_argument)?;
-            let cx = QueryContext {
-                min_txid,
-                forwarded_by: header(FORWARDED_HEADER),
-                trace: header(TRACEPARENT_HEADER).and_then(|v| TraceContext::parse(&v)),
-            };
-            let message = request.into_inner();
+            let (metadata, _, message) = request.into_parts();
+            let header = |name: &str| metadata.get(name).and_then(|v| v.to_str().ok());
             let query = protocol::QueryRequest {
                 sql: message.sql,
                 branch: message.branch,
             };
-            let response = service.query(query, cx).await.map_err(failure_status)?;
+            let response = service.query(query, header).await.map_err(failure_status)?;
             let txid = response.txid;
             let mut response = tonic::Response::new(proto::QueryResponse::from(response));
             insert_txid(response.metadata_mut(), txid);

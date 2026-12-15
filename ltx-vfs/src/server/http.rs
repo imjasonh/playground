@@ -1,16 +1,10 @@
 //! The JSON front end: `POST /v1/query` and `GET /healthz`.
 
-use crate::protocol::parse_min_txid;
 use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
 use crate::protocol::QueryRequest;
-use crate::protocol::TraceContext;
-use crate::protocol::FORWARDED_HEADER;
-use crate::protocol::MIN_TXID_HEADER;
-use crate::protocol::TRACEPARENT_HEADER;
 use crate::protocol::TXID_HEADER;
 use crate::server::service::LtxService;
-use crate::server::service::QueryContext;
 use crate::server::service::QueryFailure;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -42,24 +36,7 @@ pub(super) async fn query(
         }
     };
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let min_txid = match parse_min_txid(header(MIN_TXID_HEADER)) {
-        Ok(min_txid) => min_txid,
-        Err(message) => {
-            return failure_response(QueryFailure {
-                error: ErrorResponse {
-                    code: ErrorCode::BadRequest,
-                    message,
-                },
-                txid: service.database().known_txid(request.branch()),
-            });
-        }
-    };
-    let cx = QueryContext {
-        min_txid,
-        forwarded_by: header(FORWARDED_HEADER).map(str::to_string),
-        trace: header(TRACEPARENT_HEADER).and_then(TraceContext::parse),
-    };
-    match service.query(request, cx).await {
+    match service.query(request, header).await {
         Ok(response) => {
             let txid = response.txid;
             ([(TXID_HEADER, txid.to_string())], Json(response)).into_response()
