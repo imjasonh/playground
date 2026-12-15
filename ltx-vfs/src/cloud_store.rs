@@ -433,6 +433,32 @@ pub(crate) fn range_header(offset: u64, len: u64) -> String {
     format!("bytes={offset}-{end}")
 }
 
+/// Reads the answer to a GET with a [`range_header`]. A server or proxy that
+/// ignores `Range` answers 200 with the whole object, so the range is cut
+/// from it here.
+fn range_body(
+    op: &str,
+    resp: HttpResponse,
+    offset: u64,
+    len: u64,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    match resp.status {
+        404 => Ok(None),
+        416 => Ok(Some(Vec::new())),
+        200 => {
+            let mut body = resp.body;
+            let start = usize::try_from(offset).map_or(body.len(), |o| o.min(body.len()));
+            let end = usize::try_from(len)
+                .map_or(body.len(), |l| start.saturating_add(l).min(body.len()));
+            body.truncate(end);
+            body.drain(..start);
+            Ok(Some(body))
+        }
+        _ if resp.is_success() => Ok(Some(resp.body)),
+        status => Err(classify_http_error(op, status, &resp.body)),
+    }
+}
+
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
 /// days-from-civil algorithm).
 pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -707,21 +733,7 @@ impl<T: HttpTransport> GcsStore<T> {
         let url = self.object_url(&full, Some("alt=media"));
         let mut req = SignableRequest::new(HttpMethod::Get, url);
         req.set_header("Range", range_header(offset, len));
-        let resp = self.send(req).await?;
-        if resp.status == 404 {
-            return Ok(None);
-        }
-        if resp.status == 416 {
-            return Ok(Some(Vec::new()));
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error(
-                "GCS GET Range",
-                resp.status,
-                &resp.body,
-            ));
-        }
-        Ok(Some(resp.body))
+        range_body("GCS GET Range", self.send(req).await?, offset, len)
     }
 
     async fn op_head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
@@ -976,17 +988,7 @@ impl<T: HttpTransport> S3Store<T> {
         }
         let mut req = SignableRequest::new(HttpMethod::Get, self.object_url(key));
         req.set_header("Range", range_header(offset, len));
-        let resp = self.send(req).await?;
-        if resp.status == 404 {
-            return Ok(None);
-        }
-        if resp.status == 416 {
-            return Ok(Some(Vec::new()));
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("S3 GET Range", resp.status, &resp.body));
-        }
-        Ok(Some(resp.body))
+        range_body("S3 GET Range", self.send(req).await?, offset, len)
     }
 
     async fn op_head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
@@ -1239,6 +1241,33 @@ mod tests {
         };
         assert!(msg.starts_with("GET http://127.0.0.1:"), "{msg}");
         assert!(!msg.contains("sekrit"), "{msg}");
+    }
+
+    #[test]
+    fn range_reads_cut_the_range_from_a_server_that_ignores_it() {
+        let server = test_http::spawn(|_| test_http::MockResponse::new(200, "0123456789"));
+        let gcs = GcsObjectStore::new(
+            GcsConfig::new("b", "").with_endpoint(&server.url),
+            Arc::new(NoAuth),
+        );
+        let s3 = S3ObjectStore::new(
+            S3Config::from_env("b", "").with_endpoint(&server.url, true),
+            Arc::new(NoAuth),
+        );
+        for store in [&gcs as &dyn SyncObjectStore, &s3] {
+            assert_eq!(
+                store.get_range("k", 3, 4).expect("middle"),
+                Some(b"3456".to_vec())
+            );
+            assert_eq!(
+                store.get_range("k", 8, 10).expect("tail"),
+                Some(b"89".to_vec())
+            );
+            assert_eq!(
+                store.get_range("k", 20, 1).expect("past end"),
+                Some(Vec::new())
+            );
+        }
     }
 
     #[test]
