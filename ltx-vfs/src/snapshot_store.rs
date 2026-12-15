@@ -393,6 +393,12 @@ impl<T: HttpTransport> SnapshotStore<T> {
     ) -> Result<Snapshot, StoreError> {
         let corrupt =
             |msg: String| StoreError::Permanent(format!("SQLite snapshot {}: {msg}", self.url));
+        if first.len() < SQLITE_HEADER_LEN as usize {
+            return Err(corrupt(format!(
+                "{} bytes is shorter than the database header",
+                first.len()
+            )));
+        }
         let raw_page_size = u16::from_be_bytes([first[16], first[17]]);
         let page_size = if raw_page_size == 1 {
             65_536
@@ -943,6 +949,16 @@ mod tests {
             .expect_err("garbage");
         assert!(
             matches!(err, StoreError::Permanent(ref m) if m.contains("neither")),
+            "{err:?}"
+        );
+
+        let server = serve(Arc::new(Mutex::new(SQLITE_MAGIC.to_vec())), Arc::default());
+        let store = SnapshotStore::new(format!("{}/snap", server.url));
+        let err = store
+            .get_with_meta("snap/refs/main.json")
+            .expect_err("truncated header");
+        assert!(
+            matches!(err, StoreError::Permanent(ref m) if m.contains("shorter")),
             "{err:?}"
         );
 
