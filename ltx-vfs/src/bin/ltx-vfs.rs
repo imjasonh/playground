@@ -7,9 +7,14 @@ use ltx_vfs::cloud_store::open_store_from_uri;
 use ltx_vfs::engine::BranchMode;
 use ltx_vfs::engine::LtxDatabase;
 use ltx_vfs::engine::DEFAULT_SHADOW_BACKFILL_CHUNK;
+use ltx_vfs::pagemap::encode_metadata;
+use ltx_vfs::pagemap::LeaseDoc;
+use ltx_vfs::sequencer::read_metadata;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::store::poll_immediate;
+use ltx_vfs::store::PutCondition;
 use ltx_vfs::store::SyncAsAsyncStore;
+use ltx_vfs::store::SyncObjectStore;
 use serde::Serialize;
 use std::error::Error;
 use std::io::Write;
@@ -102,12 +107,58 @@ fn print_json(out: &mut dyn Write, value: &impl Serialize) -> Result<(), Box<dyn
     Ok(())
 }
 
+/// Expires the writer leases that `node_id` holds in database `db`. Each
+/// command runs as a new node, so without this the next command can't write
+/// until the lease's TTL passes.
+fn release_leases(
+    store: &dyn SyncObjectStore,
+    db: &str,
+    node_id: &str,
+    now_ms: i64,
+) -> Result<(), Box<dyn Error>> {
+    let adapter = SyncAsAsyncStore(store);
+    for object in store.list_prefix(&format!("{db}/leases/"))? {
+        let Some((mut lease, meta)) =
+            poll_immediate(read_metadata::<LeaseDoc, _>(&adapter, &object.key))?
+        else {
+            continue;
+        };
+        if lease.leader_id != node_id {
+            continue;
+        }
+        lease.expires_at_ms = 0;
+        // A failed precondition means another node took the lease, so it is
+        // no longer ours to release.
+        store.put_conditional(
+            &object.key,
+            encode_metadata(&lease),
+            PutCondition::IfMatch(meta.etag),
+            now_ms,
+        )?;
+    }
+    Ok(())
+}
+
 fn run(cli: Cli, node_id: String, out: &mut dyn Write) -> Result<(), Box<dyn Error>> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after 1970")
         .as_millis() as i64;
     let store = open_store_from_uri(&cli.bucket)?;
+    let db = cli.db.clone();
+    let result = run_command(cli, Arc::clone(&store), node_id.clone(), now_ms, out);
+    let released = release_leases(&*store, &db, &node_id, now_ms);
+    result?;
+    released
+}
+
+fn run_command(
+    cli: Cli,
+    store: Arc<dyn SyncObjectStore>,
+    node_id: String,
+    now_ms: i64,
+    out: &mut dyn Write,
+) -> Result<(), Box<dyn Error>> {
     let mut cfg = NodeConfig {
         node_id,
         db_id: cli.db.clone(),
@@ -220,12 +271,16 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn run_args(bucket: &str, args: &[&str]) -> Result<String, String> {
+    fn run_as(node_id: &str, bucket: &str, args: &[&str]) -> Result<String, String> {
         let cli = Cli::try_parse_from(["ltx-vfs", "--bucket", bucket].iter().chain(args))
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        run(cli, "cli-test".to_string(), &mut out).map_err(|e| e.to_string())?;
+        run(cli, node_id.to_string(), &mut out).map_err(|e| e.to_string())?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    fn run_args(bucket: &str, args: &[&str]) -> Result<String, String> {
+        run_as("cli-test", bucket, args)
     }
 
     #[test]
@@ -248,5 +303,16 @@ mod tests {
         assert!(diff.is_array());
         let err = run_args(bucket, &["branch-create", "x", "--mode", "deep"]).unwrap_err();
         assert!(err.contains("unsupported branch mode 'deep'"), "{err}");
+    }
+
+    #[test]
+    fn a_command_can_write_right_after_another_process_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().to_str().unwrap();
+        run_as("cli-1", bucket, &["sql", "CREATE TABLE t (x INTEGER)"]).unwrap();
+        run_as("cli-2", bucket, &["sql", "INSERT INTO t VALUES (1)"]).unwrap();
+        run_as("cli-3", bucket, &["--db", "other", "sql", "SELECT 1"]).unwrap();
+        let out = run_as("cli-4", bucket, &["sql", "SELECT count(*) FROM t"]).unwrap();
+        assert!(out.starts_with("count(*)\n1\n"), "{out}");
     }
 }
