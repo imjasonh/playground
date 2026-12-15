@@ -8,15 +8,15 @@
 //! - `SELECT ...`
 //! - `WITH ... SELECT ...`
 //! - `EXPLAIN ...`, which compiles a statement without running it
-//! - a `PRAGMA` from [`VALUE_PRAGMAS`] with no argument, or from
-//!   [`QUERY_PRAGMAS`] with no argument or a parenthesized one
+//! - a `PRAGMA` from `VALUE_PRAGMAS` with no argument, or from
+//!   `QUERY_PRAGMAS` with no argument or a parenthesized one
 //!
 //! A `SELECT` that calls an `ltx_*` function other than `ltx_deploy_diff` is
 //! a write, because those functions create, delete, and promote branches.
 
 /// Pragmas that report a value when called without an argument, and change it
 /// when given one.
-pub const VALUE_PRAGMAS: &[&str] = &[
+const VALUE_PRAGMAS: &[&str] = &[
     "application_id",
     "auto_vacuum",
     "collation_list",
@@ -38,7 +38,7 @@ pub const VALUE_PRAGMAS: &[&str] = &[
 ];
 
 /// Pragmas that only read, with or without a parenthesized argument.
-pub const QUERY_PRAGMAS: &[&str] = &[
+const QUERY_PRAGMAS: &[&str] = &[
     "foreign_key_check",
     "foreign_key_list",
     "index_info",
@@ -111,14 +111,9 @@ fn statements(sql: &str) -> Option<Vec<Vec<Token<'_>>>> {
                 }
                 i += 1;
             }
-            _ if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80 => {
+            _ if is_word_byte(b) => {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || bytes[i] == b'_'
-                        || bytes[i] == b'$'
-                        || bytes[i] >= 0x80)
-                {
+                while bytes.get(i).copied().is_some_and(is_word_byte) {
                     i += 1;
                 }
                 current.push(Token::Word(&sql[start..i]));
@@ -133,6 +128,12 @@ fn statements(sql: &str) -> Option<Vec<Vec<Token<'_>>>> {
         out.push(current);
     }
     Some(out)
+}
+
+/// Bytes >= 0x80 count as word bytes, so a word never splits a UTF-8
+/// character.
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
 /// Returns the index just past the quote that closes the one at `start`. A
@@ -207,8 +208,9 @@ fn calls_writing_ltx_function(tokens: &[Token<'_>]) -> bool {
     tokens.windows(2).any(|pair| {
         let is_call = pair[1] == Token::Punct('(');
         let writes = pair[0].name().is_some_and(|n| {
-            n.len() >= 4
-                && n[..4].eq_ignore_ascii_case("ltx_")
+            n.as_bytes()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"ltx_"))
                 && !n.eq_ignore_ascii_case(READ_ONLY_LTX_FUNCTION)
         });
         is_call && writes
@@ -290,5 +292,12 @@ mod tests {
         ] {
             assert!(!is_read_only(sql), "{sql:?} should be a write");
         }
+    }
+
+    #[test]
+    fn names_with_multibyte_characters_do_not_panic() {
+        assert!(is_read_only("SELECT aéé(1)"));
+        assert!(is_read_only("SELECT \"ltxé\"(1)"));
+        assert!(!is_read_only("SELECT ltx_é(1)"));
     }
 }

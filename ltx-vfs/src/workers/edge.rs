@@ -116,8 +116,24 @@ pub trait Forwarder {
 }
 
 /// Returns the query endpoint under a node's `leader_url`.
-pub fn query_url(leader_url: &str) -> String {
+fn query_url(leader_url: &str) -> String {
     format!("{}{QUERY_PATH}", leader_url.trim_end_matches('/'))
+}
+
+/// Reports whether an `authorization` header is `Bearer {token}`. An empty
+/// token matches nothing. The comparison takes the same time for every
+/// header of the token's length.
+pub fn is_authorized(authorization: Option<&str>, token: &str) -> bool {
+    let Some(given) = authorization.and_then(|h| h.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    !token.is_empty()
+        && given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
 }
 
 /// How a node routes the writes it receives.
@@ -152,10 +168,6 @@ impl EdgeNode {
             route,
             db: LocalMutex::new(db),
         }
-    }
-
-    pub fn node_id(&self) -> &str {
-        &self.node_id
     }
 
     /// Answers one query. `random` seeds the span of a forwarded query; its
@@ -204,26 +216,23 @@ impl EdgeNode {
             Ok(lease) => lease.map(|(doc, _)| doc),
             Err(e) => return engine_error(EngineError::Sequencer(e)),
         };
-        match lease {
-            Some(lease) if lease.leader_id != self.node_id && now_ms < lease.expires_at_ms => {
-                match lease.leader_url {
-                    Some(url) => {
-                        let target = ForwardTarget::Leader(query_url(&url));
-                        self.forward(forwarder, target, &req, random).await
-                    }
-                    None => EdgeResponse::error(
-                        ErrorCode::NotLeader,
-                        format!(
-                            "{} holds the lease on branch '{}' and has no leader_url",
-                            lease.leader_id,
-                            query.branch()
-                        ),
-                        None,
-                    ),
-                }
-            }
-            _ => self.run_locally(store, &query, min_txid, now_ms).await,
-        }
+        let Some(lease) = lease.filter(|l| l.leader_id != self.node_id && now_ms < l.expires_at_ms)
+        else {
+            return self.run_locally(store, &query, min_txid, now_ms).await;
+        };
+        let Some(url) = lease.leader_url else {
+            return EdgeResponse::error(
+                ErrorCode::NotLeader,
+                format!(
+                    "{} holds the lease on branch '{}' and has no leader_url",
+                    lease.leader_id,
+                    query.branch()
+                ),
+                None,
+            );
+        };
+        let target = ForwardTarget::Leader(query_url(&url));
+        self.forward(forwarder, target, &req, random).await
     }
 
     async fn run_locally<S: AsyncObjectStore + ?Sized>(
@@ -277,9 +286,7 @@ impl EdgeNode {
     }
 }
 
-/// Returns the protocol error code for an engine error.
-pub fn error_code(e: &EngineError) -> ErrorCode {
-    // SQLite's primary result codes.
+fn error_code(e: &EngineError) -> ErrorCode {
     const SQLITE_BUSY: i32 = 5;
     const SQLITE_LOCKED: i32 = 6;
     const SQLITE_IOERR: i32 = 10;
@@ -654,6 +661,21 @@ mod tests {
         for (e, want) in cases {
             assert_eq!(error_code(&e), want, "{e}");
         }
+    }
+
+    #[test]
+    fn only_the_bearer_token_authorizes() {
+        assert!(is_authorized(Some("Bearer s3cret"), "s3cret"));
+        for header in [
+            None,
+            Some("s3cret"),
+            Some("Bearer s3cre"),
+            Some("Bearer s3cret2"),
+            Some("bearer s3cret"),
+        ] {
+            assert!(!is_authorized(header, "s3cret"), "{header:?}");
+        }
+        assert!(!is_authorized(Some("Bearer "), ""));
     }
 
     #[test]

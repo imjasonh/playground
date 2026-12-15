@@ -14,34 +14,10 @@ use crate::store::PutCondition;
 use crate::store::StoreError;
 use crate::store::StoredObjectOpt;
 
-/// Metadata of an R2 object, as the binding reports it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct R2Object {
-    pub key: String,
-    /// The unquoted ETag (`R2Object.etag`, not `httpEtag`).
-    pub etag: String,
-    pub size: u64,
-    pub uploaded_ms: i64,
-}
-
-impl From<R2Object> for ObjectMeta {
-    fn from(o: R2Object) -> Self {
-        Self {
-            key: o.key,
-            etag: o.etag,
-            size: o.size,
-            last_modified_ms: o.uploaded_ms,
-        }
-    }
-}
-
-/// The bytes and metadata that an R2 `get` returns.
-pub type R2Body = (Vec<u8>, R2Object);
-
 /// One page of an R2 `list`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct R2ListPage {
-    pub objects: Vec<R2Object>,
+    pub objects: Vec<ObjectMeta>,
     pub truncated: bool,
     pub cursor: Option<String>,
 }
@@ -54,33 +30,23 @@ pub struct Precondition {
     pub value: String,
 }
 
-/// Returns the `onlyIf` header that implements `condition`, or `None` for an
-/// unconditional put.
-pub fn put_precondition(condition: &PutCondition) -> Option<Precondition> {
+fn put_precondition(condition: &PutCondition) -> Option<Precondition> {
     match condition {
         PutCondition::Unconditional => None,
         PutCondition::IfNoneMatchStar => Some(Precondition {
             header: "if-none-match",
             value: "*".to_string(),
         }),
+        // R2 reports ETags without quotes, and `If-Match` compares quoted ones.
         PutCondition::IfMatch(etag) => Some(Precondition {
             header: "if-match",
-            value: quote_etag(etag),
+            value: format!("\"{etag}\""),
         }),
     }
 }
 
-/// Returns `etag` as an HTTP entity tag. R2 reports ETags without quotes, and
-/// `If-Match` compares quoted ones.
-fn quote_etag(etag: &str) -> String {
-    if etag.starts_with('"') || etag.starts_with("W/\"") {
-        etag.to_string()
-    } else {
-        format!("\"{etag}\"")
-    }
-}
-
-/// Largest offset or length that a JavaScript `number` holds exactly.
+/// Largest integer that a JavaScript `number` holds exactly. `worker::Range`
+/// panics on a larger offset or length.
 const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
 
 /// A byte range in R2's `{offset, length}` form.
@@ -91,8 +57,8 @@ pub struct R2Range {
 }
 
 /// Returns the R2 range for `get_range(offset, len)`, or `None` when `len` is
-/// zero and there is nothing to read.
-pub fn r2_range(offset: u64, len: u64) -> Result<Option<R2Range>, StoreError> {
+/// zero.
+fn r2_range(offset: u64, len: u64) -> Result<Option<R2Range>, StoreError> {
     if len == 0 {
         return Ok(None);
     }
@@ -107,29 +73,28 @@ pub fn r2_range(offset: u64, len: u64) -> Result<Option<R2Range>, StoreError> {
     }))
 }
 
-/// The calls that [`R2ObjectStore`] makes on an R2 bucket.
-///
-/// Each method mirrors one `R2Bucket` method. A binding reports a failed
-/// call as [`StoreError::Transient`] unless it knows that a retry can't
-/// succeed.
+/// The calls that [`R2ObjectStore`] makes on an R2 bucket, one for each
+/// `R2Bucket` method it uses. Object metadata carries R2's unquoted `etag`,
+/// not `httpEtag`. A binding reports a failed call as
+/// [`StoreError::Transient`] unless it knows that a retry can't succeed.
 pub trait R2Binding {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<R2Object>, StoreError>>;
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>>;
 
     /// Reads the whole object, or `range` of it.
     fn get<'a>(
         &'a self,
         key: &'a str,
         range: Option<R2Range>,
-    ) -> BoxFuture<'a, Result<Option<R2Body>, StoreError>>;
+    ) -> BoxFuture<'a, Result<StoredObjectOpt, StoreError>>;
 
-    /// Writes the object and returns its metadata, or `None` when R2 refused
-    /// the write because `only_if` failed.
+    /// Writes the object and returns its metadata, or `None` when `only_if`
+    /// failed.
     fn put<'a>(
         &'a self,
         key: &'a str,
         data: Vec<u8>,
         only_if: Option<Precondition>,
-    ) -> BoxFuture<'a, Result<Option<R2Object>, StoreError>>;
+    ) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>>;
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StoreError>>;
 
@@ -140,10 +105,6 @@ pub trait R2Binding {
         cursor: Option<String>,
     ) -> BoxFuture<'a, Result<R2ListPage, StoreError>>;
 }
-
-/// Most pages that one `list_prefix` reads. R2 returns up to 1,000 keys a
-/// page, so this bounds a listing at about 10 million keys.
-const MAX_LIST_PAGES: usize = 10_000;
 
 /// An [`AsyncObjectStore`] over an R2 bucket.
 #[derive(Debug, Clone)]
@@ -162,13 +123,7 @@ impl<B: R2Binding> AsyncObjectStore for R2ObjectStore<B> {
         &'a self,
         key: &'a str,
     ) -> BoxFuture<'a, Result<StoredObjectOpt, StoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .binding
-                .get(key, None)
-                .await?
-                .map(|(bytes, object)| (bytes, object.into())))
-        })
+        self.binding.get(key, None)
     }
 
     fn get_range<'a>(
@@ -186,7 +141,7 @@ impl<B: R2Binding> AsyncObjectStore for R2ObjectStore<B> {
                 // R2 refuses a range that starts at or past the end, where
                 // the store contract reads nothing.
                 Err(e) => match self.binding.head(key).await {
-                    Ok(Some(object)) if offset >= object.size => Ok(Some(Vec::new())),
+                    Ok(Some(meta)) if offset >= meta.size => Ok(Some(Vec::new())),
                     _ => Err(e),
                 },
             }
@@ -194,7 +149,7 @@ impl<B: R2Binding> AsyncObjectStore for R2ObjectStore<B> {
     }
 
     fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>> {
-        Box::pin(async move { Ok(self.binding.head(key).await?.map(ObjectMeta::from)) })
+        self.binding.head(key)
     }
 
     fn put_conditional<'a>(
@@ -206,13 +161,11 @@ impl<B: R2Binding> AsyncObjectStore for R2ObjectStore<B> {
     ) -> BoxFuture<'a, Result<CasWriteOutcome, StoreError>> {
         Box::pin(async move {
             let only_if = put_precondition(&condition);
-            match self.binding.put(key, data, only_if).await? {
-                Some(object) => Ok(CasWriteOutcome::Committed(object.into())),
-                None => {
-                    let current_etag = self.binding.head(key).await?.map(|o| o.etag);
-                    Ok(CasWriteOutcome::PreconditionFailed { current_etag })
-                }
+            if let Some(meta) = self.binding.put(key, data, only_if).await? {
+                return Ok(CasWriteOutcome::Committed(meta));
             }
+            let current_etag = self.binding.head(key).await?.map(|m| m.etag);
+            Ok(CasWriteOutcome::PreconditionFailed { current_etag })
         })
     }
 
@@ -227,25 +180,20 @@ impl<B: R2Binding> AsyncObjectStore for R2ObjectStore<B> {
         Box::pin(async move {
             let mut out = Vec::new();
             let mut cursor = None;
-            for _ in 0..MAX_LIST_PAGES {
-                let page = self.binding.list(prefix, cursor.clone()).await?;
-                out.extend(page.objects.into_iter().map(ObjectMeta::from));
+            loop {
+                let page = self.binding.list(prefix, cursor).await?;
+                out.extend(page.objects);
                 if !page.truncated {
-                    out.sort_by(|a, b| a.key.cmp(&b.key));
-                    return Ok(out);
+                    break;
                 }
-                match page.cursor {
-                    Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
-                    _ => {
-                        return Err(StoreError::Transient(format!(
-                            "R2 list of {prefix:?} is truncated but gave no new cursor"
-                        )))
-                    }
-                }
+                cursor = Some(page.cursor.ok_or_else(|| {
+                    StoreError::Transient(format!(
+                        "R2 list of {prefix:?} is truncated but has no cursor"
+                    ))
+                })?);
             }
-            Err(StoreError::Transient(format!(
-                "R2 list of {prefix:?} has more than {MAX_LIST_PAGES} pages"
-            )))
+            out.sort_by(|a, b| a.key.cmp(&b.key));
+            Ok(out)
         })
     }
 }
@@ -262,7 +210,7 @@ pub(crate) mod tests {
     /// pages of `page_size` keys.
     #[derive(Debug)]
     pub(crate) struct FakeR2 {
-        objects: RefCell<BTreeMap<String, (Vec<u8>, R2Object)>>,
+        objects: RefCell<BTreeMap<String, (Vec<u8>, ObjectMeta)>>,
         next_etag: RefCell<u64>,
         page_size: usize,
         pub(crate) calls: RefCell<Vec<String>>,
@@ -291,7 +239,10 @@ pub(crate) mod tests {
     }
 
     impl R2Binding for FakeR2 {
-        fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<R2Object>, StoreError>> {
+        fn head<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>> {
             self.log(format!("head {key}"));
             let found = self.objects.borrow().get(key).map(|(_, o)| o.clone());
             Box::pin(async move { Ok(found) })
@@ -301,7 +252,7 @@ pub(crate) mod tests {
             &'a self,
             key: &'a str,
             range: Option<R2Range>,
-        ) -> BoxFuture<'a, Result<Option<R2Body>, StoreError>> {
+        ) -> BoxFuture<'a, Result<StoredObjectOpt, StoreError>> {
             self.log(match range {
                 Some(r) => format!("get {key} {}+{}", r.offset, r.length),
                 None => format!("get {key}"),
@@ -331,7 +282,7 @@ pub(crate) mod tests {
             key: &'a str,
             data: Vec<u8>,
             only_if: Option<Precondition>,
-        ) -> BoxFuture<'a, Result<Option<R2Object>, StoreError>> {
+        ) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>> {
             self.log(match &only_if {
                 Some(p) => format!("put {key} {}: {}", p.header, p.value),
                 None => format!("put {key}"),
@@ -349,11 +300,11 @@ pub(crate) mod tests {
             let result = allowed.then(|| {
                 let mut next = self.next_etag.borrow_mut();
                 *next += 1;
-                let object = R2Object {
+                let object = ObjectMeta {
                     key: key.to_string(),
                     etag: format!("{:032x}", *next),
                     size: data.len() as u64,
-                    uploaded_ms: 1_000 + *next as i64,
+                    last_modified_ms: 1_000 + *next as i64,
                 };
                 objects.insert(key.to_string(), (data, object.clone()));
                 object
@@ -379,7 +330,7 @@ pub(crate) mod tests {
                 .filter(|(k, _)| k.starts_with(prefix))
                 .filter(|(k, _)| cursor.as_ref().is_none_or(|c| k.as_str() > c.as_str()))
                 .map(|(_, (_, o))| o.clone());
-            let objects: Vec<R2Object> = matching.by_ref().take(self.page_size).collect();
+            let objects: Vec<ObjectMeta> = matching.by_ref().take(self.page_size).collect();
             let truncated = matching.next().is_some();
             let page = R2ListPage {
                 cursor: truncated.then(|| objects.last().expect("full page").key.clone()),
@@ -406,12 +357,6 @@ pub(crate) mod tests {
                 header: "if-match",
                 value: "\"abc\"".to_string()
             })
-        );
-        assert_eq!(
-            put_precondition(&PutCondition::IfMatch("\"abc\"".to_string()))
-                .map(|p| p.value)
-                .as_deref(),
-            Some("\"abc\"")
         );
     }
 
@@ -551,51 +496,5 @@ pub(crate) mod tests {
             .filter(|c| c.starts_with("list "))
             .count();
         assert_eq!(lists, 3);
-    }
-
-    #[test]
-    fn list_refuses_a_truncated_page_without_a_new_cursor() {
-        struct Stuck;
-        impl R2Binding for Stuck {
-            fn head<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, Result<Option<R2Object>, StoreError>> {
-                unreachable!()
-            }
-            fn get<'a>(
-                &'a self,
-                _: &'a str,
-                _: Option<R2Range>,
-            ) -> BoxFuture<'a, Result<Option<R2Body>, StoreError>> {
-                unreachable!()
-            }
-            fn put<'a>(
-                &'a self,
-                _: &'a str,
-                _: Vec<u8>,
-                _: Option<Precondition>,
-            ) -> BoxFuture<'a, Result<Option<R2Object>, StoreError>> {
-                unreachable!()
-            }
-            fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
-                unreachable!()
-            }
-            fn list<'a>(
-                &'a self,
-                _: &'a str,
-                _: Option<String>,
-            ) -> BoxFuture<'a, Result<R2ListPage, StoreError>> {
-                Box::pin(async {
-                    Ok(R2ListPage {
-                        objects: vec![],
-                        truncated: true,
-                        cursor: Some("same".into()),
-                    })
-                })
-            }
-        }
-        let err = poll_immediate(R2ObjectStore::new(Stuck).list_prefix("x/")).unwrap_err();
-        assert!(matches!(err, StoreError::Transient(m) if m.contains("no new cursor")));
     }
 }

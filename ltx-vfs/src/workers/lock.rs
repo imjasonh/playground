@@ -79,7 +79,7 @@ impl<T> DerefMut for LocalGuard<'_, T> {
 impl<T> Drop for LocalGuard<'_, T> {
     fn drop(&mut self) {
         *self.mutex.slot.borrow_mut() = self.value.take();
-        // Wake every waiter: one that was dropped can't pass the lock on.
+        // Wake every waiter, because one that was dropped can't pass the lock on.
         let waiters = std::mem::take(&mut *self.mutex.waiters.borrow_mut());
         for waker in waiters {
             waker.wake();
