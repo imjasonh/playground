@@ -922,7 +922,7 @@ impl Target for LtxVfsTarget {
             "main",
             QUIET_RECOVERY_MS,
             step,
-            "a write batch on main commits after faults cease",
+            || "a write batch on main commits after faults cease".to_string(),
         );
     }
 
