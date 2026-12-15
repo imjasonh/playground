@@ -567,3 +567,76 @@ fn online_shadow_table_deploy_revert_fast_forward_and_reference_pinned_gc() {
     .unwrap();
     assert_eq!(final_ic.rows[0], vec![SqlValue::Text("ok".to_string())]);
 }
+
+#[test]
+fn schema_cookie_stored_after_a_branch_switch_does_not_wrap() {
+    let store = Arc::new(MemObjectStore::new());
+    let adapter = SyncAsAsyncStore(&*store);
+    let run = |db: &mut LtxDatabase, branch: &str, sql: &str| {
+        poll_immediate(db.execute_async(&adapter, Some(branch), None, sql, 1_000)).unwrap()
+    };
+
+    // `main` has a ref and no schema, so a schema-only fork of it is an empty database.
+    let mut writer = LtxDatabase::new_sans_io("w.db", make_cfg("node-w", "tenant1", 64), 1_000);
+    run(
+        &mut writer,
+        "main",
+        "CREATE TABLE scratch (x); DROP TABLE scratch;",
+    );
+    poll_immediate(writer.create_branch_async(
+        &adapter,
+        "feat-empty",
+        "main",
+        BranchMode::SchemaOnly,
+        None,
+        1_000,
+    ))
+    .unwrap();
+    poll_immediate(writer.create_branch_async(
+        &adapter,
+        "feat-blank",
+        "main",
+        BranchMode::SchemaOnly,
+        None,
+        1_000,
+    ))
+    .unwrap();
+
+    // The writer has switched branches, so its cookie bump is past 0 when it writes
+    // the first schema of the empty branch.
+    run(
+        &mut writer,
+        "feat-empty",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL);
+         CREATE INDEX idx_orders_amount ON orders(amount);
+         INSERT INTO orders VALUES (1, 10);",
+    );
+
+    // A connection that hasn't switched reads the stored cookie as it is.
+    let mut reader = LtxDatabase::new_sans_io("r.db", make_cfg("node-r", "tenant1", 64), 1_000);
+    let stored = run(&mut reader, "feat-empty", "PRAGMA schema_version;");
+    let SqlValue::Integer(cookie) = stored.rows[0][0] else {
+        panic!("schema_version isn't an integer: {stored:?}");
+    };
+    assert!(
+        (1..1_000).contains(&cookie),
+        "stored schema cookie wrapped: {cookie:#x}"
+    );
+
+    // Leaving an empty branch reloads the schema of the branch the connection enters.
+    for _ in 0..3 {
+        assert!(run(&mut reader, "feat-blank", "PRAGMA table_info(orders);")
+            .rows
+            .is_empty());
+        assert_eq!(
+            run(&mut reader, "feat-empty", "PRAGMA table_info(orders);")
+                .rows
+                .len(),
+            2
+        );
+        assert_eq!(
+            run(&mut reader, "feat-empty", "PRAGMA integrity_check;").rows[0],
+            vec![SqlValue::Text("ok".to_string())]
+        );
+    }
+}

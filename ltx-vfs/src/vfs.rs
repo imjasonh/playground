@@ -276,6 +276,21 @@ struct MemTempFile {
     lock_level: c_int,
 }
 
+/// Byte offset of the file change counter in Page 1.
+const CHANGE_COUNTER_OFFSET: usize = 24;
+/// Byte offset of the schema cookie in Page 1.
+const SCHEMA_COOKIE_OFFSET: usize = 40;
+
+/// Returns the change counter and schema cookie of `page` when it is an initialized
+/// Page 1.
+fn page1_counters(page: &[u8]) -> Option<(u32, u32)> {
+    if page.len() < SCHEMA_COOKIE_OFFSET + 4 || &page[..16] != SQLITE_HEADER_MAGIC {
+        return None;
+    }
+    let field = |off: usize| u32::from_be_bytes(page[off..off + 4].try_into().expect("4 bytes"));
+    Some((field(CHANGE_COUNTER_OFFSET), field(SCHEMA_COOKIE_OFFSET)))
+}
+
 impl MainDbFile {
     fn bump_virtual_cookies(&mut self) {
         let floor = self.max_observed_cookie.max(self.max_observed_change);
@@ -283,7 +298,15 @@ impl MainDbFile {
         self.force_cache_bust = true;
     }
 
-    fn apply_page1_virtual_header(&mut self, file_offset: usize, dst: &mut [u8]) {
+    /// Rewrites the part of Page 1's header that a read at `file_offset` returned in
+    /// `dst`. `counters` are the stored change counter and schema cookie of an
+    /// initialized Page 1.
+    fn apply_page1_virtual_header(
+        &mut self,
+        counters: Option<(u32, u32)>,
+        file_offset: usize,
+        dst: &mut [u8],
+    ) {
         // Mask WAL read/write versions at offsets 18..20 (`0x02` -> `0x01`) so any snapshot
         // opens without `-shm` coordination.
         for wal_off in [18usize, 19usize] {
@@ -295,17 +318,28 @@ impl MainDbFile {
             }
         }
 
-        // Only rewrite change_counter (24..28) and schema_cookie (40..44) when the buffer
-        // covers those fields on an initialized SQLite header.
-        if file_offset == 0 && dst.len() >= 44 && &dst[..16] == SQLITE_HEADER_MAGIC {
-            let raw_change = u32::from_be_bytes(dst[24..28].try_into().expect("4 bytes"));
-            let raw_cookie = u32::from_be_bytes(dst[40..44].try_into().expect("4 bytes"));
-            let virt_change = raw_change.wrapping_add(self.virtual_bump);
-            let virt_cookie = raw_cookie.wrapping_add(self.virtual_bump);
-            self.max_observed_change = self.max_observed_change.max(virt_change);
-            self.max_observed_cookie = self.max_observed_cookie.max(virt_cookie);
-            dst[24..28].copy_from_slice(&virt_change.to_be_bytes());
-            dst[40..44].copy_from_slice(&virt_cookie.to_be_bytes());
+        // SQLite reads the change counter (24..28) in two ways: with the whole page,
+        // and in the 16 bytes at offset 24 that it compares with the copy it kept from
+        // the page, to decide whether to drop its page cache. Both reads must return
+        // the bumped value. Otherwise the 16 bytes of a branch can equal the copy from
+        // before a switch, and SQLite keeps the pages of the branch it left.
+        let Some((raw_change, raw_cookie)) = counters else {
+            return;
+        };
+        let virt_change = raw_change.wrapping_add(self.virtual_bump);
+        let virt_cookie = raw_cookie.wrapping_add(self.virtual_bump);
+        self.max_observed_change = self.max_observed_change.max(virt_change);
+        self.max_observed_cookie = self.max_observed_cookie.max(virt_cookie);
+        for (field_off, value) in [
+            (CHANGE_COUNTER_OFFSET, virt_change),
+            (SCHEMA_COOKIE_OFFSET, virt_cookie),
+        ] {
+            for (i, byte) in value.to_be_bytes().into_iter().enumerate() {
+                let off = field_off + i;
+                if off >= file_offset && off < file_offset + dst.len() {
+                    dst[off - file_offset] = byte;
+                }
+            }
         }
     }
 
@@ -314,8 +348,15 @@ impl MainDbFile {
         if clean.len() >= 44 && &clean[..16] == SQLITE_HEADER_MAGIC && self.virtual_bump > 0 {
             let virt_change = u32::from_be_bytes(clean[24..28].try_into().expect("4 bytes"));
             let virt_cookie = u32::from_be_bytes(clean[40..44].try_into().expect("4 bytes"));
-            let raw_change = virt_change.wrapping_sub(self.virtual_bump);
-            let raw_cookie = virt_cookie.wrapping_sub(self.virtual_bump);
+            // SQLite starts both counters from 0 in an empty database, whatever the
+            // bump is, so the first pages it writes there hold values below the bump.
+            // Subtracting with wraparound stored values near `u32::MAX`, and a later
+            // bump added to those wrapped to a small number. That number could equal
+            // a cookie SQLite already held, and SQLite then kept the schema of the
+            // branch it had left. An empty branch always reads as cookie 0, so a
+            // stored cookie is at least 1.
+            let raw_change = virt_change.saturating_sub(self.virtual_bump);
+            let raw_cookie = virt_cookie.saturating_sub(self.virtual_bump).max(1);
             clean[24..28].copy_from_slice(&raw_change.to_be_bytes());
             clean[40..44].copy_from_slice(&raw_cookie.to_be_bytes());
         }
@@ -421,8 +462,9 @@ unsafe extern "C" fn main_read(
         if let Some(batch) = ctx.group_batches.get(&file.branch) {
             if let Some(dirty) = batch.read_page(pgno) {
                 dst.copy_from_slice(&dirty[in_page_off..in_page_off + amt]);
+                let counters = page1_counters(dirty);
                 if pgno == 1 {
-                    file.apply_page1_virtual_header(in_page_off, dst);
+                    file.apply_page1_virtual_header(counters, in_page_off, dst);
                 }
                 return ffi::SQLITE_OK;
             }
@@ -430,8 +472,9 @@ unsafe extern "C" fn main_read(
     } else if let Some(batch) = &file.local_batch {
         if let Some(dirty) = batch.read_page(pgno) {
             dst.copy_from_slice(&dirty[in_page_off..in_page_off + amt]);
+            let counters = page1_counters(dirty);
             if pgno == 1 {
-                file.apply_page1_virtual_header(in_page_off, dst);
+                file.apply_page1_virtual_header(counters, in_page_off, dst);
             }
             return ffi::SQLITE_OK;
         }
@@ -447,11 +490,12 @@ unsafe extern "C" fn main_read(
     // 3. Tier 1 S3-FIFO RAM hit.
     if let Some(cached) = ctx.node.tier1.get_copy(&fk) {
         dst.copy_from_slice(&cached[in_page_off..in_page_off + amt]);
+        let counters = page1_counters(cached);
         ctx.node.metrics.record_t1_hit(slice.page_kind);
         ctx.node.metrics.vfs_xread_copies += 1;
         ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
         if pgno == 1 {
-            file.apply_page1_virtual_header(in_page_off, dst);
+            file.apply_page1_virtual_header(counters, in_page_off, dst);
         }
         return ffi::SQLITE_OK;
     }
@@ -464,8 +508,9 @@ unsafe extern "C" fn main_read(
         ctx.node.metrics.vfs_xread_copies += 1;
         ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
         dst.copy_from_slice(&owned[in_page_off..in_page_off + amt]);
+        let counters = page1_counters(&owned);
         if pgno == 1 {
-            file.apply_page1_virtual_header(in_page_off, dst);
+            file.apply_page1_virtual_header(counters, in_page_off, dst);
         }
         return ffi::SQLITE_OK;
     }
@@ -473,10 +518,11 @@ unsafe extern "C" fn main_read(
     // 5. Async statement staging hit (when Tier 1 is constrained smaller than a single query's working set).
     if let Some(staged) = ctx.statement_staging.get(&fk) {
         dst.copy_from_slice(&staged[in_page_off..in_page_off + amt]);
+        let counters = page1_counters(staged);
         ctx.node.metrics.vfs_xread_copies += 1;
         ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
         if pgno == 1 {
-            file.apply_page1_virtual_header(in_page_off, dst);
+            file.apply_page1_virtual_header(counters, in_page_off, dst);
         }
         return ffi::SQLITE_OK;
     }
@@ -498,10 +544,11 @@ unsafe extern "C" fn main_read(
                 for (fetched_pgno, bytes) in fetched_pages {
                     if fetched_pgno == pgno {
                         dst.copy_from_slice(&bytes[in_page_off..in_page_off + amt]);
+                        let counters = page1_counters(&bytes);
                         ctx.node.metrics.vfs_xread_copies += 1;
                         ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
                         if pgno == 1 {
-                            file.apply_page1_virtual_header(in_page_off, dst);
+                            file.apply_page1_virtual_header(counters, in_page_off, dst);
                         }
                         return ffi::SQLITE_OK;
                     }
