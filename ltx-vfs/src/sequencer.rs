@@ -3,6 +3,7 @@
 
 use crate::cache::FrameKey;
 use crate::cache::Tier1Arena;
+use crate::cache::Tier2Cache;
 use crate::cache::Tier2SlabCache;
 use crate::ltx::decode_ltx_index_tail;
 use crate::ltx::decode_ltx_segment;
@@ -236,6 +237,10 @@ pub struct NodeConfig {
     pub advertise_url: Option<String>,
     /// Sink and clock that receive this node's metrics.
     pub telemetry: Telemetry,
+    /// Tier 2 cache to share with the other nodes in the process, such as a
+    /// file-backed slab. `None` gives the node its own in-memory cache of
+    /// `tier2_bytes`.
+    pub tier2_cache: Option<Arc<dyn Tier2Cache>>,
 }
 
 impl Default for NodeConfig {
@@ -252,6 +257,7 @@ impl Default for NodeConfig {
             prefetch_max_bytes: crate::pagemap::DEFAULT_PREFETCH_MAX_BYTES,
             advertise_url: None,
             telemetry: Telemetry::default(),
+            tier2_cache: None,
         }
     }
 }
@@ -261,7 +267,7 @@ pub struct NodeEngine {
     pub cfg: NodeConfig,
     pub keys: DbKeys,
     pub tier1: Tier1Arena,
-    pub tier2: Tier2SlabCache,
+    pub tier2: Arc<dyn Tier2Cache>,
     pub metrics: NodeMetrics,
     manifest_cache: BTreeMap<String, Manifest>,
     index_cache: BTreeMap<String, Vec<LtxIndexEntry>>,
@@ -274,7 +280,10 @@ impl NodeEngine {
     pub fn new(cfg: NodeConfig) -> Self {
         let keys = DbKeys::new(cfg.db_id.clone());
         let tier1 = Tier1Arena::new(cfg.page_size, cfg.tier1_frames);
-        let tier2 = Tier2SlabCache::new(cfg.tier2_bytes);
+        let tier2 = cfg
+            .tier2_cache
+            .clone()
+            .unwrap_or_else(|| Arc::new(Tier2SlabCache::new(cfg.tier2_bytes)));
         let metrics = NodeMetrics::new(cfg.telemetry.clone());
         Self {
             cfg,
@@ -525,7 +534,7 @@ impl NodeEngine {
                 return Err(SequencerError::Ltx(e));
             }
             let fk = FrameKey::new(Arc::clone(&plan.segment_key), p.pgno);
-            self.tier2.put(fk.clone(), slice.to_vec(), p.frame_crc64);
+            self.tier2.put(&fk, slice, p.frame_crc64);
             self.tier1.insert(fk, p.page_kind, slice);
             out.push((p.pgno, slice.to_vec()));
         }
@@ -775,8 +784,7 @@ impl NodeEngine {
                     for entry in &index {
                         if let Some(page_bytes) = batch.dirty_pages().get(&entry.pgno) {
                             let fk = FrameKey::new(Arc::clone(&seg_key), entry.pgno);
-                            self.tier2
-                                .put(fk.clone(), page_bytes.clone(), entry.frame_crc64);
+                            self.tier2.put(&fk, page_bytes, entry.frame_crc64);
                             self.tier1.insert(fk, entry.page_kind, page_bytes);
                         }
                     }

@@ -160,6 +160,129 @@ To measure a deployed node end to end, pass its base URL with `--endpoint`. `ltx
 
 - **Cloud Run with Cloud Storage or S3:** deploy a node in the bucket's region and run `ltx-bench --endpoint https://<service>.run.app --scenarios tps,cold,fanout`. To measure failover, run the `failover` scenario with `--store` against the same bucket from that region.
 - **Workers with R2:** run `ltx-bench --endpoint https://<worker>.<account>.workers.dev --scenarios tps,cold,fanout`. Requests that the Worker sends to R2 don't appear in `ltx-bench`'s request counts. If the Worker writes `data_points` to Analytics Engine, read the counts there.
+## Cloudflare Workers runtime
+
+The `workers` Cargo feature, off by default, runs ltx-vfs in a Cloudflare Worker on wasm32 with R2 as the only durable state. Build it with `--no-default-features --features workers`. Everything except `src/workers/bindings.rs` is plain Rust that compiles and tests natively against fakes.
+
+| Module | Purpose |
+| --- | --- |
+| `workers::r2` | `R2ObjectStore`, an `AsyncObjectStore` over an R2 binding. Puts with `If-Match` or `If-None-Match: *` map R2's failed precondition to `PreconditionFailed`. Also covers `Range` reads, `head`, `delete`, and paginated `list`. |
+| `workers::segment_cache` | `SegmentCacheStore` serves `get_range` for `.ltx` segment keys from a `RangeCache`, filling it on a miss. Refs, leases, and `gc_lock.json` change in place, so they always go to the inner store. |
+| `workers::classify` | `is_read_only` sends a statement to the local node only when every statement in it is `SELECT`, a `WITH` that ends in `SELECT`, `EXPLAIN`, or a read-only `PRAGMA`. Anything else, including `ltx_*` functions other than `ltx_deploy_diff`, counts as a write. |
+| `workers::edge` | `EdgeNode::handle` serves the [HTTP query protocol](#http-query-protocol). It runs reads locally and honors `x-ltx-min-txid`. It forwards writes, with `x-ltx-forwarded-by` and a child `traceparent`, to the lease holder's `leader_url` or to a sequencer, and runs a write itself when no other node holds a live lease. |
+| `workers::bindings` | wasm32 only. Connects the traits above to `worker::Bucket`, `caches.default` (`CacheApi`), `fetch`, and Durable Object stubs (`WorkerForwarder`). `serve_query` turns a `worker::Request` into a response. |
+
+Writes route one of two ways:
+
+- **Durable Object sequencer.** `WriteRoute::Sequencer` sends every write to the Durable Object named by `idFromName(db_id)`, which runs it on its own `EdgeNode`. The Durable Object keeps nothing in its own storage: a replacement instance takes the writer lease from R2 once the old one expires.
+- **Lease only.** `WriteRoute::Lease` uses no Durable Object. Isolates have no URL that other isolates can reach, so a write on an isolate that doesn't hold the lease fails with `not_leader` until the lease expires (3 seconds by default). Use this route only for a database with one writer at a time.
+
+The Cache API is per data center and stores nothing on `workers.dev`, so `SegmentCacheStore` helps only on a custom domain. Its keys are URLs under a base you choose that encode the object key and the byte range.
+
+SQLite can't wait on R2 inside a SQL function, so on wasm32 the `ltx_*` control functions in [SQL functions and branch routing](#sql-functions-and-branch-routing) return an error. A Worker that creates, deploys, or deletes branches calls `LtxDatabase::create_branch_async` and the other `_async` methods itself.
+
+[`templates/worker/`](templates/worker/README.md) is a Worker crate that wires these together with an R2 bucket and an optional sequencer. [`sdk/worker/`](sdk/worker/README.md) is `@ltx-vfs/worker`, a TypeScript client that decodes `$int`, `$real`, and `$hex` values, retries retryable errors with backoff, and sends the highest `x-ltx-txid` it has seen on each branch as `x-ltx-min-txid`. `bash scripts/ci.sh` lints the feature for wasm32, runs its native tests, builds the template and checks that every wasm import is wasm-bindgen glue, and tests the client.
+
+## Serve a database
+
+### Choose the bucket per connection
+
+The `bucket=` URI parameter opens a store for that connection, and takes precedence over `LTX_BUCKET`:
+
+```sql
+ATTACH DATABASE 'file:app.db?vfs=ltx&bucket=gs://my-bucket/prefix&branch=main' AS app;
+```
+
+`bucket=` takes the same URIs as `--bucket`: `gs://`, `s3://`, `memory://`, `file://<path>`, or a directory path. The database's ID in the bucket is the `db=` parameter, or the file name without its extension (`app` here). Connections that name the same file, bucket, and database share one node. A store that can't be opened fails the open with `SQLITE_CANTOPEN`. Without the `cloud` feature, only `memory://` and directories work.
+
+### Run the server
+
+The `server` feature builds `ltx-vfs-server`, which serves one database on one port:
+
+- `POST /v1/query`: the [HTTP query protocol](#http-query-protocol).
+- `/ltx.v1.Query/Query`: the same call over gRPC, defined in [`proto/ltx/v1/query.proto`](proto/ltx/v1/query.proto). Request metadata carries the protocol's headers, response metadata carries `x-ltx-txid`, and a failed call carries the protocol's error code in `x-ltx-error-code`. `ltx_vfs::server::grpc::QueryClient` is a Rust client.
+- `GET /healthz`: `200` while the database thread runs.
+
+```bash
+cargo run --release --no-default-features --features server --bin ltx-vfs-server -- \
+  --bucket gs://my-bucket/prefix --db app --advertise-url http://10.0.0.5:8080
+```
+
+| Flag | Variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--bucket` | `LTX_BUCKET` | none | The bucket URI. |
+| `--db` | `LTX_DB` | `app` | The database's ID in the bucket. |
+| `--node-id` | `LTX_NODE_ID` | random | The node's ID, unique among the nodes that share the bucket. |
+| `--advertise-url` | `LTX_ADVERTISE_URL` | none | The base URL where other nodes reach this one. The node writes it into its leases as `leader_url`. |
+| `--port` | `PORT` | `8080` | The port to listen on, on every interface. |
+| `--tier2-bytes` | `LTX_TIER2_BYTES` | 64 MiB | The size of the Tier 2 page cache. |
+| `--tier2-slab` | `LTX_TIER2_SLAB` | none | A file to hold Tier 2 as a memory-mapped ring slab. |
+
+A dedicated thread owns the database and runs its queries one at a time, so the object store's blocking calls never run on an async worker. When a write fails because another live node holds the branch's lease, the node forwards the query to that lease's `leader_url`, adds its ID to `x-ltx-forwarded-by`, and sends a child of the incoming `traceparent`. If the lease has no `leader_url`, or that node is unreachable, the query fails with `not_leader`.
+
+### Keep Tier 2 across restarts
+
+With the `memmap2` feature, `ltx_vfs::tier2_slab::Tier2RingSlab` keeps Tier 2 pages in a memory-mapped file: fixed-size slots that a writer fills in a ring, and an in-memory index that readers probe without a lock. Each slot holds a checksummed header and the page's CRC64. Opening the file again rebuilds the index from the slots that check out and drops torn or corrupt ones. Pass a slab to nodes through `NodeConfig::tier2_cache`. Only one process can open a slab file at a time. The slab holds only segment pages, which are immutable, never refs, leases, or `gc_lock.json`.
+
+### Deploy to Cloud Run
+
+[`Containerfile`](Containerfile) builds `ltx-vfs-server` on a distroless image that runs as a non-root user. Build it from the repository root:
+
+```bash
+docker build -f ltx-vfs/Containerfile -t REGION-docker.pkg.dev/PROJECT/REPO/ltx-vfs-server .
+docker push REGION-docker.pkg.dev/PROJECT/REPO/ltx-vfs-server
+```
+
+Cloud Run can't address one instance, so run two services: a writer with one instance, and readers that scale out and forward writes to the writer.
+
+1. Give a service account `roles/storage.objectUser` on the bucket.
+1. Deploy the writer. `--use-http2` sends cleartext HTTP/2 to the container, which gRPC needs and the JSON protocol accepts:
+
+    ```bash
+    gcloud run deploy ltx-writer --image REGION-docker.pkg.dev/PROJECT/REPO/ltx-vfs-server \
+      --service-account SA_EMAIL --max-instances 1 --use-http2 \
+      --ingress internal --allow-unauthenticated \
+      --set-env-vars LTX_BUCKET=gs://my-bucket/prefix,LTX_DB=app
+    ```
+
+1. Set the writer's advertised URL to its own URL:
+
+    ```bash
+    gcloud run services update ltx-writer --update-env-vars \
+      LTX_ADVERTISE_URL=$(gcloud run services describe ltx-writer --format 'value(status.url)')
+    ```
+
+1. Deploy the readers with the same image, without `LTX_ADVERTISE_URL`, and with VPC egress so that their forwarded writes reach the writer's internal ingress:
+
+    ```bash
+    gcloud run deploy ltx-reader --image REGION-docker.pkg.dev/PROJECT/REPO/ltx-vfs-server \
+      --service-account SA_EMAIL --use-http2 --network NETWORK --subnet SUBNET \
+      --vpc-egress all-traffic --set-env-vars LTX_BUCKET=gs://my-bucket/prefix,LTX_DB=app
+    ```
+
+Forwarded queries carry no identity token, which is why the writer allows unauthenticated requests and relies on internal ingress. During a writer rollout, the new instance forwards writes to the old one until the old one's lease expires. A forwarded write that the service URL routes back to the new instance fails with `loop_detected`, so clients should retry writes for a few seconds after a rollout.
+
+Cloud Run has no local disk. A `--tier2-slab` file lives in memory, counts against the instance's memory limit, and goes away with the instance, so use a slab on hosts with local SSDs.
+
+## Browser runtime
+
+The `browser` feature, off by default, builds the engine for `wasm32-unknown-unknown` with a `#[wasm_bindgen]` `Database` class, so a page or a worker can query a database straight from object storage. [`examples/browser/`](examples/browser/) has a page that uses it.
+
+```js
+const db = await Database.open({
+  endpoint: "http://localhost:9000",
+  bucket: "ltx",
+  prefix: "tenant-a",
+  dbId: "app",
+});
+const { columns, rows, txid } = await db.query("SELECT * FROM todos", "main");
+```
+
+`query(sql, branch)` resolves to the same object as a `POST /v1/query` response, with the same encoding of large integers, special reals, and blobs. A failed query rejects with an `Error` whose `code` is a protocol error code and whose `retryable` says whether the same call may succeed later. `metrics()` returns the engine's counters and the OPFS cache's.
+
+- **Object storage:** `src/browser/http.rs` speaks the S3 REST API over `fetch()`: `GET` with `Range`, `HEAD`, `PUT` with `If-Match` or `If-None-Match: *` (a `412` is a lost compare-and-swap), `DELETE`, and `ListObjectsV2`. `ObjectUrls` builds each request URL (`PathStyleUrls` for S3-compatible endpoints). A `RequestSigner` can rewrite each request, for example to a presigned URL from a server you trust; from JavaScript, pass a `sign` function that receives `{method, url, headers}` and returns `{url, headers}` or a promise of it. A `fetch` function in the config replaces the global one. The bucket's CORS rules must allow the page's origin, the `GET`, `HEAD`, `PUT`, and `DELETE` methods, and the `Content-Type`, `Range`, `If-Match`, and `If-None-Match` request headers, and expose the `ETag` and `Last-Modified` response headers.
+- **OPFS segment cache:** `Tier2Store` keeps ranges of `*.ltx` segment objects in an Origin Private File System directory named `ltx-vfs-<dbId>`, which every tab of the origin shares, and evicts the least recently used ranges past `opfsBytes` (256 MiB by default; `0` turns the cache off). Segment keys are never reused, so a cached range never goes stale. Refs, leases, and `gc_lock.json` always go to object storage.
+- **One writer per origin:** before a query that may write, `Database` takes the Web Lock `ltx-vfs:<dbId>:<branch>` and holds it until the commit finishes. Reads take no lock. The origin's tabs share one writer ID, kept in `localStorage` as `ltx-vfs:writer-id`, so the branch's object-store lease treats them as one node, and another device or server that holds the lease gets back `not_leader` errors. Set `writerId` in a worker, where `localStorage` doesn't exist. Each `query` call is one lock scope, so send a multi-statement transaction as one call.
 
 ## Build and test
 
@@ -171,7 +294,10 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown --no-default-features -- -D warnings
 cargo test
 cargo run -- bench --txs 200 --batch-size 50
+bash scripts/ci.sh
 ```
+
+`scripts/ci.sh` also lints and tests the `memmap2` and `server` features. `bash scripts/ci.sh` adds the builds with other features and targets, including the `browser` feature's tests in headless Chrome. Those need `chromedriver` on `PATH` or in `CHROMEDRIVER`, and install the `wasm-bindgen-cli` version that matches `Cargo.lock`.
 
 To run the deterministic multi-isolate Wasm simulation and fault-injection exploration in `ltx-vfs/uatu/`, execute the following command from the repository root:
 

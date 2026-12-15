@@ -23,6 +23,11 @@ name = "ltx-bench"
 path = "src/bin/ltx-bench.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "ltx-vfs-server"
+path = "src/bin/ltx-vfs-server.rs"
+required-features = ["server"]
+
 [features]
 default = ["cli", "cloud"]
 cli = ["dep:clap", "dep:whbiab", "cloud"]
@@ -30,21 +35,72 @@ cloud = ["dep:base64", "dep:ring", "dep:ureq", "dep:url"]
 prometheus = []
 analytics-engine = []
 otel = ["dep:opentelemetry"]
+workers = ["dep:worker"]
+memmap2 = ["dep:memmap2"]
+server = [
+    "cloud",
+    "memmap2",
+    "dep:axum",
+    "dep:clap",
+    "clap/env",
+    "dep:prost",
+    "dep:tokio",
+    "dep:tonic",
+    "dep:tonic-prost",
+]
+browser = [
+  "dep:futures-util",
+  "dep:js-sys",
+  "dep:wasm-bindgen",
+  "dep:wasm-bindgen-futures",
+  "dep:web-sys",
+]
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"], optional = true }
 base64 = { version = "0.22", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
+memmap2 = { version = "0.9", optional = true }
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
+prost = { version = "0.14", optional = true }
 ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+tonic = { version = "0.14", default-features = false, features = ["channel"], optional = true }
+tonic-prost = { version = "0.14", optional = true }
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 url = { version = "2", optional = true }
 whbiab = { path = "../wehadababyitsaboy/rust", optional = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2.130", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+  "Blob",
+  "File",
+  "FileSystemDirectoryHandle",
+  "FileSystemFileHandle",
+  "FileSystemGetDirectoryOptions",
+  "FileSystemGetFileOptions",
+  "FileSystemHandle",
+  "FileSystemWritableFileStream",
+  "Headers",
+  "RequestInit",
+  "Response",
+  "StorageManager",
+  "WritableStream",
+] }
+worker = { version = "0.8", optional = true }
+
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
 
 [lints.rust]
 unused = "deny"
