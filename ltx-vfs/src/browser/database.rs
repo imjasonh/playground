@@ -1,26 +1,28 @@
 //! The `Database` class that JavaScript sees.
 
+use crate::browser::api::commit_time_ms;
 use crate::browser::api::error_response;
+use crate::browser::api::lock_name;
 use crate::browser::api::query_response_json;
 use crate::browser::api::BrowserConfig;
 use crate::browser::fetch::FetchTransport;
 use crate::browser::fetch::JsSigner;
 use crate::browser::http::FetchStore;
 use crate::browser::http::PathStyleUrls;
+use crate::browser::http::RequestSigner;
 use crate::browser::opfs::OpfsRangeCache;
 use crate::browser::tier2::Tier2Stats;
 use crate::browser::tier2::Tier2Store;
 use crate::browser::web_lock::acquire_exclusive;
-use crate::browser::writer::commit_time_ms;
-use crate::browser::writer::lock_name;
-use crate::browser::writer::needs_writer_lock;
 use crate::cache::EngineMetrics;
+use crate::classify::is_read_only;
 use crate::engine::LtxDatabase;
 use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
 use crate::store::AsyncObjectStore;
 use crate::store::StoreError;
 use futures_util::lock::Mutex;
+use js_sys::Array;
 use js_sys::Function;
 use js_sys::Reflect;
 use serde::Serialize;
@@ -35,7 +37,7 @@ use wasm_bindgen_futures::future_to_promise;
 const DEFAULT_BRANCH: &str = "main";
 const WRITER_ID_KEY: &str = "ltx-vfs:writer-id";
 
-type Fetch = FetchStore<FetchTransport, PathStyleUrls, Option<JsSigner>>;
+type Fetch = FetchStore<FetchTransport>;
 
 enum Store {
     Direct(Fetch),
@@ -96,7 +98,8 @@ impl Database {
             Some(fetch) => FetchTransport::with_function(fetch),
             None => FetchTransport::global(),
         };
-        let signer = function_member(&config, "sign")?.map(JsSigner::new);
+        let signer = function_member(&config, "sign")?
+            .map(|sign| Box::new(JsSigner::new(sign)) as Box<dyn RequestSigner>);
         let urls = PathStyleUrls::new(&cfg.endpoint, &cfg.bucket, &cfg.prefix);
         let fetch = FetchStore::new(transport, urls, signer);
         let store = if cfg.opfs_bytes == 0 {
@@ -111,7 +114,10 @@ impl Database {
                     .map_err(|e| store_error(&e))?,
             )
         };
-        let writer_id = cfg.writer_id.clone().unwrap_or_else(origin_writer_id);
+        let writer_id = match cfg.writer_id.clone() {
+            Some(id) => id,
+            None => origin_writer_id().await.map_err(|e| store_error(&e))?,
+        };
         let engine = LtxDatabase::new_sans_io(
             unique_db_filename(&cfg.db_id),
             cfg.node_config(&writer_id),
@@ -158,7 +164,7 @@ impl Database {
 
 impl Inner {
     async fn query(&self, sql: &str, branch: &str) -> Result<JsValue, JsValue> {
-        let lock = if needs_writer_lock(sql) {
+        let lock = if !is_read_only(sql) {
             Some(
                 acquire_exclusive(&lock_name(&self.db_id, branch))
                     .await
@@ -168,15 +174,14 @@ impl Inner {
             None
         };
         let mut engine = self.engine.lock().await;
-        let clock_key = format!("ltx-vfs:{}:clock", self.db_id);
-        let now = match lock {
-            Some(_) => {
-                let last = local_storage_get(&clock_key).and_then(|v| v.parse().ok());
-                let now = commit_time_ms(now_ms(), last);
-                local_storage_set(&clock_key, &now.to_string());
-                now
-            }
-            None => now_ms(),
+        let now = if lock.is_some() {
+            let clock_key = format!("ltx-vfs:{}:clock", self.db_id);
+            let last = local_storage_get(&clock_key).and_then(|v| v.parse().ok());
+            let now = commit_time_ms(now_ms(), last);
+            local_storage_set(&clock_key, &now.to_string());
+            now
+        } else {
+            now_ms()
         };
         let result = engine
             .execute_async(self.store.objects(), Some(branch), None, sql, now)
@@ -193,16 +198,26 @@ impl Inner {
 
 /// Returns the writer ID shared by the origin's tabs, creating it on first
 /// use. Without `localStorage`, as in a worker, each database gets its own.
-fn origin_writer_id() -> String {
+///
+/// Creating the ID takes a Web Lock, so tabs that open at once, as after a
+/// session restore, agree on one ID instead of fencing each other out.
+async fn origin_writer_id() -> Result<String, StoreError> {
     if let Some(id) = local_storage_get(WRITER_ID_KEY) {
-        return id;
+        return Ok(id);
     }
     let id = format!(
         "browser-{:012x}",
         (js_sys::Math::random() * (1u64 << 48) as f64) as u64
     );
+    if local_storage().is_none() {
+        return Ok(id);
+    }
+    let _lock = acquire_exclusive(WRITER_ID_KEY).await?;
+    if let Some(id) = local_storage_get(WRITER_ID_KEY) {
+        return Ok(id);
+    }
     local_storage_set(WRITER_ID_KEY, &id);
-    id
+    Ok(id)
 }
 
 /// Returns a SQLite file name no other `Database` in this module instance
@@ -228,26 +243,24 @@ fn local_storage() -> Option<JsValue> {
     storage.is_object().then_some(storage)
 }
 
-fn local_storage_get(key: &str) -> Option<String> {
+/// Calls `localStorage[method](...args)`. Returns `None` when there's no
+/// `localStorage` or the call throws, as it does when storage is full.
+fn local_storage_call(method: &str, args: &[&str]) -> Option<JsValue> {
     let storage = local_storage()?;
-    let get: Function = Reflect::get(&storage, &"getItem".into())
+    let method: Function = Reflect::get(&storage, &method.into())
         .ok()?
         .dyn_into()
         .ok()?;
-    get.call1(&storage, &key.into()).ok()?.as_string()
+    let args: Array = args.iter().map(|arg| JsValue::from_str(arg)).collect();
+    method.apply(&storage, &args).ok()
+}
+
+fn local_storage_get(key: &str) -> Option<String> {
+    local_storage_call("getItem", &[key])?.as_string()
 }
 
 fn local_storage_set(key: &str, value: &str) {
-    let Some(storage) = local_storage() else {
-        return;
-    };
-    if let Some(set) = Reflect::get(&storage, &"setItem".into())
-        .ok()
-        .and_then(|f| f.dyn_into::<Function>().ok())
-    {
-        // A full or blocked localStorage only costs the cross-tab clock.
-        drop(set.call2(&storage, &key.into(), &value.into()));
-    }
+    local_storage_call("setItem", &[key, value]);
 }
 
 /// Returns `config[name]` if it's a function, or `None` if it's missing.

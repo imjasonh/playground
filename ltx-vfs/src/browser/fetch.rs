@@ -17,6 +17,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Headers;
+use web_sys::RequestCache;
 use web_sys::RequestInit;
 use web_sys::Response;
 
@@ -24,7 +25,7 @@ use web_sys::Response;
 /// signature that the page supplies.
 ///
 /// A cross-origin bucket must allow the page's origin in its CORS rules and
-/// expose the `ETag` and `Last-Modified` response headers.
+/// expose the `ETag` response header.
 #[derive(Debug, Clone, Default)]
 pub struct FetchTransport {
     fetch: Option<Function>,
@@ -44,6 +45,9 @@ impl FetchTransport {
     async fn send_request(&self, req: SignableRequest) -> Result<HttpResponse, StoreError> {
         let init = RequestInit::new();
         init.set_method(req.method.as_str());
+        // Refs, leases, and manifests change in place, and without
+        // Cache-Control the HTTP cache may still reuse a stale copy.
+        init.set_cache(RequestCache::NoStore);
         let headers = Headers::new().map_err(|e| js_error("Headers", &e))?;
         for (name, value) in &req.headers {
             headers
@@ -72,17 +76,13 @@ impl FetchTransport {
             .map_err(|e| js_error("fetch", &e))?
             .dyn_into()
             .map_err(|_| StoreError::Permanent("fetch() didn't return a Response".to_string()))?;
-        let mut headers = Vec::new();
-        let entries = response.headers().entries();
-        while let Ok(step) = entries.next() {
-            if step.done() {
-                break;
-            }
-            let pair = Array::from(&step.value());
-            if let (Some(name), Some(value)) = (pair.get(0).as_string(), pair.get(1).as_string()) {
-                headers.push((name, value));
-            }
-        }
+        let headers = Array::from(&response.headers())
+            .iter()
+            .filter_map(|pair| {
+                let pair = Array::from(&pair);
+                Some((pair.get(0).as_string()?, pair.get(1).as_string()?))
+            })
+            .collect();
         let buffer = response
             .array_buffer()
             .map_err(|e| js_error("Response.arrayBuffer", &e))?;

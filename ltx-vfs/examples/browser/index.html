@@ -128,10 +128,6 @@ INSERT INTO notes (body) VALUES ('hello from ' || datetime('now'));</textarea></
 
     await init();
 
-    function showError(err) {
-      error.textContent = err.code ? `${err.code}: ${err.message}` : String(err);
-    }
-
     function cellText(value) {
       if (value === null) return "NULL";
       if (typeof value === "object") return JSON.stringify(value);
@@ -161,33 +157,40 @@ INSERT INTO notes (body) VALUES ('hello from ' || datetime('now'));</textarea></
       result.hidden = false;
     }
 
-    connectForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
+    async function submitting(form, pending, action) {
+      const button = form.querySelector("button");
+      button.disabled = true;
       error.textContent = "";
-      status.textContent = "Opening…";
+      status.textContent = pending;
       try {
+        status.textContent = (await action()) ?? "";
+      } catch (err) {
+        status.textContent = "";
+        error.textContent = err.code ? `${err.code}: ${err.message}` : String(err);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    connectForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitting(connectForm, "Opening…", async () => {
         db = await Database.open(Object.fromEntries(new FormData(connectForm)));
         runForm.hidden = false;
-        status.textContent = "Open.";
-      } catch (err) {
-        status.textContent = "";
-        showError(err);
-      }
+        return "Open.";
+      });
     });
 
-    runForm.addEventListener("submit", async (event) => {
+    runForm.addEventListener("submit", (event) => {
       event.preventDefault();
       const { sql, branch } = Object.fromEntries(new FormData(runForm));
-      error.textContent = "";
-      status.textContent = "Running…";
-      try {
-        showResult(await db.query(sql, branch || undefined));
-        status.textContent = "";
-      } catch (err) {
-        status.textContent = "";
-        showError(err);
-      }
-      metrics.textContent = JSON.stringify(db.metrics(), null, 2);
+      submitting(runForm, "Running…", async () => {
+        try {
+          showResult(await db.query(sql, branch || undefined));
+        } finally {
+          metrics.textContent = JSON.stringify(db.metrics(), null, 2);
+        }
+      });
     });
   </script>
 </body>

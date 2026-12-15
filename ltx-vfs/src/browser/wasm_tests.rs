@@ -4,6 +4,8 @@
 
 use crate::auth::HttpMethod;
 use crate::auth::SignableRequest;
+use crate::browser::fetch::FetchTransport;
+use crate::browser::http::HttpTransport;
 use crate::browser::mock_s3::MockS3;
 use crate::browser::opfs::OpfsRangeCache;
 use crate::browser::tier2::RangeCache;
@@ -17,6 +19,7 @@ use js_sys::Promise;
 use js_sys::Reflect;
 use js_sys::Uint8Array;
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -105,6 +108,19 @@ async fn an_abandoned_lock_request_gives_the_lock_back() {
 }
 
 #[wasm_bindgen_test]
+async fn a_refused_lock_request_fails_instead_of_waiting() {
+    // Web Lock names that start with "-" are reserved.
+    let request = future_to_promise(async {
+        acquire_exclusive("-reserved")
+            .await
+            .map(|_| JsValue::UNDEFINED)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    });
+    let err = within(2_000, request).await.unwrap_err();
+    assert!(err.as_string().unwrap().contains("-reserved"));
+}
+
+#[wasm_bindgen_test]
 async fn opfs_cache_reads_writes_lists_and_removes() {
     let dir = unique("ltx-vfs-test-opfs");
     let cache = OpfsRangeCache::open(&dir).await.unwrap();
@@ -136,13 +152,12 @@ fn fetch_stub(s3: MockS3) -> Function {
             Some("DELETE") => HttpMethod::Delete,
             other => return Err(format!("unexpected method {other:?}").into()),
         };
+        if get(&init, "cache").as_string().as_deref() != Some("no-store") {
+            return Err("the HTTP cache could answer this request".into());
+        }
         let mut req = SignableRequest::new(method, url.as_string().unwrap());
-        let entries = get(&init, "headers").unchecked_into::<Headers>().entries();
-        while let Ok(step) = entries.next() {
-            if step.done() {
-                break;
-            }
-            let pair = Array::from(&step.value());
+        for pair in Array::from(&get(&init, "headers")).iter() {
+            let pair = Array::from(&pair);
             req.set_header(
                 pair.get(0).as_string().unwrap(),
                 pair.get(1).as_string().unwrap(),
@@ -171,6 +186,19 @@ fn fetch_stub(s3: MockS3) -> Function {
     Closure::<dyn Fn(JsValue, JsValue) -> Result<JsValue, JsValue>>::new(respond)
         .into_js_value()
         .unchecked_into()
+}
+
+#[wasm_bindgen_test]
+async fn requests_skip_the_http_cache() {
+    let transport = FetchTransport::with_function(fetch_stub(MockS3::new("bucket")));
+    let resp = transport
+        .send(SignableRequest::new(
+            HttpMethod::Get,
+            "http://s3.test/bucket/key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 404);
 }
 
 fn config(s3: &MockS3, db_id: &str, extra: &[(&str, JsValue)]) -> JsValue {
@@ -246,6 +274,48 @@ async fn databases_share_writes_across_tabs_and_fence_other_writers() {
     let metrics = tab_a.metrics().unwrap();
     assert!(get(&metrics, "engine").is_object());
     assert!(get(&metrics, "opfs").is_null());
+}
+
+#[wasm_bindgen_test]
+async fn tabs_create_the_origin_writer_id_one_at_a_time() {
+    let storage = get(&js_sys::global(), "localStorage");
+    let call = |method: &str, args: &[&str]| {
+        let f: Function = get(&storage, method).unchecked_into();
+        let args: Array = args.iter().map(|a| JsValue::from_str(a)).collect();
+        f.apply(&storage, &args).unwrap();
+    };
+    call("removeItem", &["ltx-vfs:writer-id"]);
+    let held = acquire_exclusive("ltx-vfs:writer-id").await.unwrap();
+
+    let s3 = MockS3::new("bucket");
+    let db_id = unique("app");
+    let no_opfs = [("opfsBytes", JsValue::from(0))];
+    let opened = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&opened);
+    let cfg = config(&s3, &db_id, &no_opfs);
+    let open = future_to_promise(async move {
+        *slot.borrow_mut() = Some(Database::open(cfg).await?);
+        Ok(JsValue::UNDEFINED)
+    });
+    sleep(50).await;
+    assert!(opened.borrow().is_none());
+    // Another tab creates the ID while this one waits for the lock.
+    call("setItem", &["ltx-vfs:writer-id", "browser-other-tab"]);
+    drop(held);
+    within(2_000, open).await.unwrap();
+    let tab = opened.take().unwrap();
+    query(&tab, "CREATE TABLE t (v)").await.unwrap();
+    let other_tab = Database::open(config(
+        &s3,
+        &db_id,
+        &[
+            ("opfsBytes", JsValue::from(0)),
+            ("writerId", "browser-other-tab".into()),
+        ],
+    ))
+    .await
+    .unwrap();
+    query(&other_tab, "INSERT INTO t VALUES (1)").await.unwrap();
 }
 
 #[wasm_bindgen_test]

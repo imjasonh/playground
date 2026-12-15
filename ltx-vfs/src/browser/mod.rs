@@ -2,14 +2,13 @@
 //! (OPFS) segment cache, Web Locks writer coordination, and the
 //! `#[wasm_bindgen]` [`Database`] class.
 //!
-//! The modules that don't touch a Web API ([`http`], [`tier2`], [`writer`],
-//! and [`api`]) build on every target so native tests cover them. The rest
-//! build only for `wasm32`.
+//! The modules that don't touch a Web API ([`http`], [`tier2`], and [`api`])
+//! build on every target so native tests cover them. The rest build only for
+//! `wasm32`.
 
 pub mod api;
 pub mod http;
 pub mod tier2;
-pub mod writer;
 
 #[cfg(target_arch = "wasm32")]
 mod database;

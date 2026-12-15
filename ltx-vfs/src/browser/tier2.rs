@@ -173,9 +173,10 @@ impl<S: AsyncObjectStore, C: RangeCache> Tier2Store<S, C> {
                 index.touch(&name, size);
             }
         }
-        let evicted = index.make_room(0, budget_bytes);
-        for name in &evicted {
-            cache.remove(name).await?;
+        for name in index.make_room(0, budget_bytes) {
+            if cache.remove(&name).await.is_err() {
+                index.stats.write_errors += 1;
+            }
         }
         index.stats.budget_bytes = budget_bytes;
         Ok(Self {
@@ -324,81 +325,60 @@ impl<S: AsyncObjectStore, C: RangeCache> AsyncObjectStore for Tier2Store<S, C> {
     }
 }
 
-/// A [`RangeCache`] in memory, for tests and for runtimes without OPFS.
-#[derive(Debug, Default)]
-pub struct MemRangeCache {
-    blobs: Mutex<BTreeMap<String, Vec<u8>>>,
-}
-
-impl MemRangeCache {
-    fn blobs(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<u8>>> {
-        self.blobs.lock().expect("MemRangeCache mutex")
-    }
-}
-
-impl RangeCache for MemRangeCache {
-    fn read<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async move { Ok(self.blobs().get(name).cloned()) })
-    }
-
-    fn write<'a>(
-        &'a self,
-        name: &'a str,
-        bytes: &'a [u8],
-    ) -> BoxFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.blobs().insert(name.to_string(), bytes.to_vec());
-            Ok(())
-        })
-    }
-
-    fn remove<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.blobs().remove(name);
-            Ok(())
-        })
-    }
-
-    fn list(&self) -> BoxFuture<'_, Result<Vec<(String, u64)>, StoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .blobs()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.len() as u64))
-                .collect())
-        })
-    }
-}
-
-impl<C: RangeCache + ?Sized> RangeCache for &C {
-    fn read<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        (**self).read(name)
-    }
-
-    fn write<'a>(
-        &'a self,
-        name: &'a str,
-        bytes: &'a [u8],
-    ) -> BoxFuture<'a, Result<(), StoreError>> {
-        (**self).write(name, bytes)
-    }
-
-    fn remove<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
-        (**self).remove(name)
-    }
-
-    fn list(&self) -> BoxFuture<'_, Result<Vec<(String, u64)>, StoreError>> {
-        (**self).list()
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::poll_immediate;
     use crate::store::MemObjectStore;
     use crate::store::SyncAsAsyncStore;
     use crate::store::SyncObjectStore;
+    use std::sync::Arc;
+
+    /// A [`RangeCache`] in memory. Clones share their blobs.
+    #[derive(Debug, Default, Clone)]
+    pub(crate) struct MemRangeCache {
+        blobs: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    }
+
+    impl MemRangeCache {
+        fn blobs(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<u8>>> {
+            self.blobs.lock().expect("MemRangeCache mutex")
+        }
+    }
+
+    impl RangeCache for MemRangeCache {
+        fn read<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+            Box::pin(async move { Ok(self.blobs().get(name).cloned()) })
+        }
+
+        fn write<'a>(
+            &'a self,
+            name: &'a str,
+            bytes: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), StoreError>> {
+            Box::pin(async move {
+                self.blobs().insert(name.to_string(), bytes.to_vec());
+                Ok(())
+            })
+        }
+
+        fn remove<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+            Box::pin(async move {
+                self.blobs().remove(name);
+                Ok(())
+            })
+        }
+
+        fn list(&self) -> BoxFuture<'_, Result<Vec<(String, u64)>, StoreError>> {
+            Box::pin(async move {
+                Ok(self
+                    .blobs()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.len() as u64))
+                    .collect())
+            })
+        }
+    }
 
     fn seeded() -> MemObjectStore {
         let mem = MemObjectStore::new();
@@ -440,7 +420,7 @@ mod tests {
         let mem = seeded();
         let cache = MemRangeCache::default();
         let inner = SyncAsAsyncStore(&mem);
-        let store = poll_immediate(Tier2Store::open(inner, &cache, 1 << 20)).unwrap();
+        let store = poll_immediate(Tier2Store::open(inner, cache.clone(), 1 << 20)).unwrap();
         let key = "db/main/l0/1-1-e1-t.ltx";
 
         let first = poll_immediate(store.get_range(key, 10, 4))
@@ -475,8 +455,12 @@ mod tests {
     fn never_caches_mutable_or_missing_objects() {
         let mem = seeded();
         let cache = MemRangeCache::default();
-        let store =
-            poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 1 << 20)).unwrap();
+        let store = poll_immediate(Tier2Store::open(
+            SyncAsAsyncStore(&mem),
+            cache.clone(),
+            1 << 20,
+        ))
+        .unwrap();
         poll_immediate(store.get_range("db/refs/main.json", 0, 2)).unwrap();
         assert_eq!(
             poll_immediate(store.get_range("db/gone.ltx", 0, 2)).unwrap(),
@@ -490,7 +474,8 @@ mod tests {
     fn evicts_least_recently_used_ranges_to_fit_the_budget() {
         let mem = seeded();
         let cache = MemRangeCache::default();
-        let store = poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 100)).unwrap();
+        let store =
+            poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), cache.clone(), 100)).unwrap();
         let key = "db/main/l0/1-1-e1-t.ltx";
         for offset in [0, 40, 80] {
             poll_immediate(store.get_range(key, offset, 40)).unwrap();
@@ -517,14 +502,19 @@ mod tests {
         let cache = MemRangeCache::default();
         let key = "db/main/l0/1-1-e1-t.ltx";
         {
-            let store =
-                poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 1000)).unwrap();
+            let store = poll_immediate(Tier2Store::open(
+                SyncAsAsyncStore(&mem),
+                cache.clone(),
+                1000,
+            ))
+            .unwrap();
             for offset in [0, 50, 100] {
                 poll_immediate(store.get_range(key, offset, 50)).unwrap();
             }
         }
         poll_immediate(cache.write("not-an-entry", b"keep me")).unwrap();
-        let store = poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 100)).unwrap();
+        let store =
+            poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), cache.clone(), 100)).unwrap();
         assert_eq!(store.stats().entries, 2);
         assert!(cache.blobs().contains_key("not-an-entry"));
         // The index starts in name order, so "@0-50" was the oldest entry.
@@ -541,8 +531,18 @@ mod tests {
         let mem = seeded();
         let cache = MemRangeCache::default();
         let key = "db/main/l0/1-1-e1-t.ltx";
-        let a = poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 1000)).unwrap();
-        let b = poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 1000)).unwrap();
+        let a = poll_immediate(Tier2Store::open(
+            SyncAsAsyncStore(&mem),
+            cache.clone(),
+            1000,
+        ))
+        .unwrap();
+        let b = poll_immediate(Tier2Store::open(
+            SyncAsAsyncStore(&mem),
+            cache.clone(),
+            1000,
+        ))
+        .unwrap();
         poll_immediate(a.get_range(key, 0, 8)).unwrap();
         let gets = mem.op_counts().0;
         poll_immediate(b.get_range(key, 0, 8)).unwrap();
@@ -561,7 +561,12 @@ mod tests {
     fn deleting_a_segment_drops_its_ranges() {
         let mem = seeded();
         let cache = MemRangeCache::default();
-        let store = poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 1000)).unwrap();
+        let store = poll_immediate(Tier2Store::open(
+            SyncAsAsyncStore(&mem),
+            cache.clone(),
+            1000,
+        ))
+        .unwrap();
         let key = "db/main/l0/1-1-e1-t.ltx";
         poll_immediate(store.get_range(key, 0, 8)).unwrap();
         poll_immediate(store.get_range(key, 8, 8)).unwrap();
@@ -571,9 +576,10 @@ mod tests {
         assert_eq!(poll_immediate(store.get_range(key, 0, 8)).unwrap(), None);
     }
 
-    struct FailingWrites(MemRangeCache);
+    /// A cache whose writes and removes fail, like OPFS over its quota.
+    struct ReadOnly<C>(C);
 
-    impl RangeCache for FailingWrites {
+    impl<C: RangeCache> RangeCache for ReadOnly<C> {
         fn read<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
             self.0.read(name)
         }
@@ -582,8 +588,8 @@ mod tests {
             Box::pin(async { Err(StoreError::Transient("quota exceeded".to_string())) })
         }
 
-        fn remove<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
-            self.0.remove(name)
+        fn remove<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+            Box::pin(async { Err(StoreError::Transient("locked".to_string())) })
         }
 
         fn list(&self) -> BoxFuture<'_, Result<Vec<(String, u64)>, StoreError>> {
@@ -594,8 +600,8 @@ mod tests {
     #[test]
     fn a_failed_cache_write_still_returns_the_bytes() {
         let mem = seeded();
-        let cache = FailingWrites(MemRangeCache::default());
-        let store = poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 1000)).unwrap();
+        let cache = ReadOnly(MemRangeCache::default());
+        let store = poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), cache, 1000)).unwrap();
         let key = "db/main/l0/1-1-e1-t.ltx";
         assert_eq!(
             poll_immediate(store.get_range(key, 1, 2)).unwrap(),
@@ -603,5 +609,34 @@ mod tests {
         );
         let stats = store.stats();
         assert_eq!((stats.write_errors, stats.entries, stats.bytes), (1, 0, 0));
+    }
+
+    #[test]
+    fn opening_survives_entries_it_cannot_evict() {
+        let mem = seeded();
+        let cache = MemRangeCache::default();
+        let key = "db/main/l0/1-1-e1-t.ltx";
+        {
+            let store = poll_immediate(Tier2Store::open(
+                SyncAsAsyncStore(&mem),
+                cache.clone(),
+                1000,
+            ))
+            .unwrap();
+            for offset in [0, 50, 100] {
+                poll_immediate(store.get_range(key, offset, 50)).unwrap();
+            }
+        }
+        let store = poll_immediate(Tier2Store::open(
+            SyncAsAsyncStore(&mem),
+            ReadOnly(cache.clone()),
+            100,
+        ))
+        .unwrap();
+        let stats = store.stats();
+        assert_eq!(
+            (stats.evictions, stats.write_errors, stats.entries),
+            (1, 1, 2)
+        );
     }
 }

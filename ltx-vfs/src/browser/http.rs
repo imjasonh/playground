@@ -4,10 +4,7 @@
 //! through a [`RequestSigner`], sends it with an [`HttpTransport`], and parses
 //! the [`HttpResponse`]. The browser transport is
 //! [`crate::browser::fetch::FetchTransport`]; tests use an in-memory one.
-//! [`ObjectUrls`] decides the URL of every request, so the same store works
-//! against S3, R2, MinIO, or a proxy that maps keys to URLs its own way.
 
-use crate::auth::AuthProvider;
 use crate::auth::HttpMethod;
 use crate::auth::SignableRequest;
 use crate::store::AsyncObjectStore;
@@ -17,7 +14,6 @@ use crate::store::ObjectMeta;
 use crate::store::PutCondition;
 use crate::store::StoreError;
 use crate::store::StoredObjectOpt;
-use std::sync::Arc;
 
 /// An HTTP response with its whole body read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,19 +36,6 @@ impl HttpResponse {
 /// Sends one HTTP request.
 pub trait HttpTransport {
     fn send<'a>(&'a self, req: SignableRequest) -> BoxFuture<'a, Result<HttpResponse, StoreError>>;
-}
-
-/// Maps object keys to request URLs.
-pub trait ObjectUrls {
-    /// Returns the URL of the object `key` for `GET`, `HEAD`, `PUT`, and `DELETE`.
-    fn object_url(&self, key: &str) -> String;
-
-    /// Returns the URL of one `ListObjectsV2` page of the keys under `prefix`.
-    fn list_url(&self, prefix: &str, continuation_token: Option<&str>) -> String;
-
-    /// Returns the store key for a `<Key>` in a list response, or `None` for a
-    /// key outside this store.
-    fn key_from_listed(&self, listed_key: &str) -> Option<String>;
 }
 
 /// Path-style S3 URLs: `<endpoint>/<bucket>/<prefix><key>`.
@@ -80,9 +63,7 @@ impl PathStyleUrls {
             },
         }
     }
-}
 
-impl ObjectUrls for PathStyleUrls {
     fn object_url(&self, key: &str) -> String {
         format!(
             "{}/{}/{}",
@@ -92,6 +73,7 @@ impl ObjectUrls for PathStyleUrls {
         )
     }
 
+    /// Returns the URL of one `ListObjectsV2` page of the keys under `prefix`.
     fn list_url(&self, prefix: &str, continuation_token: Option<&str>) -> String {
         let mut url = format!(
             "{}/{}?list-type=2&prefix={}",
@@ -106,6 +88,8 @@ impl ObjectUrls for PathStyleUrls {
         url
     }
 
+    /// Returns the store key for a listed key, or `None` for a key outside
+    /// this store.
     fn key_from_listed(&self, listed_key: &str) -> Option<String> {
         listed_key.strip_prefix(&self.prefix).map(str::to_string)
     }
@@ -120,69 +104,16 @@ pub trait RequestSigner {
     ) -> BoxFuture<'a, Result<SignableRequest, StoreError>>;
 }
 
-/// Sends requests as they are, for a public bucket or a local emulator.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Unsigned;
-
-impl RequestSigner for Unsigned {
-    fn sign<'a>(
-        &'a self,
-        req: SignableRequest,
-    ) -> BoxFuture<'a, Result<SignableRequest, StoreError>> {
-        Box::pin(async move { Ok(req) })
-    }
-}
-
-/// Signs with the inner signer when there is one, and sends requests as they
-/// are otherwise.
-impl<S: RequestSigner> RequestSigner for Option<S> {
-    fn sign<'a>(
-        &'a self,
-        req: SignableRequest,
-    ) -> BoxFuture<'a, Result<SignableRequest, StoreError>> {
-        match self {
-            Some(signer) => signer.sign(req),
-            None => Box::pin(async move { Ok(req) }),
-        }
-    }
-}
-
-/// Signs requests with an [`AuthProvider`], such as a presigner callback.
-pub struct AuthProviderSigner {
-    auth: Arc<dyn AuthProvider>,
-    now_secs: fn() -> u64,
-}
-
-impl AuthProviderSigner {
-    /// Creates a signer that passes `now_secs()` to the provider as the time.
-    pub fn new(auth: Arc<dyn AuthProvider>, now_secs: fn() -> u64) -> Self {
-        Self { auth, now_secs }
-    }
-}
-
-impl RequestSigner for AuthProviderSigner {
-    fn sign<'a>(
-        &'a self,
-        mut req: SignableRequest,
-    ) -> BoxFuture<'a, Result<SignableRequest, StoreError>> {
-        Box::pin(async move {
-            self.auth
-                .authorize(&mut req, (self.now_secs)())
-                .map_err(|e| StoreError::Permanent(format!("{}: {e}", self.auth.name())))?;
-            Ok(req)
-        })
-    }
-}
-
 /// An [`AsyncObjectStore`] whose every call is one or more HTTP requests.
-pub struct FetchStore<T, U, S> {
+pub struct FetchStore<T> {
     transport: T,
-    urls: U,
-    signer: S,
+    urls: PathStyleUrls,
+    signer: Option<Box<dyn RequestSigner>>,
 }
 
-impl<T: HttpTransport, U: ObjectUrls, S: RequestSigner> FetchStore<T, U, S> {
-    pub fn new(transport: T, urls: U, signer: S) -> Self {
+impl<T: HttpTransport> FetchStore<T> {
+    /// Creates a store that signs each request with `signer`, if any.
+    pub fn new(transport: T, urls: PathStyleUrls, signer: Option<Box<dyn RequestSigner>>) -> Self {
         Self {
             transport,
             urls,
@@ -191,12 +122,15 @@ impl<T: HttpTransport, U: ObjectUrls, S: RequestSigner> FetchStore<T, U, S> {
     }
 
     async fn send(&self, req: SignableRequest) -> Result<HttpResponse, StoreError> {
-        let req = self.signer.sign(req).await?;
+        let req = match &self.signer {
+            Some(signer) => signer.sign(req).await?,
+            None => req,
+        };
         self.transport.send(req).await
     }
 }
 
-impl<T: HttpTransport, U: ObjectUrls, S: RequestSigner> AsyncObjectStore for FetchStore<T, U, S> {
+impl<T: HttpTransport> AsyncObjectStore for FetchStore<T> {
     fn get_with_meta<'a>(
         &'a self,
         key: &'a str,
@@ -310,7 +244,7 @@ impl<T: HttpTransport, U: ObjectUrls, S: RequestSigner> AsyncObjectStore for Fet
 }
 
 /// Builds a `GET` for `len` bytes at `offset`. `len` must be positive.
-pub fn range_request(url: String, offset: u64, len: u64) -> SignableRequest {
+fn range_request(url: String, offset: u64, len: u64) -> SignableRequest {
     let mut req = SignableRequest::new(HttpMethod::Get, url);
     let last = offset.saturating_add(len - 1);
     req.set_header("Range", format!("bytes={offset}-{last}"));
@@ -318,7 +252,7 @@ pub fn range_request(url: String, offset: u64, len: u64) -> SignableRequest {
 }
 
 /// Builds a `PUT` carrying `condition` as `If-Match` or `If-None-Match: *`.
-pub fn put_request(url: String, data: Vec<u8>, condition: &PutCondition) -> SignableRequest {
+fn put_request(url: String, data: Vec<u8>, condition: &PutCondition) -> SignableRequest {
     let mut req = SignableRequest::new(HttpMethod::Put, url).with_body(data);
     req.set_header("Content-Type", "application/octet-stream");
     match condition {
@@ -330,7 +264,7 @@ pub fn put_request(url: String, data: Vec<u8>, condition: &PutCondition) -> Sign
 }
 
 /// Parses the response to a whole-object `GET`.
-pub fn parse_get(key: &str, resp: HttpResponse) -> Result<StoredObjectOpt, StoreError> {
+fn parse_get(key: &str, resp: HttpResponse) -> Result<StoredObjectOpt, StoreError> {
     match resp.status {
         200 => {
             let mut meta = meta_from_headers(key, &resp)?;
@@ -344,11 +278,7 @@ pub fn parse_get(key: &str, resp: HttpResponse) -> Result<StoredObjectOpt, Store
 
 /// Parses the response to [`range_request`]. A server that ignores `Range` and
 /// answers `200` gets its body sliced; `416` means `offset` is past the end.
-pub fn parse_range(
-    resp: HttpResponse,
-    offset: u64,
-    len: u64,
-) -> Result<Option<Vec<u8>>, StoreError> {
+fn parse_range(resp: HttpResponse, offset: u64, len: u64) -> Result<Option<Vec<u8>>, StoreError> {
     match resp.status {
         206 => {
             let mut body = resp.body;
@@ -371,7 +301,7 @@ pub fn parse_range(
 }
 
 /// Parses the response to a `HEAD`.
-pub fn parse_head(key: &str, resp: HttpResponse) -> Result<Option<ObjectMeta>, StoreError> {
+fn parse_head(key: &str, resp: HttpResponse) -> Result<Option<ObjectMeta>, StoreError> {
     match resp.status {
         200 => {
             let mut meta = meta_from_headers(key, &resp)?;
@@ -391,7 +321,7 @@ pub fn parse_head(key: &str, resp: HttpResponse) -> Result<Option<ObjectMeta>, S
 /// Parses the response to [`put_request`]. `412`, and for a conditional put
 /// `409` (S3's answer to a concurrent conditional write), mean the condition
 /// failed.
-pub fn parse_put(
+fn parse_put(
     key: &str,
     size: u64,
     now_ms: i64,
@@ -439,7 +369,7 @@ fn missing_etag(op: &str, key: &str) -> StoreError {
 }
 
 /// Classifies a failed status: `408`, `429`, and `5xx` are worth retrying.
-pub fn status_error(op: &str, status: u16, body: &[u8]) -> StoreError {
+fn status_error(op: &str, status: u16, body: &[u8]) -> StoreError {
     let body = String::from_utf8_lossy(&body[..body.len().min(256)]);
     let msg = format!("{op} returned HTTP {status}: {body}");
     match status {
@@ -450,17 +380,17 @@ pub fn status_error(op: &str, status: u16, body: &[u8]) -> StoreError {
 
 /// One page of a `ListObjectsV2` response. Keys are as listed, prefix included.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListPage {
-    pub objects: Vec<ObjectMeta>,
-    pub next_token: Option<String>,
+struct ListPage {
+    objects: Vec<ObjectMeta>,
+    next_token: Option<String>,
 }
 
 /// Parses a `ListObjectsV2` XML response.
-pub fn parse_list_v2(xml: &str) -> Result<ListPage, StoreError> {
+fn parse_list_v2(xml: &str) -> Result<ListPage, StoreError> {
     if !xml.contains("<ListBucketResult") {
         return Err(StoreError::Permanent(format!(
             "LIST response isn't a ListBucketResult: {}",
-            &xml[..xml.len().min(128)]
+            xml.chars().take(128).collect::<String>()
         )));
     }
     let mut objects = Vec::new();
@@ -546,12 +476,12 @@ fn xml_unescape(s: &str) -> String {
 }
 
 /// Percent-encodes everything but unreserved characters and `/`.
-pub fn encode_path(s: &str) -> String {
+fn encode_path(s: &str) -> String {
     encode(s, true)
 }
 
 /// Percent-encodes everything but unreserved characters.
-pub fn encode_component(s: &str) -> String {
+fn encode_component(s: &str) -> String {
     encode(s, false)
 }
 
@@ -568,7 +498,7 @@ fn encode(s: &str, keep_slash: bool) -> String {
 }
 
 /// Parses an IMF-fixdate such as `Sun, 06 Nov 1994 08:49:37 GMT`.
-pub fn parse_http_date_ms(s: &str) -> Option<i64> {
+fn parse_http_date_ms(s: &str) -> Option<i64> {
     let mut parts = s.split_whitespace();
     let _weekday = parts.next()?;
     let day: u32 = parts.next()?.parse().ok()?;
@@ -596,7 +526,7 @@ pub fn parse_http_date_ms(s: &str) -> Option<i64> {
 }
 
 /// Parses an ISO 8601 UTC time such as `2009-10-12T17:50:30.000Z`.
-pub fn parse_iso8601_ms(s: &str) -> Option<i64> {
+fn parse_iso8601_ms(s: &str) -> Option<i64> {
     let s = s.trim().strip_suffix('Z')?;
     let (date, time) = s.split_once('T')?;
     let mut d = date.split('-');
@@ -605,11 +535,10 @@ pub fn parse_iso8601_ms(s: &str) -> Option<i64> {
     let day: u32 = d.next()?.parse().ok()?;
     let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
     let (h, m, sec) = parse_hms(hms)?;
-    let millis = if frac.is_empty() {
-        0
-    } else {
-        format!("{frac:0<3}")[..3].parse().ok()?
-    };
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis = format!("{frac:0<3}")[..3].parse().ok()?;
     unix_ms(year, month, day, h, m, sec, millis)
 }
 
@@ -622,7 +551,13 @@ fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn unix_ms(year: i64, month: u32, day: u32, h: u32, m: u32, sec: u32, millis: i64) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 {
+    if !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || h > 23
+        || m > 59
+        || sec > 60
+    {
         return None;
     }
     // Howard Hinnant's days_from_civil.
@@ -640,7 +575,6 @@ fn unix_ms(year: i64, month: u32, day: u32, h: u32, m: u32, sec: u32, millis: i6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::AuthError;
     use crate::browser::mock_s3::MockS3;
     use crate::store::poll_immediate;
 
@@ -800,6 +734,7 @@ mod tests {
         assert!(last.objects.is_empty());
         assert_eq!(last.next_token, None);
         assert!(parse_list_v2("<Error><Code>AccessDenied</Code></Error>").is_err());
+        assert!(parse_list_v2(&"aé".repeat(50)).is_err());
         assert!(parse_list_v2(
             "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
         )
@@ -814,11 +749,21 @@ mod tests {
             Some(1_709_251_199_500)
         );
         assert_eq!(parse_iso8601_ms("2024-02-29 23:59:59Z"), None);
+        assert_eq!(parse_iso8601_ms("2024-02-29T23:59:59.ééZ"), None);
+        assert_eq!(parse_iso8601_ms("2024-02-29T23:59:59.-5Z"), None);
+        assert_eq!(
+            parse_iso8601_ms("-9223372036854775808-01-01T00:00:00Z"),
+            None
+        );
         assert_eq!(
             parse_http_date_ms("Thu, 01 Jan 1970 00:00:01 GMT"),
             Some(1_000)
         );
         assert_eq!(parse_http_date_ms("Thu, 01 Foo 1970 00:00:01 GMT"), None);
+        assert_eq!(
+            parse_http_date_ms("Thu, 01 Jan 9223372036854775807 00:00:01 GMT"),
+            None
+        );
     }
 
     #[test]
@@ -837,10 +782,10 @@ mod tests {
         }
     }
 
-    fn store() -> (MockS3, FetchStore<MockS3, PathStyleUrls, Unsigned>) {
+    fn store() -> (MockS3, FetchStore<MockS3>) {
         let s3 = MockS3::new("bucket");
         let urls = PathStyleUrls::new("http://s3.test", "bucket", "pre");
-        (s3.clone(), FetchStore::new(s3, urls, Unsigned))
+        (s3.clone(), FetchStore::new(s3, urls, None))
     }
 
     #[test]
@@ -939,52 +884,40 @@ mod tests {
 
     struct PresignByQuery;
 
-    impl AuthProvider for PresignByQuery {
-        fn name(&self) -> &'static str {
-            "presign-test"
-        }
-
-        fn authorize(&self, req: &mut SignableRequest, now_secs: u64) -> Result<(), AuthError> {
-            if req.method == HttpMethod::Delete {
-                return Err(AuthError::Signing("no deletes".to_string()));
-            }
-            let sep = if req.url.contains('?') { '&' } else { '?' };
-            req.url = format!("{}{sep}sig=ok&t={now_secs}", req.url);
-            Ok(())
+    impl RequestSigner for PresignByQuery {
+        fn sign<'a>(
+            &'a self,
+            mut req: SignableRequest,
+        ) -> BoxFuture<'a, Result<SignableRequest, StoreError>> {
+            Box::pin(async move {
+                if req.method == HttpMethod::Delete {
+                    return Err(StoreError::Permanent("no deletes".to_string()));
+                }
+                let sep = if req.url.contains('?') { '&' } else { '?' };
+                req.url = format!("{}{sep}sig=ok", req.url);
+                Ok(req)
+            })
         }
     }
 
     #[test]
     fn signer_rewrites_every_request() {
         let s3 = MockS3::new("bucket");
-        s3.require_query("sig=ok&t=42");
-        let store = FetchStore::new(
-            s3.clone(),
-            PathStyleUrls::new("http://s3.test", "bucket", ""),
-            AuthProviderSigner::new(Arc::new(PresignByQuery), || 42),
-        );
+        s3.require_query("sig=ok");
+        let urls = PathStyleUrls::new("http://s3.test", "bucket", "");
+        let store = FetchStore::new(s3.clone(), urls.clone(), Some(Box::new(PresignByQuery)));
         assert!(matches!(
             poll_immediate(store.put_conditional("k", vec![1], PutCondition::IfNoneMatchStar, 0)),
             Ok(CasWriteOutcome::Committed(_))
         ));
         assert_eq!(poll_immediate(store.list_prefix("")).unwrap().len(), 1);
+        assert_eq!(poll_immediate(store.head("k")).unwrap().unwrap().size, 1);
         assert!(matches!(
             poll_immediate(store.delete("k")),
-            Err(StoreError::Permanent(m)) if m.contains("presign-test")
+            Err(StoreError::Permanent(m)) if m == "no deletes"
         ));
 
-        let optional = FetchStore::new(
-            s3.clone(),
-            PathStyleUrls::new("http://s3.test", "bucket", ""),
-            Some(AuthProviderSigner::new(Arc::new(PresignByQuery), || 42)),
-        );
-        assert_eq!(poll_immediate(optional.head("k")).unwrap().unwrap().size, 1);
-
-        let unsigned = FetchStore::new(
-            s3,
-            PathStyleUrls::new("http://s3.test", "bucket", ""),
-            None::<Unsigned>,
-        );
+        let unsigned = FetchStore::new(s3, urls, None);
         assert!(matches!(
             poll_immediate(unsigned.head("k")),
             Err(StoreError::Permanent(m)) if m.contains("403")

@@ -5,12 +5,10 @@
 
 use crate::browser::fetch::describe;
 use crate::store::StoreError;
+use js_sys::Array;
 use js_sys::Function;
-use js_sys::Object;
 use js_sys::Promise;
 use js_sys::Reflect;
-use std::cell::RefCell;
-use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -43,45 +41,31 @@ pub async fn acquire_exclusive(name: &str) -> Result<WebLock, StoreError> {
         .and_then(|f| f.dyn_into().ok())
         .ok_or_else(|| StoreError::Permanent("navigator.locks.request is missing".to_string()))?;
 
-    // The lock is held until `held` settles; the guard owns its resolver.
-    let release_slot = Rc::new(RefCell::new(None));
-    let slot = Rc::clone(&release_slot);
-    let held = Promise::new(&mut |resolve, _reject| *slot.borrow_mut() = Some(resolve));
-    let guard = WebLock {
-        release: release_slot
-            .take()
-            .expect("Promise runs its executor synchronously"),
-    };
-
-    let callbacks = Rc::new(RefCell::new(None));
-    let slot = Rc::clone(&callbacks);
-    let acquired =
-        Promise::new(&mut |resolve, reject| *slot.borrow_mut() = Some((resolve, reject)));
-    let (granted, failed) = callbacks
-        .take()
-        .expect("Promise runs its executor synchronously");
+    // The browser holds the lock until the promise the grant callback
+    // returns settles, so the guard owns that promise's resolver.
+    let (held, release) = deferred();
+    let guard = WebLock { release };
+    let (granted, grant) = deferred();
     let on_grant = Closure::once_into_js(move |_lock: JsValue| -> JsValue {
-        drop(granted.call0(&JsValue::NULL));
+        drop(grant.call0(&JsValue::NULL));
         held.into()
     });
-
-    let options = Object::new();
-    Reflect::set(&options, &"mode".into(), &"exclusive".into())
-        .map_err(|e| lock_error(name, &e))?;
     let pending = request
-        .call3(&locks, &JsValue::from_str(name), &options, &on_grant)
+        .call2(&locks, &JsValue::from_str(name), &on_grant)
         .map_err(|e| lock_error(name, &e))?;
-    // A request the browser rejects before granting, such as one for a
-    // reserved name, must not leave the caller waiting forever.
-    if let Ok(then) = Reflect::get(&pending, &"then".into()).and_then(|f| f.dyn_into::<Function>())
-    {
-        drop(then.call2(&pending, &JsValue::UNDEFINED, &failed));
-    }
-
-    JsFuture::from(acquired)
+    // `pending` rejects if the browser refuses the request before granting it.
+    JsFuture::from(Promise::race(&Array::of2(&granted, &pending)))
         .await
         .map_err(|e| lock_error(name, &e))?;
     Ok(guard)
+}
+
+/// Returns a new promise and the function that resolves it.
+fn deferred() -> (Promise, Function) {
+    let mut resolver = None;
+    let promise = Promise::new(&mut |resolve, _reject| resolver = Some(resolve));
+    let resolve = resolver.expect("Promise runs its executor synchronously");
+    (promise, resolve)
 }
 
 /// Returns `navigator.locks` from a window or a worker.

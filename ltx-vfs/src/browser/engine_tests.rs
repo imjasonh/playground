@@ -5,9 +5,8 @@ use crate::browser::api::error_response;
 use crate::browser::api::BrowserConfig;
 use crate::browser::http::FetchStore;
 use crate::browser::http::PathStyleUrls;
-use crate::browser::http::Unsigned;
 use crate::browser::mock_s3::MockS3;
-use crate::browser::tier2::MemRangeCache;
+use crate::browser::tier2::tests::MemRangeCache;
 use crate::browser::tier2::Tier2Store;
 use crate::engine::LtxDatabase;
 use crate::engine::SqlValue;
@@ -17,13 +16,13 @@ use crate::store::AsyncObjectStore;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-type Store = FetchStore<MockS3, PathStyleUrls, Unsigned>;
+type Store = FetchStore<MockS3>;
 
 fn fetch_store(s3: &MockS3) -> Store {
     FetchStore::new(
         s3.clone(),
         PathStyleUrls::new("http://s3.test", "bucket", "tenant"),
-        Unsigned,
+        None,
     )
 }
 
@@ -102,13 +101,13 @@ fn a_cold_database_reads_segments_from_the_tier2_cache() {
     let cache = MemRangeCache::default();
     let count = "SELECT count(*), sum(length(v)) FROM t";
     let want = vec![vec![SqlValue::Integer(200), SqlValue::Integer(100_000)]];
-    let cold = poll_immediate(Tier2Store::open(fetch_store(&s3), &cache, 1 << 24)).unwrap();
+    let cold = poll_immediate(Tier2Store::open(fetch_store(&s3), cache.clone(), 1 << 24)).unwrap();
     assert_eq!(run(&mut open("reader-1"), &cold, count, 2_000), want);
     let first = cold.stats();
     assert!(first.misses > 0 && first.entries > 0, "{first:?}");
 
     let ranges_before = s3.range_requests();
-    let warm = poll_immediate(Tier2Store::open(fetch_store(&s3), &cache, 1 << 24)).unwrap();
+    let warm = poll_immediate(Tier2Store::open(fetch_store(&s3), cache.clone(), 1 << 24)).unwrap();
     assert_eq!(run(&mut open("reader-2"), &warm, count, 3_000), want);
     assert_eq!(s3.range_requests(), ranges_before);
     assert!(warm.stats().hits > 0);
