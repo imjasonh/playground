@@ -1196,6 +1196,12 @@ mod aws;
 mod gcp_external;
 #[cfg(feature = "cloud")]
 mod http;
+mod signed_url;
+
+pub use signed_url::AzureSasAuth;
+pub use signed_url::PresignedUrl;
+pub use signed_url::PresignedUrlAuth;
+pub use signed_url::Presigner;
 
 #[cfg(feature = "cloud")]
 pub use aws::default_s3_credential_provider;
