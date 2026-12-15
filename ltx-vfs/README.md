@@ -108,6 +108,8 @@ Writes route one of two ways:
 
 The Cache API is per data center and stores nothing on `workers.dev`, so `SegmentCacheStore` helps only on a custom domain. Its keys are URLs under a base you choose that encode the object key and the byte range.
 
+SQLite can't wait on R2 inside a SQL function, so on wasm32 the `ltx_*` control functions in [SQL functions and branch routing](#sql-functions-and-branch-routing) return an error. A Worker that creates, deploys, or deletes branches calls `LtxDatabase::create_branch_async` and the other `_async` methods itself.
+
 [`templates/worker/`](templates/worker/README.md) is a Worker crate that wires these together with an R2 bucket and an optional sequencer. [`sdk/worker/`](sdk/worker/README.md) is `@ltx-vfs/worker`, a TypeScript client that decodes `$int`, `$real`, and `$hex` values, retries retryable errors with backoff, and sends the highest `x-ltx-txid` it has seen on each branch as `x-ltx-min-txid`. `bash scripts/ci.sh` lints the feature for wasm32, runs its native tests, builds the template and checks that every wasm import is wasm-bindgen glue, and tests the client.
 
 ## Build and test
