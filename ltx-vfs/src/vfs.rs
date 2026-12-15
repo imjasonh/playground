@@ -211,10 +211,8 @@ pub unsafe fn main_db_ctx_id(db: *mut ffi::sqlite3) -> Option<u64> {
         return None;
     }
     // SAFETY: A file with `MAIN_IO_METHODS` is an `LtxCFile` from `vfs_open`.
-    match &unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(main) => Some(main.ctx.lock().expect("SharedVfsContext mutex").ctx_id),
-        FileKind::Temp(_) => None,
-    }
+    let main = unsafe { main_file(p_file) }?;
+    Some(main.ctx.lock().expect("SharedVfsContext mutex").ctx_id)
 }
 
 /// Returns the bucket URI a URI filename without `bucket=` opens: `LTX_BUCKET`
@@ -323,9 +321,7 @@ fn resolve_or_create_context(
     Ok(ctx)
 }
 
-// ---------------------------------------------------------------------------
 // File state structures placed inside SQLite's `sqlite3_file` allocation
-// ---------------------------------------------------------------------------
 
 #[repr(C)]
 struct LtxCFile {
@@ -512,6 +508,24 @@ unsafe fn as_ltx_file<'a>(p_file: *mut ffi::sqlite3_file) -> &'a mut LtxCFile {
     unsafe { &mut *(p_file as *mut LtxCFile) }
 }
 
+/// Returns the main database state of `p_file`, or `None` for a temp file.
+unsafe fn main_file<'a>(p_file: *mut ffi::sqlite3_file) -> Option<&'a mut MainDbFile> {
+    // SAFETY: The caller passes a file that `vfs_open` initialized.
+    match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => Some(m),
+        FileKind::Temp(_) => None,
+    }
+}
+
+/// Returns the buffer of temp file `p_file`, or `None` for the main database.
+unsafe fn temp_file<'a>(p_file: *mut ffi::sqlite3_file) -> Option<&'a mut MemTempFile> {
+    // SAFETY: The caller passes a file that `vfs_open` initialized.
+    match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Temp(t) => Some(t),
+        FileKind::Main(_) => None,
+    }
+}
+
 unsafe fn uri_param(z_name: *const c_char, param: &CStr) -> Option<String> {
     if z_name.is_null() {
         return None;
@@ -530,9 +544,7 @@ unsafe fn uri_param(z_name: *const c_char, param: &CStr) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Main DB `sqlite3_io_methods` (Version 3 with xFetch / xUnfetch)
-// ---------------------------------------------------------------------------
 
 unsafe extern "C" fn main_close(p_file: *mut ffi::sqlite3_file) -> c_int {
     // SAFETY: Dropping the `FileKind` constructed in `vfs_open` via `ptr::drop_in_place`.
@@ -556,10 +568,9 @@ unsafe extern "C" fn main_read(
     let offset = i_ofst as u64;
     // SAFETY: SQLite provides a writable `z_buf` of `i_amt` bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(z_buf as *mut u8, amt) };
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
 
     let ctx_arc = Arc::clone(&file.ctx);
@@ -669,10 +680,9 @@ unsafe extern "C" fn main_write(
     if i_amt <= 0 || i_ofst < 0 {
         return ffi::SQLITE_OK;
     }
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     if file.read_only {
         return ffi::SQLITE_READONLY;
@@ -704,10 +714,9 @@ unsafe extern "C" fn main_truncate(
     if size < 0 {
         return ffi::SQLITE_IOERR_TRUNCATE;
     }
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     if file.read_only {
         return ffi::SQLITE_READONLY;
@@ -721,10 +730,9 @@ unsafe extern "C" fn main_truncate(
 }
 
 unsafe extern "C" fn main_sync(p_file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     let ctx_arc = Arc::clone(&file.ctx);
     let mut ctx = ctx_arc.lock().expect("SharedVfsContext mutex");
@@ -794,10 +802,9 @@ unsafe extern "C" fn main_file_size(
     p_file: *mut ffi::sqlite3_file,
     p_size: *mut ffi::sqlite3_int64,
 ) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle and non-null `p_size`.
-    let file = match &unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_ref(),
-        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     let ctx = file.ctx.lock().expect("SharedVfsContext mutex");
     let page_size = file.snapshot_pagemap.page_size() as i64;
@@ -814,16 +821,14 @@ unsafe extern "C" fn main_file_size(
 }
 
 unsafe extern "C" fn main_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     if e_lock > ffi::SQLITE_LOCK_SHARED && file.read_only {
         return ffi::SQLITE_READONLY;
     }
     if file.lock_level == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
-        // Lock-free MVCC snapshot clone (`Arc::clone`) from the active branch head.
         let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
         let prev_head = file.snapshot_head.clone();
         if file.snapshot_txid.is_none() {
@@ -860,10 +865,9 @@ unsafe extern "C" fn main_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) ->
 }
 
 unsafe extern "C" fn main_unlock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     if e_lock == ffi::SQLITE_LOCK_NONE {
         // Discard any uncommitted local dirty pages if SQLite rolled back without xSync.
@@ -877,10 +881,9 @@ unsafe extern "C" fn main_check_reserved_lock(
     p_file: *mut ffi::sqlite3_file,
     p_res_out: *mut c_int,
 ) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle and non-null `p_res_out`.
-    let file = match &unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_ref(),
-        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     // SAFETY: SQLite passes a valid output pointer.
     unsafe {
@@ -904,14 +907,12 @@ unsafe extern "C" fn main_file_control(
     op: c_int,
     p_arg: *mut c_void,
 ) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_NOTFOUND,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_NOTFOUND;
     };
 
     if op == ffi::SQLITE_FCNTL_MMAP_SIZE {
-        // Confirm memory-mapped `xFetch` support to SQLite's pager.
         if !p_arg.is_null() {
             // SAFETY: `p_arg` is `*mut sqlite3_int64` for `SQLITE_FCNTL_MMAP_SIZE`.
             unsafe {
@@ -938,14 +939,12 @@ unsafe extern "C" fn main_file_control(
             // SAFETY: `azArg[2]` is either NULL (query) or NUL-terminated RHS value.
             let rhs_ptr = unsafe { *az_arg.add(2) };
             if rhs_ptr.is_null() {
-                // `PRAGMA ltx_branch;` returns the active branch name.
                 // SAFETY: `azArg[0]` is SQLite's result/error slot.
                 unsafe {
                     *az_arg = sqlite_mprintf_str(&file.branch);
                 }
                 return ffi::SQLITE_OK;
             }
-            // Transaction guard: reject branch switch if a transaction holds any lock!
             if file.lock_level > ffi::SQLITE_LOCK_NONE || file.local_batch.is_some() {
                 // SAFETY: `azArg[0]` holds error message on non-OK return.
                 unsafe {
@@ -1012,9 +1011,9 @@ unsafe extern "C" fn main_file_control(
 
 unsafe extern "C" fn main_sector_size(p_file: *mut ffi::sqlite3_file) -> c_int {
     // SAFETY: Valid `LtxCFile` handle.
-    match &unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.snapshot_pagemap.page_size() as c_int,
-        FileKind::Temp(_) => DEFAULT_PAGE_SIZE as c_int,
+    match unsafe { main_file(p_file) } {
+        Some(m) => m.snapshot_pagemap.page_size() as c_int,
+        None => DEFAULT_PAGE_SIZE as c_int,
     }
 }
 
@@ -1069,10 +1068,9 @@ unsafe extern "C" fn main_fetch(
         // per-connection virtual `schema_cookie` synthesis apply cleanly.
         return ffi::SQLITE_OK;
     }
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_OK,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_OK;
     };
 
     let page_size = file.snapshot_pagemap.page_size() as u64;
@@ -1096,7 +1094,7 @@ unsafe extern "C" fn main_fetch(
     };
     let fk = FrameKey::new(Arc::clone(&slice.segment_key), pgno);
 
-    // Promote from Tier 2 warm cache into Tier 1 RAM if present in Tier 2!
+    // `xFetch` hands out pointers into Tier 1 only.
     if ctx.node.tier1.get_copy(&fk).is_none() {
         if let Some(owned) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
             ctx.node.tier1.insert(fk.clone(), slice.page_kind, &owned);
@@ -1130,10 +1128,9 @@ unsafe extern "C" fn main_unfetch(
     if p.is_null() {
         return ffi::SQLITE_OK;
     }
-    // SAFETY: Valid `LtxCFile` handle.
-    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Main(m) => m.as_mut(),
-        FileKind::Temp(_) => return ffi::SQLITE_OK,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(file) = (unsafe { main_file(p_file) }) else {
+        return ffi::SQLITE_OK;
     };
     let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
     match ctx.node.tier1.unfetch(p as *const u8) {
@@ -1167,9 +1164,7 @@ static MAIN_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xUnfetch: Some(main_unfetch),
 };
 
-// ---------------------------------------------------------------------------
 // In-memory Temp / Journal `sqlite3_io_methods` (Version 1)
-// ---------------------------------------------------------------------------
 
 unsafe extern "C" fn temp_read(
     p_file: *mut ffi::sqlite3_file,
@@ -1184,10 +1179,9 @@ unsafe extern "C" fn temp_read(
     let off = i_ofst as usize;
     // SAFETY: Writable output buffer provided by SQLite.
     let dst = unsafe { std::slice::from_raw_parts_mut(z_buf as *mut u8, amt) };
-    // SAFETY: Valid `LtxCFile` handle.
-    let temp = match &unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Temp(t) => t.as_ref(),
-        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(temp) = (unsafe { temp_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     if off >= temp.buf.len() {
         dst.fill(0);
@@ -1215,10 +1209,9 @@ unsafe extern "C" fn temp_write(
     let off = i_ofst as usize;
     // SAFETY: Readable buffer provided by SQLite.
     let src = unsafe { std::slice::from_raw_parts(z_buf as *const u8, amt) };
-    // SAFETY: Valid `LtxCFile` handle.
-    let temp = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Temp(t) => t.as_mut(),
-        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(temp) = (unsafe { temp_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     if off + amt > temp.buf.len() {
         temp.buf.resize(off + amt, 0);
@@ -1234,10 +1227,9 @@ unsafe extern "C" fn temp_truncate(
     if size < 0 {
         return ffi::SQLITE_IOERR_TRUNCATE;
     }
-    // SAFETY: Valid `LtxCFile` handle.
-    let temp = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Temp(t) => t.as_mut(),
-        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(temp) = (unsafe { temp_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     temp.buf.truncate(size as usize);
     ffi::SQLITE_OK
@@ -1251,10 +1243,9 @@ unsafe extern "C" fn temp_file_size(
     p_file: *mut ffi::sqlite3_file,
     p_size: *mut ffi::sqlite3_int64,
 ) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle.
-    let temp = match &unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Temp(t) => t.as_ref(),
-        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(temp) = (unsafe { temp_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     // SAFETY: Valid output pointer.
     unsafe {
@@ -1264,20 +1255,18 @@ unsafe extern "C" fn temp_file_size(
 }
 
 unsafe extern "C" fn temp_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle.
-    let temp = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Temp(t) => t.as_mut(),
-        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(temp) = (unsafe { temp_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     temp.lock_level = e_lock;
     ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn temp_unlock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
-    // SAFETY: Valid `LtxCFile` handle.
-    let temp = match &mut unsafe { as_ltx_file(p_file) }.kind {
-        FileKind::Temp(t) => t.as_mut(),
-        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    // SAFETY: SQLite passes a file that `vfs_open` initialized.
+    let Some(temp) = (unsafe { temp_file(p_file) }) else {
+        return ffi::SQLITE_INTERNAL;
     };
     temp.lock_level = e_lock;
     ffi::SQLITE_OK
@@ -1332,9 +1321,7 @@ static TEMP_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xUnfetch: None,
 };
 
-// ---------------------------------------------------------------------------
 // `sqlite3_vfs` callbacks
-// ---------------------------------------------------------------------------
 
 unsafe extern "C" fn vfs_open(
     _p_vfs: *mut ffi::sqlite3_vfs,
@@ -1451,7 +1438,7 @@ unsafe extern "C" fn vfs_delete(
     _z_name: *const c_char,
     _sync_dir: c_int,
 ) -> c_int {
-    // Journal delete after commit is an immediate in-memory no-op.
+    // Journals live in memory and go away when SQLite closes them.
     ffi::SQLITE_OK
 }
 
@@ -1498,7 +1485,7 @@ unsafe extern "C" fn vfs_randomness(
     if n_byte <= 0 || z_out.is_null() {
         return 0;
     }
-    // Deterministic PRNG stream so temporary rowids/salts never touch OS entropy in Wasm DST.
+    // A fixed xorshift stream keeps simulations deterministic.
     static RNG_SEQ: AtomicU64 = AtomicU64::new(0x517c_c1b7_2722_0a95);
     let mut state = RNG_SEQ.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
     // SAFETY: `z_out` has `n_byte` writable bytes.
