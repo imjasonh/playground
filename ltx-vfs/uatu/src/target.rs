@@ -258,6 +258,11 @@ impl LtxVfsTarget {
             }
         };
         ledger.always("valid_branch_ref_json", true, step, String::new);
+        // A fork in progress isn't a branch yet, and an abandoned one never is.
+        // The write that makes the ref a branch is checked like any commit.
+        if !bref.is_live() {
+            return;
+        }
 
         let manifest_full = format!("dst/{}", bref.head_manifest);
         let Some(m_bytes) = self.r2.objects.get(&manifest_full) else {
@@ -966,7 +971,7 @@ impl Target for LtxVfsTarget {
             let Ok(bref) = decode_metadata::<BranchRef>(bytes) else {
                 continue;
             };
-            if bref.is_expired(self.last_now_ms) {
+            if !bref.is_live() || bref.is_expired(self.last_now_ms) {
                 continue;
             }
             let mut manifests_to_check = vec![bref.head_manifest.clone()];

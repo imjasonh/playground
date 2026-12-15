@@ -22,6 +22,7 @@ use crate::pagemap::LeaseDoc;
 use crate::pagemap::Manifest;
 use crate::pagemap::PageMap;
 use crate::pagemap::PrefetchPlan;
+use crate::pagemap::RefState;
 use crate::pagemap::SegmentMeta;
 use crate::store::AsyncObjectStore;
 use crate::store::CasWriteOutcome;
@@ -325,6 +326,11 @@ impl NodeEngine {
             return Err(SequencerError::BranchNotFound(branch.to_string()));
         };
 
+        if !branch_ref.is_live() {
+            return Err(SequencerError::BranchNotFound(format!(
+                "{branch} (fork in progress)"
+            )));
+        }
         if branch_ref.is_expired(now_ms) {
             return Err(SequencerError::BranchNotFound(format!(
                 "{branch} (expired)"
@@ -646,6 +652,7 @@ impl NodeEngine {
                     protected: branch == "main",
                     created_at_ms: now_ms,
                     expires_at_ms: None,
+                    state: RefState::Live,
                 },
                 PutCondition::IfNoneMatchStar,
             ),
@@ -924,6 +931,7 @@ impl NodeEngine {
     ) -> Result<(), SequencerError> {
         let parent_ref = read_metadata::<BranchRef, S>(store, &self.keys.ref_key(parent)).await?;
         let pinned: BTreeSet<String> = match parent_ref {
+            Some((current, _)) if !current.is_live() => BTreeSet::new(),
             Some((current, _)) if current.head_manifest == parent_head => return Ok(()),
             Some((current, _)) => {
                 let head = self.load_manifest(store, &current.head_manifest).await?;
@@ -1040,10 +1048,37 @@ impl NodeEngine {
         let mut ref_keys = BTreeSet::new();
 
         for obj in &ref_objs {
-            let Some((branch_ref, _)) = read_metadata::<BranchRef, S>(store, &obj.key).await?
+            let Some((branch_ref, ref_meta)) =
+                read_metadata::<BranchRef, S>(store, &obj.key).await?
             else {
                 continue;
             };
+            if !branch_ref.is_live() {
+                // Another fork can replace the ref during the sweep, so the second
+                // read of the refs pins what the ref names then.
+                ref_keys.insert(obj.key.clone());
+                if let RefState::Forking { until_ms } = branch_ref.state {
+                    if now_ms < until_ms {
+                        self.collect_pinned_segments(store, &branch_ref, &mut live_segments)
+                            .await?;
+                    } else {
+                        // The fork is past its deadline, so stop pinning its segments.
+                        // Changing the ref first makes the fork's own update fail if
+                        // the fork is slow and not crashed.
+                        let mut abandoned = branch_ref.clone();
+                        abandoned.state = RefState::Abandoned;
+                        store
+                            .put_conditional(
+                                &obj.key,
+                                encode_metadata(&abandoned),
+                                PutCondition::IfMatch(ref_meta.etag),
+                                now_ms,
+                            )
+                            .await?;
+                    }
+                }
+                continue;
+            }
             if branch_ref.is_expired(now_ms) {
                 store.delete(&obj.key).await?;
                 let lease_full = self.keys.full_key(&branch_ref.lease_key);
@@ -1115,7 +1150,7 @@ impl NodeEngine {
                 else {
                     continue;
                 };
-                if !branch_ref.is_expired(now_ms) {
+                if branch_ref.pins_segments(now_ms) {
                     self.collect_pinned_segments(store, &branch_ref, &mut live_segments)
                         .await?;
                 }

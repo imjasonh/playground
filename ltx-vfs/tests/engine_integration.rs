@@ -10,9 +10,14 @@ use ltx_vfs::engine::SqlValue;
 use ltx_vfs::engine::DEFAULT_GROUP_COMMIT_MAX_BYTES;
 use ltx_vfs::ltx::decode_ltx_segment;
 use ltx_vfs::ltx::encode_ltx_segment;
+use ltx_vfs::pagemap::decode_metadata;
+use ltx_vfs::pagemap::BranchRef;
+use ltx_vfs::pagemap::RefState;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::sequencer::SequencerError;
 use ltx_vfs::store::poll_immediate;
+use ltx_vfs::store::AsyncObjectStore;
+use ltx_vfs::store::BoxFuture;
 use ltx_vfs::store::CasWriteOutcome;
 use ltx_vfs::store::MemObjectStore;
 use ltx_vfs::store::ObjectMeta;
@@ -21,6 +26,7 @@ use ltx_vfs::store::StoreError;
 use ltx_vfs::store::StoredObjectOpt;
 use ltx_vfs::store::SyncAsAsyncStore;
 use ltx_vfs::store::SyncObjectStore;
+use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -800,4 +806,311 @@ fn pages_of_a_failed_commit_are_not_read_after_the_retry_reuses_its_segment_key(
             vec![SqlValue::Integer(3), SqlValue::Text("kept".to_string())],
         ]
     );
+}
+
+/// Runs before a put reaches the store, with the put's key and condition. An
+/// error fails the put.
+type PutHook<'a> = Box<dyn FnMut(&str, &PutCondition) -> Result<(), StoreError> + 'a>;
+
+/// A store that calls `before_put` ahead of every put, so a test can run another
+/// node between two requests of one operation.
+struct StepStore<'a> {
+    inner: &'a MemObjectStore,
+    before_put: RefCell<Option<PutHook<'a>>>,
+}
+
+impl<'a> StepStore<'a> {
+    fn new(inner: &'a MemObjectStore, before_put: PutHook<'a>) -> Self {
+        Self {
+            inner,
+            before_put: RefCell::new(Some(before_put)),
+        }
+    }
+}
+
+impl AsyncObjectStore for StepStore<'_> {
+    fn get_with_meta<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<StoredObjectOpt, StoreError>> {
+        Box::pin(async move { self.inner.get_with_meta(key) })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move { self.inner.get_range(key, offset, len) })
+    }
+
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>> {
+        Box::pin(async move { self.inner.head(key) })
+    }
+
+    fn put_conditional<'a>(
+        &'a self,
+        key: &'a str,
+        data: Vec<u8>,
+        condition: PutCondition,
+        now_ms: i64,
+    ) -> BoxFuture<'a, Result<CasWriteOutcome, StoreError>> {
+        Box::pin(async move {
+            if let Some(hook) = self.before_put.borrow_mut().as_mut() {
+                hook(key, &condition)?;
+            }
+            self.inner.put_conditional(key, data, condition, now_ms)
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move { self.inner.delete(key) })
+    }
+
+    fn list_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ObjectMeta>, StoreError>> {
+        Box::pin(async move { self.inner.list_prefix(prefix) })
+    }
+}
+
+const FEAT_REF_KEY: &str = "tenant1/refs/feat.json";
+
+fn feat_ref_state(store: &MemObjectStore) -> RefState {
+    let (bytes, _) = store
+        .get_with_meta(FEAT_REF_KEY)
+        .unwrap()
+        .expect("the ref of 'feat' doesn't exist");
+    decode_metadata::<BranchRef>(&bytes).unwrap().state
+}
+
+fn is_branch_not_found<T: std::fmt::Debug>(res: &Result<T, EngineError>) -> bool {
+    matches!(
+        res,
+        Err(EngineError::Sequencer(SequencerError::BranchNotFound(_)))
+    )
+}
+
+/// Creates `notes` on `main` in three commits, so that `main` has segments to
+/// compact.
+fn seed_notes(db: &mut LtxDatabase, store: &MemObjectStore) {
+    let adapter = SyncAsAsyncStore(store);
+    for sql in [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+        "INSERT INTO notes VALUES (1, 'first');",
+        "INSERT INTO notes VALUES (2, 'second');",
+    ] {
+        poll_immediate(db.execute_async(&adapter, Some("main"), None, sql, 1_000)).unwrap();
+    }
+}
+
+/// Checks the integrity of `branch` and returns how many rows `notes` has.
+fn count_notes(db: &mut LtxDatabase, store: &MemObjectStore, branch: &str, now_ms: i64) -> i64 {
+    let adapter = SyncAsAsyncStore(store);
+    let mut run =
+        |sql: &str| poll_immediate(db.execute_async(&adapter, Some(branch), None, sql, now_ms));
+    let checked = run("PRAGMA integrity_check;").unwrap();
+    assert_eq!(checked.rows[0], vec![SqlValue::Text("ok".to_string())]);
+    match run("SELECT count(*) FROM notes;").unwrap().rows[0][0] {
+        SqlValue::Integer(n) => n,
+        ref other => panic!("count(*) returned {other:?}"),
+    }
+}
+
+#[test]
+fn fork_whose_segments_a_gc_sweep_deleted_never_becomes_a_branch() {
+    let store = MemObjectStore::new();
+    let mut node_a = LtxDatabase::new_sans_io("a.db", make_cfg("node-a", "tenant1", 64), 1_000);
+    seed_notes(&mut node_a, &store);
+
+    // Node A has copied the manifest of `main` and is about to write its ref.
+    // Before it does, node B compacts `main` and sweeps the segments that the
+    // copy names.
+    let mut node_b = LtxDatabase::new_sans_io("b.db", make_cfg("node-b", "tenant1", 64), 10_000);
+    let ref_states = RefCell::new(Vec::new());
+    let mut node_b_ran = false;
+    let stepped = StepStore::new(
+        &store,
+        Box::new(|key, _| {
+            if key != FEAT_REF_KEY {
+                return Ok(());
+            }
+            if !node_b_ran {
+                node_b_ran = true;
+                let direct = SyncAsAsyncStore(&store);
+                poll_immediate(node_b.execute_async(
+                    &direct,
+                    Some("main"),
+                    None,
+                    "INSERT INTO notes VALUES (3, 'third');",
+                    10_000,
+                ))
+                .unwrap();
+                assert!(
+                    poll_immediate(node_b.compact_branch_async(&direct, "main", true, 10_000))
+                        .unwrap()
+                );
+                let swept = poll_immediate(node_b.gc_sweep_async(&direct, 2_000_000)).unwrap();
+                assert!(!swept.deleted_segments.is_empty());
+            } else {
+                ref_states.borrow_mut().push(feat_ref_state(&store));
+            }
+            Ok(())
+        }),
+    );
+    let forked = poll_immediate(node_a.create_branch_async(
+        &stepped,
+        "feat",
+        "main",
+        BranchMode::Cow,
+        None,
+        1_100,
+    ));
+    drop(stepped);
+    assert!(
+        matches!(
+            forked,
+            Err(EngineError::Sequencer(SequencerError::GcRaceDetected(_)))
+        ),
+        "the fork didn't fail: {forked:?}"
+    );
+
+    // The ref existed while node A checked its segments, but not as a branch.
+    assert!(matches!(
+        ref_states.into_inner()[..],
+        [RefState::Forking { .. }]
+    ));
+    assert_eq!(feat_ref_state(&store), RefState::Abandoned);
+    let adapter = SyncAsAsyncStore(&store);
+    let read = poll_immediate(node_a.execute_async(
+        &adapter,
+        Some("feat"),
+        None,
+        "SELECT count(*) FROM notes;",
+        2_000_100,
+    ));
+    assert!(is_branch_not_found(&read), "'feat' is a branch: {read:?}");
+
+    // A sweep leaves the abandoned ref, and the next fork with the name replaces it.
+    poll_immediate(node_a.gc_sweep_async(&adapter, 2_000_200)).unwrap();
+    assert_eq!(feat_ref_state(&store), RefState::Abandoned);
+    poll_immediate(node_a.create_branch_async(
+        &adapter,
+        "feat",
+        "main",
+        BranchMode::Cow,
+        None,
+        2_000_300,
+    ))
+    .unwrap();
+    assert_eq!(feat_ref_state(&store), RefState::Live);
+    assert_eq!(count_notes(&mut node_a, &store, "feat", 2_000_400), 3);
+}
+
+#[test]
+fn fork_that_stops_before_it_finishes_frees_its_name_after_the_deadline() {
+    let store = MemObjectStore::new();
+    let mut db = LtxDatabase::new_sans_io("a.db", make_cfg("node-a", "tenant1", 64), 1_000);
+    seed_notes(&mut db, &store);
+    let adapter = SyncAsAsyncStore(&store);
+    let fork = |db: &mut LtxDatabase, now_ms: i64| {
+        poll_immediate(db.create_branch_async(
+            &adapter,
+            "feat",
+            "main",
+            BranchMode::Cow,
+            None,
+            now_ms,
+        ))
+    };
+
+    // The fork writes its ref, and then every later write to the ref fails, as
+    // if the node stopped.
+    let stopping = StepStore::new(
+        &store,
+        Box::new(|key, condition| {
+            if key == FEAT_REF_KEY && matches!(condition, PutCondition::IfMatch(_)) {
+                return Err(StoreError::Transient("node stopped".to_string()));
+            }
+            Ok(())
+        }),
+    );
+    let stopped = poll_immediate(db.create_branch_async(
+        &stopping,
+        "feat",
+        "main",
+        BranchMode::Cow,
+        None,
+        2_000,
+    ));
+    assert!(stopped.is_err(), "the fork didn't fail: {stopped:?}");
+    assert!(matches!(feat_ref_state(&store), RefState::Forking { .. }));
+
+    // Until the deadline, the ref keeps its name and isn't a branch. A sweep
+    // leaves it alone.
+    let read = poll_immediate(db.execute_async(
+        &adapter,
+        Some("feat"),
+        None,
+        "SELECT count(*) FROM notes;",
+        3_000,
+    ));
+    assert!(is_branch_not_found(&read), "'feat' is a branch: {read:?}");
+    let early = fork(&mut db, 3_000);
+    assert!(
+        matches!(
+            early,
+            Err(EngineError::Sequencer(SequencerError::BranchAlreadyExists(
+                _
+            )))
+        ),
+        "a second fork replaced a fork in progress: {early:?}"
+    );
+    poll_immediate(db.gc_sweep_async(&adapter, 3_000)).unwrap();
+    assert!(matches!(feat_ref_state(&store), RefState::Forking { .. }));
+
+    // After the deadline, another fork takes the name.
+    fork(&mut db, 62_000).unwrap();
+    assert_eq!(feat_ref_state(&store), RefState::Live);
+    assert_eq!(count_notes(&mut db, &store, "feat", 62_100), 2);
+}
+
+#[test]
+fn fork_that_a_gc_sweep_abandoned_cannot_finish() {
+    let store = MemObjectStore::new();
+    let mut node_a = LtxDatabase::new_sans_io("a.db", make_cfg("node-a", "tenant1", 64), 1_000);
+    seed_notes(&mut node_a, &store);
+
+    // Node A is slow. Before it makes its ref a branch, node B sweeps, past the
+    // fork's deadline, and stops pinning the fork's segments.
+    let node_b = LtxDatabase::new_sans_io("b.db", make_cfg("node-b", "tenant1", 64), 100_000);
+    let stepped = StepStore::new(
+        &store,
+        Box::new(|key, condition| {
+            if key == FEAT_REF_KEY && matches!(condition, PutCondition::IfMatch(_)) {
+                let direct = SyncAsAsyncStore(&store);
+                poll_immediate(node_b.gc_sweep_async(&direct, 100_000)).unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let forked = poll_immediate(node_a.create_branch_async(
+        &stepped,
+        "feat",
+        "main",
+        BranchMode::Cow,
+        None,
+        2_000,
+    ));
+    drop(stepped);
+    assert!(
+        matches!(
+            forked,
+            Err(EngineError::Sequencer(SequencerError::CasConflict(_)))
+        ),
+        "the fork didn't fail: {forked:?}"
+    );
+    assert_eq!(feat_ref_state(&store), RefState::Abandoned);
 }

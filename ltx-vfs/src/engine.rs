@@ -7,12 +7,14 @@ use crate::cache::FrameKey;
 use crate::pagemap::encode_metadata;
 use crate::pagemap::validate_branch_name;
 use crate::pagemap::BranchRef;
+use crate::pagemap::RefState;
 use crate::pagemap::SegmentMeta;
 use crate::schema_diff::plan_3way_schema_deploy;
 use crate::schema_diff::quote_ident;
 use crate::schema_diff::DeployDiffRow;
 use crate::schema_diff::DeployPlan;
 use crate::schema_diff::SchemaObject;
+use crate::sequencer::read_metadata;
 use crate::sequencer::BranchState;
 use crate::sequencer::GcReport;
 use crate::sequencer::NodeConfig;
@@ -45,9 +47,60 @@ use std::sync::Mutex;
 pub const DEFAULT_GROUP_COMMIT_MAX_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SHADOW_BACKFILL_CHUNK: usize = 1_000;
 
-/// How many times branch creation tries to delete the ref of a fork that failed
-/// its GC check.
+/// How many times branch creation tries to mark the ref of a fork that failed
+/// its GC check as abandoned.
 const FORK_UNDO_ATTEMPTS: usize = 3;
+
+/// How long a copy-on-write fork has to check its segments and make its ref a
+/// branch. After that, a GC sweep or another fork with the same name replaces
+/// the ref.
+const FORK_PENDING_MS: i64 = 60_000;
+
+/// Writes `new_ref`, the first ref of a branch or of a fork in progress, at
+/// `ref_key` and returns the ref's ETag.
+///
+/// The write needs the name to be free, or held by a ref that a failed or
+/// crashed fork left behind.
+async fn claim_branch_ref<S: AsyncObjectStore + ?Sized>(
+    store: &S,
+    ref_key: &str,
+    new_ref: &BranchRef,
+    now_ms: i64,
+) -> Result<String, EngineError> {
+    let exists =
+        || EngineError::Sequencer(SequencerError::BranchAlreadyExists(new_ref.branch.clone()));
+    let created = store
+        .put_conditional(
+            ref_key,
+            encode_metadata(new_ref),
+            PutCondition::IfNoneMatchStar,
+            now_ms,
+        )
+        .await
+        .map_err(SequencerError::from)?;
+    if let CasWriteOutcome::Committed(meta) = created {
+        return Ok(meta.etag);
+    }
+    let Some((left_behind, meta)) = read_metadata::<BranchRef, S>(store, ref_key).await? else {
+        return Err(exists());
+    };
+    if !left_behind.is_replaceable(now_ms) {
+        return Err(exists());
+    }
+    let replaced = store
+        .put_conditional(
+            ref_key,
+            encode_metadata(new_ref),
+            PutCondition::IfMatch(meta.etag),
+            now_ms,
+        )
+        .await
+        .map_err(SequencerError::from)?;
+    match replaced {
+        CasWriteOutcome::Committed(meta) => Ok(meta.etag),
+        CasWriteOutcome::PreconditionFailed { .. } => Err(exists()),
+    }
+}
 
 /// SQL cell value returned by [`LtxDatabase::query_async`] and [`LtxDatabase::query_sync`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1199,17 +1252,9 @@ impl LtxDatabase {
 
                 // The parent can compact while this fork reads its segments, and a GC
                 // sweep can then delete the segments that the copied manifest names.
-                // Only the check after the ref is durable settles that. This one stops
-                // most stale forks before they publish a ref.
-                self.verify_fork_segments_async(
-                    store,
-                    parent,
-                    &parent_ref.head_manifest,
-                    &child_manifest.segments,
-                )
-                .await?;
-
-                let new_ref = BranchRef {
+                // So the ref starts as a fork in progress: sweeps pin its segments from
+                // now on, and no node reads it as a branch.
+                let mut new_ref = BranchRef {
                     branch: name.to_string(),
                     parent_branch: Some(parent.to_string()),
                     fork_txid: parent_state.manifest.tip_txid,
@@ -1219,41 +1264,58 @@ impl LtxDatabase {
                     protected: false,
                     created_at_ms: now_ms,
                     expires_at_ms,
+                    state: RefState::Forking {
+                        until_ms: now_ms.saturating_add(FORK_PENDING_MS),
+                    },
                 };
+                let ref_key = keys.ref_key(name);
+                let forking_etag = claim_branch_ref(store, &ref_key, &new_ref, now_ms).await?;
+
+                // A sweep that read the refs before this one existed published its
+                // deletion batch first, so this check sees the batch or the deletions.
+                if let Err(e) = self
+                    .verify_fork_segments_async(
+                        store,
+                        parent,
+                        &parent_ref.head_manifest,
+                        &child_manifest.segments,
+                    )
+                    .await
+                {
+                    new_ref.state = RefState::Abandoned;
+                    for _ in 0..FORK_UNDO_ATTEMPTS {
+                        let undo = store.put_conditional(
+                            &ref_key,
+                            encode_metadata(&new_ref),
+                            PutCondition::IfMatch(forking_etag.clone()),
+                            now_ms,
+                        );
+                        if undo.await.is_ok() {
+                            break;
+                        }
+                    }
+                    return Err(e);
+                }
+
+                new_ref.state = RefState::Live;
                 match store
                     .put_conditional(
-                        &keys.ref_key(name),
+                        &ref_key,
                         encode_metadata(&new_ref),
-                        PutCondition::IfNoneMatchStar,
+                        PutCondition::IfMatch(forking_etag),
                         now_ms,
                     )
                     .await
                     .map_err(SequencerError::from)?
                 {
                     CasWriteOutcome::Committed(_) => {
-                        if let Err(e) = self
-                            .verify_fork_segments_async(
-                                store,
-                                parent,
-                                &parent_ref.head_manifest,
-                                &child_manifest.segments,
-                            )
-                            .await
-                        {
-                            // The branch may name segments that no longer exist, so take
-                            // its ref back before anything reads or commits to it.
-                            for _ in 0..FORK_UNDO_ATTEMPTS {
-                                if store.delete(&keys.ref_key(name)).await.is_ok() {
-                                    break;
-                                }
-                            }
-                            return Err(e);
-                        }
                         let _ = self.refresh_branch_async(store, name, None, now_ms).await;
                         Ok(new_ref)
                     }
                     CasWriteOutcome::PreconditionFailed { .. } => Err(EngineError::Sequencer(
-                        SequencerError::BranchAlreadyExists(name.to_string()),
+                        SequencerError::CasConflict(format!(
+                            "fork of '{name}' passed its deadline, and its ref was replaced"
+                        )),
                     )),
                 }
             }
@@ -1287,24 +1349,9 @@ impl LtxDatabase {
                     protected: false,
                     created_at_ms: now_ms,
                     expires_at_ms,
+                    state: RefState::Live,
                 };
-                match store
-                    .put_conditional(
-                        &keys.ref_key(name),
-                        encode_metadata(&init_ref),
-                        PutCondition::IfNoneMatchStar,
-                        now_ms,
-                    )
-                    .await
-                    .map_err(SequencerError::from)?
-                {
-                    CasWriteOutcome::Committed(_) => {}
-                    CasWriteOutcome::PreconditionFailed { .. } => {
-                        return Err(EngineError::Sequencer(SequencerError::BranchAlreadyExists(
-                            name.to_string(),
-                        )));
-                    }
-                }
+                claim_branch_ref(store, &keys.ref_key(name), &init_ref, now_ms).await?;
 
                 if !ddl_objects.is_empty() {
                     let mut combined_ddl = String::from("BEGIN IMMEDIATE;");

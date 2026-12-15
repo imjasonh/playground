@@ -140,6 +140,29 @@ impl Manifest {
     }
 }
 
+/// Whether a ref is a branch, or a copy-on-write fork that isn't one yet.
+///
+/// A fork can't check its segments and publish its ref in one request, so it
+/// publishes the ref as `Forking`, checks, and then changes it to `Live` with
+/// `If-Match`. Nothing deletes a ref in the other two states. Each change is a
+/// conditional write, so a fork never makes a branch of a ref that a GC sweep
+/// stopped pinning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefState {
+    /// The ref is a branch.
+    #[default]
+    Live,
+    /// A fork is checking that no GC sweep is deleting the segments it copied.
+    /// The ref pins those segments, and no node reads it as a branch. After
+    /// `until_ms`, a GC sweep or another fork with the same name takes the fork
+    /// for crashed and replaces the ref.
+    Forking { until_ms: i64 },
+    /// The fork failed its check or ran out of time. The ref pins nothing, and
+    /// the next fork with the same name replaces it.
+    Abandoned,
+}
+
 /// Mutable CAS pointer per branch stored at `<db_id>/refs/<branch>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchRef {
@@ -157,11 +180,42 @@ pub struct BranchRef {
     pub created_at_ms: i64,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub state: RefState,
 }
 
 impl BranchRef {
     pub fn is_expired(&self, now_ms: i64) -> bool {
         !self.protected && self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+    }
+
+    /// Reports whether the ref is a branch, as opposed to a fork that hasn't
+    /// finished or that failed.
+    pub fn is_live(&self) -> bool {
+        self.state == RefState::Live
+    }
+
+    /// Reports whether a fork with the same name can replace the ref.
+    pub fn is_replaceable(&self, now_ms: i64) -> bool {
+        match self.state {
+            RefState::Live => false,
+            RefState::Forking { until_ms } => now_ms >= until_ms,
+            RefState::Abandoned => true,
+        }
+    }
+
+    /// Reports whether a GC sweep at `now_ms` must keep the segments that the
+    /// ref's manifests name.
+    ///
+    /// A `Forking` ref pins its segments even after its deadline or its expiry
+    /// time. A sweep first has to change the ref to `Abandoned`, which makes the
+    /// fork's own change to `Live` fail.
+    pub fn pins_segments(&self, now_ms: i64) -> bool {
+        match self.state {
+            RefState::Live => !self.is_expired(now_ms),
+            RefState::Forking { .. } => true,
+            RefState::Abandoned => false,
+        }
     }
 }
 
