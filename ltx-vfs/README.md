@@ -2,7 +2,7 @@
 
 `ltx-vfs` pairs upstream C SQLite (`sqlite3.c`) with a sans-I/O Rust Virtual File System (VFS), a group-committed write sequencer, a zero-copy `xFetch` two-tier page cache, Copy-on-Write (CoW) branching, and online shadow-table schema promotion. Object storage holds the authoritative database state as immutable LTX v2 segments coordinated through conditional `If-Match` and `If-None-Match` ETag writes.
 
-The core library and bundled `sqlite3.c` compile both natively (as a Rust library, the `ltx-vfs` CLI, and the `libltx_vfs` loadable SQLite extension) and to `wasm32-unknown-unknown` with zero OS threads or ambient clocks for deterministic simulation in [`uatu`](../uatu/README.md).
+The core library and bundled `sqlite3.c` compile both natively (as a Rust library, the `ltx-vfs` CLI, and the `ltx-vfs-server` HTTP server) and to `wasm32-unknown-unknown` with zero OS threads or ambient clocks for deterministic simulation in [`uatu`](../uatu/README.md).
 
 ## Object storage layout
 
@@ -65,9 +65,16 @@ The extension registers six SQL functions on every connection:
 | `ltx_fast_forward(source, target)` | Swings `refs/<target>.json` to `source`'s head manifest with `If-Match` when `target` has no diverged commits since `fork_manifest`. |
 | `ltx_revert_deploy(target)` | Restores `target` to `head_manifest.pre_deploy_manifest` at a bumped fencing `epoch`. |
 
+## Guides
+
+- [Use a database in GCS or S3 from your machine](docs/local.md), with the credentials already on it.
+- [Use ltx-vfs from Cloudflare Workers with R2](docs/workers-r2.md).
+- [Use ltx-vfs from a Go app on Cloud Run](docs/cloud-run-go.md), with a pure Go `database/sql` driver and ambient Google credentials.
+- [Use ltx-vfs from a Go function on AWS Lambda](docs/lambda-go.md), with the same driver and the execution role's credentials.
+
 ## HTTP query protocol
 
-`src/protocol.rs` defines how clients, edge forwarders, and the node that holds a branch's writer lease exchange queries. A client sends `POST /v1/query` with `{"sql": "...", "branch": "main"}` and gets back `{"columns", "rows", "changes", "txid", "branch"}`. A failed query returns `{"code", "message"}`, where `code` is one of `bad_request`, `not_found`, `stale_read`, `not_leader`, `loop_detected`, `conflict`, `unavailable`, or `internal`.
+`src/protocol.rs` defines how clients, edge forwarders, and the node that holds a branch's writer lease exchange queries. A client sends `POST /v1/query` with `{"sql": "...", "branch": "main"}` and gets back `{"columns", "rows", "changes", "txid", "branch"}`. A failed query returns `{"code", "message"}`, where `code` is one of `bad_request`, `not_found`, `stale_read`, `not_leader`, `loop_detected`, `conflict`, `unavailable`, or `internal`. Each request stands alone. A request can wrap its statements in `BEGIN` and `COMMIT`, but one that ends inside a transaction is rolled back and fails with `bad_request`. The request has no bound parameters, so a client that builds SQL from user input has to quote the values itself.
 
 | Header | Direction | Meaning |
 | --- | --- | --- |
@@ -86,13 +93,12 @@ Authentication is decoupled behind the `AuthProvider`, `TokenProvider`, and `S3C
 
 - **Google Cloud Storage (`gs://<bucket>[/<prefix>]`):** `GcsObjectStore::from_env` uses `GcsAdcAuth::from_env`, which resolves Application Default Credentials in order: `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS` or `$HOME/.config/gcloud/application_default_credentials.json`, and the GCE / Cloud Run metadata server (`GCE_METADATA_HOST` or `metadata.google.internal`). The credentials file can hold an `authorized_user` refresh token, a `service_account` key (RS256 JWT), or an `external_account` for Workload Identity Federation, which exchanges a subject token from a file or URL at the Security Token Service and, when the file names one, impersonates a service account. When `STORAGE_EMULATOR_HOST` is set, it uses `NoAuth`.
 - **Amazon S3 and S3-compatible stores (`s3://<bucket>[/<prefix>]`):** `S3ObjectStore::from_env` uses `S3SigV4Auth::from_env`, which signs requests with AWS Signature Version 4 for `AWS_REGION` (or `AWS_DEFAULT_REGION`) and, with `AWS_ENDPOINT_URL`, sends them path-style to R2, MinIO, or Tigris. Credentials come from the chain the AWS SDKs use, in this order: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`; the `AWS_PROFILE` (or `default`) profile in the shared config and credentials files, including roles assumed through `source_profile`, `credential_source`, or `web_identity_token_file` (SSO and `credential_process` profiles aren't supported); web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`); ECS container credentials; and EC2 IMDSv2. Temporary credentials are cached and refreshed five minutes before they expire.
-- **Azure Blob Storage (`az://<account>/<container>[/<prefix>]` or `https://<account>.blob.core.windows.net/<container>[/<prefix>]`):** `AzureBlobObjectStore` authorizes with a shared access signature (`AzureSasAuth`) from the URL's query string or `AZURE_STORAGE_SAS_TOKEN`. `AZURE_STORAGE_BLOB_ENDPOINT` points it at another endpoint, such as Azurite. Conditional writes use `If-Match` and `If-None-Match: *`.
 - **Presigned URLs:** `PresignedUrlAuth` sends each request to a URL from a `Presigner` callback, such as a service that signs URLs for its tenants. It caches each signed URL until shortly before it expires, never the response, so refs are always read fresh.
 - **Read-only snapshots (any other `https://` or `http://` URL):** `SnapshotObjectStore` serves one SQLite database file or one LTX file over Range requests as the `main` branch of a read-only database. Every ref read sends a `HEAD`, so a replaced file is picked up, and reads of the replaced file's segment fail instead of mixing versions. Set `NodeConfig::page_size` to the file's page size (`SnapshotStore::page_size`) before opening it. A database whose page size differs from the node's fails with `PageSizeMismatch`.
 
-With the `async-http` feature, `src/async_http.rs` adds `ReqwestTransport`, which runs the same stores over `reqwest` as `AsyncObjectStore`s inside a Tokio runtime (`AsyncGcsObjectStore`, `AsyncS3ObjectStore`, `AsyncAzureBlobStore`, `AsyncSnapshotStore`, and `open_async_store_from_uri`). Their futures aren't `Send`, so drive them on a current-thread runtime or a `LocalSet`. Providers that might fetch a token over blocking HTTP sign on Tokio's blocking pool.
+With the `async-http` feature, `src/async_http.rs` adds `ReqwestTransport`, which runs the same stores over `reqwest` as `AsyncObjectStore`s inside a Tokio runtime (`AsyncGcsObjectStore`, `AsyncS3ObjectStore`, `AsyncSnapshotStore`, and `open_async_store_from_uri`). Their futures aren't `Send`, so drive them on a current-thread runtime or a `LocalSet`. Providers that might fetch a token over blocking HTTP sign on Tokio's blocking pool.
 
-Pass `--bucket gs://my-bucket/prefix` or `--bucket s3://my-bucket/prefix` to the CLI, or set `LTX_BUCKET` when loading `libltx_vfs` into `sqlite3`.
+Pass `--bucket gs://my-bucket/prefix` or `--bucket s3://my-bucket/prefix` to the CLI, or set `LTX_BUCKET` for `ltx-vfs-server`.
 
 ## Metrics and tracing
 
@@ -302,7 +308,7 @@ cargo run -- bench --txs 200 --batch-size 50
 bash scripts/ci.sh
 ```
 
-`scripts/ci.sh` also lints and tests the `memmap2` and `server` features. `bash scripts/ci.sh` adds the builds with other features and targets, including the `browser` feature's tests in headless Chrome. Those need `chromedriver` on `PATH` or in `CHROMEDRIVER`, and install the `wasm-bindgen-cli` version that matches `Cargo.lock`.
+`scripts/ci.sh` also lints and tests the `memmap2` and `server` features, and runs the Go tests in `examples/go` against a debug build of `ltx-vfs-server` (it needs Go). `bash scripts/ci.sh` adds the builds with other features and targets, including the `browser` feature's tests in headless Chrome. Those need `chromedriver` on `PATH` or in `CHROMEDRIVER`, and install the `wasm-bindgen-cli` version that matches `Cargo.lock`.
 
 To run the deterministic multi-isolate Wasm simulation and fault-injection exploration in `ltx-vfs/uatu/`, execute the following command from the repository root:
 

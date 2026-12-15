@@ -1,0 +1,114 @@
+# Use ltx-vfs from Cloudflare Workers with R2
+
+A Worker can serve a database that lives in an R2 bucket. R2 holds all the
+durable state. The Worker runs SQLite compiled to WebAssembly, reads pages
+from R2 with range requests, and caches segment ranges in the data center's
+Cache API.
+
+[`templates/worker/`](../templates/worker/README.md) is the starting point.
+CI builds it but nothing deploys it, so copy the directory and change it.
+
+## Set up
+
+1. Create the bucket:
+
+    ```bash
+    npx wrangler r2 bucket create ltx-vfs-data
+    ```
+
+1. Copy `ltx-vfs/templates/worker` to a new directory. In its `Cargo.toml`,
+   point the `ltx-vfs` path dependency at your checkout. In
+   `.cargo/config.toml`, point `C_INCLUDE_PATH` at that checkout's `c-shim`
+   directory.
+
+1. Edit `wrangler.toml`:
+
+    | Setting | Value |
+    | --- | --- |
+    | `LTX_DB_ID` | The database's ID. Every object key starts with it. |
+    | `LTX_CACHE_URL` | A URL on your Worker's custom domain. The Cache API stores nothing on `workers.dev`, so on `workers.dev` the cache does nothing. |
+    | `[[r2_buckets]]` | Binding `LTX_BUCKET` and the bucket you created. |
+    | `[durable_objects]` and `[[migrations]]` | Keep them for any database that more than one client writes. |
+
+1. Run it locally, then deploy:
+
+    ```bash
+    npx wrangler dev
+    curl -s localhost:8787/v1/query -d '{"sql": "CREATE TABLE notes (body TEXT)"}'
+    curl -s localhost:8787/v1/query -d "{\"sql\": \"INSERT INTO notes VALUES ('hello')\"}"
+    curl -s localhost:8787/v1/query -d '{"sql": "SELECT * FROM notes"}'
+    npx wrangler deploy
+    ```
+
+    `wrangler dev` runs the `[build]` command, which installs the
+    `worker-build` release that matches the locked `worker` crate.
+
+No credentials are involved. The R2 binding is the Worker's access to the
+bucket.
+
+## Protect the endpoint
+
+The template runs whatever SQL a request sends, including `DROP TABLE`. It
+has no authentication. Before you deploy:
+
+- Set `workers_dev = false` and add no route, so nothing outside Cloudflare
+  reaches it, and call it from your other Workers through a
+  [service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/).
+- Or put Cloudflare Access in front of a route, or check a token in the
+  Worker's `fetch` handler before `serve_query`.
+
+## Writes
+
+Writes route one of two ways.
+
+- With the Durable Object sequencer (the template's default), every write goes
+  to one `LtxSequencer` instance per database, which takes the writer lease
+  and runs the write. Every isolate can accept a write and forward it. Nothing is stored in the Durable Object, so a replacement
+  instance takes the lease from R2 after the old lease expires (3 seconds by
+  default).
+- Without it (delete the two tables above), each isolate takes the lease when
+  it's free. Another isolate's write fails with `not_leader` until the lease
+  expires. Use this only when one writer at a time is certain.
+
+Reads run on the isolate that gets the request. A client that sends the highest
+`x-ltx-txid` it has seen as `x-ltx-min-txid` reads its own writes on any
+isolate. If the isolate's copy is older and can't catch up, it returns
+`stale_read`.
+
+## Call it from another Worker
+
+The `@ltx-vfs/worker` client in [`sdk/worker`](../sdk/worker/README.md) handles
+the headers and the retries. It isn't published, so copy the package or
+install it from a path.
+
+```ts
+import {LtxClient} from '@ltx-vfs/worker';
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const db = new LtxClient({
+      url: 'https://ltx',
+      fetch: (req) => env.LTX.fetch(req),
+    });
+    await db.query("INSERT INTO notes (body) VALUES ('hello')");
+    const {rows} = await db.query('SELECT id, body FROM notes');
+    return Response.json(rows);
+  },
+};
+```
+
+`LTX` is a service binding to the ltx-vfs Worker. The client remembers the
+highest `txid` it has seen, so reuse one client across requests in the same
+isolate when you need read-your-writes.
+
+The protocol has no bound parameters. When you build SQL from input, quote
+every value yourself.
+
+## Limits
+
+- SQLite can't wait on R2 inside a SQL function, so the `ltx_*` branch
+  functions return an error on wasm32. Create, deploy, and delete branches from
+  Rust with `LtxDatabase::create_branch_async` and the other `_async` methods,
+  or run the `ltx-vfs` command from a machine that has S3 or R2 access.
+- The Cache API is per data center. A data center with a cold cache reads each
+  segment range it needs from R2.

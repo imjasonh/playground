@@ -39,6 +39,16 @@ cargo test --locked --features memmap2 --lib tier2_slab
 cargo clippy --locked --all-targets --features server -- -D warnings
 cargo test --locked --features server --lib server::
 
+# The Go example drives the server through an HTTP database/sql driver.
+cargo build --locked --features server --bin ltx-vfs-server
+LTX_VFS_SERVER="$(realpath -m "${CARGO_TARGET_DIR:-target}")/debug/ltx-vfs-server"
+export LTX_VFS_SERVER
+(
+  cd examples/go
+  go vet ./...
+  go test -race -count=1 ./...
+)
+
 # The browser feature: native tests of its pure logic, then the wasm build and
 # its tests in headless Chrome.
 cargo clippy --locked --features browser --all-targets -- -D warnings
