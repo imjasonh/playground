@@ -41,6 +41,10 @@ use tokio::sync::oneshot;
 /// How long a forwarded query may take before the forwarding node gives up.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a query's SQL may run. Shorter than [`FORWARD_TIMEOUT`], so that a
+/// forwarded query fails on the leader before the forwarding node gives up.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// Queries that wait for the database task before callers see backpressure.
 const QUEUE_DEPTH: usize = 256;
 
@@ -116,14 +120,18 @@ pub struct DatabaseHandle {
 
 impl DatabaseHandle {
     /// Opens the database that `cfg.db_id` names in `store`, on a new thread.
-    pub fn open(cfg: NodeConfig, store: Arc<dyn SyncObjectStore>) -> io::Result<Self> {
+    pub fn open(
+        cfg: NodeConfig,
+        store: Arc<dyn SyncObjectStore>,
+        query_timeout: Duration,
+    ) -> io::Result<Self> {
         let (jobs, rx) = mpsc::channel(QUEUE_DEPTH);
         let txids = Arc::new(Mutex::new(HashMap::new()));
         let (opened_tx, opened_rx) = std::sync::mpsc::channel();
         let thread_txids = Arc::clone(&txids);
         std::thread::Builder::new()
             .name(format!("ltx-db-{}", cfg.db_id))
-            .spawn(move || run_database(cfg, store, rx, thread_txids, opened_tx))?;
+            .spawn(move || run_database(cfg, store, query_timeout, rx, thread_txids, opened_tx))?;
         opened_rx
             .recv()
             .map_err(|_| io::Error::other("database thread exited before opening"))?
@@ -170,6 +178,7 @@ impl DatabaseHandle {
 fn run_database(
     cfg: NodeConfig,
     store: Arc<dyn SyncObjectStore>,
+    query_timeout: Duration,
     mut jobs: mpsc::Receiver<Job>,
     txids: Arc<Mutex<HashMap<String, u64>>>,
     opened: std::sync::mpsc::Sender<Result<(), EngineError>>,
@@ -192,6 +201,7 @@ fn run_database(
             return;
         }
     };
+    db.set_query_time_limit(Some(query_timeout));
     let adapter = SyncAsAsyncStore(&*store);
     while let Some(job) = jobs.blocking_recv() {
         let branch = job.request.branch().to_string();
@@ -226,8 +236,14 @@ fn run_database(
                     (Some(_), _) => ErrorCode::NotLeader,
                     (None, code) => code,
                 };
+                let message = match err {
+                    EngineError::Sqlite { code, .. } if code & 0xff == ffi::SQLITE_INTERRUPT => {
+                        format!("the query ran longer than {query_timeout:?}")
+                    }
+                    err => err.to_string(),
+                };
                 Err(DbFailure {
-                    failure: QueryFailure::new(code, err.to_string(), txid),
+                    failure: QueryFailure::new(code, message, txid),
                     foreign_lease,
                 })
             }
@@ -293,10 +309,18 @@ impl LtxService {
     /// among the nodes that share the bucket, and `cfg.advertise_url` is the
     /// base URL where other nodes reach this one.
     pub fn open(cfg: NodeConfig, store: Arc<dyn SyncObjectStore>) -> io::Result<Self> {
+        Self::open_with_query_timeout(cfg, store, QUERY_TIMEOUT)
+    }
+
+    pub(super) fn open_with_query_timeout(
+        cfg: NodeConfig,
+        store: Arc<dyn SyncObjectStore>,
+        query_timeout: Duration,
+    ) -> io::Result<Self> {
         let node_id = Arc::from(cfg.node_id.as_str());
         Ok(Self {
             node_id,
-            db: DatabaseHandle::open(cfg, store)?,
+            db: DatabaseHandle::open(cfg, store, query_timeout)?,
             random: SystemRandom::new(),
         })
     }
