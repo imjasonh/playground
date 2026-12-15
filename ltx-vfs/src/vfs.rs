@@ -586,114 +586,78 @@ unsafe extern "C" fn main_read(
         return ffi::SQLITE_IOERR_SHORT_READ;
     }
 
-    if let Some(dirty) = file.pending_batch(&ctx).and_then(|b| b.read_page(pgno)) {
-        dst.copy_from_slice(&dirty[in_page_off..in_page_off + amt]);
-        let counters = page1_counters(dirty);
-        if pgno == 1 {
-            file.apply_page1_virtual_header(counters, in_page_off, dst);
-        }
-        return ffi::SQLITE_OK;
-    }
-
-    // 2. Look up immutable SegmentSlice in the pinned MVCC PageMap.
-    let Some(slice) = file.snapshot_pagemap.lookup(pgno).cloned() else {
-        dst.fill(0);
-        return ffi::SQLITE_OK;
-    };
-    let fk = FrameKey::new(Arc::clone(&slice.segment_key), pgno);
-
-    // 3. Tier 1 S3-FIFO RAM hit.
-    if let Some(cached) = ctx.node.tier1.get_copy(&fk) {
-        dst.copy_from_slice(&cached[in_page_off..in_page_off + amt]);
-        let counters = page1_counters(cached);
-        ctx.node
-            .metrics
-            .add(Counter::PageReads, Labels::tier1(slice.page_kind), 1);
-        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
-        ctx.node
-            .metrics
-            .add(Counter::PrefetchBytesConsumed, Labels::NONE, amt as u64);
-        if pgno == 1 {
-            file.apply_page1_virtual_header(counters, in_page_off, dst);
-        }
-        return ffi::SQLITE_OK;
-    }
-
-    // 4. Tier 2 warm slab hit.
-    if let Some(owned) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
-        ctx.node.tier1.insert(fk, slice.page_kind, &owned);
-        ctx.node
-            .metrics
-            .add(Counter::PageReads, Labels::tier(CacheTier::Tier2), 1);
-        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
-        ctx.node
-            .metrics
-            .add(Counter::PrefetchBytesConsumed, Labels::NONE, amt as u64);
-        dst.copy_from_slice(&owned[in_page_off..in_page_off + amt]);
-        let counters = page1_counters(&owned);
-        if pgno == 1 {
-            file.apply_page1_virtual_header(counters, in_page_off, dst);
-        }
-        return ffi::SQLITE_OK;
-    }
-
-    // 5. Async statement staging hit (when Tier 1 is constrained smaller than a single query's working set).
-    if let Some(staged) = ctx.statement_staging.get(&fk) {
-        dst.copy_from_slice(&staged[in_page_off..in_page_off + amt]);
-        let counters = page1_counters(staged);
-        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
-        ctx.node
-            .metrics
-            .add(Counter::PrefetchBytesConsumed, Labels::NONE, amt as u64);
-        if pgno == 1 {
-            file.apply_page1_virtual_header(counters, in_page_off, dst);
-        }
-        return ffi::SQLITE_OK;
-    }
-
-    // 6. Tier 3 Origin miss: compute coalesced B-tree prefetch plan (`pgno - 4 .. pgno + 28`).
-    let max_prefetch = ctx.node.cfg.prefetch_max_bytes;
-    let Some(plan) = file
-        .snapshot_pagemap
-        .plan_coalesced_prefetch(pgno, max_prefetch)
-    else {
-        dst.fill(0);
-        return ffi::SQLITE_IOERR_READ;
-    };
-
-    if let Some(sync_store) = ctx.sync_store.clone() {
-        let adapter = SyncAsAsyncStore(&*sync_store);
-        match poll_immediate(ctx.node.hydrate_prefetch(&adapter, &plan)) {
-            Ok(fetched_pages) => {
-                for (fetched_pgno, bytes) in fetched_pages {
-                    if fetched_pgno == pgno {
-                        dst.copy_from_slice(&bytes[in_page_off..in_page_off + amt]);
-                        let counters = page1_counters(&bytes);
-                        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
-                        ctx.node.metrics.add(
-                            Counter::PrefetchBytesConsumed,
-                            Labels::NONE,
-                            amt as u64,
-                        );
-                        if pgno == 1 {
-                            file.apply_page1_virtual_header(counters, in_page_off, dst);
-                        }
-                        return ffi::SQLITE_OK;
-                    }
-                }
-                ffi::SQLITE_IOERR_READ
-            }
-            Err(e) => {
-                ctx.last_error = Some(e.to_string());
-                ffi::SQLITE_IOERR_READ
-            }
-        }
+    let counters = if let Some(dirty) = file.pending_batch(&ctx).and_then(|b| b.read_page(pgno)) {
+        serve_page(dirty, in_page_off, dst)
     } else {
-        if !ctx.pending_misses.contains(&plan) {
-            ctx.pending_misses.push(plan);
-        }
-        ffi::SQLITE_IOERR_READ
+        let Some(slice) = file.snapshot_pagemap.lookup(pgno).cloned() else {
+            dst.fill(0);
+            return ffi::SQLITE_OK;
+        };
+        let fk = FrameKey::new(Arc::clone(&slice.segment_key), pgno);
+        let counters = 'served: {
+            if let Some(cached) = ctx.node.tier1.get_copy(&fk) {
+                let counters = serve_page(cached, in_page_off, dst);
+                ctx.node
+                    .metrics
+                    .add(Counter::PageReads, Labels::tier1(slice.page_kind), 1);
+                break 'served counters;
+            }
+            if let Some(owned) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
+                let counters = serve_page(&owned, in_page_off, dst);
+                ctx.node.tier1.insert(fk, slice.page_kind, &owned);
+                ctx.node
+                    .metrics
+                    .add(Counter::PageReads, Labels::tier(CacheTier::Tier2), 1);
+                break 'served counters;
+            }
+            // Pages that an async request fetched but Tier 1 had no room for.
+            if let Some(staged) = ctx.statement_staging.get(&fk) {
+                break 'served serve_page(staged, in_page_off, dst);
+            }
+
+            let max_prefetch = ctx.node.cfg.prefetch_max_bytes;
+            let Some(plan) = file
+                .snapshot_pagemap
+                .plan_coalesced_prefetch(pgno, max_prefetch)
+            else {
+                dst.fill(0);
+                return ffi::SQLITE_IOERR_READ;
+            };
+            let Some(sync_store) = ctx.sync_store.clone() else {
+                if !ctx.pending_misses.contains(&plan) {
+                    ctx.pending_misses.push(plan);
+                }
+                return ffi::SQLITE_IOERR_READ;
+            };
+            let adapter = SyncAsAsyncStore(&*sync_store);
+            match poll_immediate(ctx.node.hydrate_prefetch(&adapter, &plan)) {
+                Ok(fetched_pages) => match fetched_pages.iter().find(|(p, _)| *p == pgno) {
+                    Some((_, bytes)) => serve_page(bytes, in_page_off, dst),
+                    None => return ffi::SQLITE_IOERR_READ,
+                },
+                Err(e) => {
+                    ctx.last_error = Some(e.to_string());
+                    return ffi::SQLITE_IOERR_READ;
+                }
+            }
+        };
+        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
+        ctx.node
+            .metrics
+            .add(Counter::PrefetchBytesConsumed, Labels::NONE, amt as u64);
+        counters
+    };
+    if pgno == 1 {
+        file.apply_page1_virtual_header(counters, in_page_off, dst);
     }
+    ffi::SQLITE_OK
+}
+
+/// Copies the bytes of `page` that a read at `in_page_off` asked for into `dst`,
+/// and returns the page's counters if it is Page 1.
+fn serve_page(page: &[u8], in_page_off: usize, dst: &mut [u8]) -> Option<(u32, u32)> {
+    dst.copy_from_slice(&page[in_page_off..in_page_off + dst.len()]);
+    page1_counters(page)
 }
 
 unsafe extern "C" fn main_write(
