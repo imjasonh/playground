@@ -87,10 +87,10 @@ struct Cli {
     #[arg(long)]
     run_id: Option<String>,
     /// Write transactions in `tps`.
-    #[arg(long, default_value_t = 2_000)]
+    #[arg(long, default_value_t = 2_000, value_parser = at_least_one)]
     txs: usize,
     /// Transactions per group commit in `tps`.
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = 50, value_parser = at_least_one)]
     batch_size: usize,
     /// Database size in `cold`, in MB.
     #[arg(long, default_value_t = 100)]
@@ -99,22 +99,22 @@ struct Cli {
     #[arg(long)]
     compact: bool,
     /// Lookups in `cold`, each on a new node.
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = 50, value_parser = at_least_one)]
     cold_samples: usize,
     /// Reader threads in `fanout`.
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 4, value_parser = at_least_one)]
     readers: usize,
     /// Lookups per reader in `fanout`.
-    #[arg(long, default_value_t = 200)]
+    #[arg(long, default_value_t = 200, value_parser = at_least_one)]
     reads_per_reader: usize,
     /// Writer lease TTL in `failover`.
-    #[arg(long, default_value_t = 3_000)]
+    #[arg(long, default_value_t = 3_000, value_parser = clap::value_parser!(i64).range(1..))]
     lease_ttl_ms: i64,
     /// How often the standby retries the lease in `failover`.
-    #[arg(long, default_value_t = 250)]
+    #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(i64).range(1..))]
     failover_poll_ms: i64,
     /// Queries per round in `hotpath`.
-    #[arg(long, default_value_t = 200)]
+    #[arg(long, default_value_t = 200, value_parser = at_least_one)]
     hotpath_queries: usize,
     /// Base URL of a node to send `tps`, `cold`, and `fanout` to over
     /// `/v1/query`, in place of `--store`.
@@ -126,6 +126,14 @@ struct Cli {
     /// JSON file of SLO thresholds. The exit status is 1 when one fails.
     #[arg(long)]
     slo: Option<PathBuf>,
+}
+
+fn at_least_one(s: &str) -> Result<usize, String> {
+    match s.parse() {
+        Ok(0) => Err("must be at least 1".to_string()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
@@ -356,7 +364,7 @@ fn quantile_ms(samples: &[Duration], q: f64) -> f64 {
 }
 
 fn per(n: u64, count: usize) -> f64 {
-    round3(n as f64 / count.max(1) as f64)
+    round3(n as f64 / count as f64)
 }
 
 fn random_key(ids: &mut SpanIds, rows: u64) -> u64 {
@@ -442,7 +450,6 @@ struct GroupCommit {
 fn run_tps(h: &Harness, txs: usize, batch_size: usize) -> Result<GroupCommit, BoxError> {
     let mut db = h.open("tps", "tps-leader");
     h.exec(&mut db, CREATE_KV)?;
-    let batch_size = batch_size.max(1);
     let keys: Vec<usize> = (1..=txs).collect();
     let batches: Vec<Vec<String>> = keys
         .chunks(batch_size)
@@ -545,7 +552,7 @@ fn run_cold(h: &Harness, mb: u64, compact: bool, samples: usize) -> Result<ColdL
     let mut requests = Vec::new();
     let mut ranges = 0;
     let mut db_bytes = 0;
-    for i in 0..samples.max(1) {
+    for i in 0..samples {
         let key = random_key(&mut ids, rows);
         let mut db = h.open("cold", &format!("cold-reader-{i}"));
         let sql = format!("SELECT length(v) FROM kv WHERE k = {key}");
@@ -595,7 +602,6 @@ struct Fanout {
 
 fn run_fanout(h: &Harness, readers: usize, reads: usize) -> Result<Fanout, BoxError> {
     let (rows, _, _) = populate(h, "fanout", 2, false)?;
-    let readers = readers.max(1);
     let mut warm = Vec::new();
     for r in 0..readers {
         let mut db = h.open("fanout", &format!("fanout-reader-{r}"));
@@ -656,7 +662,7 @@ fn run_failover(h: &Harness, lease_ttl_ms: i64, poll_ms: i64) -> Result<Failover
     let mut attempts = 0;
     let mut now = crash_ms;
     let takeover = loop {
-        now += poll_ms.max(1);
+        now += poll_ms;
         attempts += 1;
         let t = Instant::now();
         match exec(
@@ -744,8 +750,7 @@ fn run_hotpath(queries: usize) -> Result<Hotpath, BoxError> {
         counted_rounds.push(run(&mut counted, queries)?);
     }
     let reads = plain.metrics().counter(Counter::PageReads, Labels::NONE) - reads_before;
-    let per_query =
-        |rounds: &[Duration]| ms(quantile(rounds, 0.5)) * 1_000.0 / queries.max(1) as f64;
+    let per_query = |rounds: &[Duration]| ms(quantile(rounds, 0.5)) * 1_000.0 / queries as f64;
     let plain_us = per_query(&plain_rounds);
     let counted_us = per_query(&counted_rounds);
 
@@ -915,7 +920,7 @@ fn run_remote(
                 ("remote_lookup", json(&lookups))
             }
             Scenario::Fanout => {
-                let readers = (0..cli.readers.max(1)).collect();
+                let readers = (0..cli.readers).collect();
                 let (times, seconds) = in_parallel(readers, |r, _| {
                     time_each(cli.reads_per_reader, |i| {
                         let key = (r * 7919 + i) % REMOTE_ROWS + 1;
@@ -1230,6 +1235,30 @@ mod tests {
         assert!(!run(&c, &mut stdout).unwrap());
         let report: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(report["slo"][0]["passed"], false);
+    }
+
+    #[test]
+    fn zero_counts_are_rejected() {
+        for flag in [
+            "--txs",
+            "--batch-size",
+            "--cold-samples",
+            "--readers",
+            "--reads-per-reader",
+            "--hotpath-queries",
+            "--lease-ttl-ms",
+            "--failover-poll-ms",
+        ] {
+            let err = Cli::try_parse_from(["ltx-bench", flag, "0"])
+                .err()
+                .unwrap_or_else(|| panic!("{flag} 0 parsed"));
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{flag}"
+            );
+        }
+        assert_eq!(cli(&["--readers", "1"]).readers, 1);
     }
 
     #[test]
