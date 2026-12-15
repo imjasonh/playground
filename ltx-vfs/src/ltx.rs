@@ -125,12 +125,9 @@ pub enum LtxError {
         prev_pgno: u32,
         pgno: u32,
     },
-    OutOfBoundsFrame {
-        pgno: u32,
-        offset: u64,
-        len: u32,
-        limit: u64,
-    },
+    /// A field the encoder always writes one way holds another value, so the
+    /// bytes would not re-encode to themselves.
+    NonCanonical(&'static str),
 }
 
 impl fmt::Display for LtxError {
@@ -173,16 +170,7 @@ impl fmt::Display for LtxError {
                     "page index not strictly ascending: {prev_pgno} -> {pgno}"
                 )
             }
-            Self::OutOfBoundsFrame {
-                pgno,
-                offset,
-                len,
-                limit,
-            } => write!(
-                f,
-                "frame for page {pgno} ({offset}..{}) exceeds segment frame boundary {limit}",
-                offset.saturating_add(*len as u64)
-            ),
+            Self::NonCanonical(field) => write!(f, "non-canonical {field}"),
         }
     }
 }
@@ -232,6 +220,11 @@ pub struct DecodedSegment {
 
 pub fn is_valid_page_size(page_size: u32) -> bool {
     page_size.is_power_of_two() && (512..=65536).contains(&page_size)
+}
+
+/// Byte offset of frame `slot`; frame `page_count` is where the index starts.
+fn frame_offset(slot: u32, page_size: u32) -> u64 {
+    LTX_HEADER_LEN as u64 + slot as u64 * page_size as u64
 }
 
 /// Encodes a sorted map of `(pgno -> page_bytes)` into an immutable LTX v2 segment.
@@ -379,12 +372,11 @@ pub fn decode_ltx_header(bytes: &[u8]) -> Result<LtxHeader, LtxError> {
             actual: actual_crc,
         });
     }
-    if index_offset < LTX_HEADER_LEN as u64 {
-        return Err(LtxError::Truncated {
-            context: "index_offset",
-            needed: LTX_HEADER_LEN,
-            actual: index_offset as usize,
-        });
+    if flags != 0 {
+        return Err(LtxError::NonCanonical("header flags"));
+    }
+    if index_offset != frame_offset(page_count, page_size) {
+        return Err(LtxError::NonCanonical("index_offset"));
     }
     Ok(LtxHeader {
         version,
@@ -459,6 +451,13 @@ pub fn decode_ltx_index_tail(
         });
     }
 
+    if tail[4..8] != [0; 4] {
+        return Err(LtxError::NonCanonical("index reserved bytes"));
+    }
+    if index_offset != frame_offset(count as u32, page_size) {
+        return Err(LtxError::NonCanonical("index_offset"));
+    }
+
     let mut entries = Vec::with_capacity(count);
     let mut prev_pgno = 0u32;
     for i in 0..count {
@@ -472,8 +471,12 @@ pub fn decode_ltx_index_tail(
             return Err(LtxError::UnsortedOrDuplicateIndex { prev_pgno, pgno });
         }
         prev_pgno = pgno;
-        let page_kind = PageKind::from_u8(rec[4]).unwrap_or(PageKind::Leaf);
-        let frame_offset = u64::from_le_bytes(rec[8..16].try_into().expect("8-byte slice"));
+        let page_kind =
+            PageKind::from_u8(rec[4]).ok_or(LtxError::NonCanonical("index page_kind"))?;
+        if rec[5..8] != [0; 3] || rec[20..24] != [0; 4] {
+            return Err(LtxError::NonCanonical("index entry padding"));
+        }
+        let frame_offset_raw = u64::from_le_bytes(rec[8..16].try_into().expect("8-byte slice"));
         let frame_len = u32::from_le_bytes(rec[16..20].try_into().expect("4-byte slice"));
         if frame_len != page_size {
             return Err(LtxError::PageSizeMismatch {
@@ -482,28 +485,14 @@ pub fn decode_ltx_index_tail(
                 actual: frame_len as usize,
             });
         }
-        let end_off =
-            frame_offset
-                .checked_add(frame_len as u64)
-                .ok_or(LtxError::OutOfBoundsFrame {
-                    pgno,
-                    offset: frame_offset,
-                    len: frame_len,
-                    limit: index_offset,
-                })?;
-        if frame_offset < LTX_HEADER_LEN as u64 || end_off > index_offset {
-            return Err(LtxError::OutOfBoundsFrame {
-                pgno,
-                offset: frame_offset,
-                len: frame_len,
-                limit: index_offset,
-            });
+        if frame_offset_raw != frame_offset(i as u32, page_size) {
+            return Err(LtxError::NonCanonical("index frame_offset"));
         }
         let frame_crc64 = u64::from_le_bytes(rec[24..32].try_into().expect("8-byte slice"));
         entries.push(LtxIndexEntry {
             pgno,
             page_kind,
-            frame_offset,
+            frame_offset: frame_offset_raw,
             frame_len,
             frame_crc64,
         });
@@ -551,18 +540,16 @@ pub fn decode_ltx_segment(bytes: &[u8]) -> Result<DecodedSegment, LtxError> {
             actual: actual_file_crc,
         });
     }
-    if header.index_offset as usize > bytes.len() {
-        return Err(LtxError::Truncated {
+    let index_start = usize::try_from(header.index_offset)
+        .ok()
+        .filter(|&start| start <= trailer_start)
+        .ok_or(LtxError::Truncated {
             context: "index_offset_oob",
-            needed: header.index_offset as usize,
+            needed: usize::try_from(header.index_offset).unwrap_or(usize::MAX),
             actual: bytes.len(),
-        });
-    }
-    let index = decode_ltx_index_tail(
-        &bytes[header.index_offset as usize..],
-        header.index_offset,
-        header.page_size,
-    )?;
+        })?;
+    let index =
+        decode_ltx_index_tail(&bytes[index_start..], header.index_offset, header.page_size)?;
     if index.len() != header.page_count as usize {
         return Err(LtxError::Truncated {
             context: "page_count_mismatch",
@@ -577,6 +564,9 @@ pub fn decode_ltx_segment(bytes: &[u8]) -> Result<DecodedSegment, LtxError> {
         let end = start + entry.frame_len as usize;
         let slice = &bytes[start..end];
         verify_frame_checksum(slice, entry.frame_crc64)?;
+        if entry.page_kind != PageKind::classify(entry.pgno, slice) {
+            return Err(LtxError::NonCanonical("index page_kind"));
+        }
         pages.insert(entry.pgno, slice.to_vec());
     }
     Ok(DecodedSegment {
@@ -649,5 +639,126 @@ mod tests {
             let _ = decode_ltx_index_tail(&junk, 64, 4096);
             let _ = decode_ltx_segment(&junk);
         }
+    }
+
+    /// Recomputes the header, index, and file checksums so that a test edit
+    /// reaches the structural checks behind them.
+    fn reseal(bytes: &mut [u8]) {
+        let header_crc = crc64(&bytes[..56]);
+        bytes[56..64].copy_from_slice(&header_crc.to_le_bytes());
+        let index_offset = u64::from_le_bytes(bytes[48..56].try_into().unwrap()) as usize;
+        let index_crc_at = bytes.len() - LTX_TRAILER_LEN - 8;
+        let index_crc = crc64(&bytes[index_offset..index_crc_at]);
+        bytes[index_crc_at..index_crc_at + 8].copy_from_slice(&index_crc.to_le_bytes());
+        let file_crc_at = bytes.len() - 8;
+        let file_crc = crc64(&bytes[..file_crc_at]);
+        bytes[file_crc_at..].copy_from_slice(&file_crc.to_le_bytes());
+    }
+
+    fn two_page_segment() -> EncodedSegment {
+        let mut pages = BTreeMap::new();
+        let mut interior = vec![0x33; 512];
+        interior[0] = 0x05;
+        pages.insert(2, interior);
+        pages.insert(4, vec![0x0d; 512]);
+        encode_ltx_segment(512, 3, 4, 1, 4, &pages).unwrap()
+    }
+
+    fn assert_non_canonical(bytes: &[u8], field: &str) {
+        match decode_ltx_segment(bytes) {
+            Err(LtxError::NonCanonical(got)) => assert_eq!(got, field),
+            other => panic!("expected NonCanonical({field}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resealed_segment_still_decodes() {
+        let enc = two_page_segment();
+        let mut bytes = enc.bytes.clone();
+        reseal(&mut bytes);
+        assert_eq!(bytes, enc.bytes);
+        decode_ltx_segment(&bytes).unwrap();
+    }
+
+    #[test]
+    fn nonzero_header_flags_are_rejected() {
+        let mut bytes = two_page_segment().bytes;
+        bytes[10] = 1;
+        reseal(&mut bytes);
+        assert_non_canonical(&bytes, "header flags");
+    }
+
+    #[test]
+    fn index_offset_must_follow_the_last_frame() {
+        let enc = two_page_segment();
+        // Moves the index one frame later, leaving a gap the index never names.
+        let mut bytes = enc.bytes[..enc.header.index_offset as usize].to_vec();
+        bytes.extend_from_slice(&[0x0d; 512]);
+        bytes.extend_from_slice(&enc.bytes[enc.header.index_offset as usize..]);
+        let moved = enc.header.index_offset + 512;
+        bytes[48..56].copy_from_slice(&moved.to_le_bytes());
+        reseal(&mut bytes);
+        assert_non_canonical(&bytes, "index_offset");
+    }
+
+    #[test]
+    fn index_reserved_and_padding_bytes_must_be_zero() {
+        let enc = two_page_segment();
+        let idx = enc.header.index_offset as usize;
+        for (pos, field) in [
+            (idx + 4, "index reserved bytes"),
+            (idx + 8 + 5, "index entry padding"),
+            (idx + 8 + 21, "index entry padding"),
+        ] {
+            let mut bytes = enc.bytes.clone();
+            bytes[pos] = 0xff;
+            reseal(&mut bytes);
+            assert_non_canonical(&bytes, field);
+        }
+    }
+
+    #[test]
+    fn unknown_or_wrong_page_kind_is_rejected() {
+        let enc = two_page_segment();
+        let kind_at = enc.header.index_offset as usize + 8 + 4;
+        for kind in [0u8, 4, 0xff, PageKind::Leaf as u8, PageKind::Header as u8] {
+            let mut bytes = enc.bytes.clone();
+            bytes[kind_at] = kind;
+            reseal(&mut bytes);
+            assert_non_canonical(&bytes, "index page_kind");
+        }
+    }
+
+    #[test]
+    fn frames_out_of_slot_order_are_rejected() {
+        let enc = two_page_segment();
+        let idx = enc.header.index_offset as usize;
+        // Swaps the two frame offsets: both frames stay in bounds, but the
+        // first index entry no longer names the first slot.
+        let first = idx + 8 + 8;
+        let second = first + LTX_INDEX_ENTRY_LEN;
+        let mut bytes = enc.bytes.clone();
+        let a: [u8; 8] = bytes[first..first + 8].try_into().unwrap();
+        let b: [u8; 8] = bytes[second..second + 8].try_into().unwrap();
+        bytes[first..first + 8].copy_from_slice(&b);
+        bytes[second..second + 8].copy_from_slice(&a);
+        reseal(&mut bytes);
+        assert_non_canonical(&bytes, "index frame_offset");
+    }
+
+    #[test]
+    fn huge_index_offset_is_rejected_without_truncating_casts() {
+        let mut bytes = two_page_segment().bytes;
+        bytes[48..56].copy_from_slice(&(u64::MAX - 7).to_le_bytes());
+        reseal_header_and_file(&mut bytes);
+        assert!(decode_ltx_segment(&bytes).is_err());
+    }
+
+    fn reseal_header_and_file(bytes: &mut [u8]) {
+        let header_crc = crc64(&bytes[..56]);
+        bytes[56..64].copy_from_slice(&header_crc.to_le_bytes());
+        let file_crc_at = bytes.len() - 8;
+        let file_crc = crc64(&bytes[..file_crc_at]);
+        bytes[file_crc_at..].copy_from_slice(&file_crc.to_le_bytes());
     }
 }
