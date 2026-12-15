@@ -747,6 +747,49 @@ fn views_and_triggers_cannot_call_branch_control_functions() {
 }
 
 #[test]
+fn sql_for_another_branch_fails_inside_an_open_transaction() {
+    let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
+    let adapter = SyncAsAsyncStore(&*store);
+    let mut db = LtxDatabase::open_sync(
+        "open-tx.db",
+        make_cfg("node-o", "tenant1", 64),
+        Arc::clone(&store),
+        "main",
+        1_000,
+    )
+    .unwrap();
+    let count = |db: &mut LtxDatabase, branch: &str| {
+        poll_immediate(db.execute_async(
+            &adapter,
+            Some(branch),
+            None,
+            "SELECT count(*) FROM t",
+            1_100,
+        ))
+        .unwrap()
+        .rows
+    };
+    db.execute_sync(
+        "CREATE TABLE t (x); SELECT ltx_create_branch('feat', 'main');",
+        1_010,
+    )
+    .unwrap();
+    db.execute_sync("BEGIN; INSERT INTO t VALUES (1);", 1_020)
+        .unwrap();
+    poll_immediate(db.execute_async(
+        &adapter,
+        Some("feat"),
+        None,
+        "INSERT INTO t VALUES (2)",
+        1_030,
+    ))
+    .expect_err("the open transaction is on main");
+    db.execute_sync("COMMIT;", 1_040).unwrap();
+    assert_eq!(count(&mut db, "main"), [[SqlValue::Integer(1)]]);
+    assert_eq!(count(&mut db, "feat"), [[SqlValue::Integer(0)]]);
+}
+
+#[test]
 fn commit_fails_when_the_branch_moved_after_the_transaction_read_it() {
     let store = Arc::new(MemObjectStore::new());
     let adapter = SyncAsAsyncStore(&*store);

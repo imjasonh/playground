@@ -893,13 +893,14 @@ impl LtxDatabase {
         }
 
         let db = self.ensure_conn_opened(&desired_branch)?;
-        if let Some(explicit_branch) = target_branch {
-            let cur = self.current_conn_branch()?;
-            if cur != explicit_branch && sqlite_in_autocommit(db) {
-                let switch_sql = format!("PRAGMA ltx_branch = '{}';", explicit_branch);
-                exec_raw_step_multi(db, &switch_sql)
-                    .map_err(|(code, message)| EngineError::Sqlite { code, message })?;
+        if target_branch.is_some() && self.current_conn_branch()? != desired_branch {
+            if !sqlite_in_autocommit(db) {
+                return Err(EngineError::InvalidArgument(format!(
+                    "a transaction is open on another branch; end it before running SQL on '{desired_branch}'"
+                )));
             }
+            exec_raw_step_multi(db, &format!("PRAGMA ltx_branch = '{desired_branch}';"))
+                .map_err(|(code, message)| EngineError::Sqlite { code, message })?;
         }
 
         // If we are outside an active transaction and the branch or its head manifest changed
