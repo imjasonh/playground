@@ -35,6 +35,7 @@ whbiab = { path = "../wehadababyitsaboy/rust", optional = true }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+rusqlite = "0.32"
 tempfile = "3"
 
 [lints.rust]
