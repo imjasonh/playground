@@ -1176,7 +1176,7 @@ unsafe extern "C" fn temp_read(
         return ffi::SQLITE_OK;
     }
     let amt = i_amt as usize;
-    let off = i_ofst as usize;
+    let off = usize::try_from(i_ofst).unwrap_or(usize::MAX);
     // SAFETY: Writable output buffer provided by SQLite.
     let dst = unsafe { std::slice::from_raw_parts_mut(z_buf as *mut u8, amt) };
     // SAFETY: SQLite passes a file that `vfs_open` initialized.
@@ -1206,17 +1206,22 @@ unsafe extern "C" fn temp_write(
         return ffi::SQLITE_OK;
     }
     let amt = i_amt as usize;
-    let off = i_ofst as usize;
+    let Some(end) = usize::try_from(i_ofst)
+        .ok()
+        .and_then(|off| off.checked_add(amt))
+    else {
+        return ffi::SQLITE_FULL;
+    };
     // SAFETY: Readable buffer provided by SQLite.
     let src = unsafe { std::slice::from_raw_parts(z_buf as *const u8, amt) };
     // SAFETY: SQLite passes a file that `vfs_open` initialized.
     let Some(temp) = (unsafe { temp_file(p_file) }) else {
         return ffi::SQLITE_INTERNAL;
     };
-    if off + amt > temp.buf.len() {
-        temp.buf.resize(off + amt, 0);
+    if end > temp.buf.len() {
+        temp.buf.resize(end, 0);
     }
-    temp.buf[off..off + amt].copy_from_slice(src);
+    temp.buf[end - amt..end].copy_from_slice(src);
     ffi::SQLITE_OK
 }
 
@@ -1231,7 +1236,8 @@ unsafe extern "C" fn temp_truncate(
     let Some(temp) = (unsafe { temp_file(p_file) }) else {
         return ffi::SQLITE_INTERNAL;
     };
-    temp.buf.truncate(size as usize);
+    temp.buf
+        .truncate(usize::try_from(size).unwrap_or(usize::MAX));
     ffi::SQLITE_OK
 }
 
