@@ -22,7 +22,7 @@ discover() {
 }
 
 all=$(bash .github/scripts/discover-uatu-apps.sh --all)
-assert_eq "$all" '["ci-substrate","git-k8s","git-server","kube","life-stl","liquid","rails-server"]' \
+assert_eq "$all" '["ci-substrate","git-k8s","git-server","kube","life-stl","liquid","ltx-vfs","rails-server"]' \
   "--all lists every app with a Rust harness, the Go SDK, or the Rust SDK"
 
 assert_eq "$(discover git-server/src/lib.rs)" '["git-server"]' \
@@ -45,7 +45,7 @@ assert_eq "$(discover uatu/rust/src/lib.rs)" '["life-stl"]' \
   "a change in the uatu Rust SDK selects only the Rust SDK apps"
 assert_eq "$(discover uatu/src/sim.rs)" "$all" \
   "a change in uatu/ selects every uatu-enabled codebase"
-assert_eq "$(discover uatu-cf/src/lib.rs)" '["git-server","rails-server"]' \
+assert_eq "$(discover uatu-cf/src/lib.rs)" '["git-server","ltx-vfs","rails-server"]' \
   "a change in uatu-cf/ selects only the Rust harnesses"
 assert_eq "$(discover .github/scripts/test-uatu-app.sh)" "$all" \
   "a change to test-uatu-app.sh selects every uatu-enabled codebase"
