@@ -603,7 +603,11 @@ fn rename_ident(norm: &str, from: &str, to: &str) -> String {
             c => c.len_utf8(),
         };
         let token = &rest[..len];
-        out.push_str(if c != '\'' && token == from { to } else { token });
+        out.push_str(if c != '\'' && token == from {
+            to
+        } else {
+            token
+        });
         rest = &rest[len..];
     }
     out
@@ -627,8 +631,11 @@ fn renamed_column<'a>(
     let from = normalize_sql(&quote_ident(&old.name));
     let to = normalize_sql(&quote_ident(&new.name));
     let rename = |norm: &str| rename_ident(norm, &from, &to);
-    let mut table_constraints: Vec<String> =
-        tgt.table_constraints_norm.iter().map(|c| rename(c)).collect();
+    let mut table_constraints: Vec<String> = tgt
+        .table_constraints_norm
+        .iter()
+        .map(|c| rename(c))
+        .collect();
     table_constraints.sort();
     let unchanged = pairs().all(|(t, s)| {
         t.norm_type == s.norm_type && rename(&t.norm_constraints) == s.norm_constraints
