@@ -100,6 +100,40 @@ impl Engine {
 }
 
 #[test]
+fn shadow_copy_of_a_table_that_views_and_triggers_name() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT); \
+         CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER, legacy TEXT); \
+         CREATE VIEW c_names AS SELECT c.id, p.name FROM c JOIN p ON p.id = c.p_id; \
+         CREATE TRIGGER p_cleanup AFTER DELETE ON p BEGIN DELETE FROM c WHERE p_id = OLD.id; END; \
+         INSERT INTO p VALUES (1, 'one'); INSERT INTO c VALUES (1, 1, 'x'), (2, 1, 'y');",
+    );
+    eng.fork("feat", BranchMode::Cow);
+    eng.ok(
+        "feat",
+        "PRAGMA legacy_alter_table = ON; \
+         CREATE TABLE c_new (id INTEGER PRIMARY KEY, p_id INTEGER); \
+         INSERT INTO c_new SELECT id, p_id FROM c; DROP TABLE c; \
+         ALTER TABLE c_new RENAME TO c; PRAGMA legacy_alter_table = OFF;",
+    );
+    eng.deploy("feat").expect("deploy");
+    assert_eq!(
+        eng.ok("main", "SELECT id, name FROM c_names ORDER BY id"),
+        [
+            [SqlValue::Integer(1), SqlValue::Text("one".into())],
+            [SqlValue::Integer(2), SqlValue::Text("one".into())],
+        ]
+    );
+    eng.ok("main", "DELETE FROM p WHERE id = 1");
+    assert_eq!(
+        eng.ok("main", "SELECT COUNT(*) FROM c"),
+        [[SqlValue::Integer(0)]]
+    );
+}
+
+#[test]
 fn names_that_look_like_internal_ones_are_deployed() {
     let mut eng = Engine::new();
     eng.ok(

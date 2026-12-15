@@ -1920,6 +1920,9 @@ impl LtxDatabase {
             cutover.push_str(ddl.trim().trim_end_matches(';'));
             cutover.push(';');
         }
+        // Legacy rename skips re-parsing the views and triggers that name a
+        // shadowed table, which fail while the table is dropped.
+        cutover.push_str(" PRAGMA legacy_alter_table = ON;");
         for st in &plan.shadow_tables {
             let trg_ins = quote_ident(&format!("_ltx_trg_ins_{}", st.table_name));
             let trg_upd = quote_ident(&format!("_ltx_trg_upd_{}", st.table_name));
@@ -1934,6 +1937,7 @@ impl LtxDatabase {
                   ALTER TABLE {q_shd} RENAME TO {q_tbl};"
             ));
         }
+        cutover.push_str(" PRAGMA legacy_alter_table = OFF;");
         for ddl in &plan.direct_post_ddl {
             cutover.push(' ');
             cutover.push_str(ddl.trim().trim_end_matches(';'));
