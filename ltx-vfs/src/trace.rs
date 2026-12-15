@@ -198,6 +198,19 @@ pub struct QueryAttributes {
     pub error: Option<String>,
 }
 
+/// Restores the context a query replaced, also when its future is dropped
+/// before it finishes.
+struct CurrentGuard<'a> {
+    scope: &'a TraceScope,
+    previous: Option<TraceContext>,
+}
+
+impl Drop for CurrentGuard<'_> {
+    fn drop(&mut self) {
+        self.scope.replace(self.previous.take());
+    }
+}
+
 /// Runs queries inside a span. Times come from the clock in the node's
 /// [`crate::metrics::Telemetry`]; without one, the span starts and ends at
 /// the query's `now_ms`.
@@ -246,9 +259,12 @@ impl QueryTracer {
         let context = self.scope.start(parent);
         let requests_before = self.scope.requests();
         let start_micros = self.now_micros(now_ms);
-        let previous = self.scope.replace(Some(context));
+        let current = CurrentGuard {
+            scope: &self.scope,
+            previous: self.scope.replace(Some(context)),
+        };
         let result = db.execute_async(store, branch, min_txid, sql, now_ms).await;
-        self.scope.replace(previous);
+        drop(current);
         let end_micros = self.now_micros(now_ms).max(start_micros);
 
         let mut attributes = QueryAttributes {
@@ -289,6 +305,7 @@ mod tests {
     use crate::auth::NoAuth;
     use crate::metrics::Telemetry;
     use crate::store::poll_immediate;
+    use crate::store::BoxFuture;
     use crate::store::CasWriteOutcome;
     use crate::store::MemObjectStore;
     use crate::store::ObjectMeta;
@@ -297,8 +314,11 @@ mod tests {
     use crate::store::StoredObjectOpt;
     use crate::store::SyncAsAsyncStore;
     use crate::store::SyncObjectStore;
+    use std::future::Future;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Waker;
 
     /// A store that authorizes each operation like an HTTP store and keeps
     /// the `traceparent` header it would have sent.
@@ -354,6 +374,50 @@ mod tests {
         fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
             self.send(HttpMethod::Get, prefix);
             self.inner.list_prefix(prefix)
+        }
+    }
+
+    /// A store whose requests never finish.
+    struct PendingStore;
+
+    impl AsyncObjectStore for PendingStore {
+        fn get_with_meta<'a>(
+            &'a self,
+            _key: &'a str,
+        ) -> BoxFuture<'a, Result<StoredObjectOpt, StoreError>> {
+            Box::pin(std::future::pending())
+        }
+        fn get_range<'a>(
+            &'a self,
+            _key: &'a str,
+            _offset: u64,
+            _len: u64,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+            Box::pin(std::future::pending())
+        }
+        fn head<'a>(
+            &'a self,
+            _key: &'a str,
+        ) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>> {
+            Box::pin(std::future::pending())
+        }
+        fn put_conditional<'a>(
+            &'a self,
+            _key: &'a str,
+            _data: Vec<u8>,
+            _condition: PutCondition,
+            _now_ms: i64,
+        ) -> BoxFuture<'a, Result<CasWriteOutcome, StoreError>> {
+            Box::pin(std::future::pending())
+        }
+        fn delete<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+            Box::pin(std::future::pending())
+        }
+        fn list_prefix<'a>(
+            &'a self,
+            _prefix: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<ObjectMeta>, StoreError>> {
+            Box::pin(std::future::pending())
         }
     }
 
@@ -495,6 +559,28 @@ mod tests {
         assert!(stale.attributes.error.is_some());
         let json = serde_json::to_value(&stale).unwrap();
         assert_eq!(json["attributes"]["min_txid"], committed + 10);
+    }
+
+    #[test]
+    fn a_dropped_query_restores_the_scope() {
+        let scope = TraceScope::new(5);
+        let cfg = NodeConfig::default();
+        let tracer = QueryTracer::new(&cfg, scope.clone());
+        let mut db = LtxDatabase::new_sans_io("dropped.db", cfg, 1);
+        let mut query = Box::pin(tracer.execute(
+            &mut db,
+            &PendingStore,
+            None,
+            Some("main"),
+            None,
+            "SELECT 1",
+            1,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(query.as_mut().poll(&mut cx).is_pending());
+        assert!(scope.current().is_some());
+        drop(query);
+        assert_eq!(scope.current(), None);
     }
 
     #[test]
