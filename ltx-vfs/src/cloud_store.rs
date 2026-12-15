@@ -433,6 +433,15 @@ pub(crate) fn range_header(offset: u64, len: u64) -> String {
     format!("bytes={offset}-{end}")
 }
 
+/// Returns `None` for a 404 and an error for any other failure status.
+fn found(op: &str, resp: HttpResponse) -> Result<Option<HttpResponse>, StoreError> {
+    match resp.status {
+        404 => Ok(None),
+        _ if resp.is_success() => Ok(Some(resp)),
+        status => Err(classify_http_error(op, status, &resp.body)),
+    }
+}
+
 /// Reads the answer to a GET with a [`range_header`]. A server or proxy that
 /// ignores `Range` answers 200 with the whole object, so the range is cut
 /// from it here.
@@ -443,7 +452,6 @@ fn range_body(
     len: u64,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     match resp.status {
-        404 => Ok(None),
         416 => Ok(Some(Vec::new())),
         200 => {
             let mut body = resp.body;
@@ -454,8 +462,7 @@ fn range_body(
             body.drain(..start);
             Ok(Some(body))
         }
-        _ if resp.is_success() => Ok(Some(resp.body)),
-        status => Err(classify_http_error(op, status, &resp.body)),
+        _ => Ok(found(op, resp)?.map(|r| r.body)),
     }
 }
 
@@ -559,9 +566,7 @@ pub struct GcsConfig {
 
 impl GcsConfig {
     pub fn new(bucket: impl Into<String>, prefix: impl Into<String>) -> Self {
-        let endpoint = std::env::var("STORAGE_EMULATOR_HOST")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        let endpoint = gcs_emulator_host()
             .map(|h| {
                 if h.starts_with("http://") || h.starts_with("https://") {
                     h
@@ -621,15 +626,16 @@ struct GcsListResponse {
 /// Returns [`NoAuth`] when `STORAGE_EMULATOR_HOST` is set, otherwise
 /// [`GcsAdcAuth::from_env`].
 pub(crate) fn gcs_auth_from_env() -> Arc<dyn AuthProvider> {
-    let emulator = std::env::var("STORAGE_EMULATOR_HOST")
+    match gcs_emulator_host() {
+        Some(_) => Arc::new(NoAuth),
+        None => Arc::new(GcsAdcAuth::from_env()),
+    }
+}
+
+fn gcs_emulator_host() -> Option<String> {
+    std::env::var("STORAGE_EMULATOR_HOST")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .is_some();
-    if emulator {
-        Arc::new(NoAuth)
-    } else {
-        Arc::new(GcsAdcAuth::from_env())
-    }
 }
 
 impl GcsStore<UreqTransport> {
@@ -701,15 +707,10 @@ impl<T: HttpTransport> GcsStore<T> {
     ) -> Result<Option<(Vec<u8>, ObjectMeta)>, StoreError> {
         let full = join_prefix(&self.cfg.prefix, key);
         let url = self.object_url(&full, Some("alt=media"));
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Get, url))
-            .await?;
-        if resp.status == 404 {
+        let req = SignableRequest::new(HttpMethod::Get, url);
+        let Some(resp) = found("GCS GET", self.send(req).await?)? else {
             return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("GCS GET", resp.status, &resp.body));
-        }
+        };
         let etag = Self::generation_header(&resp).unwrap_or_else(|| "0".to_string());
         let meta = ObjectMeta {
             key: key.to_string(),
@@ -739,15 +740,10 @@ impl<T: HttpTransport> GcsStore<T> {
     async fn op_head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
         let full = join_prefix(&self.cfg.prefix, key);
         let url = self.object_url(&full, None);
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Get, url))
-            .await?;
-        if resp.status == 404 {
+        let req = SignableRequest::new(HttpMethod::Get, url);
+        let Some(resp) = found("GCS HEAD", self.send(req).await?)? else {
             return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("GCS HEAD", resp.status, &resp.body));
-        }
+        };
         let res: GcsObjectResource = serde_json::from_slice(&resp.body)
             .map_err(|e| StoreError::Permanent(format!("GCS metadata JSON parse: {e}")))?;
         Ok(Some(self.resource_to_meta(res)))
@@ -802,13 +798,8 @@ impl<T: HttpTransport> GcsStore<T> {
     async fn op_delete(&self, key: &str) -> Result<(), StoreError> {
         let full = join_prefix(&self.cfg.prefix, key);
         let url = self.object_url(&full, None);
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Delete, url))
-            .await?;
-        if resp.status == 404 || resp.is_success() {
-            return Ok(());
-        }
-        Err(classify_http_error("GCS DELETE", resp.status, &resp.body))
+        let req = SignableRequest::new(HttpMethod::Delete, url);
+        found("GCS DELETE", self.send(req).await?).map(drop)
     }
 
     async fn op_list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
@@ -959,15 +950,10 @@ impl<T: HttpTransport> S3Store<T> {
         &self,
         key: &str,
     ) -> Result<Option<(Vec<u8>, ObjectMeta)>, StoreError> {
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Get, self.object_url(key)))
-            .await?;
-        if resp.status == 404 {
+        let req = SignableRequest::new(HttpMethod::Get, self.object_url(key));
+        let Some(resp) = found("S3 GET", self.send(req).await?)? else {
             return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("S3 GET", resp.status, &resp.body));
-        }
+        };
         let meta = ObjectMeta {
             key: key.to_string(),
             etag: resp.etag().unwrap_or_default(),
@@ -992,15 +978,10 @@ impl<T: HttpTransport> S3Store<T> {
     }
 
     async fn op_head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Head, self.object_url(key)))
-            .await?;
-        if resp.status == 404 {
+        let req = SignableRequest::new(HttpMethod::Head, self.object_url(key));
+        let Some(resp) = found("S3 HEAD", self.send(req).await?)? else {
             return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("S3 HEAD", resp.status, &resp.body));
-        }
+        };
         let size = resp
             .header("content-length")
             .and_then(|s| s.parse::<u64>().ok())
@@ -1047,16 +1028,8 @@ impl<T: HttpTransport> S3Store<T> {
     }
 
     async fn op_delete(&self, key: &str) -> Result<(), StoreError> {
-        let resp = self
-            .send(SignableRequest::new(
-                HttpMethod::Delete,
-                self.object_url(key),
-            ))
-            .await?;
-        if resp.status == 404 || resp.is_success() {
-            return Ok(());
-        }
-        Err(classify_http_error("S3 DELETE", resp.status, &resp.body))
+        let req = SignableRequest::new(HttpMethod::Delete, self.object_url(key));
+        found("S3 DELETE", self.send(req).await?).map(drop)
     }
 
     async fn op_list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
