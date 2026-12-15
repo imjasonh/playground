@@ -132,11 +132,15 @@ impl Tier2RingSlab {
             )
         })?;
         let header = file_header(slot_count, page_capacity);
-        let reuse = file.metadata()?.len() == file_bytes as u64 && read_header(&file)? == header;
+        let mut stored = [0u8; 32];
+        let reuse = file.metadata()?.len() == file_bytes as u64 && {
+            file.read_exact_at(&mut stored, 0)?;
+            stored == header
+        };
         if !reuse {
             file.set_len(0)?;
             file.set_len(file_bytes as u64)?;
-            write_header(&file, &header)?;
+            file.write_all_at(&header, 0)?;
         }
 
         let map = MmapRaw::map_raw(&file)?;
@@ -399,16 +403,6 @@ fn file_header(slot_count: usize, page_capacity: usize) -> [u8; 32] {
     let crc = crc64(&header[..24]);
     header[24..].copy_from_slice(&crc.to_le_bytes());
     header
-}
-
-fn read_header(file: &File) -> io::Result<[u8; 32]> {
-    let mut header = [0u8; 32];
-    file.read_exact_at(&mut header, 0)?;
-    Ok(header)
-}
-
-fn write_header(file: &File, header: &[u8; 32]) -> io::Result<()> {
-    file.write_all_at(header, 0)
 }
 
 fn slot_header_crc(generation: u64, key_hash: u64, len_magic: u64, page_crc: u64) -> u64 {
