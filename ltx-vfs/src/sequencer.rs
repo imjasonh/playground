@@ -1,7 +1,6 @@
 //! Sans-I/O write sequencer, ETag CAS lease/epoch fencer, cold range hydrator,
 //! non-destructive leveled compactor, and reference-pinned mark-and-sweep GC.
 
-use crate::cache::EngineMetrics;
 use crate::cache::FrameKey;
 use crate::cache::Tier1Arena;
 use crate::cache::Tier2SlabCache;
@@ -12,6 +11,13 @@ use crate::ltx::verify_frame_checksum;
 use crate::ltx::LtxError;
 use crate::ltx::LtxIndexEntry;
 use crate::ltx::DEFAULT_PAGE_SIZE;
+use crate::metrics::CacheTier;
+use crate::metrics::Counter;
+use crate::metrics::Gauge;
+use crate::metrics::Labels;
+use crate::metrics::Latency;
+use crate::metrics::NodeMetrics;
+use crate::metrics::Telemetry;
 use crate::pagemap::decode_metadata;
 use crate::pagemap::encode_metadata;
 use crate::pagemap::validate_branch_name;
@@ -228,6 +234,8 @@ pub struct NodeConfig {
     /// Base URL that this node writes into the leases it holds, so other nodes
     /// can forward writes to it.
     pub advertise_url: Option<String>,
+    /// Sink and clock that receive this node's metrics.
+    pub telemetry: Telemetry,
 }
 
 impl Default for NodeConfig {
@@ -243,6 +251,7 @@ impl Default for NodeConfig {
             gc_grace_ms: DEFAULT_GC_GRACE_MS,
             prefetch_max_bytes: crate::pagemap::DEFAULT_PREFETCH_MAX_BYTES,
             advertise_url: None,
+            telemetry: Telemetry::default(),
         }
     }
 }
@@ -253,7 +262,7 @@ pub struct NodeEngine {
     pub keys: DbKeys,
     pub tier1: Tier1Arena,
     pub tier2: Tier2SlabCache,
-    pub metrics: EngineMetrics,
+    pub metrics: NodeMetrics,
     manifest_cache: BTreeMap<String, Manifest>,
     index_cache: BTreeMap<String, Vec<LtxIndexEntry>>,
     pagemap_cache: BTreeMap<(String, Option<u64>), Arc<PageMap>>,
@@ -266,12 +275,13 @@ impl NodeEngine {
         let keys = DbKeys::new(cfg.db_id.clone());
         let tier1 = Tier1Arena::new(cfg.page_size, cfg.tier1_frames);
         let tier2 = Tier2SlabCache::new(cfg.tier2_bytes);
+        let metrics = NodeMetrics::new(cfg.telemetry.clone());
         Self {
             cfg,
             keys,
             tier1,
             tier2,
-            metrics: EngineMetrics::default(),
+            metrics,
             manifest_cache: BTreeMap::new(),
             index_cache: BTreeMap::new(),
             pagemap_cache: BTreeMap::new(),
@@ -349,7 +359,7 @@ impl NodeEngine {
         let full = self.keys.full_key(manifest_rel);
         let read = read_metadata::<Manifest, S>(store, &full).await;
         if matches!(read, Err(SequencerError::CorruptMetadata(_))) {
-            self.metrics.ltx_checksum_failures_total += 1;
+            self.metrics.add(Counter::ChecksumFailures, Labels::NONE, 1);
         }
         let Some((manifest, _)) = read? else {
             return Err(SequencerError::CorruptMetadata(format!(
@@ -374,7 +384,7 @@ impl NodeEngine {
         let ref_key = self.keys.ref_key(branch);
         let read = read_metadata::<BranchRef, S>(store, &ref_key).await;
         if matches!(read, Err(SequencerError::CorruptMetadata(_))) {
-            self.metrics.ltx_checksum_failures_total += 1;
+            self.metrics.add(Counter::ChecksumFailures, Labels::NONE, 1);
         }
         let Some((branch_ref, ref_meta)) = read? else {
             if branch == "main" && snapshot_txid.is_none() {
@@ -405,8 +415,10 @@ impl NodeEngine {
             .build_pagemap_for_manifest(store, &branch_ref.head_manifest, snapshot_txid)
             .await?;
         let manifest = self.load_manifest(store, &branch_ref.head_manifest).await?;
-        self.metrics.compaction_l0_segment_count =
-            manifest.segments.iter().filter(|s| s.level == 0).count() as u64;
+        self.metrics.set(
+            Gauge::L0Segments,
+            manifest.segments.iter().filter(|s| s.level == 0).count() as u64,
+        );
 
         Ok(BranchState {
             branch: branch.to_string(),
@@ -456,7 +468,7 @@ impl NodeEngine {
                 ) {
                     Ok(entries) => entries,
                     Err(e) => {
-                        self.metrics.ltx_checksum_failures_total += 1;
+                        self.metrics.add(Counter::ChecksumFailures, Labels::NONE, 1);
                         return Err(SequencerError::Ltx(e));
                     }
                 };
@@ -478,6 +490,7 @@ impl NodeEngine {
         plan: &PrefetchPlan,
     ) -> Result<Vec<(u32, Vec<u8>)>, SequencerError> {
         let full_seg = self.keys.full_key(&plan.segment_key);
+        let fetch_started = self.metrics.start_timer();
         let Some(range_bytes) = store
             .get_range(&full_seg, plan.start_offset, plan.total_len as u64)
             .await?
@@ -494,14 +507,21 @@ impl NodeEngine {
             }));
         }
 
-        self.metrics.vfs_reads_t3_origin += 1;
-        self.metrics.vfs_prefetch_bytes_fetched += plan.total_len as u64;
+        self.metrics
+            .observe_since(Latency::Tier3Fetch, Labels::NONE, fetch_started);
+        self.metrics
+            .add(Counter::PageReads, Labels::tier(CacheTier::Origin), 1);
+        self.metrics.add(
+            Counter::PrefetchBytesFetched,
+            Labels::NONE,
+            plan.total_len as u64,
+        );
 
         let mut out = Vec::with_capacity(plan.pages.len());
         for p in &plan.pages {
             let slice = &range_bytes[p.rel_offset..p.rel_offset + p.len];
             if let Err(e) = verify_frame_checksum(slice, p.frame_crc64) {
-                self.metrics.ltx_checksum_failures_total += 1;
+                self.metrics.add(Counter::ChecksumFailures, Labels::NONE, 1);
                 return Err(SequencerError::Ltx(e));
             }
             let fk = FrameKey::new(Arc::clone(&plan.segment_key), p.pgno);
@@ -592,7 +612,8 @@ impl NodeEngine {
             .await?
         {
             CasWriteOutcome::Committed(_) => {
-                self.metrics.leader_lease_acquisitions_total += 1;
+                self.metrics
+                    .add(Counter::LeaseAcquisitions, Labels::NONE, 1);
                 let epoch = next_doc.epoch;
                 self.leases.insert(branch.to_string(), next_doc);
                 Ok(epoch)
@@ -616,12 +637,14 @@ impl NodeEngine {
         pre_deploy: PreDeployPin,
         now_ms: i64,
     ) -> Result<BranchState, SequencerError> {
+        let commit_started = self.metrics.start_timer();
         let branch = &state.branch;
         // The ref CAS below only catches a commit that lands after `state` was
         // read. A commit that landed between the transaction's snapshot and
         // `state` would have its pages overwritten by this batch's older images.
         if batch.base_head() != state.head_manifest() {
-            self.metrics.sequencer_manifest_cas_conflicts_total += 1;
+            self.metrics
+                .add(Counter::ManifestCasConflicts, Labels::NONE, 1);
             return Err(SequencerError::CasConflict(format!(
                 "branch '{branch}' moved from {} to {} after the transaction read it",
                 batch.base_head().unwrap_or("no commits"),
@@ -632,7 +655,7 @@ impl NodeEngine {
             .ensure_lease(store, branch, state.manifest.epoch, now_ms)
             .await?;
         if state.manifest.epoch > epoch {
-            self.metrics.leader_fenced_demotions_total += 1;
+            self.metrics.add(Counter::FencedDemotions, Labels::NONE, 1);
             self.leases.remove(branch);
             return Err(SequencerError::Fenced {
                 branch: branch.clone(),
@@ -765,15 +788,29 @@ impl NodeEngine {
                 self.pagemap_cache
                     .insert((manifest_rel, None), Arc::clone(&arc_pm));
 
-                self.metrics.sequencer_batches_flushed += 1;
-                self.metrics.sequencer_batch_tx_total += tx_span;
-                self.metrics.sequencer_dirty_pages_in += batch.total_dirty_writes();
-                self.metrics.sequencer_unique_pages_written += batch.unique_dirty_pages() as u64;
-                self.metrics.compaction_l0_segment_count = new_manifest
-                    .segments
-                    .iter()
-                    .filter(|s| s.level == 0)
-                    .count() as u64;
+                self.metrics.add(Counter::BatchesFlushed, Labels::NONE, 1);
+                self.metrics
+                    .add(Counter::BatchTransactions, Labels::NONE, tx_span);
+                self.metrics.add(
+                    Counter::DirtyPagesIn,
+                    Labels::NONE,
+                    batch.total_dirty_writes(),
+                );
+                self.metrics.add(
+                    Counter::UniquePagesWritten,
+                    Labels::NONE,
+                    batch.unique_dirty_pages() as u64,
+                );
+                self.metrics.set(
+                    Gauge::L0Segments,
+                    new_manifest
+                        .segments
+                        .iter()
+                        .filter(|s| s.level == 0)
+                        .count() as u64,
+                );
+                self.metrics
+                    .observe_since(Latency::Commit, Labels::NONE, commit_started);
 
                 Ok(BranchState {
                     branch: branch.clone(),
@@ -784,11 +821,12 @@ impl NodeEngine {
                 })
             }
             CasWriteOutcome::PreconditionFailed { .. } => {
-                self.metrics.sequencer_manifest_cas_conflicts_total += 1;
+                self.metrics
+                    .add(Counter::ManifestCasConflicts, Labels::NONE, 1);
                 // Check if a newer leader advanced the branch epoch and fence immediately.
                 if let Ok(latest) = self.resolve_branch(store, branch, None, now_ms).await {
                     if latest.manifest.epoch > epoch {
-                        self.metrics.leader_fenced_demotions_total += 1;
+                        self.metrics.add(Counter::FencedDemotions, Labels::NONE, 1);
                         self.leases.remove(branch);
                         return Err(SequencerError::Fenced {
                             branch: branch.clone(),
@@ -869,7 +907,7 @@ impl NodeEngine {
             let decoded = match decode_ltx_segment(&raw) {
                 Ok(d) => d,
                 Err(e) => {
-                    self.metrics.ltx_checksum_failures_total += 1;
+                    self.metrics.add(Counter::ChecksumFailures, Labels::NONE, 1);
                     return Err(SequencerError::Ltx(e));
                 }
             };
@@ -952,11 +990,12 @@ impl NodeEngine {
             CasWriteOutcome::Committed(_) => {
                 self.index_cache.insert(merged_rel, encoded.index);
                 self.manifest_cache.insert(manifest_rel, new_manifest);
-                self.metrics.compaction_runs_total += 1;
+                self.metrics.add(Counter::CompactionRuns, Labels::NONE, 1);
                 Ok(true)
             }
             CasWriteOutcome::PreconditionFailed { .. } => {
-                self.metrics.sequencer_manifest_cas_conflicts_total += 1;
+                self.metrics
+                    .add(Counter::ManifestCasConflicts, Labels::NONE, 1);
                 Ok(false)
             }
         }
@@ -1248,8 +1287,12 @@ impl NodeEngine {
         if self.ensure_gc_lock_held(store).await.is_ok() {
             let _ = store.delete(&lock_key).await;
         }
-        self.metrics.gc_sweeps_total += 1;
-        self.metrics.gc_deleted_segments_total += deleted_segments.len() as u64;
+        self.metrics.add(Counter::GcSweeps, Labels::NONE, 1);
+        self.metrics.add(
+            Counter::GcDeletedSegments,
+            Labels::NONE,
+            deleted_segments.len() as u64,
+        );
 
         Ok(GcReport {
             expired_branches,

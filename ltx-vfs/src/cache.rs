@@ -2,6 +2,8 @@
 //! warm local slab cache, and zero-allocation engine telemetry counters.
 
 use crate::ltx::PageKind;
+use crate::metrics::LatencyHistogram;
+use crate::metrics::StoreRequestCounts;
 use serde::Deserialize;
 use serde::Serialize;
 use std::alloc::alloc_zeroed;
@@ -431,6 +433,14 @@ pub struct EngineMetrics {
     pub gc_sweeps_total: u64,
     pub gc_deleted_segments_total: u64,
     pub ltx_checksum_failures_total: u64,
+    #[serde(default)]
+    pub store_requests: StoreRequestCounts,
+    #[serde(default)]
+    pub commit_latency: LatencyHistogram,
+    #[serde(default)]
+    pub tier3_fetch_latency: LatencyHistogram,
+    #[serde(default)]
+    pub store_request_latency: LatencyHistogram,
 }
 
 impl EngineMetrics {

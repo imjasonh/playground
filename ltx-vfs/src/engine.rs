@@ -4,6 +4,7 @@
 
 use crate::cache::EngineMetrics;
 use crate::cache::FrameKey;
+use crate::metrics::Telemetry;
 use crate::pagemap::encode_metadata;
 use crate::pagemap::validate_branch_name;
 use crate::pagemap::BranchRef;
@@ -556,7 +557,15 @@ impl LtxDatabase {
             .expect("SharedVfsContext mutex")
             .node
             .metrics
+            .local()
             .clone()
+    }
+
+    /// Replaces the metrics sink and clock of this database's node.
+    pub fn set_telemetry(&self, telemetry: Telemetry) {
+        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+        g.node.cfg.telemetry = telemetry.clone();
+        g.node.metrics.set_telemetry(telemetry);
     }
 
     pub fn active_xfetch_borrows(&self) -> usize {
