@@ -37,6 +37,21 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
+/// What a segment's key says about it: its branch, its compaction level, the
+/// transaction IDs it covers, and the epoch of the leader that wrote it.
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentName<'a> {
+    pub branch: &'a str,
+    pub level: u8,
+    pub min_txid: u64,
+    pub max_txid: u64,
+    pub epoch: u64,
+}
+
+/// How many keys a segment upload tries before it gives up. Each key after the
+/// first has a tag that this node hasn't used before.
+const SEGMENT_KEY_ATTEMPTS: usize = 8;
+
 pub const DEFAULT_LEASE_TTL_MS: i64 = 3_000;
 pub const DEFAULT_GC_GRACE_MS: i64 = 600_000;
 pub const DEFAULT_L0_COMPACT_THRESHOLD: usize = 16;
@@ -146,15 +161,18 @@ impl DbKeys {
         format!("manifests/{tip_txid:09}-e{epoch}-{tag}-{branch}.json")
     }
 
-    pub fn segment_rel(
-        &self,
-        branch: &str,
-        level: u8,
-        min_txid: u64,
-        max_txid: u64,
-        epoch: u64,
-    ) -> String {
-        format!("{branch}/l{level}/{min_txid:09}-{max_txid:09}-e{epoch}.ltx")
+    /// Returns the key of `segment` under `<db_id>/`. `tag` tells apart segments
+    /// with the same branch, level, transaction IDs, and epoch.
+    pub fn segment_rel(&self, segment: &SegmentName<'_>, tag: Option<&str>) -> String {
+        let SegmentName {
+            branch,
+            level,
+            min_txid,
+            max_txid,
+            epoch,
+        } = segment;
+        let tag = tag.map(|t| format!("-{t}")).unwrap_or_default();
+        format!("{branch}/l{level}/{min_txid:09}-{max_txid:09}-e{epoch}{tag}.ltx")
     }
 
     pub fn gc_lock_key(&self) -> String {
@@ -263,6 +281,43 @@ impl NodeEngine {
     fn next_tag(&mut self, prefix: &str) -> String {
         self.manifest_nonce += 1;
         format!("{prefix}{}-{}", self.cfg.node_id, self.manifest_nonce)
+    }
+
+    /// Uploads `bytes` as a segment of `branch` at a key that no object has, and
+    /// returns the key under `<db_id>/`.
+    ///
+    /// A commit that failed after its upload, or an earlier branch with the same
+    /// name, can have left a segment with the same transaction IDs and epoch.
+    /// Writing over that object isn't safe. A GC sweep that listed it as garbage
+    /// would delete the new segment, and a node that cached its pages would go
+    /// on reading them.
+    async fn put_new_segment<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        segment: &SegmentName<'_>,
+        bytes: &[u8],
+        now_ms: i64,
+    ) -> Result<String, SequencerError> {
+        let mut rel = self.keys.segment_rel(segment, None);
+        for _ in 0..SEGMENT_KEY_ATTEMPTS {
+            let outcome = store
+                .put_conditional(
+                    &self.keys.full_key(&rel),
+                    bytes.to_vec(),
+                    PutCondition::IfNoneMatchStar,
+                    now_ms,
+                )
+                .await?;
+            if matches!(outcome, CasWriteOutcome::Committed(_)) {
+                return Ok(rel);
+            }
+            let tag = self.next_tag("r");
+            rel = self.keys.segment_rel(segment, Some(&tag));
+        }
+        Err(SequencerError::CasConflict(format!(
+            "no free key for a segment of branch '{}' after {SEGMENT_KEY_ATTEMPTS} attempts",
+            segment.branch
+        )))
     }
 
     pub fn cached_lease_epoch(&self, branch: &str) -> Option<u64> {
@@ -572,15 +627,15 @@ impl NodeEngine {
 
         if batch.unique_dirty_pages() > 0 {
             let encoded = batch.encode_l0(min_txid, max_txid, epoch)?;
-            let seg_rel = self.keys.segment_rel(branch, 0, min_txid, max_txid, epoch);
-            let seg_full = self.keys.full_key(&seg_rel);
-            store
-                .put_conditional(
-                    &seg_full,
-                    encoded.bytes.clone(),
-                    PutCondition::Unconditional,
-                    now_ms,
-                )
+            let name = SegmentName {
+                branch,
+                level: 0,
+                min_txid,
+                max_txid,
+                epoch,
+            };
+            let seg_rel = self
+                .put_new_segment(store, &name, &encoded.bytes, now_ms)
                 .await?;
 
             let seg_key_arc: Arc<str> = Arc::from(seg_rel.as_str());
@@ -814,19 +869,16 @@ impl NodeEngine {
             state.manifest.db_size_pages,
             &merged_pages,
         )?;
+        let name = SegmentName {
+            branch,
+            level: target_level,
+            min_txid,
+            max_txid,
+            epoch,
+        };
         let merged_rel = self
-            .keys
-            .segment_rel(branch, target_level, min_txid, max_txid, epoch);
-        let merged_full = self.keys.full_key(&merged_rel);
-        store
-            .put_conditional(
-                &merged_full,
-                encoded.bytes.clone(),
-                PutCondition::Unconditional,
-                now_ms,
-            )
+            .put_new_segment(store, &name, &encoded.bytes, now_ms)
             .await?;
-        self.index_cache.insert(merged_rel.clone(), encoded.index);
 
         let merged_keys: BTreeSet<&str> = to_merge.iter().map(|s| s.key.as_str()).collect();
         let mut remaining: Vec<SegmentMeta> = state
@@ -840,7 +892,7 @@ impl NodeEngine {
             level: target_level,
             min_txid,
             max_txid,
-            key: merged_rel,
+            key: merged_rel.clone(),
             bytes: encoded.bytes.len() as u64,
             index_offset: encoded.header.index_offset,
         });
@@ -874,6 +926,7 @@ impl NodeEngine {
             .await?
         {
             CasWriteOutcome::Committed(_) => {
+                self.index_cache.insert(merged_rel, encoded.index);
                 self.manifest_cache.insert(manifest_rel, new_manifest);
                 self.metrics.compaction_runs_total += 1;
                 Ok(true)

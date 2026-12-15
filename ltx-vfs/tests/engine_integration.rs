@@ -808,22 +808,32 @@ fn pages_of_a_failed_commit_are_not_read_after_the_retry_reuses_its_segment_key(
     );
 }
 
-/// Runs before a put reaches the store, with the put's key and condition. An
-/// error fails the put.
-type PutHook<'a> = Box<dyn FnMut(&str, &PutCondition) -> Result<(), StoreError> + 'a>;
+/// A request that changes the store.
+enum Change<'a> {
+    Put {
+        key: &'a str,
+        condition: &'a PutCondition,
+    },
+    Delete {
+        key: &'a str,
+    },
+}
 
-/// A store that calls `before_put` ahead of every put, so a test can run another
-/// node between two requests of one operation.
+/// Runs before a change reaches the store. An error fails the request.
+type ChangeHook<'a> = Box<dyn FnMut(Change<'_>) -> Result<(), StoreError> + 'a>;
+
+/// A store that calls `before_change` ahead of every put and delete, so a test
+/// can run another node between two requests of one operation.
 struct StepStore<'a> {
     inner: &'a MemObjectStore,
-    before_put: RefCell<Option<PutHook<'a>>>,
+    before_change: RefCell<ChangeHook<'a>>,
 }
 
 impl<'a> StepStore<'a> {
-    fn new(inner: &'a MemObjectStore, before_put: PutHook<'a>) -> Self {
+    fn new(inner: &'a MemObjectStore, before_change: ChangeHook<'a>) -> Self {
         Self {
             inner,
-            before_put: RefCell::new(Some(before_put)),
+            before_change: RefCell::new(before_change),
         }
     }
 }
@@ -857,15 +867,20 @@ impl AsyncObjectStore for StepStore<'_> {
         now_ms: i64,
     ) -> BoxFuture<'a, Result<CasWriteOutcome, StoreError>> {
         Box::pin(async move {
-            if let Some(hook) = self.before_put.borrow_mut().as_mut() {
-                hook(key, &condition)?;
-            }
+            let change = Change::Put {
+                key,
+                condition: &condition,
+            };
+            (self.before_change.borrow_mut())(change)?;
             self.inner.put_conditional(key, data, condition, now_ms)
         })
     }
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move { self.inner.delete(key) })
+        Box::pin(async move {
+            (self.before_change.borrow_mut())(Change::Delete { key })?;
+            self.inner.delete(key)
+        })
     }
 
     fn list_prefix<'a>(
@@ -874,6 +889,17 @@ impl AsyncObjectStore for StepStore<'_> {
     ) -> BoxFuture<'a, Result<Vec<ObjectMeta>, StoreError>> {
         Box::pin(async move { self.inner.list_prefix(prefix) })
     }
+}
+
+/// Reports whether `change` is a conditional update of the ref of `feat`.
+fn updates_feat_ref(change: &Change<'_>) -> bool {
+    matches!(
+        change,
+        Change::Put {
+            key: FEAT_REF_KEY,
+            condition: PutCondition::IfMatch(_),
+        }
+    )
 }
 
 const FEAT_REF_KEY: &str = "tenant1/refs/feat.json";
@@ -933,8 +959,14 @@ fn fork_whose_segments_a_gc_sweep_deleted_never_becomes_a_branch() {
     let mut node_b_ran = false;
     let stepped = StepStore::new(
         &store,
-        Box::new(|key, _| {
-            if key != FEAT_REF_KEY {
+        Box::new(|change| {
+            if !matches!(
+                change,
+                Change::Put {
+                    key: FEAT_REF_KEY,
+                    ..
+                }
+            ) {
                 return Ok(());
             }
             if !node_b_ran {
@@ -1030,8 +1062,8 @@ fn fork_that_stops_before_it_finishes_frees_its_name_after_the_deadline() {
     // if the node stopped.
     let stopping = StepStore::new(
         &store,
-        Box::new(|key, condition| {
-            if key == FEAT_REF_KEY && matches!(condition, PutCondition::IfMatch(_)) {
+        Box::new(|change| {
+            if updates_feat_ref(&change) {
                 return Err(StoreError::Transient("node stopped".to_string()));
             }
             Ok(())
@@ -1088,8 +1120,8 @@ fn fork_that_a_gc_sweep_abandoned_cannot_finish() {
     let node_b = LtxDatabase::new_sans_io("b.db", make_cfg("node-b", "tenant1", 64), 100_000);
     let stepped = StepStore::new(
         &store,
-        Box::new(|key, condition| {
-            if key == FEAT_REF_KEY && matches!(condition, PutCondition::IfMatch(_)) {
+        Box::new(|change| {
+            if updates_feat_ref(&change) {
                 let direct = SyncAsAsyncStore(&store);
                 poll_immediate(node_b.gc_sweep_async(&direct, 100_000)).unwrap();
             }
@@ -1113,4 +1145,65 @@ fn fork_that_a_gc_sweep_abandoned_cannot_finish() {
         "the fork didn't fail: {forked:?}"
     );
     assert_eq!(feat_ref_state(&store), RefState::Abandoned);
+}
+
+#[test]
+fn commit_does_not_write_over_a_segment_that_a_gc_sweep_is_deleting() {
+    let store = MemObjectStore::new();
+    let adapter = SyncAsAsyncStore(&store);
+    let mut node_a = LtxDatabase::new_sans_io("a.db", make_cfg("node-a", "tenant1", 64), 1_000);
+    seed_notes(&mut node_a, &store);
+
+    // A commit uploads its segment, and then its manifest upload fails. Nothing
+    // names the segment.
+    let failing = StepStore::new(
+        &store,
+        Box::new(|change| match change {
+            Change::Put { key, .. } if key.contains("/manifests/") => {
+                Err(StoreError::Transient("manifest upload failed".to_string()))
+            }
+            _ => Ok(()),
+        }),
+    );
+    let failed = poll_immediate(node_a.execute_async(
+        &failing,
+        Some("main"),
+        None,
+        "INSERT INTO notes VALUES (3, 'lost');",
+        1_000,
+    ));
+    assert!(failed.is_err(), "the commit didn't fail: {failed:?}");
+    let orphan = "tenant1/main/l0/000000004-000000004-e1.ltx";
+    assert!(store.head(orphan).unwrap().is_some());
+
+    // Node B's sweep has read the refs and is about to delete the segment. Before
+    // it does, node A commits again, with the same transaction ID and epoch.
+    let sweeper_cfg = NodeConfig {
+        gc_grace_ms: 100,
+        ..make_cfg("node-b", "tenant1", 64)
+    };
+    let node_b = LtxDatabase::new_sans_io("b.db", sweeper_cfg, 1_500);
+    let stepped = StepStore::new(
+        &store,
+        Box::new(|change| {
+            if matches!(change, Change::Delete { key } if key == orphan) {
+                poll_immediate(node_a.execute_async(
+                    &adapter,
+                    Some("main"),
+                    None,
+                    "INSERT INTO notes VALUES (4, 'kept');",
+                    1_200,
+                ))
+                .unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let swept = poll_immediate(node_b.gc_sweep_async(&stepped, 1_500)).unwrap();
+    drop(stepped);
+    assert_eq!(swept.deleted_segments, vec![orphan.to_string()]);
+
+    // A node with empty caches reads every segment of `main` from the store.
+    let mut reader = LtxDatabase::new_sans_io("r.db", make_cfg("node-r", "tenant1", 64), 1_600);
+    assert_eq!(count_notes(&mut reader, &store, "main", 1_600), 3);
 }
