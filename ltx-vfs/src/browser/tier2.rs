@@ -173,9 +173,10 @@ impl<S: AsyncObjectStore, C: RangeCache> Tier2Store<S, C> {
                 index.touch(&name, size);
             }
         }
-        let evicted = index.make_room(0, budget_bytes);
-        for name in &evicted {
-            cache.remove(name).await?;
+        for name in index.make_room(0, budget_bytes) {
+            if cache.remove(&name).await.is_err() {
+                index.stats.write_errors += 1;
+            }
         }
         index.stats.budget_bytes = budget_bytes;
         Ok(Self {
@@ -571,9 +572,10 @@ mod tests {
         assert_eq!(poll_immediate(store.get_range(key, 0, 8)).unwrap(), None);
     }
 
-    struct FailingWrites(MemRangeCache);
+    /// A cache whose writes and removes fail, like OPFS over its quota.
+    struct ReadOnly<C>(C);
 
-    impl RangeCache for FailingWrites {
+    impl<C: RangeCache> RangeCache for ReadOnly<C> {
         fn read<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
             self.0.read(name)
         }
@@ -582,8 +584,8 @@ mod tests {
             Box::pin(async { Err(StoreError::Transient("quota exceeded".to_string())) })
         }
 
-        fn remove<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
-            self.0.remove(name)
+        fn remove<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+            Box::pin(async { Err(StoreError::Transient("locked".to_string())) })
         }
 
         fn list(&self) -> BoxFuture<'_, Result<Vec<(String, u64)>, StoreError>> {
@@ -594,7 +596,7 @@ mod tests {
     #[test]
     fn a_failed_cache_write_still_returns_the_bytes() {
         let mem = seeded();
-        let cache = FailingWrites(MemRangeCache::default());
+        let cache = ReadOnly(MemRangeCache::default());
         let store = poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 1000)).unwrap();
         let key = "db/main/l0/1-1-e1-t.ltx";
         assert_eq!(
@@ -603,5 +605,30 @@ mod tests {
         );
         let stats = store.stats();
         assert_eq!((stats.write_errors, stats.entries, stats.bytes), (1, 0, 0));
+    }
+
+    #[test]
+    fn opening_survives_entries_it_cannot_evict() {
+        let mem = seeded();
+        let cache = MemRangeCache::default();
+        let key = "db/main/l0/1-1-e1-t.ltx";
+        {
+            let store =
+                poll_immediate(Tier2Store::open(SyncAsAsyncStore(&mem), &cache, 1000)).unwrap();
+            for offset in [0, 50, 100] {
+                poll_immediate(store.get_range(key, offset, 50)).unwrap();
+            }
+        }
+        let store = poll_immediate(Tier2Store::open(
+            SyncAsAsyncStore(&mem),
+            ReadOnly(&cache),
+            100,
+        ))
+        .unwrap();
+        let stats = store.stats();
+        assert_eq!(
+            (stats.evictions, stats.write_errors, stats.entries),
+            (1, 1, 2)
+        );
     }
 }
