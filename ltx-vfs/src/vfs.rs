@@ -514,8 +514,7 @@ unsafe extern "C" fn main_read(
     }
 
     // 4. Tier 2 warm slab hit.
-    if let Some(warm) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
-        let owned = warm.to_vec();
+    if let Some(owned) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
         ctx.node.tier1.insert(fk, slice.page_kind, &owned);
         ctx.node.metrics.vfs_reads_t2_warm += 1;
         ctx.node.metrics.vfs_xread_copies += 1;
@@ -1060,8 +1059,7 @@ unsafe extern "C" fn main_fetch(
 
     // Promote from Tier 2 warm cache into Tier 1 RAM if present in Tier 2!
     if ctx.node.tier1.get_copy(&fk).is_none() {
-        if let Some(warm) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
-            let owned = warm.to_vec();
+        if let Some(owned) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
             ctx.node.tier1.insert(fk.clone(), slice.page_kind, &owned);
             ctx.node.metrics.vfs_reads_t2_warm += 1;
         }
