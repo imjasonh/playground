@@ -840,6 +840,12 @@ impl LtxDatabase {
         for name in &state.attached {
             run(&format!("DETACH DATABASE {};", quote_ident(name)))?;
         }
+        // `query_only` makes dropping a temp table fail, so the pragmas go back first.
+        if state.pragmas != SESSION_PRAGMA_DEFAULTS.map(|(n, v)| (n.to_string(), v)) {
+            for (name, value) in SESSION_PRAGMA_DEFAULTS {
+                run(&format!("PRAGMA {name} = {value};"))?;
+            }
+        }
         if state.temp_objects > 0 {
             for kind in ["view", "trigger", "index", "table"] {
                 let names = run(&format!(
@@ -854,11 +860,6 @@ impl LtxDatabase {
                         ));
                     }
                 }
-            }
-        }
-        if state.pragmas != SESSION_PRAGMA_DEFAULTS.map(|(n, v)| (n.to_string(), v)) {
-            for (name, value) in SESSION_PRAGMA_DEFAULTS {
-                run(&format!("PRAGMA {name} = {value};"))?;
             }
         }
         Ok(())

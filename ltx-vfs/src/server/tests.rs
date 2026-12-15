@@ -369,6 +369,35 @@ async fn a_request_cannot_change_the_session_of_the_next_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temp_objects_are_dropped_after_a_request_that_made_the_connection_read_only() {
+    let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
+    let created = sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
+
+    sql(
+        &node.url,
+        "CREATE TEMP TABLE scratch_t(x); PRAGMA query_only = 1",
+        &[],
+    )
+    .await
+    .ok();
+
+    let state = sql(
+        &node.url,
+        "SELECT (SELECT count(*) FROM sqlite_temp_schema), \
+         (SELECT query_only FROM pragma_query_only)",
+        &[],
+    )
+    .await
+    .ok();
+    assert_eq!(
+        values(&state),
+        vec![vec![SqlValue::Integer(0), SqlValue::Integer(0)]]
+    );
+    let write = sql(&node.url, "INSERT INTO t VALUES (1)", &[]).await.ok();
+    assert_eq!(write.txid, created.txid + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_check_reports_the_node() {
     let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
     let url = format!("{}{HEALTH_PATH}", node.url);
