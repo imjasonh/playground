@@ -1468,6 +1468,15 @@ static VFS_REGISTERED: OnceLock<Result<(), c_int>> = OnceLock::new();
 
 /// Registers the `"ltx"` VFS with SQLite (idempotent across repeated calls).
 pub fn register_ltx_vfs(make_default: bool) -> Result<(), c_int> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: SQLite permits recursive initialization from its OS initialization hook.
+        let rc = unsafe { ffi::sqlite3_initialize() };
+        if rc != ffi::SQLITE_OK {
+            return Err(rc);
+        }
+    }
+
     *VFS_REGISTERED.get_or_init(|| {
         let vfs_ptr = LTX_VFS.0.get();
         // SAFETY: Runs at most once inside `OnceLock::get_or_init`.
