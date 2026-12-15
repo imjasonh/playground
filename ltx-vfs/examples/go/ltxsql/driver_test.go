@@ -101,11 +101,11 @@ func TestRefusesTransactionsAndBadDSNs(t *testing.T) {
 // tests that need it skip.
 func serverBinary(t *testing.T) string {
 	t.Helper()
-	bin := os.Getenv("LTX_VFS_SERVER")
-	if bin == "" {
+	path := os.Getenv("LTX_VFS_SERVER")
+	if path == "" {
 		t.Skip("set LTX_VFS_SERVER to the path of ltx-vfs-server to run this test")
 	}
-	return bin
+	return path
 }
 
 func TestAgainstServer(t *testing.T) {

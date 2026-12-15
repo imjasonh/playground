@@ -15,14 +15,14 @@ import (
 )
 
 func TestHandler(t *testing.T) {
-	bin := os.Getenv("LTX_VFS_SERVER")
-	if bin == "" {
+	path := os.Getenv("LTX_VFS_SERVER")
+	if path == "" {
 		t.Skip("set LTX_VFS_SERVER to the path of ltx-vfs-server to run this test")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	srv, err := ltxsql.StartServer(ctx, ltxsql.ServerConfig{
-		Binary: bin,
+		Binary: path,
 		Bucket: filepath.Join(t.TempDir(), "bucket"),
 		DB:     "todos",
 	})
