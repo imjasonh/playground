@@ -44,6 +44,7 @@ use std::fmt;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 
 pub const DEFAULT_GROUP_COMMIT_MAX_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SHADOW_BACKFILL_CHUNK: usize = 1_000;
@@ -650,50 +651,30 @@ impl LtxDatabase {
     }
 
     pub fn set_now_ms(&self, now_ms: i64) {
-        self.ctx.lock().expect("SharedVfsContext mutex").now_ms = now_ms;
+        self.ctx().now_ms = now_ms;
     }
 
     fn unique_tag(&self, prefix: &str, now_ms: i64) -> String {
-        self.ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .node
-            .unique_tag(prefix, now_ms)
+        self.ctx().node.unique_tag(prefix, now_ms)
     }
 
     pub fn metrics(&self) -> EngineMetrics {
-        self.ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .node
-            .metrics
-            .local()
-            .clone()
+        self.ctx().node.metrics.local().clone()
     }
 
     /// Replaces the metrics sink and clock of this database's node.
     pub fn set_telemetry(&self, telemetry: Telemetry) {
-        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+        let mut g = self.ctx();
         g.node.cfg.telemetry = telemetry.clone();
         g.node.metrics.set_telemetry(telemetry);
     }
 
     pub fn active_xfetch_borrows(&self) -> usize {
-        self.ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .node
-            .tier1
-            .active_borrows()
+        self.ctx().node.tier1.active_borrows()
     }
 
     pub fn corrupt_tier2_tail_for_test(&self) -> bool {
-        self.ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .node
-            .tier2
-            .corrupt_tail_entry_for_test()
+        self.ctx().node.tier2.corrupt_tail_entry_for_test()
     }
 
     fn ensure_conn_opened(
@@ -701,13 +682,7 @@ impl LtxDatabase {
         initial_branch: &str,
     ) -> Result<*mut ffi::sqlite3, EngineError> {
         if self.conn.is_none() {
-            let page_size = self
-                .ctx
-                .lock()
-                .expect("SharedVfsContext mutex")
-                .node
-                .cfg
-                .page_size;
+            let page_size = self.ctx().node.cfg.page_size;
             let c = open_raw_connection(
                 &self.db_filename,
                 self.ctx_id,
@@ -823,11 +798,7 @@ impl LtxDatabase {
         let was_in_transaction = !sqlite_in_autocommit(db);
         if was_in_transaction {
             let _ = exec_raw_step_multi(db, "ROLLBACK;");
-            self.ctx
-                .lock()
-                .expect("SharedVfsContext mutex")
-                .statement_staging
-                .clear();
+            self.ctx().statement_staging.clear();
         }
         if self.restore_session_defaults().is_err() {
             self.conn.take();
@@ -878,7 +849,7 @@ impl LtxDatabase {
     /// Executes SQL synchronously against the attached [`SyncObjectStore`].
     pub fn execute_sync(&mut self, sql: &str, now_ms: i64) -> Result<QueryResult, EngineError> {
         let sync_store = {
-            let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+            let mut g = self.ctx();
             g.now_ms = now_ms;
             g.sync_store.clone().ok_or_else(|| {
                 EngineError::InvalidArgument("execute_sync requires a SyncObjectStore".to_string())
@@ -958,12 +929,7 @@ impl LtxDatabase {
             self.synced_manifest = Some(target_manifest_id);
         }
 
-        let is_sync_backed = self
-            .ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .sync_store
-            .is_some();
+        let is_sync_backed = self.ctx().sync_store.is_some();
 
         // In pure async Sans-I/O mode, wrap autocommit execution in a temporary savepoint
         // when needed so a cold-page cache miss (`SQLITE_IOERR_READ`) rolls back cleanly,
@@ -973,7 +939,7 @@ impl LtxDatabase {
 
         let mut query_res = loop {
             {
-                let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+                let mut g = self.ctx();
                 g.pending_misses.clear();
                 g.pending_branches.clear();
                 g.group_batches.clear();
@@ -992,7 +958,7 @@ impl LtxDatabase {
                     // statement that queued a cold miss ran without those pages, so
                     // hydrate them and run it again when that can't apply a write twice.
                     let (missed, wrote) = {
-                        let g = self.ctx.lock().expect("SharedVfsContext mutex");
+                        let g = self.ctx();
                         (!g.pending_misses.is_empty(), !g.group_batches.is_empty())
                     };
                     let can_rerun = use_savepoint
@@ -1028,7 +994,7 @@ impl LtxDatabase {
                     }
 
                     let (retryable, last_err) = {
-                        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+                        let mut g = self.ctx();
                         (
                             !g.pending_misses.is_empty() || !g.pending_branches.is_empty(),
                             g.last_error.take(),
@@ -1040,11 +1006,7 @@ impl LtxDatabase {
                         continue;
                     }
 
-                    self.ctx
-                        .lock()
-                        .expect("SharedVfsContext mutex")
-                        .statement_staging
-                        .clear();
+                    self.ctx().statement_staging.clear();
                     let detail = match last_err {
                         Some(extra) => format!("{message} ({extra})"),
                         None => message,
@@ -1059,7 +1021,7 @@ impl LtxDatabase {
 
         // Release statement staging buffer immediately after SQL execution completes.
         let pending_commits: Vec<(String, crate::pagemap::BatchBuffer)> = {
-            let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+            let mut g = self.ctx();
             g.statement_staging.clear();
             std::mem::take(&mut g.group_batches).into_iter().collect()
         };
@@ -1086,7 +1048,7 @@ impl LtxDatabase {
 
         let active_branch = self.current_conn_branch()?;
         let (tip_txid, post_manifest) = {
-            let g = self.ctx.lock().expect("SharedVfsContext mutex");
+            let g = self.ctx();
             let entry = g.branches.get(&(active_branch.clone(), None));
             (
                 entry.map(|s| s.manifest.tip_txid).unwrap_or(0),
@@ -1169,7 +1131,7 @@ impl LtxDatabase {
         while idx < transactions.len() {
             // Capture `xWrite`/`xSync` across individual SQLite transactions in `BatchBuffer`.
             {
-                let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+                let mut g = self.ctx();
                 g.group_commit_mode = true;
                 g.group_batches.clear();
             }
@@ -1193,7 +1155,7 @@ impl LtxDatabase {
                             let _ = exec_raw_step_multi(db, "ROLLBACK;");
                         }
                         {
-                            let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+                            let mut g = self.ctx();
                             g.group_commit_mode = false;
                             g.group_batches.clear();
                         }
@@ -1204,9 +1166,7 @@ impl LtxDatabase {
                 }
 
                 let approx_dirty = self
-                    .ctx
-                    .lock()
-                    .expect("SharedVfsContext mutex")
+                    .ctx()
                     .group_batches
                     .get(branch)
                     .map(|b| b.dirty_bytes())
@@ -1217,7 +1177,7 @@ impl LtxDatabase {
             }
 
             let batch_opt = {
-                let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+                let mut g = self.ctx();
                 g.group_commit_mode = false;
                 g.group_batches.remove(branch)
             };
@@ -1254,9 +1214,7 @@ impl LtxDatabase {
         }
 
         let tip_txid = self
-            .ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
+            .ctx()
             .branches
             .get(&(branch.to_string(), None))
             .map(|s| s.manifest.tip_txid)
@@ -1282,17 +1240,13 @@ impl LtxDatabase {
         let mut idle_rounds = 0usize;
         while idle_rounds < MAX_IDLE_HYDRATION_ROUNDS {
             {
-                let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+                let mut g = self.ctx();
                 g.pending_misses.clear();
                 g.pending_branches.clear();
             }
             match exec_raw_step_multi(db, sql) {
                 Ok(res) => {
-                    self.ctx
-                        .lock()
-                        .expect("SharedVfsContext mutex")
-                        .statement_staging
-                        .clear();
+                    self.ctx().statement_staging.clear();
                     return Ok(res);
                 }
                 Err((code, message)) => {
@@ -1300,15 +1254,11 @@ impl LtxDatabase {
                         let _ = exec_raw_step_multi(db, "ROLLBACK;");
                     }
                     let retryable = {
-                        let g = self.ctx.lock().expect("SharedVfsContext mutex");
+                        let g = self.ctx();
                         !g.pending_misses.is_empty() || !g.pending_branches.is_empty()
                     };
                     if !retryable {
-                        self.ctx
-                            .lock()
-                            .expect("SharedVfsContext mutex")
-                            .statement_staging
-                            .clear();
+                        self.ctx().statement_staging.clear();
                         return Err(EngineError::Sqlite { code, message });
                     }
                     idle_rounds = self.next_idle_rounds(store, idle_rounds, now_ms).await?;
@@ -1342,7 +1292,7 @@ impl LtxDatabase {
         now_ms: i64,
     ) -> Result<usize, EngineError> {
         let (misses, branch_reqs) = {
-            let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+            let mut g = self.ctx();
             (
                 std::mem::take(&mut g.pending_misses),
                 std::mem::take(&mut g.pending_branches),
@@ -1355,7 +1305,7 @@ impl LtxDatabase {
         let mut staged = 0usize;
         for plan in misses {
             let pages = self.hydrate_plan_async(store, &plan).await?;
-            let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+            let mut g = self.ctx();
             for (pgno, bytes) in pages {
                 let key = FrameKey::new(Arc::clone(&plan.segment_key), pgno);
                 if g.statement_staging.insert(key, bytes).is_none() {
@@ -1391,12 +1341,7 @@ impl LtxDatabase {
         snapshot_txid: Option<u64>,
         now_ms: i64,
     ) -> Result<BranchState, EngineError> {
-        let is_sync = self
-            .ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .sync_store
-            .is_some();
+        let is_sync = self.ctx().sync_store.is_some();
         let mut node = self.take_node();
         let mut res = node
             .resolve_branch(store, branch, snapshot_txid, now_ms)
@@ -1408,7 +1353,7 @@ impl LtxDatabase {
                 }
             }
         }
-        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+        let mut g = self.ctx();
         g.node = node;
         let st = res?;
         g.branches
@@ -1442,7 +1387,7 @@ impl LtxDatabase {
         let res = node
             .commit_batch(store, &cur_state, batch, pre_deploy, now_ms)
             .await;
-        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+        let mut g = self.ctx();
         g.node = node;
         let new_st = res?;
         refresh_cached_branch_in_ctx(&mut g, new_st.clone());
@@ -1464,14 +1409,18 @@ impl LtxDatabase {
         Ok(res?)
     }
 
+    fn ctx(&self) -> MutexGuard<'_, SharedVfsContext> {
+        self.ctx.lock().expect("SharedVfsContext mutex")
+    }
+
     fn take_node(&self) -> NodeEngine {
-        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+        let mut g = self.ctx();
         let placeholder_cfg = g.node.cfg.clone();
         std::mem::replace(&mut g.node, NodeEngine::new(placeholder_cfg))
     }
 
     fn put_node(&self, node: NodeEngine) {
-        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+        let mut g = self.ctx();
         g.node = node;
     }
 
@@ -1503,13 +1452,7 @@ impl LtxDatabase {
         };
 
         let expires_at_ms = ttl_ms.map(|ttl| now_ms.saturating_add(ttl.max(1)));
-        let keys = self
-            .ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .node
-            .keys
-            .clone();
+        let keys = self.ctx().node.keys.clone();
 
         match mode {
             BranchMode::Cow => {
@@ -1671,12 +1614,7 @@ impl LtxDatabase {
                         .await?;
                     drop(scratch);
 
-                    let pending_batch = self
-                        .ctx
-                        .lock()
-                        .expect("SharedVfsContext mutex")
-                        .group_batches
-                        .remove(name);
+                    let pending_batch = self.ctx().group_batches.remove(name);
                     if let Some(batch) = pending_batch {
                         self.commit_batch_async(store, name, &batch, PreDeployPin::Keep, now_ms)
                             .await?;
@@ -1708,13 +1646,7 @@ impl LtxDatabase {
                 name.to_string(),
             )));
         }
-        let keys = self
-            .ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .node
-            .keys
-            .clone();
+        let keys = self.ctx().node.keys.clone();
         store
             .delete(&keys.ref_key(name))
             .await
@@ -1724,7 +1656,7 @@ impl LtxDatabase {
             .await
             .map_err(SequencerError::from)?;
 
-        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+        let mut g = self.ctx();
         g.branches.remove(&(name.to_string(), None));
         g.node.drop_lease(name);
         Ok(())
@@ -1767,9 +1699,7 @@ impl LtxDatabase {
             manifest: manifest.clone(),
             pagemap,
         };
-        self.ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
+        self.ctx()
             .branches
             .insert((synthetic_branch.clone(), None), snap_state);
 
@@ -1791,11 +1721,7 @@ impl LtxDatabase {
             }
             Err(e) => Err(e),
         };
-        self.ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .branches
-            .remove(&(synthetic_branch, None));
+        self.ctx().branches.remove(&(synthetic_branch, None));
 
         Ok(res?
             .rows
@@ -2374,7 +2300,7 @@ impl LtxDatabase {
                 .refresh_branch_async(store, branch, None, now_ms)
                 .await?;
             {
-                let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+                let mut g = self.ctx();
                 g.group_commit_mode = true;
                 g.group_batches.remove(branch);
             }
@@ -2382,7 +2308,7 @@ impl LtxDatabase {
                 .run_deploy_sql(store, &st, sql, known_fk_violations, now_ms)
                 .await;
             let batch = {
-                let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+                let mut g = self.ctx();
                 g.group_commit_mode = false;
                 g.group_batches.remove(branch)
             };
@@ -2496,13 +2422,7 @@ impl LtxDatabase {
             self.put_node(node);
             ep?
         };
-        let keys = self
-            .ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .node
-            .keys
-            .clone();
+        let keys = self.ctx().node.keys.clone();
 
         let mut ff_manifest = src_state.manifest.clone();
         ff_manifest.branch = target.to_string();
@@ -2588,13 +2508,7 @@ impl LtxDatabase {
             (pm?, ep?)
         };
 
-        let keys = self
-            .ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .node
-            .keys
-            .clone();
+        let keys = self.ctx().node.keys.clone();
 
         let mut restored = pre_manifest;
         restored.branch = target.to_string();
