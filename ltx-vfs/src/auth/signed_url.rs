@@ -1,5 +1,5 @@
-//! Auth providers that authorize a request by its URL: a caller-supplied
-//! presigner and an Azure shared access signature.
+//! Auth provider that authorizes a request by its URL, from a caller-supplied
+//! presigner.
 
 use super::AuthError;
 use super::AuthProvider;
@@ -163,47 +163,6 @@ impl AuthProvider for PresignedUrlAuth {
     }
 }
 
-/// [`AuthProvider`] that appends an Azure shared access signature (SAS)
-/// query string to every request URL.
-///
-/// Use a container or directory SAS scoped to the database prefix with the
-/// read, add, create, write, delete, and list permissions.
-#[derive(Debug, Clone)]
-pub struct AzureSasAuth {
-    sas: String,
-}
-
-impl AzureSasAuth {
-    /// Takes the SAS query string, with or without the leading `?`.
-    pub fn new(sas: impl Into<String>) -> Result<Self, AuthError> {
-        let sas = sas.into();
-        let sas = sas.trim().trim_start_matches('?').to_string();
-        if !sas.split('&').any(|kv| kv.starts_with("sig=")) {
-            return Err(AuthError::InvalidCredentials(
-                "SAS token has no sig parameter".to_string(),
-            ));
-        }
-        Ok(Self { sas })
-    }
-}
-
-impl AuthProvider for AzureSasAuth {
-    fn name(&self) -> &'static str {
-        "azure-sas"
-    }
-
-    fn authorize(&self, req: &mut SignableRequest, _now_secs: u64) -> Result<(), AuthError> {
-        let sep = if req.url.contains('?') { '&' } else { '?' };
-        req.url.push(sep);
-        req.url.push_str(&self.sas);
-        Ok(())
-    }
-
-    fn may_block(&self, _now_secs: u64) -> bool {
-        false
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,28 +254,5 @@ mod tests {
             authorize(&auth, HttpMethod::Get, &format!("https://s/{i}"), 0);
         }
         assert!(auth.cache.lock().expect("cache").len() <= MAX_CACHED_PRESIGNED_URLS);
-    }
-
-    #[test]
-    fn sas_is_appended_to_the_query() {
-        let auth = AzureSasAuth::new("?sv=2024-11-04&sp=racwdl&sig=abc%2B").expect("sas");
-        let mut get =
-            SignableRequest::new(HttpMethod::Get, "https://acct.blob.core.windows.net/c/k");
-        auth.authorize(&mut get, 0).expect("authorize");
-        assert_eq!(
-            get.url,
-            "https://acct.blob.core.windows.net/c/k?sv=2024-11-04&sp=racwdl&sig=abc%2B"
-        );
-
-        let mut list = SignableRequest::new(
-            HttpMethod::Get,
-            "https://acct.blob.core.windows.net/c?restype=container&comp=list",
-        );
-        auth.authorize(&mut list, 0).expect("authorize");
-        assert!(list
-            .url
-            .ends_with("comp=list&sv=2024-11-04&sp=racwdl&sig=abc%2B"));
-        assert!(!auth.may_block(0));
-        assert!(AzureSasAuth::new("sv=2024-11-04&sp=r").is_err());
     }
 }

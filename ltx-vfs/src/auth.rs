@@ -141,7 +141,7 @@ impl std::error::Error for AuthError {}
 /// Trait implemented by any object-store authentication strategy.
 ///
 /// Implement this trait to plug in custom auth mechanisms (for example,
-/// presigned URL callbacks, Azure SAS URLs, OIDC tokens, or custom signers).
+/// presigned URL callbacks, OIDC tokens, or custom signers).
 pub trait AuthProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -1198,7 +1198,6 @@ mod gcp_external;
 mod http;
 mod signed_url;
 
-pub use signed_url::AzureSasAuth;
 pub use signed_url::PresignedUrl;
 pub use signed_url::PresignedUrlAuth;
 pub use signed_url::Presigner;

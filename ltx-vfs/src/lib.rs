@@ -5,8 +5,6 @@
 #[cfg(feature = "async-http")]
 pub mod async_http;
 pub mod auth;
-#[cfg(feature = "cloud")]
-pub mod azure_store;
 #[cfg(feature = "browser")]
 pub mod browser;
 pub mod cache;

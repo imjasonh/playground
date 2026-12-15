@@ -351,11 +351,11 @@ mod tests {
                 match req.path() {
             "/subject" => {
                 assert_eq!(req.header("metadata"), Some("True"));
-                MockResponse::json(serde_json::json!({ "access_token": "azure-msi-jwt" }))
+                MockResponse::json(serde_json::json!({ "access_token": "workload-jwt" }))
             }
             "/v1/token" => {
                 let form = req.form();
-                assert_eq!(form.get("subject_token").map(String::as_str), Some("azure-msi-jwt"));
+                assert_eq!(form.get("subject_token").map(String::as_str), Some("workload-jwt"));
                 assert_eq!(form.get("scope").map(String::as_str), Some(CLOUD_PLATFORM_SCOPE));
                 assert!(!form.contains_key("options"));
                 MockResponse::json(serde_json::json!({

@@ -15,9 +15,6 @@ use crate::auth::HttpMethod;
 use crate::auth::NoAuth;
 use crate::auth::S3SigV4Auth;
 use crate::auth::SignableRequest;
-use crate::azure_store::open_azure_uri;
-use crate::azure_store::parse_azure_uri;
-use crate::azure_store::AzureBlobStore;
 use crate::snapshot_store::SnapshotStore;
 use crate::store::BoxFuture;
 use crate::store::CasWriteOutcome;
@@ -1071,10 +1068,6 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
 /// Opens a [`SyncObjectStore`] from a bucket URI or local directory path:
 /// - `gs://<bucket>[/<prefix>]` -> [`GcsObjectStore::from_env`]
 /// - `s3://<bucket>[/<prefix>]` -> [`S3ObjectStore::from_env`]
-/// - `az://<account>/<container>[/<prefix>]` and
-///   `https://<account>.blob.core.windows.net/<container>[/<prefix>][?<sas>]`
-///   -> [`crate::azure_store::AzureBlobObjectStore`], with the SAS from the
-///   URI's query string or `AZURE_STORAGE_SAS_TOKEN`
 /// - any other `https://` or `http://` URL -> a read-only
 ///   [`crate::snapshot_store::SnapshotObjectStore`] over the SQLite or LTX
 ///   file at that URL
@@ -1085,7 +1078,6 @@ pub fn open_store_from_uri(uri: &str) -> Result<Arc<dyn SyncObjectStore>, StoreE
         return Ok(match remote? {
             RemoteStore::Gcs(s) => Arc::new(s),
             RemoteStore::S3(s) => Arc::new(s),
-            RemoteStore::Azure(s) => Arc::new(s),
             RemoteStore::Snapshot(s) => Arc::new(s),
         });
     }
@@ -1100,7 +1092,6 @@ pub fn open_store_from_uri(uri: &str) -> Result<Arc<dyn SyncObjectStore>, StoreE
 pub(crate) enum RemoteStore<T> {
     Gcs(GcsStore<T>),
     S3(S3Store<T>),
-    Azure(AzureBlobStore<T>),
     Snapshot(SnapshotStore<T>),
 }
 
@@ -1130,13 +1121,6 @@ pub(crate) fn open_remote_uri<T: HttpTransport>(
                     transport,
                 ))
             }),
-        );
-    }
-    if let Some(parsed) = parse_azure_uri(uri) {
-        return Some(
-            parsed
-                .and_then(|p| open_azure_uri(p, transport))
-                .map(RemoteStore::Azure),
         );
     }
     if uri.starts_with("https://") || uri.starts_with("http://") {

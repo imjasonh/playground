@@ -1,23 +1,20 @@
 //! Native async HTTP for the object stores, on `reqwest` and Tokio.
 //!
 //! [`ReqwestTransport`] is an [`HttpTransport`], so [`GcsStore`], [`S3Store`],
-//! [`AzureBlobStore`], and [`SnapshotStore`] build and parse the same requests
-//! over it as over the blocking transport, and each is an
-//! [`AsyncObjectStore`]. Its futures need a Tokio runtime.
+//! and [`SnapshotStore`] build and parse the same requests over it as over the
+//! blocking transport, and each is an [`AsyncObjectStore`]. Its futures need a
+//! Tokio runtime.
 //!
 //! Signing a request can fetch a token or credentials over blocking HTTP, for
 //! example from a metadata server or STS. When the request's
 //! [`AuthProvider::may_block`] says it might, the transport signs on Tokio's
 //! blocking pool with [`tokio::runtime::Handle::spawn_blocking`], never on a
-//! runtime worker thread. Static keys, SAS tokens, and cached tokens that are
+//! runtime worker thread. Static keys and cached tokens that are
 //! still fresh sign in place.
 
 use crate::auth::AuthProvider;
 use crate::auth::HttpMethod;
 use crate::auth::SignableRequest;
-use crate::azure_store::sas_auth;
-use crate::azure_store::AzureBlobStore;
-use crate::azure_store::AzureConfig;
 use crate::cloud_store::map_auth_err;
 use crate::cloud_store::now_unix_secs;
 use crate::cloud_store::open_remote_uri;
@@ -135,25 +132,10 @@ async fn authorize(
 pub type AsyncGcsObjectStore = GcsStore<ReqwestTransport>;
 /// Async [`S3Store`].
 pub type AsyncS3ObjectStore = S3Store<ReqwestTransport>;
-/// Async [`AzureBlobStore`].
-pub type AsyncAzureBlobStore = AzureBlobStore<ReqwestTransport>;
 /// Async [`SnapshotStore`].
 pub type AsyncSnapshotStore = SnapshotStore<ReqwestTransport>;
 
-/// Creates an Azure store authorized by the SAS in `AZURE_STORAGE_SAS_TOKEN`.
-pub fn azure_from_env(
-    account: &str,
-    container: &str,
-    prefix: &str,
-) -> Result<AsyncAzureBlobStore, StoreError> {
-    Ok(AzureBlobStore::with_transport(
-        AzureConfig::new(account, container, prefix),
-        sas_auth(None)?,
-        ReqwestTransport::new(),
-    ))
-}
-
-/// Opens an async store from the `gs://`, `s3://`, `az://`, and `http(s)://`
+/// Opens an async store from the `gs://`, `s3://`, and `http(s)://`
 /// URIs that [`crate::cloud_store::open_store_from_uri`] accepts, with the
 /// same credentials. Local paths and `memory://` return an error.
 pub fn open_async_store_from_uri(
@@ -167,7 +149,6 @@ pub fn open_async_store_from_uri(
     Ok(match remote? {
         RemoteStore::Gcs(s) => Arc::new(s),
         RemoteStore::S3(s) => Arc::new(s),
-        RemoteStore::Azure(s) => Arc::new(s),
         RemoteStore::Snapshot(s) => Arc::new(s),
     })
 }
@@ -176,7 +157,6 @@ pub fn open_async_store_from_uri(
 mod tests {
     use super::*;
     use crate::auth::AuthError;
-    use crate::auth::AzureSasAuth;
     use crate::auth::BearerTokenAuth;
     use crate::auth::S3Credentials;
     use crate::auth::S3SigV4Auth;
@@ -289,19 +269,6 @@ mod tests {
     }
 
     #[test]
-    fn azure_store_runs_full_sqlite_roundtrip() {
-        let server = test_http::fake_azure(|req| {
-            req.query().get("sig").map(String::as_str) == Some("async-sig")
-        });
-        let store: AsyncAzureBlobStore = AzureBlobStore::with_transport(
-            AzureConfig::new("acct", "test-container", "t").with_endpoint(&server.url),
-            Arc::new(AzureSasAuth::new("sp=racwdl&sig=async-sig").expect("sas")),
-            ReqwestTransport::new(),
-        );
-        runtime().block_on(test_http::exercise_async_store(&store));
-    }
-
-    #[test]
     fn blocking_auth_outside_a_runtime_is_an_error() {
         let auth: Arc<dyn AuthProvider> = Arc::new(RecordingAuth {
             may_block: true,
@@ -326,7 +293,6 @@ mod tests {
     fn uris_open_async_stores() {
         assert!(open_async_store_from_uri("gs://bucket/prefix").is_ok());
         assert!(open_async_store_from_uri("s3://bucket").is_ok());
-        assert!(open_async_store_from_uri("az://acct/container?sig=x").is_ok());
         assert!(open_async_store_from_uri("https://example.com/snapshot.db").is_ok());
         assert!(open_async_store_from_uri("memory://").is_err());
         assert!(open_async_store_from_uri("/tmp/local").is_err());
