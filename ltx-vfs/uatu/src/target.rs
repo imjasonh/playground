@@ -709,6 +709,9 @@ impl Target for LtxVfsTarget {
                         if let Some(bname) = rest.strip_suffix(".json") {
                             self.known_branches.remove(bname);
                             self.prepared_branches.remove(bname);
+                            // A branch created with this name later has its own
+                            // lease, whose epochs start again.
+                            self.max_epoch_by_branch.remove(bname);
                         }
                     }
                     (HostResp::OkUnit, format!("r2_del({key})"))
