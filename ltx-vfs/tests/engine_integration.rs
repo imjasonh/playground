@@ -716,6 +716,29 @@ fn a_transaction_after_a_leading_comment_runs_in_async_mode() {
 }
 
 #[test]
+fn transactions_after_other_statements_run_in_async_mode() {
+    let store = Arc::new(MemObjectStore::new());
+    let adapter = SyncAsAsyncStore(&*store);
+    let run = |db: &mut LtxDatabase, sql: &str| {
+        poll_immediate(db.execute_async(&adapter, Some("main"), None, sql, 1_000))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    let mut db = LtxDatabase::new_sans_io("multi.db", make_cfg("node-m", "tenant1", 64), 1_000);
+    run(
+        &mut db,
+        "CREATE TABLE t (x); BEGIN; INSERT INTO t VALUES (1); ROLLBACK;",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES ('a; BEGIN'); BEGIN; INSERT INTO t VALUES (2); COMMIT;",
+    );
+    assert_eq!(
+        run(&mut db, "SELECT x FROM t ORDER BY rowid").rows,
+        [[SqlValue::Text("a; BEGIN".into())], [SqlValue::Integer(2)]]
+    );
+}
+
+#[test]
 fn views_and_triggers_cannot_call_branch_control_functions() {
     let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
     let mut db = LtxDatabase::open_sync(

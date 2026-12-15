@@ -2608,27 +2608,63 @@ async fn warm_page1_if_cold<S: AsyncObjectStore + ?Sized>(
     Ok(())
 }
 
-/// Reports whether the first statement of `sql` can't run inside a savepoint.
+/// Reports whether a statement of `sql` can't run inside a savepoint, such as
+/// `BEGIN` or `PRAGMA`.
 ///
-/// Only the first statement counts. A later `BEGIN` fails inside the savepoint, which rolls the
-/// whole request back. Without the savepoint, the VFS doesn't carry one async commit into the
-/// next transaction of the same request.
+/// A `;` in a trigger body starts a new statement here too, so `END` makes a
+/// request with `CREATE TRIGGER` run without the savepoint. That costs only
+/// the clean retry after a cold miss.
 fn sql_disallows_outer_savepoint(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
+    let mut rest = sql;
     loop {
+        rest = rest.trim_start();
         if let Some(r) = rest.strip_prefix("--") {
-            rest = r.split_once('\n').map_or("", |(_, r)| r).trim_start();
-        } else if let Some(r) = rest.strip_prefix("/*") {
-            rest = r.split_once("*/").map_or("", |(_, r)| r).trim_start();
-        } else {
-            break;
+            rest = r.split_once('\n').map_or("", |(_, r)| r);
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.split_once("*/").map_or("", |(_, r)| r);
+            continue;
+        }
+        if rest.is_empty() {
+            return false;
+        }
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        if matches!(
+            rest[..end].to_ascii_uppercase().as_str(),
+            "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "PRAGMA" | "ATTACH" | "DETACH" | "VACUUM"
+        ) {
+            return true;
+        }
+        rest = after_statement(rest);
+    }
+}
+
+/// Returns what follows the `;` that ends the first statement of `sql`,
+/// skipping the ones in literals, quoted names, and comments.
+fn after_statement(sql: &str) -> &str {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let (open, close) = match (bytes[i], bytes.get(i + 1)) {
+            (b';', _) => return &sql[i + 1..],
+            (b'\'', _) => (1, "'"),
+            (b'"', _) => (1, "\""),
+            (b'`', _) => (1, "`"),
+            (b'[', _) => (1, "]"),
+            (b'-', Some(b'-')) => (2, "\n"),
+            (b'/', Some(b'*')) => (2, "*/"),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        match sql[i + open..].find(close) {
+            Some(at) => i += open + at + close.len(),
+            None => return "",
         }
     }
-    let end = rest
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(rest.len());
-    matches!(
-        rest[..end].to_ascii_uppercase().as_str(),
-        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "PRAGMA" | "ATTACH" | "DETACH" | "VACUUM"
-    )
+    ""
 }
