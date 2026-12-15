@@ -3,6 +3,8 @@
 //! shadow-table schema promotion.
 
 pub mod auth;
+#[cfg(feature = "cloud")]
+pub mod azure_store;
 pub mod cache;
 #[cfg(feature = "cloud")]
 pub mod cloud_store;

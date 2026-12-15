@@ -15,6 +15,8 @@ use crate::auth::HttpMethod;
 use crate::auth::NoAuth;
 use crate::auth::S3SigV4Auth;
 use crate::auth::SignableRequest;
+use crate::azure_store::open_azure_uri;
+use crate::azure_store::parse_azure_uri;
 use crate::store::BoxFuture;
 use crate::store::CasWriteOutcome;
 use crate::store::FsObjectStore;
@@ -306,6 +308,8 @@ macro_rules! http_object_store_impls {
     };
 }
 
+pub(crate) use http_object_store_impls;
+
 // ============================================================================
 // Shared helpers
 // ============================================================================
@@ -398,6 +402,29 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<i64> {
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
     Some(secs * 1_000)
+}
+
+/// Parses an HTTP date (RFC 1123, `Tue, 15 Dec 2026 12:00:00 GMT`) into Unix
+/// milliseconds.
+pub(crate) fn parse_http_date_ms(input: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = input.split_whitespace();
+    let _weekday = parts.next()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = MONTHS.iter().position(|m| *m == month_name)? as u32 + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut hms = parts.next()?.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if parts.next()? != "GMT" {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000)
 }
 
 pub(crate) fn xml_unescape(input: &str) -> String {
@@ -1042,6 +1069,10 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
 /// Opens a [`SyncObjectStore`] from a bucket URI or local directory path:
 /// - `gs://<bucket>[/<prefix>]` -> [`GcsObjectStore::from_env`]
 /// - `s3://<bucket>[/<prefix>]` -> [`S3ObjectStore::from_env`]
+/// - `az://<account>/<container>[/<prefix>]` and
+///   `https://<account>.blob.core.windows.net/<container>[/<prefix>][?<sas>]`
+///   -> [`crate::azure_store::AzureBlobObjectStore`], with the SAS from the
+///   URI's query string or `AZURE_STORAGE_SAS_TOKEN`
 /// - `memory://` -> [`MemObjectStore`]
 /// - `file://<path>` or any local path -> [`FsObjectStore`]
 pub fn open_store_from_uri(uri: &str) -> Result<Arc<dyn SyncObjectStore>, StoreError> {
@@ -1052,6 +1083,9 @@ pub fn open_store_from_uri(uri: &str) -> Result<Arc<dyn SyncObjectStore>, StoreE
     if let Some(rest) = uri.strip_prefix("s3://") {
         let (bucket, prefix) = split_bucket_and_prefix(rest, "s3://")?;
         return Ok(Arc::new(S3ObjectStore::from_env(bucket, prefix)));
+    }
+    if let Some(parsed) = parse_azure_uri(uri) {
+        return Ok(Arc::new(open_azure_uri(parsed?)?));
     }
     if uri == "memory://" {
         return Ok(Arc::new(MemObjectStore::new()));
