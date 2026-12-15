@@ -348,19 +348,30 @@ impl Telemetry {
         }
     }
 
-    pub fn now_micros(&self) -> Option<u64> {
+    fn now_micros(&self) -> Option<u64> {
         self.clock.as_ref().map(|c| c.now_micros())
     }
 
-    pub fn add(&self, counter: Counter, labels: Labels, value: u64) {
+    /// Returns the microseconds since `started`, an earlier clock reading.
+    fn elapsed_micros(&self, started: Option<u64>) -> Option<u64> {
+        Some(self.now_micros()?.saturating_sub(started?))
+    }
+
+    fn add(&self, counter: Counter, labels: Labels, value: u64) {
         if let Some(sink) = &self.sink {
             sink.add(counter, labels, value);
         }
     }
 
-    pub fn observe_since(&self, latency: Latency, labels: Labels, started: Option<u64>) {
-        if let (Some(sink), Some(started), Some(now)) = (&self.sink, started, self.now_micros()) {
-            sink.observe(latency, labels, now.saturating_sub(started));
+    fn set(&self, gauge: Gauge, value: u64) {
+        if let Some(sink) = &self.sink {
+            sink.set(gauge, value);
+        }
+    }
+
+    fn observe(&self, latency: Latency, labels: Labels, micros: u64) {
+        if let Some(sink) = &self.sink {
+            sink.observe(latency, labels, micros);
         }
     }
 }
@@ -385,7 +396,7 @@ pub const LATENCY_BUCKETS_MICROS: [u64; 14] = [
 /// below `LATENCY_BUCKETS_MICROS[i]` and above the bound before it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatencyHistogram {
-    pub buckets: [u64; 15],
+    pub buckets: [u64; LATENCY_BUCKETS_MICROS.len() + 1],
     pub count: u64,
     pub sum_micros: u64,
 }
@@ -407,24 +418,19 @@ impl LatencyHistogram {
         }
         let rank = ((q.clamp(0.0, 1.0) * self.count as f64).ceil() as u64).max(1);
         let mut seen = 0;
-        for (i, n) in self.buckets.iter().enumerate() {
+        let bucket = self.buckets.iter().position(|n| {
             seen += n;
-            if seen >= rank {
-                return Some(LATENCY_BUCKETS_MICROS[i.min(LATENCY_BUCKETS_MICROS.len() - 1)]);
-            }
-        }
-        LATENCY_BUCKETS_MICROS.last().copied()
+            seen >= rank
+        });
+        let last = LATENCY_BUCKETS_MICROS.len() - 1;
+        Some(LATENCY_BUCKETS_MICROS[bucket.unwrap_or(last).min(last)])
     }
 
     /// Returns the observations recorded since `earlier`, a previous copy of
     /// this histogram.
     pub fn since(&self, earlier: &Self) -> Self {
-        let mut buckets = [0; 15];
-        for (i, b) in buckets.iter_mut().enumerate() {
-            *b = self.buckets[i].saturating_sub(earlier.buckets[i]);
-        }
         Self {
-            buckets,
+            buckets: std::array::from_fn(|i| self.buckets[i].saturating_sub(earlier.buckets[i])),
             count: self.count.saturating_sub(earlier.count),
             sum_micros: self.sum_micros.saturating_sub(earlier.sum_micros),
         }
@@ -618,10 +624,6 @@ impl NodeMetrics {
         &self.local
     }
 
-    pub fn telemetry(&self) -> &Telemetry {
-        &self.telemetry
-    }
-
     pub fn set_telemetry(&mut self, telemetry: Telemetry) {
         self.telemetry = telemetry;
     }
@@ -629,17 +631,13 @@ impl NodeMetrics {
     #[inline]
     pub fn add(&mut self, counter: Counter, labels: Labels, value: u64) {
         self.local.add(counter, labels, value);
-        if let Some(sink) = &self.telemetry.sink {
-            sink.add(counter, labels, value);
-        }
+        self.telemetry.add(counter, labels, value);
     }
 
     #[inline]
     pub fn set(&mut self, gauge: Gauge, value: u64) {
         self.local.set(gauge, value);
-        if let Some(sink) = &self.telemetry.sink {
-            sink.set(gauge, value);
-        }
+        self.telemetry.set(gauge, value);
     }
 
     /// Returns the clock reading to pass to [`Self::observe_since`], or
@@ -650,14 +648,11 @@ impl NodeMetrics {
     }
 
     pub fn observe_since(&mut self, latency: Latency, labels: Labels, started: Option<u64>) {
-        let (Some(started), Some(now)) = (started, self.telemetry.now_micros()) else {
+        let Some(micros) = self.telemetry.elapsed_micros(started) else {
             return;
         };
-        let micros = now.saturating_sub(started);
         self.local.observe(latency, micros);
-        if let Some(sink) = &self.telemetry.sink {
-            sink.observe(latency, labels, micros);
-        }
+        self.telemetry.observe(latency, labels, micros);
     }
 }
 
@@ -684,8 +679,10 @@ impl<S: ?Sized> InstrumentedStore<S> {
     }
 
     fn end<T>(&self, op: StoreOp, started: Option<u64>, result: T) -> T {
-        self.telemetry
-            .observe_since(Latency::StoreRequest, Labels::op(op), started);
+        if let Some(micros) = self.telemetry.elapsed_micros(started) {
+            self.telemetry
+                .observe(Latency::StoreRequest, Labels::op(op), micros);
+        }
         result
     }
 }
