@@ -22,6 +22,7 @@ default = ["cli", "cloud"]
 cli = ["dep:clap", "dep:whbiab", "cloud"]
 cloud = ["dep:base64", "dep:ring", "dep:ureq", "dep:url"]
 prometheus = []
+analytics-engine = []
 
 [dependencies]
 base64 = { version = "0.22", optional = true }

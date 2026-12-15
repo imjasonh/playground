@@ -23,6 +23,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+#[cfg(feature = "analytics-engine")]
+pub mod analytics_engine;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
 
