@@ -1,0 +1,9 @@
+# The bundled SQLite needs these to compile for wasm32. A copy of this
+# template outside the repository points C_INCLUDE_PATH at its ltx-vfs
+# checkout's c-shim directory.
+[env]
+C_INCLUDE_PATH = { value = "../../c-shim", relative = true }
+CFLAGS_wasm32_unknown_unknown = "-DSQLITE_OS_OTHER=1 -USQLITE_THREADSAFE -DSQLITE_THREADSAFE=0 -UHAVE_USLEEP -UHAVE_LOCALTIME_R -DSQLITE_OMIT_LOCALTIME=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DLONGDOUBLE_TYPE=double -DSQLITE_MAX_MMAP_SIZE=0x7fff0000 -DSQLITE_DEFAULT_MMAP_SIZE=268435456"
+
+[build]
+target = "wasm32-unknown-unknown"
