@@ -561,6 +561,8 @@ mod cloud_auth {
     use super::BASE64_STANDARD;
     use super::BASE64_URL_NO_PAD;
     use super::RSA_PKCS1_SHA256;
+    use crate::cloud_store::percent_encode_component;
+    use crate::cloud_store::percent_encode_path;
     use crate::cloud_store::SendError;
     use base64::Engine as _;
     use std::sync::Arc;
@@ -993,24 +995,25 @@ mod cloud_auth {
                 req.set_header("x-amz-security-token", tok);
             }
 
-            let mut canonical_headers_list: Vec<(String, String)> = req
+            let mut canonical: Vec<(String, String)> = req
                 .headers
                 .iter()
                 .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
-                .map(|(k, v)| (k.to_ascii_lowercase(), collapse_header_whitespace(v)))
+                .map(|(k, v)| {
+                    let v = v.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+                    (k.to_ascii_lowercase(), v)
+                })
                 .collect();
-            canonical_headers_list.sort_by(|a, b| a.0.cmp(&b.0));
-
-            let mut canonical_headers = String::new();
-            let mut signed_headers_vec = Vec::with_capacity(canonical_headers_list.len());
-            for (k, v) in &canonical_headers_list {
-                canonical_headers.push_str(k);
-                canonical_headers.push(':');
-                canonical_headers.push_str(v);
-                canonical_headers.push('\n');
-                signed_headers_vec.push(k.as_str());
-            }
-            let signed_headers = signed_headers_vec.join(";");
+            canonical.sort();
+            let canonical_headers: String = canonical
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}\n"))
+                .collect();
+            let signed_headers = canonical
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>()
+                .join(";");
 
             let canonical_uri = canonicalize_uri_path(parsed.path());
             let canonical_query = canonicalize_query(&parsed);
@@ -1057,46 +1060,7 @@ mod cloud_auth {
     }
 
     fn hex_lower(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
-    }
-
-    fn collapse_header_whitespace(value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        let mut prev_space = false;
-        for ch in value.trim().chars() {
-            if ch.is_ascii_whitespace() {
-                if !prev_space {
-                    out.push(' ');
-                    prev_space = true;
-                }
-            } else {
-                out.push(ch);
-                prev_space = false;
-            }
-        }
-        out
-    }
-
-    pub(crate) fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let mut out = String::with_capacity(input.len());
-        for &b in input.as_bytes() {
-            let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-            if unreserved || (!encode_slash && b == b'/') {
-                out.push(b as char);
-            } else {
-                out.push('%');
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0f) as usize] as char);
-            }
-        }
-        out
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     fn canonicalize_uri_path(path: &str) -> String {
@@ -1104,14 +1068,13 @@ mod cloud_auth {
             return "/".to_string();
         }
         // Decode existing percent-escapes once so we don't double-encode valid URLs.
-        let decoded = percent_decode(path);
-        aws_uri_encode(&decoded, false)
+        percent_encode_path(&percent_decode(path))
     }
 
     fn canonicalize_query(url: &Url) -> String {
         let mut pairs: Vec<(String, String)> = url
             .query_pairs()
-            .map(|(k, v)| (aws_uri_encode(&k, true), aws_uri_encode(&v, true)))
+            .map(|(k, v)| (percent_encode_component(&k), percent_encode_component(&v)))
             .collect();
         pairs.sort();
         pairs
@@ -1126,26 +1089,21 @@ mod cloud_auth {
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                    continue;
-                }
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok());
+            if let Some(b) = hex
+                .filter(|_| bytes[i] == b'%')
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(b);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
             }
-            out.push(bytes[i]);
-            i += 1;
         }
         String::from_utf8_lossy(&out).into_owned()
-    }
-
-    fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
     }
 
     pub(crate) fn format_amz_datetime(unix_secs: u64) -> (String, String) {
