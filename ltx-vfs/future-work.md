@@ -1,39 +1,80 @@
 # Future work
 
-PR #944 implements the core `ltx-vfs` engine, bundled `sqlite3.c` VFS, LTX v2 codec, two-tier cache with `xFetch`/`xUnfetch`, group-committed write sequencer, CoW and schema-only branching, online shadow-table schema promotion, reference-pinned mark-and-sweep GC, CLI, loadable extension, `uatu` deterministic simulation harness, and trait-based GCS/S3 HTTP auth and storage adapters.
+The `ltx-vfs` engine, its Cloudflare Workers, Cloud Run, and browser runtimes,
+the auth and transport providers, metrics and tracing, `ltx-bench`, the fuzz
+targets, the differential deploy suite, and the soak harness are implemented.
+This file lists what is still open. Everything below was found while building
+those pieces.
 
-The following items from issue #938 are scoped to future pull requests.
+## Run against real services
 
-## Cloudflare Workers + R2 runtime
+Every test and benchmark runs against in-process fakes, `wrangler dev`, or a
+local S3 stand-in. Nothing has run against the real services.
 
-- Workers Wasm host adapter implementing `AsyncObjectStore` over native `R2Bucket` bindings (`If-Match`, `If-None-Match`, and `Range` reads).
-- Tier 2 warm slab cache backed by the Cloudflare Cache API (`caches.default`).
-- Edge Worker write forwarding to the active lease holder and optional Durable Object sticky sequencer routing while keeping R2 as the sole durable source of truth.
-- TypeScript client SDK (`@ltx-vfs/worker`) with automatic `X-LTX-Min-Txid` read-your-writes token propagation and a `wrangler` starter template.
+- Run `ltx-bench` against GCS, S3, and R2, and through `--endpoint` against a
+  deployed Cloud Run service and a deployed Worker. The latency profiles in the
+  README (`--latency gcs|s3|r2`) are estimates until then.
+- Build `Containerfile` and deploy it to Cloud Run. CI builds the server binary
+  but not the image.
+- Deploy the `templates/worker` template to Cloudflare and run it against a real
+  R2 bucket and Durable Object.
+- Run the GCS, S3, and Azure stores and each credential provider against the real
+  service. The tests use fakes for the metadata servers, STS, and storage.
 
-## Cloud Run and container packaging
+## Cloudflare Workers
 
-- Standalone HTTP/gRPC sidecar and async `tokio` service wrapper.
-- Memory-mapped local NVMe Tier 2 ring-file slab cache (`tier2.slab`) with lock-free lookup index.
-- Dynamic per-connection `bucket=` URI initialization directly inside `sqlite3_vfs::xOpen` for `libltx_vfs.so` / `libltx_vfs.dylib` when loaded into third-party `sqlite3` binaries without pre-configured `LTX_BUCKET`.
+- Branch functions (`ltx_create_branch`, `ltx_deploy_branch`, and the rest) fail
+  inside an async Wasm guest. A Worker has to call the `LtxDatabase::*_async`
+  methods. Add an admin route to the query protocol once its shape is decided.
+- Without the Durable Object, isolates can't reach each other, so a contended
+  write gets `not_leader` until the lease expires. The TypeScript client's default
+  retries (about 750 ms of backoff) are shorter than the lease TTL.
+- The SQLite build has no SQL math functions such as `pow`.
 
-## Browser Wasm runtime
+## Cloud Run
 
-- `--features browser` build combining `fetch()` for Tier 3 object storage, Origin Private File System (OPFS) for Tier 2 warm caching, and the Web Locks API for multi-tab single-writer coordination.
+- A forwarded query carries no identity token, so the writer has to run with
+  `--ingress internal --allow-unauthenticated`. Forward an identity token and
+  drop that requirement.
+- A writer rollout can return `loop_detected` while the lease moves. The protocol
+  doesn't mark it retryable.
 
-## Additional object-store auth and transport providers
+## Protocol
 
-- On-demand presigner-callback `AuthProvider` for browser or edge clients that mint short-lived per-key signed URLs from a control plane, plus Azure SAS prefix-scoped URLs and an optional read-only single-URL `Range` snapshot backend.
-- Extended cloud credential chains: GCS Workload Identity Federation (`external_account` ADC JSON), AWS `~/.aws/credentials` profiles, AWS STS `AssumeRoleWithWebIdentity` (`AWS_WEB_IDENTITY_TOKEN_FILE`), and EC2/ECS IMDSv2 role credentials.
-- Native async HTTP transport implementing `AsyncObjectStore` directly on `hyper` or `reqwest` without blocking a thread.
+- The server, the Workers edge handler, and the browser API each map engine
+  errors to `protocol::ErrorCode` themselves, and they disagree on
+  `LeaseHeldByOther` (`conflict` on the server, `not_leader` on the other two).
+  Move one mapping into `protocol.rs`.
 
-## Observability, tracing, and live cloud benchmarks
+## Auth and transport
 
-- Zero-allocation `MetricsSink` trait exporting cache, sequencer, compaction, and checksum telemetry to OpenTelemetry, Prometheus, and Cloudflare Workers Analytics Engine.
-- W3C `traceparent` and `min_txid` propagation across edge forwarders, leaders, and object-store requests.
-- End-to-end cloud benchmark harness and SLO verification on Cloudflare Workers + R2 and Cloud Run + GCS/S3 (single-DB group-commit TPS, cold point lookup on a 100 MB database, warm read fan-out, and leader failover RTO).
+- AWS SSO and `credential_process` profiles return an error.
+- The futures of the async stores aren't `Send`, because `AsyncObjectStore` uses a
+  `BoxFuture` that isn't. Drive them on a current-thread runtime or a `LocalSet`.
 
-## Extended fuzzing and large-scale DST
+## Observability
 
-- Fuzz target (`cargo-fuzz` / `proptest`) for the LTX v2 decoder across millions of malformed inputs and a differential DDL suite covering 200+ `sqlite_schema` combinations.
-- Long-running DST soak tests (50,000-row shadow-table deploys under 20 concurrent writers and 100,000+ fault seeds).
+- Query spans don't go to OpenTelemetry. The OpenTelemetry API's span builder
+  can't set the span IDs that the object-store `traceparent` headers already
+  carry, so `QuerySpan` serializes to JSON.
+- `ltx-bench` populates a database without compacting it unless you pass
+  `--compact`. An uncompacted cold lookup makes 31 requests instead of 6.
+
+## Soak and fuzzing
+
+The soak stopped at 33,120 of 100,000 forks with no violations, and `cargo-fuzz`
+ran 2,400 seconds per target (16.8 million LTX segment inputs and 77.8 million
+metadata inputs) with no crashes. These states aren't reached yet:
+
+- A lease handoff during a cutover. Every soak isolate uses the node ID
+  `iso-leader`, so a handoff is never fenced.
+- Garbage collection reclaiming a branch's segments during that branch's deploy
+  or revert. Soak branches are never deleted and have no TTL.
+- Branches of branches, data branches, TTL expiry, and two deploys racing.
+- Cutover and revert under many fault seeds. A deploy takes about 6,500 ticks,
+  so 200-tick forks rarely span a cutover. Most cutover coverage comes from the
+  34 full trunks.
+- The fuel-kill fault, and `PRAGMA integrity_check` outside the cutover.
+
+Each soak job prints its `sometimes` counts only when it finishes, so a stopped
+run loses them. Print them periodically.
