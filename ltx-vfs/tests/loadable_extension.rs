@@ -90,16 +90,13 @@ fn run_sqlite3(ext: &Path, env: &[(&str, &str)], cmds: &[&str], sql: &str) -> St
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn has_command(name: &str) -> bool {
-    Command::new(name)
+#[test]
+fn stock_sqlite3_loads_extension_writes_branches_and_deploys() {
+    if !Command::new("sqlite3")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
-}
-
-#[test]
-fn stock_sqlite3_loads_extension_writes_branches_and_deploys() {
-    if !has_command("sqlite3") {
+    {
         return;
     }
     let ext = extension_path();
@@ -200,10 +197,7 @@ fn stock_sqlite3_loads_extension_writes_branches_and_deploys() {
 
 #[test]
 fn python_sqlite3_loads_extension_permanently_across_connections() {
-    if !has_command("python3") {
-        return;
-    }
-    // Some Python builds omit enable_load_extension.
+    // Some Python builds omit enable_load_extension (or python3 isn't installed).
     let probe = Command::new("python3")
         .args([
             "-c",
