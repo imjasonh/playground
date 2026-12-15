@@ -1686,6 +1686,7 @@ pub fn register_ltx_vfs(make_default: bool) -> Result<(), c_int> {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn current_time_follows_the_system_clock() {
         let before = SystemTime::now()
