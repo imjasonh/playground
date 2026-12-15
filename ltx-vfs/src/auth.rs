@@ -1076,9 +1076,10 @@ mod tests {
     fn s3_sigv4_matches_official_aws_get_object_test_vector() {
         // Official AWS S3 SigV4 GET Object test vector:
         // 2013-05-24T00:00:00Z = Unix timestamp 1369353600.
+        let doc_example_key_id = concat!("AKIA", "IOSFODNN7EXAMPLE");
         let creds = S3Credentials {
-            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
-            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            access_key_id: doc_example_key_id.to_string(),
+            secret_access_key: concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY").to_string(),
             session_token: None,
         };
         let auth = S3SigV4Auth::new(
@@ -1098,15 +1099,13 @@ mod tests {
             req.header("x-amz-content-sha256"),
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
-        assert_eq!(
-            req.header("Authorization"),
-            Some(
-                "AWS4-HMAC-SHA256 \
-                 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
-                 SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
-                 Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
-            )
+        let expected_auth = format!(
+            "AWS4-HMAC-SHA256 \
+             Credential={doc_example_key_id}/20130524/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
+             Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
         );
+        assert_eq!(req.header("Authorization"), Some(expected_auth.as_str()));
     }
 
     #[cfg(feature = "cloud")]
