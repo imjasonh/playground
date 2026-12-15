@@ -371,6 +371,21 @@ fn random_key(ids: &mut SpanIds, rows: u64) -> u64 {
     u64::from_be_bytes(ids.span_id()) % rows + 1
 }
 
+/// Returns `uri` without the user and password that a URL can carry, so
+/// that they stay out of the report and error messages.
+fn redact(uri: &str) -> String {
+    let Ok(mut url) = url::Url::parse(uri) else {
+        return uri.to_string();
+    };
+    if url.username().is_empty() && url.password().is_none() {
+        return uri.to_string();
+    }
+    url.set_username("").expect("a URL with a user has a host");
+    url.set_password(None)
+        .expect("a URL with a user has a host");
+    url.to_string()
+}
+
 fn json(v: &impl Serialize) -> Value {
     serde_json::to_value(v).expect("results serialize to JSON")
 }
@@ -839,7 +854,12 @@ impl Remote {
                         break;
                     }
                 }
-                Err(e) => last = e.to_string(),
+                Err(ureq::Error::Transport(t)) => {
+                    last = t.to_string();
+                    if let Some(url) = t.url() {
+                        last = last.replace(url.as_str(), &redact(url.as_str()));
+                    }
+                }
             }
         }
         Err(last.into())
@@ -1059,14 +1079,14 @@ fn run(cli: &Cli, stdout: &mut dyn Write) -> Result<bool, BoxError> {
         Some(endpoint) => {
             report.insert(
                 "config".to_string(),
-                json!({"run_id": run_id, "endpoint": endpoint}),
+                json!({"run_id": run_id, "endpoint": redact(endpoint)}),
             );
             run_remote(cli, endpoint, &run_id, &mut report)?;
         }
         None => {
             report.insert(
                 "config".to_string(),
-                json!({"run_id": run_id, "store": cli.store, "latency": cli.latency}),
+                json!({"run_id": run_id, "store": redact(&cli.store), "latency": cli.latency}),
             );
             run_local(cli, &run_id, &mut report)?;
         }
@@ -1237,6 +1257,26 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_credentials_stay_out_of_the_report_and_errors() {
+        assert_eq!(redact("http://u:p@host:8080/x"), "http://host:8080/x");
+        assert_eq!(redact("https://token@host"), "https://host/");
+        assert_eq!(redact("http://host:8080"), "http://host:8080");
+        assert_eq!(redact("memory://"), "memory://");
+        assert_eq!(redact("/tmp/bucket"), "/tmp/bucket");
+
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let err = Remote::new(&format!("http://bench:secret@{closed}"))
+            .query("SELECT 1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&closed.to_string()), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
     fn zero_counts_are_rejected() {
         for flag in [
             "--txs",
@@ -1369,7 +1409,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.json");
-        let endpoint = format!("http://{addr}");
+        let endpoint = format!("http://bench:secret@{addr}");
         let c = cli(&[
             "--endpoint",
             &endpoint,
@@ -1413,6 +1453,7 @@ mod tests {
         assert_eq!(read_report(&fanout_out)["remote_fanout"]["count"], 2);
 
         let report = read_report(&out);
+        assert_eq!(report["config"]["endpoint"], format!("http://{addr}/"));
         assert_eq!(report["remote_write"]["count"], 5);
         assert_eq!(report["remote_lookup"]["count"], 5);
         assert_eq!(report["remote_fanout"]["count"], 6);
