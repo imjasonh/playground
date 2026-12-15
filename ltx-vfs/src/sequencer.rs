@@ -165,6 +165,17 @@ impl DbKeys {
     }
 }
 
+/// What a commit records as the new manifest's `pre_deploy_manifest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreDeployPin {
+    /// Carry forward the value of the manifest that the commit builds on.
+    Keep,
+    /// Record the manifest that the commit replaces as the branch's head. The ref
+    /// pins that manifest until the commit lands and the new head pins it after,
+    /// so a GC sweep never finds its segments unreferenced.
+    Head,
+}
+
 /// Active resolved snapshot for a branch (or historical `txid` pin).
 #[derive(Debug, Clone)]
 pub struct BranchState {
@@ -507,7 +518,7 @@ impl NodeEngine {
         store: &S,
         state: &BranchState,
         batch: &BatchBuffer,
-        pre_deploy_override: Option<String>,
+        pre_deploy: PreDeployPin,
         now_ms: i64,
     ) -> Result<BranchState, SequencerError> {
         let branch = &state.branch;
@@ -575,8 +586,13 @@ impl NodeEngine {
                 new_pagemap.apply_segment("", max_txid, epoch, batch.db_size_pages(), &[]);
         }
 
-        let pre_deploy_manifest =
-            pre_deploy_override.or_else(|| state.manifest.pre_deploy_manifest.clone());
+        let pre_deploy_manifest = match pre_deploy {
+            PreDeployPin::Keep => state.manifest.pre_deploy_manifest.clone(),
+            PreDeployPin::Head => state
+                .branch_ref
+                .as_ref()
+                .map(|branch_ref| branch_ref.head_manifest.clone()),
+        };
         let new_manifest = Manifest {
             branch: branch.clone(),
             epoch,
@@ -834,24 +850,21 @@ impl NodeEngine {
         }
     }
 
-    /// Checks `<db_id>/gc_lock.json` to ensure none of `candidate_segments` is currently
-    /// in an active mark-and-sweep deletion batch.
+    /// Fails when the deletion batch that a GC sweep published in
+    /// `<db_id>/gc_lock.json` names one of `candidate_segments`.
+    ///
+    /// The lock's expiry time doesn't matter here. A sweep that outlives its lock
+    /// keeps deleting its batch until it sees that it lost the lock, and a sweep
+    /// that takes the lock over republishes the batch.
     pub async fn ensure_no_gc_deletion_race<S: AsyncObjectStore + ?Sized>(
         &self,
         store: &S,
         candidate_segments: &[SegmentMeta],
-        now_ms: i64,
     ) -> Result<(), SequencerError> {
         let lock_key = self.keys.gc_lock_key();
-        let Some((bytes, _)) = store.get_with_meta(&lock_key).await? else {
+        let Some((doc, _)) = read_metadata::<GcLockDoc, S>(store, &lock_key).await? else {
             return Ok(());
         };
-        let Ok(doc) = decode_metadata::<GcLockDoc>(&bytes) else {
-            return Ok(());
-        };
-        if now_ms >= doc.expires_at_ms {
-            return Ok(());
-        }
         let deleting: BTreeSet<&str> = doc.deleting_segments.iter().map(String::as_str).collect();
         for seg in candidate_segments {
             if deleting.contains(seg.key.as_str()) {
@@ -864,12 +877,95 @@ impl NodeEngine {
         Ok(())
     }
 
+    /// Checks that a GC sweep can't delete a segment of a manifest that a new
+    /// branch copied from `parent` while the parent's head was `parent_head`.
+    ///
+    /// Call this once the new branch's ref is durable. A sweep publishes its
+    /// deletion batch, then reads the refs again and keeps every segment that
+    /// a ref pins. A segment that the parent's head still names was pinned the
+    /// whole time. Any other segment became garbage when the parent compacted,
+    /// and a sweep that read the refs before the new ref existed deletes it.
+    /// That sweep's batch is still published, or the sweep finished and the
+    /// segment is gone.
+    pub async fn verify_fork_segments<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        parent: &str,
+        parent_head: &str,
+        segments: &[SegmentMeta],
+    ) -> Result<(), SequencerError> {
+        let parent_ref = read_metadata::<BranchRef, S>(store, &self.keys.ref_key(parent)).await?;
+        let pinned: BTreeSet<String> = match parent_ref {
+            Some((current, _)) if current.head_manifest == parent_head => return Ok(()),
+            Some((current, _)) => {
+                let head = self.load_manifest(store, &current.head_manifest).await?;
+                head.segments.into_iter().map(|seg| seg.key).collect()
+            }
+            None => BTreeSet::new(),
+        };
+        let unpinned: Vec<SegmentMeta> = segments
+            .iter()
+            .filter(|seg| !pinned.contains(&seg.key))
+            .cloned()
+            .collect();
+        self.ensure_no_gc_deletion_race(store, &unpinned).await?;
+        for seg in &unpinned {
+            let full = self.keys.full_key(&seg.key);
+            if store.head(&full).await?.is_none() {
+                return Err(SequencerError::GcRaceDetected(format!(
+                    "segment {} was deleted by a GC sweep",
+                    seg.key
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the segments that `branch_ref` keeps alive to `live`: those of its head
+    /// manifest, of the head's pre-deploy manifest, and of its fork manifest.
+    ///
+    /// Fails when a manifest can't be read. Treating an unreadable manifest as
+    /// one that pins nothing would let the sweep delete live segments.
+    async fn collect_pinned_segments<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        branch_ref: &BranchRef,
+        live: &mut BTreeSet<String>,
+    ) -> Result<(), SequencerError> {
+        let head = self.load_manifest(store, &branch_ref.head_manifest).await?;
+        let mut pinned = vec![branch_ref.head_manifest.clone()];
+        pinned.extend(head.pre_deploy_manifest);
+        pinned.extend(branch_ref.fork_manifest.clone());
+        for manifest_rel in pinned {
+            let manifest = self.load_manifest(store, &manifest_rel).await?;
+            for seg in &manifest.segments {
+                live.insert(self.keys.full_key(&seg.key));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails unless `<db_id>/gc_lock.json` still belongs to this node.
+    async fn ensure_gc_lock_held<S: AsyncObjectStore + ?Sized>(
+        &self,
+        store: &S,
+    ) -> Result<(), SequencerError> {
+        let lock_key = self.keys.gc_lock_key();
+        match read_metadata::<GcLockDoc, S>(store, &lock_key).await? {
+            Some((doc, _)) if doc.holder_id == self.cfg.node_id => Ok(()),
+            _ => Err(SequencerError::CasConflict(
+                "gc_lock lost during delete phase".to_string(),
+            )),
+        }
+    }
+
     /// Runs a multi-branch reference-pinned mark-and-sweep GC cycle:
     /// 1. Acquires `<db_id>/gc_lock.json` via CAS.
     /// 2. Reclaims expired non-protected branch refs and their leases.
     /// 3. Computes `live_segments = union(head, pre_deploy, fork)` across all live branches.
-    /// 4. Publishes `deleting_segments` to `gc_lock.json` and deletes orphaned `.ltx` objects
-    ///    older than `cfg.gc_grace_ms`.
+    /// 4. Publishes `deleting_segments` to `gc_lock.json`, reads the refs again to keep
+    ///    what a ref pinned in the meantime, and deletes orphaned `.ltx` objects older
+    ///    than `cfg.gc_grace_ms`.
     pub async fn gc_sweep<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,
@@ -877,26 +973,26 @@ impl NodeEngine {
     ) -> Result<GcReport, SequencerError> {
         let lock_key = self.keys.gc_lock_key();
         let lock_ttl_ms = 30_000i64;
-        let existing_lock = store.get_with_meta(&lock_key).await?;
-        let init_cond = match existing_lock {
-            None => PutCondition::IfNoneMatchStar,
-            Some((bytes, meta)) => {
-                if let Ok(doc) = decode_metadata::<GcLockDoc>(&bytes) {
-                    if now_ms < doc.expires_at_ms && doc.holder_id != self.cfg.node_id {
-                        return Err(SequencerError::GcRaceDetected(format!(
-                            "gc_lock held by '{}' until {}",
-                            doc.holder_id, doc.expires_at_ms
-                        )));
-                    }
+        let existing_lock = read_metadata::<GcLockDoc, S>(store, &lock_key).await?;
+        // A previous holder whose lock expired can still be deleting its batch, so
+        // the batch stays published for branch creation to check.
+        let (init_cond, inherited) = match existing_lock {
+            None => (PutCondition::IfNoneMatchStar, Vec::new()),
+            Some((doc, meta)) => {
+                if now_ms < doc.expires_at_ms && doc.holder_id != self.cfg.node_id {
+                    return Err(SequencerError::GcRaceDetected(format!(
+                        "gc_lock held by '{}' until {}",
+                        doc.holder_id, doc.expires_at_ms
+                    )));
                 }
-                PutCondition::IfMatch(meta.etag)
+                (PutCondition::IfMatch(meta.etag), doc.deleting_segments)
             }
         };
 
         let initial_lock = GcLockDoc {
             holder_id: self.cfg.node_id.clone(),
             expires_at_ms: now_ms + lock_ttl_ms,
-            deleting_segments: Vec::new(),
+            deleting_segments: inherited.clone(),
         };
         let lock_meta = match store
             .put_conditional(&lock_key, encode_metadata(&initial_lock), init_cond, now_ms)
@@ -913,14 +1009,13 @@ impl NodeEngine {
         let ref_objs = store.list_prefix(&self.keys.refs_prefix()).await?;
         let mut expired_branches = Vec::new();
         let mut live_segments = BTreeSet::new();
+        let mut ref_keys = BTreeSet::new();
 
         for obj in &ref_objs {
-            let Some((raw, _)) = store.get_with_meta(&obj.key).await? else {
+            let Some((branch_ref, _)) = read_metadata::<BranchRef, S>(store, &obj.key).await?
+            else {
                 continue;
             };
-            let branch_ref: BranchRef = decode_metadata(&raw).map_err(|e| {
-                SequencerError::CorruptMetadata(format!("invalid BranchRef {}: {e}", obj.key))
-            })?;
             if branch_ref.is_expired(now_ms) {
                 store.delete(&obj.key).await?;
                 let lease_full = self.keys.full_key(&branch_ref.lease_key);
@@ -928,25 +1023,9 @@ impl NodeEngine {
                 expired_branches.push(branch_ref.branch);
                 continue;
             }
-
-            let head = self.load_manifest(store, &branch_ref.head_manifest).await?;
-            for seg in &head.segments {
-                live_segments.insert(self.keys.full_key(&seg.key));
-            }
-            if let Some(pre_rel) = &head.pre_deploy_manifest {
-                if let Ok(pre) = self.load_manifest(store, pre_rel).await {
-                    for seg in &pre.segments {
-                        live_segments.insert(self.keys.full_key(&seg.key));
-                    }
-                }
-            }
-            if let Some(fork_rel) = &branch_ref.fork_manifest {
-                if let Ok(fork_m) = self.load_manifest(store, fork_rel).await {
-                    for seg in &fork_m.segments {
-                        live_segments.insert(self.keys.full_key(&seg.key));
-                    }
-                }
-            }
+            self.collect_pinned_segments(store, &branch_ref, &mut live_segments)
+                .await?;
+            ref_keys.insert(obj.key.clone());
         }
 
         let all_objs = store.list_prefix(&self.keys.db_prefix()).await?;
@@ -965,16 +1044,22 @@ impl NodeEngine {
             if age_ms > self.cfg.gc_grace_ms {
                 if let Some(rel) = obj.key.strip_prefix(&db_pref) {
                     candidates_rel.push(rel.to_string());
+                    // A listing can omit the ref of the branch that wrote the segment.
+                    if let Some((branch, _)) = rel.split_once('/') {
+                        ref_keys.insert(self.keys.ref_key(branch));
+                    }
                 }
                 candidates_full.push(obj.key.clone());
             }
         }
 
         if !candidates_full.is_empty() {
+            let deleting_segments: BTreeSet<String> =
+                inherited.into_iter().chain(candidates_rel).collect();
             let deleting_lock = GcLockDoc {
                 holder_id: self.cfg.node_id.clone(),
                 expires_at_ms: now_ms + lock_ttl_ms,
-                deleting_segments: candidates_rel,
+                deleting_segments: deleting_segments.into_iter().collect(),
             };
             match store
                 .put_conditional(
@@ -993,19 +1078,18 @@ impl NodeEngine {
                 }
             }
 
-            // Re-verify no new branch appeared between mark and lock update that pins a candidate.
+            // Keep what a ref pinned between the mark and the lock update. Read the refs
+            // from the mark too, because a listing can omit a ref that exists.
             let verify_refs = store.list_prefix(&self.keys.refs_prefix()).await?;
-            for obj in &verify_refs {
-                if let Some((raw, _)) = store.get_with_meta(&obj.key).await? {
-                    if let Ok(bref) = decode_metadata::<BranchRef>(&raw) {
-                        if !bref.is_expired(now_ms) {
-                            if let Ok(head) = self.load_manifest(store, &bref.head_manifest).await {
-                                for seg in &head.segments {
-                                    live_segments.insert(self.keys.full_key(&seg.key));
-                                }
-                            }
-                        }
-                    }
+            ref_keys.extend(verify_refs.into_iter().map(|obj| obj.key));
+            for ref_key in &ref_keys {
+                let Some((branch_ref, _)) = read_metadata::<BranchRef, S>(store, ref_key).await?
+                else {
+                    continue;
+                };
+                if !branch_ref.is_expired(now_ms) {
+                    self.collect_pinned_segments(store, &branch_ref, &mut live_segments)
+                        .await?;
                 }
             }
         }
@@ -1013,12 +1097,17 @@ impl NodeEngine {
         let mut deleted_segments = Vec::new();
         for key in candidates_full {
             if !live_segments.contains(&key) {
+                // Another sweep takes an expired lock over, and branch creation trusts
+                // the lock that sweep holds, so stop deleting once the lock is lost.
+                self.ensure_gc_lock_held(store).await?;
                 store.delete(&key).await?;
                 deleted_segments.push(key);
             }
         }
 
-        let _ = store.delete(&lock_key).await;
+        if self.ensure_gc_lock_held(store).await.is_ok() {
+            let _ = store.delete(&lock_key).await;
+        }
         self.metrics.gc_sweeps_total += 1;
         self.metrics.gc_deleted_segments_total += deleted_segments.len() as u64;
 

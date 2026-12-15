@@ -11,6 +11,7 @@ use crate::pagemap::PrefetchPlan;
 use crate::sequencer::BranchState;
 use crate::sequencer::NodeConfig;
 use crate::sequencer::NodeEngine;
+use crate::sequencer::PreDeployPin;
 use crate::store::poll_immediate;
 use crate::store::SyncAsAsyncStore;
 use crate::store::SyncObjectStore;
@@ -693,10 +694,13 @@ unsafe extern "C" fn main_sync(p_file: *mut ffi::sqlite3_file, _flags: c_int) ->
                 return ffi::SQLITE_IOERR_FSYNC;
             }
         };
-    match poll_immediate(
-        ctx.node
-            .commit_batch(&adapter, &cur_state, &batch, None, now_ms),
-    ) {
+    match poll_immediate(ctx.node.commit_batch(
+        &adapter,
+        &cur_state,
+        &batch,
+        PreDeployPin::Keep,
+        now_ms,
+    )) {
         Ok(new_state) => {
             file.snapshot_pagemap = Arc::clone(&new_state.pagemap);
             refresh_cached_branch_in_ctx(&mut ctx, new_state);

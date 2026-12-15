@@ -7,6 +7,7 @@ use crate::cache::FrameKey;
 use crate::pagemap::encode_metadata;
 use crate::pagemap::validate_branch_name;
 use crate::pagemap::BranchRef;
+use crate::pagemap::SegmentMeta;
 use crate::schema_diff::plan_3way_schema_deploy;
 use crate::schema_diff::quote_ident;
 use crate::schema_diff::DeployDiffRow;
@@ -16,6 +17,7 @@ use crate::sequencer::BranchState;
 use crate::sequencer::GcReport;
 use crate::sequencer::NodeConfig;
 use crate::sequencer::NodeEngine;
+use crate::sequencer::PreDeployPin;
 use crate::sequencer::SequencerError;
 use crate::store::poll_immediate;
 use crate::store::AsyncObjectStore;
@@ -42,6 +44,10 @@ use std::sync::Mutex;
 
 pub const DEFAULT_GROUP_COMMIT_MAX_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SHADOW_BACKFILL_CHUNK: usize = 1_000;
+
+/// How many times branch creation tries to delete the ref of a fork that failed
+/// its GC check.
+const FORK_UNDO_ATTEMPTS: usize = 3;
 
 /// SQL cell value returned by [`LtxDatabase::query_async`] and [`LtxDatabase::query_sync`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -749,7 +755,7 @@ impl LtxDatabase {
         // In pure async Sans-I/O mode, flush any parked `BatchBuffer` commits via two-step CAS.
         for (bname, batch) in pending_commits {
             if let Err(err) = self
-                .commit_batch_async(store, &bname, &batch, None, now_ms)
+                .commit_batch_async(store, &bname, &batch, PreDeployPin::Keep, now_ms)
                 .await
             {
                 // Reset connection so SQLite drops any uncommitted in-pager cached pages!
@@ -904,7 +910,7 @@ impl LtxDatabase {
                 let dirty_in = batch.total_dirty_writes();
                 let unique = batch.unique_dirty_pages() as u64;
                 match self
-                    .commit_batch_async(store, branch, &batch, None, now_ms)
+                    .commit_batch_async(store, branch, &batch, PreDeployPin::Keep, now_ms)
                     .await
                 {
                     Ok(new_st) => {
@@ -1090,7 +1096,7 @@ impl LtxDatabase {
         store: &S,
         branch: &str,
         batch: &crate::pagemap::BatchBuffer,
-        pre_deploy_override: Option<String>,
+        pre_deploy: PreDeployPin,
         now_ms: i64,
     ) -> Result<BranchState, EngineError> {
         let cur_state = self
@@ -1098,13 +1104,28 @@ impl LtxDatabase {
             .await?;
         let mut node = self.take_node();
         let res = node
-            .commit_batch(store, &cur_state, batch, pre_deploy_override, now_ms)
+            .commit_batch(store, &cur_state, batch, pre_deploy, now_ms)
             .await;
         let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
         g.node = node;
         let new_st = res?;
         refresh_cached_branch_in_ctx(&mut g, new_st.clone());
         Ok(new_st)
+    }
+
+    async fn verify_fork_segments_async<S: AsyncObjectStore + ?Sized>(
+        &self,
+        store: &S,
+        parent: &str,
+        parent_head: &str,
+        segments: &[SegmentMeta],
+    ) -> Result<(), EngineError> {
+        let mut node = self.take_node();
+        let res = node
+            .verify_fork_segments(store, parent, parent_head, segments)
+            .await;
+        self.put_node(node);
+        Ok(res?)
     }
 
     fn take_node(&self) -> NodeEngine {
@@ -1145,16 +1166,6 @@ impl LtxDatabase {
             )));
         };
 
-        // Prevent GC race: verify none of parent's segments is in an active GC deletion batch.
-        {
-            let node = self.take_node();
-            let check = node
-                .ensure_no_gc_deletion_race(store, &parent_state.manifest.segments, now_ms)
-                .await;
-            self.put_node(node);
-            check?;
-        }
-
         let expires_at_ms = ttl_ms.map(|ttl| now_ms.saturating_add(ttl.max(1)));
         let keys = self
             .ctx
@@ -1186,6 +1197,18 @@ impl LtxDatabase {
                     .await
                     .map_err(SequencerError::from)?;
 
+                // The parent can compact while this fork reads its segments, and a GC
+                // sweep can then delete the segments that the copied manifest names.
+                // Only the check after the ref is durable settles that. This one stops
+                // most stale forks before they publish a ref.
+                self.verify_fork_segments_async(
+                    store,
+                    parent,
+                    &parent_ref.head_manifest,
+                    &child_manifest.segments,
+                )
+                .await?;
+
                 let new_ref = BranchRef {
                     branch: name.to_string(),
                     parent_branch: Some(parent.to_string()),
@@ -1208,6 +1231,24 @@ impl LtxDatabase {
                     .map_err(SequencerError::from)?
                 {
                     CasWriteOutcome::Committed(_) => {
+                        if let Err(e) = self
+                            .verify_fork_segments_async(
+                                store,
+                                parent,
+                                &parent_ref.head_manifest,
+                                &child_manifest.segments,
+                            )
+                            .await
+                        {
+                            // The branch may name segments that no longer exist, so take
+                            // its ref back before anything reads or commits to it.
+                            for _ in 0..FORK_UNDO_ATTEMPTS {
+                                if store.delete(&keys.ref_key(name)).await.is_ok() {
+                                    break;
+                                }
+                            }
+                            return Err(e);
+                        }
                         let _ = self.refresh_branch_async(store, name, None, now_ms).await;
                         Ok(new_ref)
                     }
@@ -1301,7 +1342,7 @@ impl LtxDatabase {
                         .group_batches
                         .remove(name);
                     if let Some(batch) = pending_batch {
-                        self.commit_batch_async(store, name, &batch, None, now_ms)
+                        self.commit_batch_async(store, name, &batch, PreDeployPin::Keep, now_ms)
                             .await?;
                     }
                 }
@@ -1633,7 +1674,7 @@ impl LtxDatabase {
             return Err(EngineError::SchemaConflict(conflict));
         }
 
-        let pre_deploy_manifest = initial_target_state
+        let initial_head = initial_target_state
             .branch_ref
             .as_ref()
             .map(|r| r.head_manifest.clone())
@@ -1649,9 +1690,15 @@ impl LtxDatabase {
                 shadow_tables_copied: 0,
                 backfill_batches: 0,
                 new_tip_txid: initial_target_state.manifest.tip_txid,
-                pre_deploy_manifest,
+                pre_deploy_manifest: initial_head,
             });
         }
+
+        // The first commit that this deploy makes on `target` records the head it
+        // replaces as the pre-deploy manifest, and the later commits carry that
+        // forward. The head that `target` had when the deploy started can lose its
+        // segments to compaction and a GC sweep before the cutover lands.
+        let mut pre_deploy = PreDeployPin::Head;
 
         let batch_limit = chunk_rows.max(1);
         let mut total_backfill_batches = 0usize;
@@ -1716,8 +1763,9 @@ impl LtxDatabase {
                 quote_ident(&trg_upd),
                 quote_ident(&trg_del),
             );
-            self.exec_deploy_step_with_cas_retry(store, target, &setup_sql, None, now_ms)
+            self.exec_deploy_step_with_cas_retry(store, target, &setup_sql, pre_deploy, now_ms)
                 .await?;
+            pre_deploy = PreDeployPin::Keep;
 
             // 3.2 Bounded Backfill Batches interleaved with live OLTP writers.
             let mut cursor_rowid: Option<i64> = None;
@@ -1749,8 +1797,14 @@ impl LtxDatabase {
                      SELECT {insert_cols} FROM {q_tbl} {copy_where} ORDER BY rowid ASC; \
                      COMMIT;"
                 );
-                self.exec_deploy_step_with_cas_retry(store, target, &backfill_sql, None, now_ms)
-                    .await?;
+                self.exec_deploy_step_with_cas_retry(
+                    store,
+                    target,
+                    &backfill_sql,
+                    PreDeployPin::Keep,
+                    now_ms,
+                )
+                .await?;
                 total_backfill_batches += 1;
                 cursor_rowid = Some(next_max);
                 if (count as usize) < batch_limit {
@@ -1760,7 +1814,7 @@ impl LtxDatabase {
         }
 
         // Phase 3.3 & Phase 4: Verify zero concurrent schema drift on `target`, execute single
-        // atomic cutover transaction, check `PRAGMA foreign_key_check`, and record `pre_deploy_manifest`!
+        // atomic cutover transaction, and check `PRAGMA foreign_key_check`.
         let latest_target = self
             .refresh_branch_async(store, target, None, now_ms)
             .await?;
@@ -1786,7 +1840,13 @@ impl LtxDatabase {
             }
             cleanup.push_str(" COMMIT;");
             let _ = self
-                .exec_deploy_step_with_cas_retry(store, target, &cleanup, None, now_ms)
+                .exec_deploy_step_with_cas_retry(
+                    store,
+                    target,
+                    &cleanup,
+                    PreDeployPin::Keep,
+                    now_ms,
+                )
                 .await;
             return Err(EngineError::SchemaConflict(format!(
                 "concurrent schema drift detected on target branch '{target}' during deploy"
@@ -1821,14 +1881,13 @@ impl LtxDatabase {
         cutover.push_str(" PRAGMA foreign_key_check;");
 
         let final_state = self
-            .exec_cutover_with_fk_check(
-                store,
-                target,
-                &cutover,
-                Some(pre_deploy_manifest.clone()),
-                now_ms,
-            )
+            .exec_cutover_with_fk_check(store, target, &cutover, pre_deploy, now_ms)
             .await?;
+        let pre_deploy_manifest = final_state
+            .manifest
+            .pre_deploy_manifest
+            .clone()
+            .unwrap_or(initial_head);
 
         Ok(DeployOutcome {
             source_branch: source.to_string(),
@@ -1846,7 +1905,7 @@ impl LtxDatabase {
         store: &S,
         branch: &str,
         sql: &str,
-        pre_deploy_override: Option<String>,
+        pre_deploy: PreDeployPin,
         now_ms: i64,
     ) -> Result<BranchState, EngineError> {
         let mut last_err = None;
@@ -1861,7 +1920,7 @@ impl LtxDatabase {
                 .expect("SharedVfsContext mutex")
                 .sync_store
                 .is_some();
-            if is_sync && pre_deploy_override.is_none() {
+            if is_sync && pre_deploy == PreDeployPin::Keep {
                 match self
                     .execute_async(store, Some(branch), None, sql, now_ms)
                     .await
@@ -1874,7 +1933,7 @@ impl LtxDatabase {
                 }
             }
 
-            // Run under explicit batch capture so we can attach `pre_deploy_override` and retry on 412 CAS!
+            // Run under explicit batch capture so we can attach `pre_deploy` and retry on 412 CAS!
             {
                 let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
                 g.group_commit_mode = true;
@@ -1900,7 +1959,7 @@ impl LtxDatabase {
             step_res?;
             if let Some(batch) = batch_opt {
                 match self
-                    .commit_batch_async(store, branch, &batch, pre_deploy_override.clone(), now_ms)
+                    .commit_batch_async(store, branch, &batch, pre_deploy, now_ms)
                     .await
                 {
                     Ok(committed) => {
@@ -1936,7 +1995,7 @@ impl LtxDatabase {
         store: &S,
         branch: &str,
         cutover_without_commit: &str,
-        pre_deploy_override: Option<String>,
+        pre_deploy: PreDeployPin,
         now_ms: i64,
     ) -> Result<BranchState, EngineError> {
         let mut last_err = None;
@@ -2001,7 +2060,7 @@ impl LtxDatabase {
             commit_res?;
             if let Some(batch) = batch_opt {
                 match self
-                    .commit_batch_async(store, branch, &batch, pre_deploy_override.clone(), now_ms)
+                    .commit_batch_async(store, branch, &batch, pre_deploy, now_ms)
                     .await
                 {
                     Ok(committed) => {
