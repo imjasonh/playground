@@ -76,6 +76,16 @@ Writes route one of two ways.
   it's free. Another isolate's write fails with `not_leader` until the lease
   expires. Use this only when one writer at a time is certain.
 
+A write can commit even when its response is lost on the way back, for
+example when the client's connection resets after an isolate forwards the
+write to the sequencer. Send an `idempotency_key` with each request and the
+same key on each retry: the node that runs the write records the key and the
+response in the write's commit, and a retry with the key returns that response
+and its `txid` without running the write again, whether it reaches the same
+isolate, another one, or the sequencer. Keys last 24 hours. Read-only requests
+need none. The [protocol](../README.md#retries-and-idempotency-keys) section
+has the details.
+
 Reads run on the isolate that gets the request. A client that sends the highest
 `x-ltx-txid` it has seen as `x-ltx-min-txid` reads its own writes on any
 isolate. If the isolate's copy is older and can't catch up, it returns
@@ -84,7 +94,7 @@ isolate. If the isolate's copy is older and can't catch up, it returns
 ## Call it from another Worker
 
 The `@ltx-vfs/worker` client in [`sdk/worker`](../sdk/worker/README.md) handles
-the headers and the retries. It isn't published, so copy the package or
+the headers, the idempotency keys, and the retries. It isn't published, so copy the package or
 install it from a path.
 
 ```ts

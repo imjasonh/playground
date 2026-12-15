@@ -100,6 +100,13 @@ at once compete. The loser's write fails with `not_leader` or `conflict`, and
 the driver retries for about 3 seconds, which is the lease's lifetime. Reads
 never need the lease.
 
+A write can also commit in one environment while its response is lost, for
+example when the environment is frozen or its connection drops. The driver
+sends an idempotency key with each call and the same key on each retry, and the
+writer records the key in the write's commit, so the retry returns the first
+result without running the write again. Keys last 24 hours; the
+[protocol](../README.md#retries-and-idempotency-keys) section has the details.
+
 For a database with steady writes, set reserved concurrency to 1 on the
 function:
 

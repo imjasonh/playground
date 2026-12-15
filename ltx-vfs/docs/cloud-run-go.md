@@ -70,9 +70,14 @@ What to know about the driver:
 - **Results.** `RowsAffected` works. `LastInsertId` doesn't, so use
   `INSERT ... RETURNING id`.
 - **Retries.** The driver retries `stale_read`, `not_leader`, `conflict`, and
-  `unavailable` with backoff, about 3 seconds in all by default. It doesn't
-  retry network errors, because a write might have committed. A failure is an
-  `*ltxsql.Error` with `Code` and `Retryable()`.
+  `unavailable` with backoff, about 3 seconds in all by default, and a request
+  whose connection failed before the response arrived. Each call sends a new
+  random idempotency key and the same key on each of its retries. The writer
+  records the key with the write's result in the write's commit, so a retry of
+  a write that committed returns the first result instead of running again,
+  whichever instance it reaches. Keys last 24 hours (see
+  [Retries and idempotency keys](../README.md#retries-and-idempotency-keys)).
+  A failure is an `*ltxsql.Error` with `Code` and `Retryable()`.
 - **Read your writes.** The driver sends the highest transaction ID it has
   seen as `x-ltx-min-txid`, so a read after a write sees it.
 
