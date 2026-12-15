@@ -2797,14 +2797,27 @@ async fn warm_page1_if_cold<S: AsyncObjectStore + ?Sized>(
     Ok(())
 }
 
+/// Reports whether the first statement of `sql` can't run inside a savepoint.
+///
+/// Only the first statement counts. A later `BEGIN` fails inside the savepoint, which rolls the
+/// whole request back. Without the savepoint, the VFS doesn't carry one async commit into the
+/// next transaction of the same request.
 fn sql_disallows_outer_savepoint(sql: &str) -> bool {
-    let trimmed = sql.trim_start().to_ascii_uppercase();
-    trimmed.starts_with("BEGIN")
-        || trimmed.starts_with("COMMIT")
-        || trimmed.starts_with("END")
-        || trimmed.starts_with("ROLLBACK")
-        || trimmed.starts_with("PRAGMA")
-        || trimmed.starts_with("ATTACH")
-        || trimmed.starts_with("DETACH")
-        || trimmed.starts_with("VACUUM")
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(r) = rest.strip_prefix("--") {
+            rest = r.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.split_once("*/").map_or("", |(_, r)| r).trim_start();
+        } else {
+            break;
+        }
+    }
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    matches!(
+        rest[..end].to_ascii_uppercase().as_str(),
+        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "PRAGMA" | "ATTACH" | "DETACH" | "VACUUM"
+    )
 }

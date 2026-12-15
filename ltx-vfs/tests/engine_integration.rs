@@ -696,6 +696,26 @@ fn schema_cookie_stored_after_a_branch_switch_does_not_wrap() {
 }
 
 #[test]
+fn a_transaction_after_a_leading_comment_runs_in_async_mode() {
+    let store = Arc::new(MemObjectStore::new());
+    let adapter = SyncAsAsyncStore(&*store);
+    let run = |db: &mut LtxDatabase, sql: &str| {
+        poll_immediate(db.execute_async(&adapter, Some("main"), None, sql, 1_000))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    let mut db = LtxDatabase::new_sans_io("t.db", make_cfg("node-t", "tenant1", 64), 1_000);
+    run(&mut db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    run(
+        &mut db,
+        "-- note\n/* two */ BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); COMMIT;",
+    );
+    assert_eq!(
+        run(&mut db, "SELECT COUNT(*) FROM t").rows,
+        [[SqlValue::Integer(2)]]
+    );
+}
+
+#[test]
 fn commit_fails_when_the_branch_moved_after_the_transaction_read_it() {
     let store = Arc::new(MemObjectStore::new());
     let adapter = SyncAsAsyncStore(&*store);
