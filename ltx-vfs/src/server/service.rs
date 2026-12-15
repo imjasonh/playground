@@ -23,6 +23,9 @@ use crate::store::poll_immediate;
 use crate::store::StoreError;
 use crate::store::SyncAsAsyncStore;
 use crate::store::SyncObjectStore;
+use crate::trace::QueryTracer;
+use crate::trace::SpanSink;
+use crate::trace::TraceScope;
 use libsqlite3_sys as ffi;
 use ring::rand::SecureRandom;
 use ring::rand::SystemRandom;
@@ -82,9 +85,38 @@ pub struct QueryContext {
     pub trace: Option<TraceContext>,
 }
 
+/// How a database traces its queries: the scope that its store's transport
+/// reads, so store requests join the query's trace, and where finished spans
+/// go.
+#[derive(Clone)]
+pub struct Tracing {
+    pub scope: TraceScope,
+    pub spans: Option<Arc<dyn SpanSink>>,
+}
+
+impl Tracing {
+    /// Traces into a new scope with a random seed and exports nothing.
+    pub fn local() -> Self {
+        Self {
+            scope: TraceScope::new(random_seed()),
+            spans: None,
+        }
+    }
+}
+
+/// Returns a seed for [`TraceScope::new`] from the system's random source.
+pub fn random_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .expect("system random source");
+    u64::from_le_bytes(bytes)
+}
+
 struct Job {
     request: QueryRequest,
     min_txid: u64,
+    trace: Option<TraceContext>,
     reply: oneshot::Sender<Result<QueryResponse, DbFailure>>,
 }
 
@@ -93,7 +125,9 @@ struct DbFailure {
     failure: QueryFailure,
     /// The lease of another live node, when the write failed because that
     /// node holds the branch's lease.
-    foreign_lease: Option<LeaseDoc>,
+    foreign_lease: Option<Box<LeaseDoc>>,
+    /// The query's span, the parent of a forwarded attempt.
+    span: Option<TraceContext>,
 }
 
 /// A cloneable, `Send` handle to one database, which a dedicated thread owns.
@@ -109,13 +143,22 @@ pub struct DatabaseHandle {
 impl DatabaseHandle {
     /// Opens the database that `cfg.db_id` names in `store`, on a new thread.
     pub fn open(cfg: NodeConfig, store: Arc<dyn SyncObjectStore>) -> io::Result<Self> {
+        Self::open_traced(cfg, store, Tracing::local())
+    }
+
+    /// Like [`Self::open`], and traces each query with `tracing`.
+    pub fn open_traced(
+        cfg: NodeConfig,
+        store: Arc<dyn SyncObjectStore>,
+        tracing: Tracing,
+    ) -> io::Result<Self> {
         let (jobs, rx) = mpsc::channel(QUEUE_DEPTH);
         let txids = Arc::new(Mutex::new(HashMap::new()));
         let (opened_tx, opened_rx) = std::sync::mpsc::channel();
         let thread_txids = Arc::clone(&txids);
         std::thread::Builder::new()
             .name(format!("ltx-db-{}", cfg.db_id))
-            .spawn(move || run_database(cfg, store, rx, thread_txids, opened_tx))?;
+            .spawn(move || run_database(cfg, store, tracing, rx, thread_txids, opened_tx))?;
         opened_rx
             .recv()
             .map_err(|_| io::Error::other("database thread exited before opening"))?
@@ -138,12 +181,18 @@ impl DatabaseHandle {
         !self.jobs.is_closed()
     }
 
-    async fn run(&self, request: QueryRequest, min_txid: u64) -> Result<QueryResponse, DbFailure> {
+    async fn run(
+        &self,
+        request: QueryRequest,
+        min_txid: u64,
+        trace: Option<TraceContext>,
+    ) -> Result<QueryResponse, DbFailure> {
         let branch = request.branch().to_string();
         let (reply, response) = oneshot::channel();
         let job = Job {
             request,
             min_txid,
+            trace,
             reply,
         };
         let stopped = || DbFailure {
@@ -153,6 +202,7 @@ impl DatabaseHandle {
                 self.known_txid(&branch),
             ),
             foreign_lease: None,
+            span: None,
         };
         self.jobs.send(job).await.map_err(|_| stopped())?;
         response.await.map_err(|_| stopped())?
@@ -162,11 +212,13 @@ impl DatabaseHandle {
 fn run_database(
     cfg: NodeConfig,
     store: Arc<dyn SyncObjectStore>,
+    tracing: Tracing,
     mut jobs: mpsc::Receiver<Job>,
     txids: Arc<Mutex<HashMap<String, u64>>>,
     opened: std::sync::mpsc::Sender<Result<(), EngineError>>,
 ) {
     let node_id = cfg.node_id.clone();
+    let tracer = QueryTracer::new(&cfg, tracing.scope);
     let lease_reader = NodeEngine::new(NodeConfig {
         tier1_frames: 1,
         tier2_bytes: 0,
@@ -189,13 +241,14 @@ fn run_database(
         let branch = job.request.branch().to_string();
         let now = now_ms();
         let min_txid = (job.min_txid > 0).then_some(job.min_txid);
-        let result = poll_immediate(db.execute_standalone_async(
-            &adapter,
+        let (result, span) = poll_immediate(tracer.trace(
+            job.trace,
             Some(&branch),
             min_txid,
-            &job.request.sql,
             now,
+            db.execute_standalone_async(&adapter, Some(&branch), min_txid, &job.request.sql, now),
         ));
+        let span_context = span.context();
         let mut known = txids.lock().expect("txid map mutex");
         let result = match result {
             Ok(res) => {
@@ -213,7 +266,8 @@ fn run_database(
                     .then(|| poll_immediate(lease_reader.read_lease(&adapter, &branch)))
                     .and_then(Result::ok)
                     .flatten()
-                    .filter(|lease| lease.leader_id != node_id && lease.expires_at_ms > now);
+                    .filter(|lease| lease.leader_id != node_id && lease.expires_at_ms > now)
+                    .map(Box::new);
                 let code = match (&foreign_lease, code) {
                     (Some(_), _) => ErrorCode::NotLeader,
                     (None, code) => code,
@@ -221,9 +275,13 @@ fn run_database(
                 Err(DbFailure {
                     failure: QueryFailure::new(code, err.to_string(), txid),
                     foreign_lease,
+                    span: span_context,
                 })
             }
         };
+        if let Some(spans) = &tracing.spans {
+            spans.export(span);
+        }
         let _ = job.reply.send(result);
     }
 }
@@ -272,12 +330,11 @@ fn classify(err: &EngineError) -> (ErrorCode, bool) {
 /// A query runs on this node. When a write fails because another live node
 /// holds the branch's lease and advertised a `leader_url`, the service
 /// forwards the query there, with this node added to [`FORWARDED_HEADER`] and
-/// a child span in [`TRACEPARENT_HEADER`].
+/// the local attempt's span as the parent in [`TRACEPARENT_HEADER`].
 #[derive(Clone)]
 pub struct LtxService {
     node_id: Arc<str>,
     db: DatabaseHandle,
-    random: SystemRandom,
 }
 
 impl LtxService {
@@ -285,11 +342,20 @@ impl LtxService {
     /// among the nodes that share the bucket, and `cfg.advertise_url` is the
     /// base URL where other nodes reach this one.
     pub fn open(cfg: NodeConfig, store: Arc<dyn SyncObjectStore>) -> io::Result<Self> {
+        Self::open_traced(cfg, store, Tracing::local())
+    }
+
+    /// Like [`Self::open`], and traces each query with `tracing`. Each query
+    /// is one span, a child of the request's [`TRACEPARENT_HEADER`].
+    pub fn open_traced(
+        cfg: NodeConfig,
+        store: Arc<dyn SyncObjectStore>,
+        tracing: Tracing,
+    ) -> io::Result<Self> {
         let node_id = Arc::from(cfg.node_id.as_str());
         Ok(Self {
             node_id,
-            db: DatabaseHandle::open(cfg, store)?,
-            random: SystemRandom::new(),
+            db: DatabaseHandle::open_traced(cfg, store, tracing)?,
         })
     }
 
@@ -320,13 +386,14 @@ impl LtxService {
                 self.db.known_txid(request.branch()),
             ));
         }
-        match self.db.run(request.clone(), cx.min_txid).await {
+        match self.db.run(request.clone(), cx.min_txid, cx.trace).await {
             Ok(response) => Ok(response),
             Err(DbFailure {
                 foreign_lease: Some(lease),
                 failure,
+                span,
             }) => match lease.leader_url {
-                Some(url) => self.forward(url, request, cx).await,
+                Some(url) => self.forward(url, request, cx, span).await,
                 None => Err(QueryFailure::new(
                     ErrorCode::NotLeader,
                     format!(
@@ -345,13 +412,10 @@ impl LtxService {
         leader_url: String,
         request: QueryRequest,
         cx: QueryContext,
+        span: Option<TraceContext>,
     ) -> Result<QueryResponse, QueryFailure> {
         let fallback_txid = self.db.known_txid(request.branch());
-        let parent = match cx.trace {
-            Some(trace) => trace,
-            None => TraceContext::new_root(self.random_bytes()),
-        };
-        let traceparent = parent.child(self.random_bytes()).to_string();
+        let traceparent = span.or(cx.trace).map(|context| context.to_string());
         let forwarded_by = add_forwarding_hop(cx.forwarded_by.as_deref(), &self.node_id);
         let url = format!("{}{QUERY_PATH}", leader_url.trim_end_matches('/'));
         let body = serde_json::to_string(&request).expect("QueryRequest serializes");
@@ -361,7 +425,7 @@ impl LtxService {
                 &url,
                 &body,
                 &forwarded_by,
-                &traceparent,
+                traceparent.as_deref(),
                 min_txid,
                 fallback_txid,
             )
@@ -375,16 +439,6 @@ impl LtxService {
             ))
         })
     }
-
-    fn random_bytes<const N: usize>(&self) -> [u8; N] {
-        let mut bytes = [0u8; N];
-        loop {
-            self.random.fill(&mut bytes).expect("system random source");
-            if bytes.iter().any(|&b| b != 0) {
-                return bytes;
-            }
-        }
-    }
 }
 
 /// Sends a query to another node and returns its answer as this node's.
@@ -392,7 +446,7 @@ fn post_query(
     url: &str,
     body: &str,
     forwarded_by: &str,
-    traceparent: &str,
+    traceparent: Option<&str>,
     min_txid: u64,
     fallback_txid: u64,
 ) -> Result<QueryResponse, QueryFailure> {
@@ -400,8 +454,10 @@ fn post_query(
     let mut req = agent
         .post(url)
         .set("content-type", "application/json")
-        .set(FORWARDED_HEADER, forwarded_by)
-        .set(TRACEPARENT_HEADER, traceparent);
+        .set(FORWARDED_HEADER, forwarded_by);
+    if let Some(traceparent) = traceparent {
+        req = req.set(TRACEPARENT_HEADER, traceparent);
+    }
     if min_txid > 0 {
         req = req.set(MIN_TXID_HEADER, &min_txid.to_string());
     }

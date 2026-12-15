@@ -1,14 +1,27 @@
 //! Serves one database over the ltx-vfs query protocol (JSON and gRPC) on
 //! `$PORT`, for Cloud Run and other container platforms.
+//!
+//! With the standard `OTEL_*` variables set (see [`ltx_vfs::otlp`]), it
+//! exports a span per query, with the store requests under it, and the
+//! engine's metrics over OTLP/HTTP, and flushes both when it stops.
 
 use clap::Parser;
 use ltx_vfs::cache::Tier2Cache;
-use ltx_vfs::cloud_store::open_store_from_uri;
+use ltx_vfs::cloud_store::open_traced_store_from_uri;
 use ltx_vfs::ltx::DEFAULT_PAGE_SIZE;
+use ltx_vfs::metrics::InstrumentedStore;
+use ltx_vfs::otlp::resource_from_env;
+use ltx_vfs::otlp::OtlpConfig;
+use ltx_vfs::otlp::OtlpTelemetry;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::server;
+use ltx_vfs::server::random_seed;
 use ltx_vfs::server::LtxService;
+use ltx_vfs::server::Tracing;
+use ltx_vfs::store::SyncObjectStore;
 use ltx_vfs::tier2_slab::Tier2RingSlab;
+use ltx_vfs::trace::SpanSink;
+use ltx_vfs::trace::TraceScope;
 use ring::rand::SecureRandom;
 use ring::rand::SystemRandom;
 use serde_json::json;
@@ -87,7 +100,31 @@ async fn shutdown_signal() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
-    let store = open_store_from_uri(&args.bucket).map_err(|err| format!("open bucket: {err}"))?;
+    let node_id = args.node_id.unwrap_or_else(random_node_id);
+    let otlp_config = OtlpConfig::from_env()?;
+    let otlp = if otlp_config.is_enabled() {
+        let resource = resource_from_env("ltx-vfs-server", &node_id);
+        Some(Arc::new(OtlpTelemetry::start(&otlp_config, resource)?))
+    } else {
+        None
+    };
+    eprintln!(
+        "{}",
+        json!({
+            "message": "telemetry",
+            "traces_endpoint": otlp_config.traces_endpoint,
+            "metrics_endpoint": otlp_config.metrics_endpoint,
+            "flush_each_request": otlp_config.flush_each_request,
+        })
+    );
+    let telemetry = otlp.as_ref().map(|o| o.telemetry()).unwrap_or_default();
+    let scope = TraceScope::new(random_seed());
+    let mut store = open_traced_store_from_uri(&args.bucket, scope.clone())
+        .map_err(|err| format!("open bucket: {err}"))?;
+    if telemetry.sink.is_some() {
+        store =
+            Arc::new(InstrumentedStore::new(store, telemetry.clone())) as Arc<dyn SyncObjectStore>;
+    }
     let tier2_cache = match &args.tier2_slab {
         Some(path) => {
             let (slab, recovery) = Tier2RingSlab::open_with_recovery(
@@ -110,16 +147,21 @@ async fn run(args: Args) -> Result<(), String> {
         None => None,
     };
     let cfg = NodeConfig {
-        node_id: args.node_id.unwrap_or_else(random_node_id),
+        node_id,
         db_id: args.db,
         tier2_bytes: args.tier2_bytes,
         advertise_url: args.advertise_url,
         tier2_cache,
+        telemetry,
         ..NodeConfig::default()
     };
     let node_id = cfg.node_id.clone();
     let advertise_url = cfg.advertise_url.clone();
-    let service = LtxService::open(cfg, store).map_err(|err| err.to_string())?;
+    let tracing = Tracing {
+        scope,
+        spans: otlp.clone().map(|o| o as Arc<dyn SpanSink>),
+    };
+    let service = LtxService::open_traced(cfg, store, tracing).map_err(|err| err.to_string())?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, args.port))
         .await
         .map_err(|err| format!("listen on port {}: {err}", args.port))?;
@@ -132,9 +174,13 @@ async fn run(args: Args) -> Result<(), String> {
             "advertise_url": advertise_url,
         })
     );
-    server::serve(listener, service, shutdown_signal())
-        .await
-        .map_err(|err| format!("serve: {err}"))
+    let served = server::serve(listener, service, shutdown_signal()).await;
+    // Cloud Run sends SIGTERM and allows 10 seconds before SIGKILL; export
+    // what's buffered before exiting.
+    if let Some(otlp) = otlp {
+        let _ = tokio::task::spawn_blocking(move || otlp.shutdown()).await;
+    }
+    served.map_err(|err| format!("serve: {err}"))
 }
 
 #[tokio::main]
