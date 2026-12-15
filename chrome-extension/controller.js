@@ -1,4 +1,3 @@
-import { DILOCO_UI_URL } from "./background_diloco.js";
 import { decodeBase64, menuTitle, textToCopy } from "./base64.js";
 import {
   BADGE_COLOR,
@@ -23,7 +22,6 @@ const HIDDEN_DECODE_TITLE = "Decoded";
 // The left click closes duplicates, so the side panel opens from the toolbar
 // button's right-click menu instead of a popup.
 const INSIGHTS_ID = "tab-insights";
-const DILOCO_MENU_ID = "diloco-dashboard";
 // The badge is the duplicate count. A tab insights plan the panel hasn't
 // shown turns it green, and shows a dot when there are no duplicates.
 const READY_BADGE = "•";
@@ -178,40 +176,11 @@ async function ensureInsightsMenu(api) {
   }
 }
 
-async function ensureDilocoMenu(api) {
-  if (!api.contextMenus) {
-    return;
-  }
-  try {
-    await api.contextMenus.create({
-      id: DILOCO_MENU_ID,
-      title: "DiLoCo dashboard",
-      contexts: ["action"],
-    });
-  } catch (error) {
-    if (!errorText(error).includes("duplicate id")) {
-      console.error(error);
-    }
-  }
-}
-
 function openInsights(api, tab) {
   if (!api.sidePanel || !tab || typeof tab.windowId !== "number") {
     return Promise.resolve();
   }
   return api.sidePanel.open({ windowId: tab.windowId }).then(
-    () => {},
-    (error) => {
-      console.error(error);
-    },
-  );
-}
-
-function openDilocoDashboard(api) {
-  if (!api.tabs || typeof api.tabs.create !== "function") {
-    return Promise.resolve();
-  }
-  return api.tabs.create({ url: DILOCO_UI_URL }).then(
     () => {},
     (error) => {
       console.error(error);
@@ -472,16 +441,12 @@ export function start(api) {
       if (info && info.menuItemId === INSIGHTS_ID) {
         return openInsights(api, tab);
       }
-      if (info && info.menuItemId === DILOCO_MENU_ID) {
-        return openDilocoDashboard(api);
-      }
       return Promise.resolve();
     });
   }
   return Promise.all([
     decodeMenu.ensureDecodeMenu(),
     ensureInsightsMenu(api),
-    ensureDilocoMenu(api),
     refreshCopyMenu({ lastFocusedWindow: true }),
   ]).then(() => refresh());
 }
