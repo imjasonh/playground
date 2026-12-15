@@ -1,6 +1,8 @@
 //! The `Database` class that JavaScript sees.
 
+use crate::browser::api::commit_time_ms;
 use crate::browser::api::error_response;
+use crate::browser::api::lock_name;
 use crate::browser::api::query_response_json;
 use crate::browser::api::BrowserConfig;
 use crate::browser::fetch::FetchTransport;
@@ -12,8 +14,6 @@ use crate::browser::opfs::OpfsRangeCache;
 use crate::browser::tier2::Tier2Stats;
 use crate::browser::tier2::Tier2Store;
 use crate::browser::web_lock::acquire_exclusive;
-use crate::browser::writer::commit_time_ms;
-use crate::browser::writer::lock_name;
 use crate::cache::EngineMetrics;
 use crate::classify::is_read_only;
 use crate::engine::LtxDatabase;

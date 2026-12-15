@@ -1,6 +1,6 @@
 //! The parts of the JavaScript API that don't touch a Web API: the
-//! configuration that `Database.open` takes and how results and errors
-//! become JSON.
+//! configuration that `Database.open` takes, how results and errors become
+//! JSON, and the name and commit clock of the per-branch writer lock.
 
 use crate::engine::EngineError;
 use crate::engine::QueryResult;
@@ -120,6 +120,25 @@ pub fn error_response(err: &EngineError) -> ErrorResponse {
     }
 }
 
+/// Returns the Web Lock name for writes to `branch` of `db_id`.
+///
+/// Every tab of an origin shares one writer ID, so the object-store lease
+/// treats the tabs as one node, and this lock keeps two of them from
+/// committing to a branch at once.
+pub fn lock_name(db_id: &str, branch: &str) -> String {
+    format!("ltx-vfs:{db_id}:{branch}")
+}
+
+/// Returns the time to commit at: `now_ms`, or one past the last commit time
+/// recorded for this database if the clock hasn't passed it.
+///
+/// Segment and manifest keys include the writer ID and the commit time, and
+/// tabs share the writer ID, so two tabs must never commit at the same
+/// millisecond.
+pub fn commit_time_ms(now_ms: i64, last_commit_ms: Option<i64>) -> i64 {
+    last_commit_ms.map_or(now_ms, |last| now_ms.max(last.saturating_add(1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +248,15 @@ mod tests {
             assert_eq!(resp.code, code, "{err}");
             assert_eq!(resp.message, err.to_string());
         }
+    }
+
+    #[test]
+    fn lock_names_and_commit_times() {
+        assert_eq!(lock_name("app", "main"), "ltx-vfs:app:main");
+        assert_eq!(commit_time_ms(100, None), 100);
+        assert_eq!(commit_time_ms(100, Some(50)), 100);
+        assert_eq!(commit_time_ms(100, Some(100)), 101);
+        assert_eq!(commit_time_ms(100, Some(200)), 201);
+        assert_eq!(commit_time_ms(0, Some(i64::MAX)), i64::MAX);
     }
 }
