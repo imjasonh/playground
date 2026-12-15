@@ -12,6 +12,8 @@ use crate::ltx::verify_frame_checksum;
 use crate::ltx::LtxError;
 use crate::ltx::LtxIndexEntry;
 use crate::ltx::DEFAULT_PAGE_SIZE;
+use crate::pagemap::decode_metadata;
+use crate::pagemap::encode_metadata;
 use crate::pagemap::validate_branch_name;
 use crate::pagemap::BatchBuffer;
 use crate::pagemap::BranchRef;
@@ -23,8 +25,10 @@ use crate::pagemap::PrefetchPlan;
 use crate::pagemap::SegmentMeta;
 use crate::store::AsyncObjectStore;
 use crate::store::CasWriteOutcome;
+use crate::store::ObjectMeta;
 use crate::store::PutCondition;
 use crate::store::StoreError;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -257,15 +261,15 @@ impl NodeEngine {
             return Ok(m.clone());
         }
         let full = self.keys.full_key(manifest_rel);
-        let Some((bytes, _)) = store.get_with_meta(&full).await? else {
+        let read = read_metadata::<Manifest, S>(store, &full).await;
+        if matches!(read, Err(SequencerError::CorruptMetadata(_))) {
+            self.metrics.ltx_checksum_failures_total += 1;
+        }
+        let Some((manifest, _)) = read? else {
             return Err(SequencerError::CorruptMetadata(format!(
                 "missing manifest object {full}"
             )));
         };
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| {
-            self.metrics.ltx_checksum_failures_total += 1;
-            SequencerError::CorruptMetadata(format!("invalid manifest JSON {full}: {e}"))
-        })?;
         self.manifest_cache
             .insert(manifest_rel.to_string(), manifest.clone());
         Ok(manifest)
@@ -282,7 +286,11 @@ impl NodeEngine {
     ) -> Result<BranchState, SequencerError> {
         validate_branch_name(branch).map_err(SequencerError::InvalidBranch)?;
         let ref_key = self.keys.ref_key(branch);
-        let Some((ref_bytes, ref_meta)) = store.get_with_meta(&ref_key).await? else {
+        let read = read_metadata::<BranchRef, S>(store, &ref_key).await;
+        if matches!(read, Err(SequencerError::CorruptMetadata(_))) {
+            self.metrics.ltx_checksum_failures_total += 1;
+        }
+        let Some((branch_ref, ref_meta)) = read? else {
             if branch == "main" && snapshot_txid.is_none() {
                 let manifest = Manifest::empty("main", self.cfg.page_size);
                 return Ok(BranchState {
@@ -296,10 +304,6 @@ impl NodeEngine {
             return Err(SequencerError::BranchNotFound(branch.to_string()));
         };
 
-        let branch_ref: BranchRef = serde_json::from_slice(&ref_bytes).map_err(|e| {
-            self.metrics.ltx_checksum_failures_total += 1;
-            SequencerError::CorruptMetadata(format!("invalid BranchRef JSON {ref_key}: {e}"))
-        })?;
         if branch_ref.is_expired(now_ms) {
             return Err(SequencerError::BranchNotFound(format!(
                 "{branch} (expired)"
@@ -437,7 +441,7 @@ impl NodeEngine {
         }
 
         let lease_full = self.keys.full_key(&self.keys.lease_rel(branch));
-        let current = store.get_with_meta(&lease_full).await?;
+        let current = read_metadata::<LeaseDoc, S>(store, &lease_full).await?;
         let (next_doc, cond) = match current {
             None => (
                 LeaseDoc {
@@ -447,10 +451,7 @@ impl NodeEngine {
                 },
                 PutCondition::IfNoneMatchStar,
             ),
-            Some((bytes, meta)) => {
-                let existing: LeaseDoc = serde_json::from_slice(&bytes).map_err(|e| {
-                    SequencerError::CorruptMetadata(format!("invalid LeaseDoc {lease_full}: {e}"))
-                })?;
+            Some((existing, meta)) => {
                 if existing.leader_id != self.cfg.node_id && now_ms < existing.expires_at_ms {
                     self.leases.remove(branch);
                     return Err(SequencerError::LeaseHeldByOther {
@@ -479,8 +480,7 @@ impl NodeEngine {
             }
         };
 
-        let payload =
-            serde_json::to_vec(&next_doc).expect("LeaseDoc JSON serialization cannot fail");
+        let payload = encode_metadata(&next_doc);
         match store
             .put_conditional(&lease_full, payload, cond, now_ms)
             .await?
@@ -590,8 +590,7 @@ impl NodeEngine {
         let tag = self.next_tag("c");
         let manifest_rel = self.keys.manifest_rel(branch, max_txid, epoch, &tag);
         let manifest_full = self.keys.full_key(&manifest_rel);
-        let manifest_bytes =
-            serde_json::to_vec(&new_manifest).expect("Manifest JSON serialization cannot fail");
+        let manifest_bytes = encode_metadata(&new_manifest);
         store
             .put_conditional(
                 &manifest_full,
@@ -624,8 +623,7 @@ impl NodeEngine {
         };
 
         let ref_key = self.keys.ref_key(branch);
-        let ref_bytes =
-            serde_json::to_vec(&new_ref).expect("BranchRef JSON serialization cannot fail");
+        let ref_bytes = encode_metadata(&new_ref);
         match store
             .put_conditional(&ref_key, ref_bytes, ref_cond, now_ms)
             .await?
@@ -807,7 +805,7 @@ impl NodeEngine {
         store
             .put_conditional(
                 &manifest_full,
-                serde_json::to_vec(&new_manifest).expect("Manifest JSON"),
+                encode_metadata(&new_manifest),
                 PutCondition::Unconditional,
                 now_ms,
             )
@@ -818,7 +816,7 @@ impl NodeEngine {
         match store
             .put_conditional(
                 &self.keys.ref_key(branch),
-                serde_json::to_vec(&new_ref).expect("BranchRef JSON"),
+                encode_metadata(&new_ref),
                 PutCondition::IfMatch(ref_etag.clone()),
                 now_ms,
             )
@@ -848,7 +846,7 @@ impl NodeEngine {
         let Some((bytes, _)) = store.get_with_meta(&lock_key).await? else {
             return Ok(());
         };
-        let Ok(doc) = serde_json::from_slice::<GcLockDoc>(&bytes) else {
+        let Ok(doc) = decode_metadata::<GcLockDoc>(&bytes) else {
             return Ok(());
         };
         if now_ms >= doc.expires_at_ms {
@@ -883,7 +881,7 @@ impl NodeEngine {
         let init_cond = match existing_lock {
             None => PutCondition::IfNoneMatchStar,
             Some((bytes, meta)) => {
-                if let Ok(doc) = serde_json::from_slice::<GcLockDoc>(&bytes) {
+                if let Ok(doc) = decode_metadata::<GcLockDoc>(&bytes) {
                     if now_ms < doc.expires_at_ms && doc.holder_id != self.cfg.node_id {
                         return Err(SequencerError::GcRaceDetected(format!(
                             "gc_lock held by '{}' until {}",
@@ -901,12 +899,7 @@ impl NodeEngine {
             deleting_segments: Vec::new(),
         };
         let lock_meta = match store
-            .put_conditional(
-                &lock_key,
-                serde_json::to_vec(&initial_lock).expect("GcLockDoc JSON"),
-                init_cond,
-                now_ms,
-            )
+            .put_conditional(&lock_key, encode_metadata(&initial_lock), init_cond, now_ms)
             .await?
         {
             CasWriteOutcome::Committed(meta) => meta,
@@ -925,7 +918,7 @@ impl NodeEngine {
             let Some((raw, _)) = store.get_with_meta(&obj.key).await? else {
                 continue;
             };
-            let branch_ref: BranchRef = serde_json::from_slice(&raw).map_err(|e| {
+            let branch_ref: BranchRef = decode_metadata(&raw).map_err(|e| {
                 SequencerError::CorruptMetadata(format!("invalid BranchRef {}: {e}", obj.key))
             })?;
             if branch_ref.is_expired(now_ms) {
@@ -986,7 +979,7 @@ impl NodeEngine {
             match store
                 .put_conditional(
                     &lock_key,
-                    serde_json::to_vec(&deleting_lock).expect("GcLockDoc JSON"),
+                    encode_metadata(&deleting_lock),
                     PutCondition::IfMatch(lock_meta.etag),
                     now_ms,
                 )
@@ -1004,7 +997,7 @@ impl NodeEngine {
             let verify_refs = store.list_prefix(&self.keys.refs_prefix()).await?;
             for obj in &verify_refs {
                 if let Some((raw, _)) = store.get_with_meta(&obj.key).await? {
-                    if let Ok(bref) = serde_json::from_slice::<BranchRef>(&raw) {
+                    if let Ok(bref) = decode_metadata::<BranchRef>(&raw) {
                         if !bref.is_expired(now_ms) {
                             if let Ok(head) = self.load_manifest(store, &bref.head_manifest).await {
                                 for seg in &head.segments {
@@ -1035,6 +1028,36 @@ impl NodeEngine {
             live_segment_count: live_segments.len(),
         })
     }
+}
+
+/// How many times to fetch a metadata object whose checksum doesn't match before
+/// reporting it as corrupt. The damage can happen in transfer, and then the next
+/// fetch returns the stored bytes.
+const METADATA_READ_ATTEMPTS: usize = 3;
+
+/// Fetches the metadata document at `full_key` and checks its checksum. Returns
+/// `None` when the object doesn't exist.
+pub async fn read_metadata<T, S>(
+    store: &S,
+    full_key: &str,
+) -> Result<Option<(T, ObjectMeta)>, SequencerError>
+where
+    T: DeserializeOwned,
+    S: AsyncObjectStore + ?Sized,
+{
+    let mut last_err = String::new();
+    for _ in 0..METADATA_READ_ATTEMPTS {
+        let Some((bytes, meta)) = store.get_with_meta(full_key).await? else {
+            return Ok(None);
+        };
+        match decode_metadata(&bytes) {
+            Ok(doc) => return Ok(Some((doc, meta))),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(SequencerError::CorruptMetadata(format!(
+        "{full_key}: {last_err}"
+    )))
 }
 
 /// Summary returned by [`NodeEngine::gc_sweep`].

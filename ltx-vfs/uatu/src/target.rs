@@ -15,6 +15,7 @@ use ltx_vfs::engine::LtxDatabase;
 use ltx_vfs::engine::SqlValue;
 use ltx_vfs::ltx::crc64;
 use ltx_vfs::ltx::decode_ltx_segment;
+use ltx_vfs::pagemap::decode_metadata;
 use ltx_vfs::pagemap::BranchRef;
 use ltx_vfs::pagemap::Manifest;
 use ltx_vfs::sequencer::NodeConfig;
@@ -245,7 +246,7 @@ impl LtxVfsTarget {
         let Some(ref_bytes) = self.r2.objects.get(ref_key) else {
             return;
         };
-        let bref: BranchRef = match serde_json::from_slice(ref_bytes) {
+        let bref: BranchRef = match decode_metadata(ref_bytes) {
             Ok(r) => r,
             Err(e) => {
                 ledger.always("valid_branch_ref_json", false, step, || {
@@ -265,7 +266,7 @@ impl LtxVfsTarget {
         };
         ledger.always("ref_manifest_exists_before_cas", true, step, String::new);
 
-        let manifest: Manifest = match serde_json::from_slice(m_bytes) {
+        let manifest: Manifest = match decode_metadata(m_bytes) {
             Ok(m) => m,
             Err(e) => {
                 ledger.always("valid_manifest_json", false, step, || {
@@ -938,7 +939,7 @@ impl Target for LtxVfsTarget {
             if !key.starts_with("dst/refs/") || !key.ends_with(".json") {
                 continue;
             }
-            let Ok(bref) = serde_json::from_slice::<BranchRef>(bytes) else {
+            let Ok(bref) = decode_metadata::<BranchRef>(bytes) else {
                 continue;
             };
             if bref.is_expired(self.last_now_ms) {
@@ -947,7 +948,7 @@ impl Target for LtxVfsTarget {
             let mut manifests_to_check = vec![bref.head_manifest.clone()];
             let head_full = format!("dst/{}", bref.head_manifest);
             if let Some(m_raw) = self.r2.objects.get(&head_full) {
-                if let Ok(head_m) = serde_json::from_slice::<Manifest>(m_raw) {
+                if let Ok(head_m) = decode_metadata::<Manifest>(m_raw) {
                     if let Some(pre) = head_m.pre_deploy_manifest {
                         manifests_to_check.push(pre);
                     }
@@ -964,7 +965,7 @@ impl Target for LtxVfsTarget {
                     });
                     return;
                 };
-                if let Ok(m) = serde_json::from_slice::<Manifest>(m_raw) {
+                if let Ok(m) = decode_metadata::<Manifest>(m_raw) {
                     for seg in &m.segments {
                         let seg_full = format!("dst/{}", seg.key);
                         let exists = self.r2.objects.contains_key(&seg_full);

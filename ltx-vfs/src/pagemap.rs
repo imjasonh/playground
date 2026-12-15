@@ -1,12 +1,14 @@
 //! Branch-scoped object-storage metadata, structural-sharing MVCC `PageMap`,
 //! coalesced B-tree range planner, and `BatchBuffer` write coalescer.
 
+use crate::ltx::crc64;
 use crate::ltx::encode_ltx_segment;
 use crate::ltx::EncodedSegment;
 use crate::ltx::LtxError;
 use crate::ltx::LtxIndexEntry;
 use crate::ltx::PageKind;
 use crate::ltx::DEFAULT_PAGE_SIZE;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -32,6 +34,61 @@ pub fn validate_branch_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+const METADATA_PREFIX: &[u8] = b"{\"crc64\":\"";
+const METADATA_INFIX: &[u8] = b"\",\"doc\":";
+const METADATA_SUFFIX: &[u8] = b"}";
+const METADATA_CRC_HEX_LEN: usize = 16;
+
+/// Encodes a metadata document (a ref, manifest, lease, or GC lock) for storage as
+/// `{"crc64":"<16 hex digits>","doc":<document>}`.
+///
+/// The checksum is the CRC64 of the document's bytes. The JSON documents carry
+/// keys and transaction IDs that stay valid JSON when a bit changes, so a reader
+/// needs the checksum to tell a damaged document from the one that was written.
+pub fn encode_metadata<T: Serialize>(doc: &T) -> Vec<u8> {
+    let body = serde_json::to_vec(doc).expect("metadata documents serialize to JSON");
+    let mut out = Vec::with_capacity(
+        METADATA_PREFIX.len()
+            + METADATA_CRC_HEX_LEN
+            + METADATA_INFIX.len()
+            + body.len()
+            + METADATA_SUFFIX.len(),
+    );
+    out.extend_from_slice(METADATA_PREFIX);
+    out.extend_from_slice(format!("{:016x}", crc64(&body)).as_bytes());
+    out.extend_from_slice(METADATA_INFIX);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(METADATA_SUFFIX);
+    out
+}
+
+/// Decodes a document that [`encode_metadata`] wrote, and fails when the bytes
+/// don't have that layout or the checksum doesn't match the document.
+pub fn decode_metadata<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let body = bytes
+        .strip_prefix(METADATA_PREFIX)
+        .and_then(|rest| rest.strip_suffix(METADATA_SUFFIX))
+        .ok_or("metadata document is not a checksum envelope")?;
+    let (crc_hex, rest) = body
+        .split_at_checked(METADATA_CRC_HEX_LEN)
+        .ok_or("metadata document is truncated")?;
+    let doc = rest
+        .strip_prefix(METADATA_INFIX)
+        .ok_or("metadata document is not a checksum envelope")?;
+    let expected = std::str::from_utf8(crc_hex)
+        .ok()
+        .filter(|hex| hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .ok_or("metadata checksum is not 16 lowercase hex digits")?;
+    let actual = crc64(doc);
+    if actual != expected {
+        return Err(format!(
+            "metadata checksum mismatch: stored {expected:016x}, computed {actual:016x}"
+        ));
+    }
+    serde_json::from_slice(doc).map_err(|e| format!("invalid metadata JSON: {e}"))
 }
 
 /// Branch writer lease document stored at `<db_id>/leases/<branch>.json`.
@@ -521,6 +578,32 @@ impl BatchBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_envelope_round_trips_and_rejects_every_bit_flip() {
+        let doc = LeaseDoc {
+            leader_id: "node-a".to_string(),
+            epoch: 7,
+            expires_at_ms: 1_700_000_030_000,
+        };
+        let encoded = encode_metadata(&doc);
+        assert_eq!(decode_metadata::<LeaseDoc>(&encoded), Ok(doc.clone()));
+        let as_json: serde_json::Value =
+            serde_json::from_slice(&encoded).expect("the envelope is a JSON document");
+        assert_eq!(as_json["doc"]["leader_id"], "node-a");
+
+        for bit in 0..encoded.len() * 8 {
+            let mut damaged = encoded.clone();
+            damaged[bit / 8] ^= 1 << (bit % 8);
+            assert!(
+                decode_metadata::<LeaseDoc>(&damaged).is_err(),
+                "bit {bit} flipped without detection"
+            );
+        }
+        assert!(decode_metadata::<LeaseDoc>(&encoded[..encoded.len() - 1]).is_err());
+        let bare = serde_json::to_vec(&doc).expect("LeaseDoc JSON");
+        assert!(decode_metadata::<LeaseDoc>(&bare).is_err());
+    }
 
     #[test]
     fn pagemap_structural_sharing_truncate_and_coalesced_prefetch() {

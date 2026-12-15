@@ -4,6 +4,7 @@
 
 use crate::cache::EngineMetrics;
 use crate::cache::FrameKey;
+use crate::pagemap::encode_metadata;
 use crate::pagemap::validate_branch_name;
 use crate::pagemap::BranchRef;
 use crate::schema_diff::plan_3way_schema_deploy;
@@ -1178,7 +1179,7 @@ impl LtxDatabase {
                 store
                     .put_conditional(
                         &manifest_full,
-                        serde_json::to_vec(&child_manifest).expect("Manifest JSON"),
+                        encode_metadata(&child_manifest),
                         PutCondition::Unconditional,
                         now_ms,
                     )
@@ -1199,7 +1200,7 @@ impl LtxDatabase {
                 match store
                     .put_conditional(
                         &keys.ref_key(name),
-                        serde_json::to_vec(&new_ref).expect("BranchRef JSON"),
+                        encode_metadata(&new_ref),
                         PutCondition::IfNoneMatchStar,
                         now_ms,
                     )
@@ -1228,7 +1229,7 @@ impl LtxDatabase {
                 store
                     .put_conditional(
                         &keys.full_key(&init_rel),
-                        serde_json::to_vec(&init_manifest).expect("Manifest JSON"),
+                        encode_metadata(&init_manifest),
                         PutCondition::Unconditional,
                         now_ms,
                     )
@@ -1249,7 +1250,7 @@ impl LtxDatabase {
                 match store
                     .put_conditional(
                         &keys.ref_key(name),
-                        serde_json::to_vec(&init_ref).expect("BranchRef JSON"),
+                        encode_metadata(&init_ref),
                         PutCondition::IfNoneMatchStar,
                         now_ms,
                     )
@@ -2091,7 +2092,7 @@ impl LtxDatabase {
         store
             .put_conditional(
                 &keys.full_key(&ff_rel),
-                serde_json::to_vec(&ff_manifest).expect("Manifest JSON"),
+                encode_metadata(&ff_manifest),
                 PutCondition::Unconditional,
                 now_ms,
             )
@@ -2103,7 +2104,7 @@ impl LtxDatabase {
         match store
             .put_conditional(
                 &keys.ref_key(target),
-                serde_json::to_vec(&new_ref).expect("BranchRef JSON"),
+                encode_metadata(&new_ref),
                 PutCondition::IfMatch(tgt_etag.clone()),
                 now_ms,
             )
@@ -2178,7 +2179,7 @@ impl LtxDatabase {
         store
             .put_conditional(
                 &keys.full_key(&rev_rel),
-                serde_json::to_vec(&restored).expect("Manifest JSON"),
+                encode_metadata(&restored),
                 PutCondition::Unconditional,
                 now_ms,
             )
@@ -2190,7 +2191,7 @@ impl LtxDatabase {
         match store
             .put_conditional(
                 &keys.ref_key(target),
-                serde_json::to_vec(&new_ref).expect("BranchRef JSON"),
+                encode_metadata(&new_ref),
                 PutCondition::IfMatch(tgt_etag.clone()),
                 now_ms,
             )
