@@ -388,6 +388,46 @@ fn snapshot_of(state: &BranchState) -> (Arc<PageMap>, Option<String>) {
 }
 
 impl MainDbFile {
+    /// Returns the writes that `snapshot_pagemap` doesn't hold yet: the branch's
+    /// group-commit batch, this transaction's batch, or else the batch that
+    /// earlier transactions of the same async request left for the engine to
+    /// commit.
+    fn pending_batch<'a>(&'a self, ctx: &'a SharedVfsContext) -> Option<&'a BatchBuffer> {
+        if ctx.group_commit_mode {
+            return ctx.group_batches.get(&self.branch);
+        }
+        self.local_batch
+            .as_ref()
+            .or_else(|| ctx.group_batches.get(&self.branch))
+    }
+
+    /// Returns the batch that this file's next write goes to.
+    fn writable_batch<'a>(&'a mut self, ctx: &'a mut SharedVfsContext) -> &'a mut BatchBuffer {
+        let page_size = self.snapshot_pagemap.page_size();
+        let fresh = || {
+            BatchBuffer::new(
+                page_size,
+                self.snapshot_pagemap.db_size_pages(),
+                self.snapshot_head.clone(),
+            )
+        };
+        if ctx.group_commit_mode {
+            return ctx
+                .group_batches
+                .entry(self.branch.clone())
+                .or_insert_with(fresh);
+        }
+        // Copy the batch that earlier transactions parked. A transaction that
+        // ends without `xSync` drops `local_batch`, and must not drop their
+        // pages with it.
+        self.local_batch.get_or_insert_with(|| {
+            ctx.group_batches
+                .get(&self.branch)
+                .cloned()
+                .unwrap_or_else(fresh)
+        })
+    }
+
     fn bump_virtual_cookies(&mut self) {
         let floor = self.max_observed_cookie.max(self.max_observed_change);
         self.virtual_bump = self.virtual_bump.max(floor).wrapping_add(16);
@@ -526,17 +566,10 @@ unsafe extern "C" fn main_read(
     let mut ctx = ctx_arc.lock().expect("SharedVfsContext mutex");
     let page_size = file.snapshot_pagemap.page_size() as u64;
 
-    // Determine effective database size in bytes (including uncommitted writes).
-    let active_pages = if ctx.group_commit_mode {
-        ctx.group_batches
-            .get(&file.branch)
-            .map(|b| b.db_size_pages())
-            .unwrap_or_else(|| file.snapshot_pagemap.db_size_pages())
-    } else if let Some(b) = &file.local_batch {
-        b.db_size_pages()
-    } else {
-        file.snapshot_pagemap.db_size_pages()
-    };
+    let active_pages = file.pending_batch(&ctx).map_or_else(
+        || file.snapshot_pagemap.db_size_pages(),
+        BatchBuffer::db_size_pages,
+    );
     let file_size = (active_pages as u64) * page_size;
 
     if offset >= file_size {
@@ -553,27 +586,13 @@ unsafe extern "C" fn main_read(
         return ffi::SQLITE_IOERR_SHORT_READ;
     }
 
-    // 1. Check active dirty BatchBuffer overlay first.
-    if ctx.group_commit_mode {
-        if let Some(batch) = ctx.group_batches.get(&file.branch) {
-            if let Some(dirty) = batch.read_page(pgno) {
-                dst.copy_from_slice(&dirty[in_page_off..in_page_off + amt]);
-                let counters = page1_counters(dirty);
-                if pgno == 1 {
-                    file.apply_page1_virtual_header(counters, in_page_off, dst);
-                }
-                return ffi::SQLITE_OK;
-            }
+    if let Some(dirty) = file.pending_batch(&ctx).and_then(|b| b.read_page(pgno)) {
+        dst.copy_from_slice(&dirty[in_page_off..in_page_off + amt]);
+        let counters = page1_counters(dirty);
+        if pgno == 1 {
+            file.apply_page1_virtual_header(counters, in_page_off, dst);
         }
-    } else if let Some(batch) = &file.local_batch {
-        if let Some(dirty) = batch.read_page(pgno) {
-            dst.copy_from_slice(&dirty[in_page_off..in_page_off + amt]);
-            let counters = page1_counters(dirty);
-            if pgno == 1 {
-                file.apply_page1_virtual_header(counters, in_page_off, dst);
-            }
-            return ffi::SQLITE_OK;
-        }
+        return ffi::SQLITE_OK;
     }
 
     // 2. Look up immutable SegmentSlice in the pinned MVCC PageMap.
@@ -708,23 +727,9 @@ unsafe extern "C" fn main_write(
         raw_slice.to_vec()
     };
 
-    let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
-    if ctx.group_commit_mode {
-        let init_pages = file.snapshot_pagemap.db_size_pages();
-        let base_head = file.snapshot_head.clone();
-        let batch = ctx
-            .group_batches
-            .entry(file.branch.clone())
-            .or_insert_with(|| BatchBuffer::new(page_size, init_pages, base_head));
-        batch.write_page(pgno, &clean_page);
-    } else {
-        let init_pages = file.snapshot_pagemap.db_size_pages();
-        let base_head = file.snapshot_head.clone();
-        let batch = file
-            .local_batch
-            .get_or_insert_with(|| BatchBuffer::new(page_size, init_pages, base_head));
-        batch.write_page(pgno, &clean_page);
-    }
+    let ctx_arc = Arc::clone(&file.ctx);
+    let mut ctx = ctx_arc.lock().expect("SharedVfsContext mutex");
+    file.writable_batch(&mut ctx).write_page(pgno, &clean_page);
     ffi::SQLITE_OK
 }
 
@@ -745,23 +750,9 @@ unsafe extern "C" fn main_truncate(
     }
     let page_size = file.snapshot_pagemap.page_size();
     let new_pages = ((size as u64) / (page_size as u64)) as u32;
-    let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
-    if ctx.group_commit_mode {
-        let init_pages = file.snapshot_pagemap.db_size_pages();
-        let base_head = file.snapshot_head.clone();
-        let batch = ctx
-            .group_batches
-            .entry(file.branch.clone())
-            .or_insert_with(|| BatchBuffer::new(page_size, init_pages, base_head));
-        batch.truncate_pages(new_pages);
-    } else {
-        let init_pages = file.snapshot_pagemap.db_size_pages();
-        let base_head = file.snapshot_head.clone();
-        let batch = file
-            .local_batch
-            .get_or_insert_with(|| BatchBuffer::new(page_size, init_pages, base_head));
-        batch.truncate_pages(new_pages);
-    }
+    let ctx_arc = Arc::clone(&file.ctx);
+    let mut ctx = ctx_arc.lock().expect("SharedVfsContext mutex");
+    file.writable_batch(&mut ctx).truncate_pages(new_pages);
     ffi::SQLITE_OK
 }
 
@@ -786,8 +777,8 @@ unsafe extern "C" fn main_sync(p_file: *mut ffi::sqlite3_file, _flags: c_int) ->
     batch.record_tx_committed();
 
     let Some(sync_store) = ctx.sync_store.clone() else {
-        // In async Sans-I/O mode without group_commit_mode, park the batch in group_batches
-        // so the outer async executor flushes it via two-step atomic commit after SQLite returns.
+        // The async executor commits the batch after SQLite returns. The batch
+        // already holds the pages of any batch parked earlier in the request.
         ctx.group_batches.insert(file.branch.clone(), batch);
         return ffi::SQLITE_OK;
     };
@@ -846,16 +837,10 @@ unsafe extern "C" fn main_file_size(
     };
     let ctx = file.ctx.lock().expect("SharedVfsContext mutex");
     let page_size = file.snapshot_pagemap.page_size() as i64;
-    let pages = if ctx.group_commit_mode {
-        ctx.group_batches
-            .get(&file.branch)
-            .map(|b| b.db_size_pages())
-            .unwrap_or_else(|| file.snapshot_pagemap.db_size_pages())
-    } else if let Some(b) = &file.local_batch {
-        b.db_size_pages()
-    } else {
-        file.snapshot_pagemap.db_size_pages()
-    };
+    let pages = file.pending_batch(&ctx).map_or_else(
+        || file.snapshot_pagemap.db_size_pages(),
+        BatchBuffer::db_size_pages,
+    );
     drop(ctx);
     // SAFETY: SQLite passes a valid output pointer `p_size`.
     unsafe {
@@ -1132,20 +1117,10 @@ unsafe extern "C" fn main_fetch(
     }
     let pgno = ((i_ofst as u64 / page_size) as u32) + 1;
 
-    let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
-    // Skip zero-copy if `pgno` has uncommitted dirty bytes in BatchBuffer.
-    if ctx.group_commit_mode {
-        if ctx
-            .group_batches
-            .get(&file.branch)
-            .and_then(|b| b.read_page(pgno))
-            .is_some()
-        {
-            return ffi::SQLITE_OK;
-        }
-    } else if file
-        .local_batch
-        .as_ref()
+    let ctx_arc = Arc::clone(&file.ctx);
+    let mut ctx = ctx_arc.lock().expect("SharedVfsContext mutex");
+    if file
+        .pending_batch(&ctx)
         .and_then(|b| b.read_page(pgno))
         .is_some()
     {
@@ -1685,6 +1660,50 @@ pub fn register_ltx_vfs(make_default: bool) -> Result<(), c_int> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::LtxDatabase;
+    use crate::engine::SqlValue;
+    use crate::store::MemObjectStore;
+
+    #[test]
+    fn async_request_sees_its_earlier_transactions() {
+        let mem = MemObjectStore::default();
+        let store = SyncAsAsyncStore(&mem);
+        for (db, sql) in [
+            (
+                "implicit.db",
+                "PRAGMA user_version; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+            ),
+            (
+                "explicit.db",
+                "BEGIN; CREATE TABLE t (x); COMMIT; BEGIN; INSERT INTO t VALUES (1); COMMIT;",
+            ),
+            (
+                "rollback.db",
+                "BEGIN; CREATE TABLE t (x); INSERT INTO t VALUES (1); COMMIT; \
+                 PRAGMA cache_size = 5; BEGIN; \
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+                 INSERT INTO t SELECT zeroblob(3000) FROM n; ROLLBACK;",
+            ),
+        ] {
+            let cfg = NodeConfig {
+                db_id: db.to_string(),
+                ..NodeConfig::default()
+            };
+            let mut engine = LtxDatabase::new_sans_io(db, cfg, 1_000);
+            poll_immediate(engine.execute_async(&store, None, None, sql, 1_000))
+                .unwrap_or_else(|e| panic!("{db}: {e}"));
+            let rows = poll_immediate(engine.execute_async(
+                &store,
+                None,
+                None,
+                "SELECT x FROM t ORDER BY x;",
+                2_000,
+            ))
+            .unwrap_or_else(|e| panic!("{db}: {e}"))
+            .rows;
+            assert_eq!(rows, vec![vec![SqlValue::Integer(1)]], "{db}");
+        }
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
