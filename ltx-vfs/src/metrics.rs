@@ -25,6 +25,8 @@ use std::sync::Mutex;
 
 #[cfg(feature = "analytics-engine")]
 pub mod analytics_engine;
+#[cfg(feature = "otel")]
+pub mod otel;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
 

@@ -23,11 +23,13 @@ cli = ["dep:clap", "dep:whbiab", "cloud"]
 cloud = ["dep:base64", "dep:ring", "dep:ureq", "dep:url"]
 prometheus = []
 analytics-engine = []
+otel = ["dep:opentelemetry"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
 ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
