@@ -178,12 +178,89 @@ pub fn lookup_context_by_id(ctx_id: u64) -> Option<Arc<Mutex<SharedVfsContext>>>
     reg.by_id.get(&ctx_id).cloned()
 }
 
+/// Returns the ID of the context behind the `main` database of `db` when the
+/// `ltx` VFS opened it.
+///
+/// # Safety
+///
+/// `db` must be an open SQLite connection.
+pub unsafe fn main_db_ctx_id(db: *mut ffi::sqlite3) -> Option<u64> {
+    let mut p_file: *mut ffi::sqlite3_file = ptr::null_mut();
+    // SAFETY: `db` is open, and `SQLITE_FCNTL_FILE_POINTER` writes a
+    // `sqlite3_file` pointer into `p_file`.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            db,
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&mut p_file as *mut *mut ffi::sqlite3_file).cast(),
+        )
+    };
+    // SAFETY: SQLite returned a live file of `db`, or null.
+    if rc != ffi::SQLITE_OK
+        || p_file.is_null()
+        || !ptr::eq(unsafe { (*p_file).pMethods }, &MAIN_IO_METHODS)
+    {
+        return None;
+    }
+    // SAFETY: A file with `MAIN_IO_METHODS` is an `LtxCFile` from `vfs_open`.
+    match &unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(main) => Some(main.ctx.lock().expect("SharedVfsContext mutex").ctx_id),
+        FileKind::Temp(_) => None,
+    }
+}
+
+/// Returns the bucket URI a URI filename without `bucket=` opens: `LTX_BUCKET`
+/// when it is set, the same variable `sqlite3_ltxvfs_init` reads.
+#[cfg(all(feature = "cloud", not(target_arch = "wasm32")))]
+fn default_bucket_uri() -> Option<String> {
+    std::env::var("LTX_BUCKET")
+        .ok()
+        .filter(|uri| !uri.trim().is_empty())
+}
+
+#[cfg(not(all(feature = "cloud", not(target_arch = "wasm32"))))]
+fn default_bucket_uri() -> Option<String> {
+    None
+}
+
+#[cfg(all(feature = "cloud", not(target_arch = "wasm32")))]
+fn open_bucket(uri: &str) -> Result<Arc<dyn SyncObjectStore>, crate::store::StoreError> {
+    crate::cloud_store::open_store_from_uri(uri)
+}
+
+#[cfg(all(not(feature = "cloud"), not(target_arch = "wasm32")))]
+fn open_bucket(uri: &str) -> Result<Arc<dyn SyncObjectStore>, crate::store::StoreError> {
+    if uri == "memory://" {
+        return Ok(Arc::new(crate::store::MemObjectStore::new()));
+    }
+    let dir = uri.strip_prefix("file://").unwrap_or(uri);
+    Ok(Arc::new(crate::store::FsObjectStore::new(dir)?))
+}
+
+/// Finds or creates the context for a main database that SQLite opens through
+/// the `ltx` VFS.
+///
+/// `ctx=` names a context that `LtxDatabase` registered. Otherwise the bucket
+/// is `bucket=` (any URI that `open_store_from_uri` takes), then
+/// `LTX_BUCKET`, and the database ID is `db=` or the filename's stem.
+/// Connections that name the same file, bucket, and database share one
+/// context, and so one node and one writer lease. A file with no bucket gets
+/// an in-memory store that lasts as long as the process.
 fn resolve_or_create_context(
     filename: &str,
     ctx_param: Option<u64>,
     db_param: Option<String>,
     bucket_param: Option<String>,
 ) -> Result<Arc<Mutex<SharedVfsContext>>, c_int> {
+    let bucket = bucket_param.or_else(default_bucket_uri);
+    let key = match &bucket {
+        Some(uri) => format!(
+            "{filename}?bucket={uri}&db={}",
+            db_param.as_deref().unwrap_or_default()
+        ),
+        None => filename.to_string(),
+    };
     {
         let reg = registry().lock().expect("VfsRegistry mutex");
         if let Some(id) = ctx_param {
@@ -191,13 +268,13 @@ fn resolve_or_create_context(
                 return Ok(Arc::clone(c));
             }
         }
-        if let Some(c) = reg.by_name.get(filename) {
+        if let Some(c) = reg.by_name.get(&key) {
             return Ok(Arc::clone(c));
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(bucket_dir) = bucket_param {
+    if let Some(uri) = bucket {
         let db_id = db_param.unwrap_or_else(|| {
             std::path::Path::new(filename)
                 .file_stem()
@@ -205,20 +282,19 @@ fn resolve_or_create_context(
                 .unwrap_or("default")
                 .to_string()
         });
-        let store =
-            crate::store::FsObjectStore::new(bucket_dir).map_err(|_| ffi::SQLITE_CANTOPEN)?;
+        let store = open_bucket(&uri).map_err(|_| ffi::SQLITE_CANTOPEN)?;
         let cfg = NodeConfig {
             node_id: format!("ext-pid-{}", std::process::id()),
             db_id,
             ..NodeConfig::default()
         };
         let node = NodeEngine::new(cfg);
-        let (_, ctx) = register_context(filename.to_string(), node, Some(Arc::new(store)), 1_000);
+        let (_, ctx) = register_context(key, node, Some(store), 1_000);
         return Ok(ctx);
     }
 
     #[cfg(target_arch = "wasm32")]
-    let _ = (db_param, bucket_param);
+    let _ = (db_param, bucket);
 
     // Fallback ephemeral in-memory object store for bare `sqlite3_open_v2` calls.
     let db_id = std::path::Path::new(filename)

@@ -14,6 +14,7 @@ use crate::store::poll_immediate;
 use crate::store::SyncAsAsyncStore;
 use crate::store::SyncObjectStore;
 use crate::vfs::lookup_context_by_id;
+use crate::vfs::main_db_ctx_id;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vfs::register_ltx_vfs;
 use libsqlite3_sys as ffi;
@@ -114,6 +115,20 @@ fn sync_parent_ctx_branches(ctx_id: u64, branches: &[&str]) {
     }
 }
 
+/// Returns the function's user data, with the context of the calling
+/// connection's main database when the `ltx` VFS opened it, so a connection
+/// opened with `bucket=` changes branches in that bucket.
+unsafe fn fn_user_data(ctx: *mut ffi::sqlite3_context) -> FnUserData {
+    // SAFETY: `ctx` is a live function context whose user data is a
+    // `FnUserData`, and its connection is open while the function runs.
+    unsafe {
+        let ud = *(ffi::sqlite3_user_data(ctx) as *const FnUserData);
+        FnUserData {
+            ctx_id: main_db_ctx_id(ffi::sqlite3_context_db_handle(ctx)).unwrap_or(ud.ctx_id),
+        }
+    }
+}
+
 unsafe extern "C" fn free_userdata(p: *mut c_void) {
     if !p.is_null() {
         // SAFETY: Allocated with `Box::into_raw(Box::new(FnUserData { .. }))`.
@@ -137,7 +152,7 @@ unsafe extern "C" fn sql_create_branch(
     }
     // SAFETY: Extracting user data and function arguments.
     let (ud, name, parent, mode_str) = unsafe {
-        let ud = *(ffi::sqlite3_user_data(ctx) as *const FnUserData);
+        let ud = fn_user_data(ctx);
         let name = arg_text(argv, 0);
         let parent = arg_text(argv, 1);
         let mode_str = if argc == 3 {
@@ -195,7 +210,7 @@ unsafe extern "C" fn sql_delete_branch(
     }
     // SAFETY: Extracting user data and arg 0.
     let (ud, Some(name)) = (unsafe {
-        let ud = *(ffi::sqlite3_user_data(ctx) as *const FnUserData);
+        let ud = fn_user_data(ctx);
         (ud, arg_text(argv, 0))
     }) else {
         // SAFETY: Valid `ctx`.
@@ -237,7 +252,7 @@ unsafe extern "C" fn sql_deploy_branch(
     }
     // SAFETY: Extracting user data and args 0..=1.
     let (ud, Some(source), Some(target)) = (unsafe {
-        let ud = *(ffi::sqlite3_user_data(ctx) as *const FnUserData);
+        let ud = fn_user_data(ctx);
         (ud, arg_text(argv, 0), arg_text(argv, 1))
     }) else {
         // SAFETY: Valid `ctx`.
@@ -286,7 +301,7 @@ unsafe extern "C" fn sql_fast_forward(
     }
     // SAFETY: Extracting user data and args.
     let (ud, Some(source), Some(target)) = (unsafe {
-        let ud = *(ffi::sqlite3_user_data(ctx) as *const FnUserData);
+        let ud = fn_user_data(ctx);
         (ud, arg_text(argv, 0), arg_text(argv, 1))
     }) else {
         // SAFETY: Valid `ctx`.
@@ -328,7 +343,7 @@ unsafe extern "C" fn sql_revert_deploy(
     }
     // SAFETY: Extracting user data and arg 0.
     let (ud, Some(target)) = (unsafe {
-        let ud = *(ffi::sqlite3_user_data(ctx) as *const FnUserData);
+        let ud = fn_user_data(ctx);
         (ud, arg_text(argv, 0))
     }) else {
         // SAFETY: Valid `ctx`.
@@ -390,12 +405,14 @@ unsafe extern "C" fn vtab_connect(
     if rc != ffi::SQLITE_OK {
         return rc;
     }
-    let ctx_id = if p_aux.is_null() {
+    let aux_ctx_id = if p_aux.is_null() {
         0
     } else {
         // SAFETY: `p_aux` points to `FnUserData`.
         unsafe { (*(p_aux as *const FnUserData)).ctx_id }
     };
+    // SAFETY: `db` is the open connection that is connecting the table.
+    let ctx_id = unsafe { main_db_ctx_id(db) }.unwrap_or(aux_ctx_id);
     let vtab = Box::new(DeployDiffVtab {
         base: ffi::sqlite3_vtab {
             pModule: ptr::null(),
@@ -735,4 +752,126 @@ pub unsafe extern "C" fn sqlite3_ltxvfs_init(
         }
     }
     ffi::SQLITE_OK
+}
+
+#[cfg(all(test, feature = "cloud"))]
+mod tests {
+    use super::*;
+    use crate::engine::SqlValue;
+    use crate::store::FsObjectStore;
+
+    fn open(uri: &str) -> *mut ffi::sqlite3 {
+        let uri = CString::new(uri).unwrap();
+        let mut db = ptr::null_mut();
+        // SAFETY: `uri` and `db` outlive the call.
+        let rc = unsafe {
+            ffi::sqlite3_open_v2(
+                uri.as_ptr(),
+                &mut db,
+                ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_URI,
+                ptr::null(),
+            )
+        };
+        assert_eq!(rc, ffi::SQLITE_OK, "open {uri:?}");
+        // SAFETY: `db` is open, which is all the extension entry point needs.
+        let rc = unsafe { sqlite3_ltxvfs_init(db, ptr::null_mut(), ptr::null()) };
+        assert_eq!(rc, ffi::SQLITE_OK);
+        db
+    }
+
+    fn query(db: *mut ffi::sqlite3, sql: &str) -> Result<Option<String>, String> {
+        let sql = CString::new(sql).unwrap();
+        let mut stmt = ptr::null_mut();
+        // SAFETY: `db` is open; `stmt` is finalized before returning.
+        unsafe {
+            let mut rc = ffi::sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut());
+            let mut first = None;
+            if rc == ffi::SQLITE_OK {
+                rc = ffi::sqlite3_step(stmt);
+                if rc == ffi::SQLITE_ROW {
+                    let text = ffi::sqlite3_column_text(stmt, 0);
+                    if !text.is_null() {
+                        first = Some(CStr::from_ptr(text.cast()).to_string_lossy().into_owned());
+                    }
+                    rc = ffi::SQLITE_DONE;
+                }
+            }
+            let err = CStr::from_ptr(ffi::sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned();
+            ffi::sqlite3_finalize(stmt);
+            if rc == ffi::SQLITE_DONE {
+                Ok(first)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_uri_parameter_opens_that_store_per_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = format!("file://{}", dir.path().display());
+
+        let db = open(&format!("file:app.db?vfs=ltx&bucket={bucket}&branch=main"));
+        query(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        query(db, "INSERT INTO t(v) VALUES ('a'), ('b'), ('c')").unwrap();
+        assert!(query(db, "SELECT ltx_create_branch('feature', 'main')")
+            .unwrap()
+            .is_some());
+
+        // The same file in another bucket is another database.
+        let other = open("file:app.db?vfs=ltx&bucket=memory://&branch=main");
+        let err = query(other, "SELECT count(*) FROM t").unwrap_err();
+        assert!(err.contains("no such table"), "{err}");
+        // SAFETY: Both connections are open and have no statements left.
+        unsafe {
+            ffi::sqlite3_close(other);
+            ffi::sqlite3_close(db);
+        }
+
+        let store: Arc<dyn SyncObjectStore> = Arc::new(FsObjectStore::new(dir.path()).unwrap());
+        for branch in ["main", "feature"] {
+            let cfg = NodeConfig {
+                node_id: "verifier".to_string(),
+                db_id: "app".to_string(),
+                ..NodeConfig::default()
+            };
+            let mut check = LtxDatabase::open_sync(
+                format!("bucket-check-{branch}.db"),
+                cfg,
+                Arc::clone(&store),
+                branch,
+                2_000,
+            )
+            .unwrap();
+            let res = check
+                .execute_sync("SELECT group_concat(v) FROM t", 2_000)
+                .unwrap();
+            assert_eq!(
+                res.rows,
+                vec![vec![SqlValue::Text("a,b,c".to_string())]],
+                "{branch}"
+            );
+        }
+    }
+
+    #[test]
+    fn unopenable_bucket_fails_the_open() {
+        let uri = CString::new("file:bad.db?vfs=ltx&bucket=gs://").unwrap();
+        register_ltx_vfs(false).unwrap();
+        let mut db = ptr::null_mut();
+        // SAFETY: `uri` and `db` outlive the calls, and `db` is closed.
+        let rc = unsafe {
+            let rc = ffi::sqlite3_open_v2(
+                uri.as_ptr(),
+                &mut db,
+                ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_URI,
+                ptr::null(),
+            );
+            ffi::sqlite3_close(db);
+            rc
+        };
+        assert_eq!(rc, ffi::SQLITE_CANTOPEN);
+    }
 }
