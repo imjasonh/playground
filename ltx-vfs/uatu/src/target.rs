@@ -44,6 +44,8 @@ pub const WRITE_COMMITS_AFTER_QUIET: &str = "write_commits_after_quiet";
 
 const QUIET_RECOVERY_MS: i64 = 2 * DEFAULT_OP_DEADLINE_MS;
 
+type RowSnapshot = Vec<(i64, i64)>;
+
 /// Per-operation metadata tracked by the harness alongside each Wasm guest execution.
 #[derive(Debug, Clone)]
 pub struct OpMeta {
@@ -159,7 +161,7 @@ pub struct LtxVfsTarget {
     pub tip_by_branch: BTreeMap<String, u64>,
     /// Ground-truth committed `(id, amount)` rows keyed by `(branch, manifest_rel)` AND `(branch, tip_txid)`.
     pub rows_by_manifest: BTreeMap<String, Vec<(i64, i64)>>,
-    pub valid_snapshots_by_branch_txid: BTreeMap<(String, u64), Vec<Vec<(i64, i64)>>>,
+    pub valid_snapshots_by_branch_txid: BTreeMap<(String, u64), Vec<RowSnapshot>>,
     pub latest_rows_by_branch: BTreeMap<String, Vec<(i64, i64)>>,
     pub pre_deploy_rows_on_main: Option<Vec<(i64, i64)>>,
     pub in_quiet: bool,
