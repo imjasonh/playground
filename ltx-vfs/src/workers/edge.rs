@@ -28,10 +28,8 @@ use crate::protocol::QUERY_PATH;
 use crate::sequencer::read_metadata;
 use crate::sequencer::DbKeys;
 use crate::sequencer::NodeConfig;
-use crate::sequencer::SequencerError;
 use crate::store::AsyncObjectStore;
 use crate::store::BoxFuture;
-use crate::store::StoreError;
 use crate::workers::classify::is_read_only;
 use crate::workers::lock::LocalMutex;
 use std::fmt;
@@ -286,45 +284,12 @@ impl EdgeNode {
     }
 }
 
-fn error_code(e: &EngineError) -> ErrorCode {
-    const SQLITE_BUSY: i32 = 5;
-    const SQLITE_LOCKED: i32 = 6;
-    const SQLITE_IOERR: i32 = 10;
-    match e {
-        EngineError::Sqlite { code, .. } => match code & 0xff {
-            SQLITE_BUSY | SQLITE_LOCKED => ErrorCode::Conflict,
-            SQLITE_IOERR => ErrorCode::Unavailable,
-            _ => ErrorCode::BadRequest,
-        },
-        EngineError::Sequencer(s) => match s {
-            SequencerError::Store(StoreError::Transient(_)) => ErrorCode::Unavailable,
-            SequencerError::Store(StoreError::Permanent(_)) => ErrorCode::Internal,
-            SequencerError::Ltx(_)
-            | SequencerError::CorruptMetadata(_)
-            | SequencerError::PageSizeMismatch { .. } => ErrorCode::Internal,
-            SequencerError::InvalidBranch(_)
-            | SequencerError::BranchAlreadyExists(_)
-            | SequencerError::ProtectedBranch(_) => ErrorCode::BadRequest,
-            SequencerError::BranchNotFound(_) => ErrorCode::NotFound,
-            SequencerError::LeaseHeldByOther { .. } | SequencerError::Fenced { .. } => {
-                ErrorCode::NotLeader
-            }
-            SequencerError::CasConflict(_) | SequencerError::GcRaceDetected(_) => {
-                ErrorCode::Conflict
-            }
-        },
-        EngineError::SchemaConflict(_) => ErrorCode::Conflict,
-        EngineError::StaleRead { .. } => ErrorCode::StaleRead,
-        EngineError::InvalidArgument(_) => ErrorCode::BadRequest,
-    }
-}
-
 fn engine_error(e: EngineError) -> EdgeResponse {
     let txid = match &e {
         EngineError::StaleRead { actual_txid, .. } => Some(*actual_txid),
         _ => None,
     };
-    EdgeResponse::error(error_code(&e), e.to_string(), txid)
+    EdgeResponse::error(ErrorCode::for_engine_error(&e), e.to_string(), txid)
 }
 
 #[cfg(test)]
@@ -611,56 +576,6 @@ mod tests {
             body.message
         );
         assert_eq!(router.sent.borrow()[0].1.forwarded_by, "node-b");
-    }
-
-    #[test]
-    fn engine_errors_map_to_protocol_codes() {
-        let cases = [
-            (
-                EngineError::Sqlite {
-                    code: 1,
-                    message: "syntax".into(),
-                },
-                ErrorCode::BadRequest,
-            ),
-            (
-                EngineError::Sqlite {
-                    code: 5 | (1 << 8),
-                    message: "busy".into(),
-                },
-                ErrorCode::Conflict,
-            ),
-            (
-                EngineError::Sequencer(SequencerError::Store(StoreError::Transient("x".into()))),
-                ErrorCode::Unavailable,
-            ),
-            (
-                EngineError::Sequencer(SequencerError::BranchNotFound("x".into())),
-                ErrorCode::NotFound,
-            ),
-            (
-                EngineError::Sequencer(SequencerError::Fenced {
-                    branch: "main".into(),
-                    local_epoch: 1,
-                    remote_epoch: 2,
-                }),
-                ErrorCode::NotLeader,
-            ),
-            (
-                EngineError::Sequencer(SequencerError::CasConflict("x".into())),
-                ErrorCode::Conflict,
-            ),
-            (
-                EngineError::StaleRead {
-                    required_txid: 2,
-                    actual_txid: 1,
-                },
-                ErrorCode::StaleRead,
-            ),
-        ];
-        for (e, want) in cases {
-            assert_eq!(error_code(&e), want, "{e}");
-        }
     }
 
     #[test]

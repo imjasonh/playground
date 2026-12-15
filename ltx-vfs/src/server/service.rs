@@ -18,9 +18,7 @@ use crate::protocol::TRACEPARENT_HEADER;
 use crate::protocol::TXID_HEADER;
 use crate::sequencer::NodeConfig;
 use crate::sequencer::NodeEngine;
-use crate::sequencer::SequencerError;
 use crate::store::poll_immediate;
-use crate::store::StoreError;
 use crate::store::SyncAsAsyncStore;
 use crate::store::SyncObjectStore;
 use libsqlite3_sys as ffi;
@@ -231,40 +229,12 @@ fn run_database(
 /// Maps an engine error to a protocol error code, and reports whether the
 /// failure could come from another node holding the writer lease.
 fn classify(err: &EngineError) -> (ErrorCode, bool) {
-    match err {
-        EngineError::StaleRead { .. } => (ErrorCode::StaleRead, false),
-        EngineError::InvalidArgument(_) => (ErrorCode::BadRequest, false),
-        EngineError::SchemaConflict(_) => (ErrorCode::Conflict, false),
-        EngineError::Sequencer(err) => match err {
-            SequencerError::BranchNotFound(_) => (ErrorCode::NotFound, false),
-            SequencerError::InvalidBranch(_)
-            | SequencerError::BranchAlreadyExists(_)
-            | SequencerError::ProtectedBranch(_) => (ErrorCode::BadRequest, false),
-            SequencerError::LeaseHeldByOther { .. } | SequencerError::Fenced { .. } => {
-                (ErrorCode::Conflict, true)
-            }
-            SequencerError::CasConflict(_) | SequencerError::GcRaceDetected(_) => {
-                (ErrorCode::Conflict, false)
-            }
-            SequencerError::Store(StoreError::Transient(_)) => (ErrorCode::Unavailable, false),
-            SequencerError::Store(StoreError::Permanent(_))
-            | SequencerError::Ltx(_)
-            | SequencerError::CorruptMetadata(_)
-            | SequencerError::PageSizeMismatch { .. } => (ErrorCode::Internal, false),
-        },
-        // A commit that the VFS couldn't finish, for example because another
-        // node holds the lease, fails SQLite's sync with `SQLITE_BUSY`.
-        EngineError::Sqlite { code, .. } => match code & 0xff {
-            ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED => (ErrorCode::Conflict, true),
-            ffi::SQLITE_IOERR | ffi::SQLITE_CANTOPEN | ffi::SQLITE_PROTOCOL => {
-                (ErrorCode::Unavailable, false)
-            }
-            ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB | ffi::SQLITE_INTERNAL => {
-                (ErrorCode::Internal, false)
-            }
-            _ => (ErrorCode::BadRequest, false),
-        },
-    }
+    let code = ErrorCode::for_engine_error(err);
+    // A commit that the VFS couldn't finish, for example because another
+    // node holds the lease, fails SQLite's sync with `SQLITE_BUSY`.
+    let lease_busy = matches!(err, EngineError::Sqlite { code, .. }
+        if matches!(code & 0xff, ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED));
+    (code, code == ErrorCode::NotLeader || lease_busy)
 }
 
 /// Serves the query protocol for one database on one node.

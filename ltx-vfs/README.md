@@ -75,7 +75,14 @@ The extension registers seven SQL functions on every connection:
 
 ## HTTP query protocol
 
-`src/protocol.rs` defines how clients, edge forwarders, and the node that holds a branch's writer lease exchange queries. A client sends `POST /v1/query` with `{"sql": "...", "branch": "main"}` and gets back `{"columns", "rows", "changes", "txid", "branch"}`. A failed query returns `{"code", "message"}`, where `code` is one of `bad_request`, `not_found`, `stale_read`, `not_leader`, `loop_detected`, `conflict`, `unavailable`, or `internal`. Each request stands alone. A request can wrap its statements in `BEGIN` and `COMMIT`, but one that ends inside a transaction is rolled back and fails with `bad_request`. The request has no bound parameters, so a client that builds SQL from user input has to quote the values itself.
+`src/protocol.rs` defines how clients, edge forwarders, and the node that holds a branch's writer lease exchange queries. A client sends `POST /v1/query` with `{"sql": "...", "branch": "main"}` and gets back `{"columns", "rows", "changes", "txid", "branch"}`. A failed query returns `{"code", "message"}`, where `code` is one of `bad_request`, `not_found`, `stale_read`, `not_leader`, `loop_detected`, `conflict`, `unavailable`, or `internal`. `ErrorCode::for_engine_error` gives every engine error the same code on Workers, the server, and the browser:
+- Another node holding or taking the writer lease is `not_leader`, so the client re-routes.
+- A lost commit race or a busy database is `conflict`.
+- An object store or I/O failure is `unavailable`.
+- Corrupt data or metadata is `internal`.
+- A deploy whose schemas conflict is `bad_request`, because it fails the same way until a branch changes.
+
+Clients retry `stale_read`, `not_leader`, `conflict`, and `unavailable`. Each request stands alone. A request can wrap its statements in `BEGIN` and `COMMIT`, but one that ends inside a transaction is rolled back and fails with `bad_request`. The request has no bound parameters, so a client that builds SQL from user input has to quote the values itself.
 
 | Header | Direction | Meaning |
 | --- | --- | --- |
