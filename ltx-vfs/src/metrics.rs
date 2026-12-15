@@ -441,20 +441,23 @@ impl EngineMetrics {
     /// counter doesn't use are ignored.
     pub fn counter(&self, counter: Counter, labels: Labels) -> u64 {
         match counter {
-            Counter::PageReads => match (labels.tier, labels.page_kind) {
-                (Some(CacheTier::Tier1), Some(PageKind::Header)) => self.vfs_reads_t1_header,
-                (Some(CacheTier::Tier1), Some(PageKind::Interior)) => self.vfs_reads_t1_interior,
-                (Some(CacheTier::Tier1), _) => self.vfs_reads_t1_leaf,
-                (Some(CacheTier::Tier2), _) => self.vfs_reads_t2_warm,
-                (Some(CacheTier::Origin), _) => self.vfs_reads_t3_origin,
-                (None, _) => {
-                    self.vfs_reads_t1_header
-                        + self.vfs_reads_t1_interior
-                        + self.vfs_reads_t1_leaf
-                        + self.vfs_reads_t2_warm
-                        + self.vfs_reads_t3_origin
+            Counter::PageReads => {
+                let tier1 =
+                    self.vfs_reads_t1_header + self.vfs_reads_t1_interior + self.vfs_reads_t1_leaf;
+                match (labels.tier, labels.page_kind) {
+                    (Some(CacheTier::Tier1) | None, Some(PageKind::Header)) => {
+                        self.vfs_reads_t1_header
+                    }
+                    (Some(CacheTier::Tier1) | None, Some(PageKind::Interior)) => {
+                        self.vfs_reads_t1_interior
+                    }
+                    (Some(CacheTier::Tier1) | None, Some(PageKind::Leaf)) => self.vfs_reads_t1_leaf,
+                    (Some(CacheTier::Tier1), None) => tier1,
+                    (Some(CacheTier::Tier2), _) => self.vfs_reads_t2_warm,
+                    (Some(CacheTier::Origin), _) => self.vfs_reads_t3_origin,
+                    (None, None) => tier1 + self.vfs_reads_t2_warm + self.vfs_reads_t3_origin,
                 }
-            },
+            }
             Counter::XfetchHits => self.vfs_xfetch_hits,
             Counter::XreadCopies => self.vfs_xread_copies,
             Counter::PrefetchBytesFetched => self.vfs_prefetch_bytes_fetched,
@@ -824,6 +827,23 @@ mod tests {
         assert_eq!(m.counter(Counter::PageReads, Labels::NONE), 5);
         m.set(Gauge::L0Segments, 9);
         assert_eq!(m.gauge(Gauge::L0Segments), 9);
+    }
+
+    #[test]
+    fn tier1_page_reads_without_a_kind_sum_every_kind() {
+        let mut m = EngineMetrics::default();
+        m.add(Counter::PageReads, Labels::tier1(PageKind::Header), 1);
+        m.add(Counter::PageReads, Labels::tier1(PageKind::Interior), 2);
+        m.add(Counter::PageReads, Labels::tier1(PageKind::Leaf), 4);
+        m.add(Counter::PageReads, Labels::tier(CacheTier::Tier2), 8);
+        let tier1 = Labels::tier(CacheTier::Tier1);
+        assert_eq!(m.counter(Counter::PageReads, tier1), 7);
+        let interior = Labels {
+            page_kind: Some(PageKind::Interior),
+            ..Labels::NONE
+        };
+        assert_eq!(m.counter(Counter::PageReads, interior), 2);
+        assert_eq!(m.counter(Counter::PageReads, Labels::NONE), 15);
     }
 
     #[test]
