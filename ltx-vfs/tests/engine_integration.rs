@@ -1173,8 +1173,15 @@ fn commit_does_not_write_over_a_segment_that_a_gc_sweep_is_deleting() {
         1_000,
     ));
     assert!(failed.is_err(), "the commit didn't fail: {failed:?}");
-    let orphan = "tenant1/main/l0/000000004-000000004-e1.ltx";
-    assert!(store.head(orphan).unwrap().is_some());
+    let orphans: Vec<String> = store
+        .keys()
+        .into_iter()
+        .filter(|k| k.starts_with("tenant1/main/l0/000000004-000000004-e1-"))
+        .collect();
+    let [orphan] = orphans.as_slice() else {
+        panic!("want one orphan segment, got {orphans:?}");
+    };
+    let orphan = orphan.as_str();
 
     // Node B's sweep has read the refs and is about to delete the segment. Before
     // it does, node A commits again, with the same transaction ID and epoch.

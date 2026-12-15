@@ -48,8 +48,7 @@ pub struct SegmentName<'a> {
     pub epoch: u64,
 }
 
-/// How many keys a segment upload tries before it gives up. Each key after the
-/// first has a tag that this node hasn't used before.
+/// How many keys a segment upload tries before it gives up.
 const SEGMENT_KEY_ATTEMPTS: usize = 8;
 
 pub const DEFAULT_LEASE_TTL_MS: i64 = 3_000;
@@ -161,9 +160,9 @@ impl DbKeys {
         format!("manifests/{tip_txid:09}-e{epoch}-{tag}-{branch}.json")
     }
 
-    /// Returns the key of `segment` under `<db_id>/`. `tag` tells apart segments
-    /// with the same branch, level, transaction IDs, and epoch.
-    pub fn segment_rel(&self, segment: &SegmentName<'_>, tag: Option<&str>) -> String {
+    /// Returns the key of `segment` under `<db_id>/`. `tag` comes from
+    /// [`NodeEngine::unique_tag`].
+    pub fn segment_rel(&self, segment: &SegmentName<'_>, tag: &str) -> String {
         let SegmentName {
             branch,
             level,
@@ -171,8 +170,7 @@ impl DbKeys {
             max_txid,
             epoch,
         } = segment;
-        let tag = tag.map(|t| format!("-{t}")).unwrap_or_default();
-        format!("{branch}/l{level}/{min_txid:09}-{max_txid:09}-e{epoch}{tag}.ltx")
+        format!("{branch}/l{level}/{min_txid:09}-{max_txid:09}-e{epoch}-{tag}.ltx")
     }
 
     pub fn gc_lock_key(&self) -> String {
@@ -282,19 +280,27 @@ impl NodeEngine {
         }
     }
 
-    fn next_tag(&mut self, prefix: &str) -> String {
+    /// Returns a tag for an object key that no other key has used.
+    ///
+    /// Segments and manifests are immutable, and every cache keys them by
+    /// their object key, so a key must never name two different objects, even
+    /// after GC deletes the first one. The node ID, the time, and a counter
+    /// keep the tag unique across nodes and across restarts of one node.
+    pub fn unique_tag(&mut self, prefix: &str, now_ms: i64) -> String {
         self.manifest_nonce += 1;
-        format!("{prefix}{}-{}", self.cfg.node_id, self.manifest_nonce)
+        format!(
+            "{prefix}{}-{now_ms}-{}",
+            self.cfg.node_id, self.manifest_nonce
+        )
     }
 
-    /// Uploads `bytes` as a segment of `branch` at a key that no object has, and
-    /// returns the key under `<db_id>/`.
+    /// Uploads `bytes` as a segment at a key that no object has, and returns
+    /// the key under `<db_id>/`.
     ///
-    /// A commit that failed after its upload, or an earlier branch with the same
-    /// name, can have left a segment with the same transaction IDs and epoch.
-    /// Writing over that object isn't safe. A GC sweep that listed it as garbage
-    /// would delete the new segment, and a node that cached its pages would go
-    /// on reading them.
+    /// The tag makes the key new, and `If-None-Match: *` makes sure: writing
+    /// over a segment isn't safe, because a GC sweep that listed the old
+    /// object as garbage would delete the new one, and a node that cached the
+    /// old object's pages would go on reading them.
     async fn put_new_segment<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,
@@ -302,8 +308,9 @@ impl NodeEngine {
         bytes: &[u8],
         now_ms: i64,
     ) -> Result<String, SequencerError> {
-        let mut rel = self.keys.segment_rel(segment, None);
         for _ in 0..SEGMENT_KEY_ATTEMPTS {
+            let tag = self.unique_tag("s", now_ms);
+            let rel = self.keys.segment_rel(segment, &tag);
             let outcome = store
                 .put_conditional(
                     &self.keys.full_key(&rel),
@@ -315,8 +322,6 @@ impl NodeEngine {
             if matches!(outcome, CasWriteOutcome::Committed(_)) {
                 return Ok(rel);
             }
-            let tag = self.next_tag("r");
-            rel = self.keys.segment_rel(segment, Some(&tag));
         }
         Err(SequencerError::CasConflict(format!(
             "no free key for a segment of branch '{}' after {SEGMENT_KEY_ATTEMPTS} attempts",
@@ -696,7 +701,7 @@ impl NodeEngine {
             pre_deploy_manifest,
             segments: new_segments,
         };
-        let tag = self.next_tag("c");
+        let tag = self.unique_tag("c", now_ms);
         let manifest_rel = self.keys.manifest_rel(branch, max_txid, epoch, &tag);
         let manifest_full = self.keys.full_key(&manifest_rel);
         let manifest_bytes = encode_metadata(&new_manifest);
@@ -919,7 +924,7 @@ impl NodeEngine {
 
         let mut new_manifest = state.manifest.clone();
         new_manifest.segments = remaining;
-        let tag = self.next_tag("cmp");
+        let tag = self.unique_tag("cmp", now_ms);
         let manifest_rel = self
             .keys
             .manifest_rel(branch, new_manifest.tip_txid, epoch, &tag);

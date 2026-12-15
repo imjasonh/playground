@@ -542,6 +542,14 @@ impl LtxDatabase {
         self.ctx.lock().expect("SharedVfsContext mutex").now_ms = now_ms;
     }
 
+    fn unique_tag(&self, prefix: &str, now_ms: i64) -> String {
+        self.ctx
+            .lock()
+            .expect("SharedVfsContext mutex")
+            .node
+            .unique_tag(prefix, now_ms)
+    }
+
     pub fn metrics(&self) -> EngineMetrics {
         self.ctx
             .lock()
@@ -1238,7 +1246,12 @@ impl LtxDatabase {
                 child_manifest.base_txid = parent_state.manifest.tip_txid;
                 child_manifest.pre_deploy_manifest = None;
 
-                let manifest_rel = keys.manifest_rel(name, child_manifest.tip_txid, 0, "fork-cow");
+                let manifest_rel = keys.manifest_rel(
+                    name,
+                    child_manifest.tip_txid,
+                    0,
+                    &self.unique_tag("fork-cow", now_ms),
+                );
                 let manifest_full = keys.full_key(&manifest_rel);
                 store
                     .put_conditional(
@@ -1328,7 +1341,8 @@ impl LtxDatabase {
                 // then execute only the parent's `sqlite_schema` DDL statements on `name`.
                 let page_size = parent_state.manifest.page_size;
                 let init_manifest = crate::pagemap::Manifest::empty(name, page_size);
-                let init_rel = keys.manifest_rel(name, 0, 0, "fork-schema-init");
+                let init_rel =
+                    keys.manifest_rel(name, 0, 0, &self.unique_tag("fork-schema-init", now_ms));
                 store
                     .put_conditional(
                         &keys.full_key(&init_rel),
@@ -2194,7 +2208,12 @@ impl LtxDatabase {
         ff_manifest.epoch = epoch;
         ff_manifest.pre_deploy_manifest = Some(tgt_ref.head_manifest.clone());
 
-        let ff_rel = keys.manifest_rel(target, ff_manifest.tip_txid, epoch, "ff");
+        let ff_rel = keys.manifest_rel(
+            target,
+            ff_manifest.tip_txid,
+            epoch,
+            &self.unique_tag("ff", now_ms),
+        );
         store
             .put_conditional(
                 &keys.full_key(&ff_rel),
@@ -2281,7 +2300,12 @@ impl LtxDatabase {
         restored.epoch = epoch.max(tgt_state.manifest.epoch + 1);
         restored.pre_deploy_manifest = None;
 
-        let rev_rel = keys.manifest_rel(target, restored.tip_txid, restored.epoch, "revert");
+        let rev_rel = keys.manifest_rel(
+            target,
+            restored.tip_txid,
+            restored.epoch,
+            &self.unique_tag("revert", now_ms),
+        );
         store
             .put_conditional(
                 &keys.full_key(&rev_rel),
