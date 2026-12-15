@@ -555,13 +555,6 @@ pub fn verify_frame_checksum(frame: &[u8], expected_crc64: u64) -> Result<(), Lt
 /// Decodes and verifies an entire `.ltx` segment buffer from header through file CRC64.
 pub fn decode_ltx_segment(bytes: &[u8]) -> Result<DecodedSegment, LtxError> {
     let header = decode_ltx_header(bytes)?;
-    if bytes.len() < LTX_HEADER_LEN + LTX_TRAILER_LEN + 16 {
-        return Err(LtxError::Truncated {
-            context: "segment",
-            needed: LTX_HEADER_LEN + LTX_TRAILER_LEN + 16,
-            actual: bytes.len(),
-        });
-    }
     let trailer_start = bytes.len() - LTX_TRAILER_LEN;
     if bytes[trailer_start..trailer_start + 8] != LTX_TRAILER_MAGIC {
         return Err(LtxError::BadMagic("trailer"));
@@ -675,7 +668,7 @@ mod tests {
             );
         }
 
-        // Fuzz arbitrary malformed buffers of varying lengths to verify zero panics.
+        // Random buffers of every short length must fail without a panic.
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for len in 0..300 {
             let mut junk = vec![0u8; len];
@@ -694,12 +687,17 @@ mod tests {
     /// Recomputes the header, index, and file checksums so that a test edit
     /// reaches the structural checks behind them.
     fn reseal(bytes: &mut [u8]) {
-        let header_crc = crc64(&bytes[..56]);
-        bytes[56..64].copy_from_slice(&header_crc.to_le_bytes());
         let index_offset = u64::from_le_bytes(bytes[48..56].try_into().unwrap()) as usize;
         let index_crc_at = bytes.len() - LTX_TRAILER_LEN - 8;
         let index_crc = crc64(&bytes[index_offset..index_crc_at]);
         bytes[index_crc_at..index_crc_at + 8].copy_from_slice(&index_crc.to_le_bytes());
+        reseal_header_and_file(bytes);
+    }
+
+    /// Recomputes only the header and file checksums.
+    fn reseal_header_and_file(bytes: &mut [u8]) {
+        let header_crc = crc64(&bytes[..56]);
+        bytes[56..64].copy_from_slice(&header_crc.to_le_bytes());
         let file_crc_at = bytes.len() - 8;
         let file_crc = crc64(&bytes[..file_crc_at]);
         bytes[file_crc_at..].copy_from_slice(&file_crc.to_le_bytes());
@@ -802,13 +800,5 @@ mod tests {
         bytes[48..56].copy_from_slice(&(u64::MAX - 7).to_le_bytes());
         reseal_header_and_file(&mut bytes);
         assert!(decode_ltx_segment(&bytes).is_err());
-    }
-
-    fn reseal_header_and_file(bytes: &mut [u8]) {
-        let header_crc = crc64(&bytes[..56]);
-        bytes[56..64].copy_from_slice(&header_crc.to_le_bytes());
-        let file_crc_at = bytes.len() - 8;
-        let file_crc = crc64(&bytes[..file_crc_at]);
-        bytes[file_crc_at..].copy_from_slice(&file_crc.to_le_bytes());
     }
 }
