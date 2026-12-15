@@ -1,0 +1,23 @@
+# Builds ltx-vfs-server. Build from the repository root, which also holds the
+# crate's optional path dependency:
+#
+#   docker build -f ltx-vfs/Containerfile -t ltx-vfs-server .
+#
+# The runtime image has glibc and libgcc only, and runs as the nonroot user.
+# The build stage uses Debian bookworm so its glibc matches the runtime's.
+
+FROM docker.io/library/rust:1-bookworm AS build
+WORKDIR /src
+COPY wehadababyitsaboy/rust wehadababyitsaboy/rust
+COPY ltx-vfs/Cargo.toml ltx-vfs/Cargo.lock ltx-vfs/rust-toolchain.toml ltx-vfs/README.md ltx-vfs/
+COPY ltx-vfs/c-shim ltx-vfs/c-shim
+COPY ltx-vfs/src ltx-vfs/src
+WORKDIR /src/ltx-vfs
+RUN cargo build --locked --release --no-default-features --features server --bin ltx-vfs-server
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=build /src/ltx-vfs/target/release/ltx-vfs-server /usr/local/bin/ltx-vfs-server
+USER nonroot:nonroot
+ENV PORT=8080
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/ltx-vfs-server"]

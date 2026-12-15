@@ -1,0 +1,391 @@
+use super::grpc::metadata_txid;
+use super::grpc::proto;
+use super::grpc::status_error_code;
+use super::grpc::QueryClient;
+use super::*;
+use crate::engine::SqlValue;
+use crate::protocol::ErrorCode;
+use crate::protocol::ErrorResponse;
+use crate::protocol::QueryResponse;
+use crate::protocol::TraceContext;
+use crate::protocol::WireValue;
+use crate::protocol::FORWARDED_HEADER;
+use crate::protocol::MIN_TXID_HEADER;
+use crate::protocol::TRACEPARENT_HEADER;
+use crate::protocol::TXID_HEADER;
+use crate::sequencer::NodeConfig;
+use crate::store::FsObjectStore;
+use crate::store::MemObjectStore;
+use crate::store::SyncObjectStore;
+use axum::http::HeaderMap;
+use axum::Json;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use tokio::sync::oneshot;
+
+struct Node {
+    url: String,
+    _stop: oneshot::Sender<()>,
+}
+
+async fn listen() -> (TcpListener, String) {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+async fn start_node_on(
+    listener: TcpListener,
+    url: String,
+    node_id: &str,
+    advertise_url: Option<String>,
+    store: Arc<dyn SyncObjectStore>,
+) -> Node {
+    let cfg = NodeConfig {
+        node_id: node_id.to_string(),
+        db_id: "app".to_string(),
+        lease_ttl_ms: 60_000,
+        advertise_url,
+        ..NodeConfig::default()
+    };
+    let service = tokio::task::spawn_blocking(move || LtxService::open(cfg, store))
+        .await
+        .unwrap()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+    Node { url, _stop: stop }
+}
+
+async fn start_node(node_id: &str, store: Arc<dyn SyncObjectStore>) -> Node {
+    let (listener, url) = listen().await;
+    let advertise_url = Some(url.clone());
+    start_node_on(listener, url, node_id, advertise_url, store).await
+}
+
+struct Reply {
+    status: u16,
+    txid: Option<u64>,
+    body: String,
+}
+
+impl Reply {
+    fn ok(&self) -> QueryResponse {
+        assert_eq!(self.status, 200, "body: {}", self.body);
+        let response: QueryResponse = serde_json::from_str(&self.body).unwrap();
+        assert_eq!(self.txid, Some(response.txid));
+        response
+    }
+
+    fn error(&self) -> ErrorResponse {
+        assert_ne!(self.status, 200, "body: {}", self.body);
+        assert!(self.txid.is_some(), "missing {TXID_HEADER}");
+        serde_json::from_str(&self.body).unwrap()
+    }
+}
+
+async fn post_body(
+    url: &str,
+    path: &str,
+    body: String,
+    headers: &[(&'static str, String)],
+) -> Reply {
+    let url = format!("{url}{path}");
+    let headers = headers.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut req = ureq::post(&url).set("content-type", "application/json");
+        for (name, value) in &headers {
+            req = req.set(name, value);
+        }
+        let response = match req.send_string(&body) {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(err) => panic!("POST {url}: {err}"),
+        };
+        Reply {
+            status: response.status(),
+            txid: response.header(TXID_HEADER).map(|v| v.parse().unwrap()),
+            body: response.into_string().unwrap(),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn sql(url: &str, sql: &str, headers: &[(&'static str, String)]) -> Reply {
+    let body = serde_json::json!({ "sql": sql }).to_string();
+    post_body(url, QUERY_PATH, body, headers).await
+}
+
+fn values(response: &QueryResponse) -> Vec<Vec<SqlValue>> {
+    response
+        .rows
+        .iter()
+        .map(|row| row.iter().map(|WireValue(v)| v.clone()).collect())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_forwards_writes_to_the_leader_and_reads_its_own_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SyncObjectStore> = Arc::new(FsObjectStore::new(dir.path()).unwrap());
+    let leader = start_node("node-a", Arc::clone(&store)).await;
+    let follower = start_node("node-b", Arc::clone(&store)).await;
+
+    let created = sql(
+        &leader.url,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+        &[],
+    )
+    .await
+    .ok();
+    assert!(created.txid > 0);
+
+    let written = sql(&follower.url, "INSERT INTO t(v) VALUES ('from-b')", &[])
+        .await
+        .ok();
+    assert_eq!(written.changes, 1);
+    assert!(written.txid > created.txid);
+
+    let read = sql(
+        &follower.url,
+        "SELECT v FROM t",
+        &[(MIN_TXID_HEADER, written.txid.to_string())],
+    )
+    .await
+    .ok();
+    assert!(read.txid >= written.txid);
+    assert_eq!(values(&read), vec![vec![SqlValue::Text("from-b".into())]]);
+
+    let on_leader = sql(&leader.url, "SELECT count(*) FROM t", &[]).await.ok();
+    assert_eq!(values(&on_leader), vec![vec![SqlValue::Integer(1)]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarding_back_to_the_same_node_is_refused() {
+    let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
+    let (listener_b, url_b) = listen().await;
+    let (listener_a, url_a) = listen().await;
+    // Node A advertises node B's URL, so B forwards writes to itself.
+    let a = start_node_on(
+        listener_a,
+        url_a,
+        "node-a",
+        Some(url_b.clone()),
+        Arc::clone(&store),
+    )
+    .await;
+    let b = start_node_on(
+        listener_b,
+        url_b.clone(),
+        "node-b",
+        Some(url_b),
+        Arc::clone(&store),
+    )
+    .await;
+    sql(&a.url, "CREATE TABLE t(v)", &[]).await.ok();
+
+    let reply = sql(&b.url, "INSERT INTO t VALUES (1)", &[]).await;
+    assert_eq!(reply.status, 508);
+    let error = reply.error();
+    assert_eq!(error.code, ErrorCode::LoopDetected);
+    assert!(error.message.contains("node-b"), "{}", error.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_that_already_passed_through_the_node_is_refused() {
+    let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
+    let reply = sql(
+        &node.url,
+        "SELECT 1",
+        &[(FORWARDED_HEADER, "node-x, node-a".to_string())],
+    )
+    .await;
+    assert_eq!(reply.status, 508);
+    assert_eq!(reply.error().code, ErrorCode::LoopDetected);
+}
+
+#[derive(Default)]
+struct Captured {
+    headers: Vec<HeaderMap>,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_queries_carry_the_hop_a_child_span_and_the_min_txid() {
+    let captured = Arc::new(Mutex::new(Captured::default()));
+    let (fake_listener, fake_url) = listen().await;
+    let record = Arc::clone(&captured);
+    let fake_leader = Router::new().route(
+        QUERY_PATH,
+        post(move |headers: HeaderMap| async move {
+            record.lock().unwrap().headers.push(headers);
+            (
+                [(TXID_HEADER, "42")],
+                Json(serde_json::json!({
+                    "columns": [], "rows": [], "changes": 1, "txid": 42, "branch": "main"
+                })),
+            )
+        }),
+    );
+    tokio::spawn(async move { axum::serve(fake_listener, fake_leader).await });
+
+    let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
+    let (listener_a, url_a) = listen().await;
+    let a = start_node_on(
+        listener_a,
+        url_a,
+        "node-a",
+        Some(fake_url),
+        Arc::clone(&store),
+    )
+    .await;
+    let b = start_node("node-b", Arc::clone(&store)).await;
+    let created = sql(&a.url, "CREATE TABLE t(v)", &[]).await.ok();
+
+    let incoming = TraceContext::new_root([7; 24]);
+    let reply = sql(
+        &b.url,
+        "INSERT INTO t VALUES (1)",
+        &[
+            (TRACEPARENT_HEADER, incoming.to_string()),
+            (MIN_TXID_HEADER, created.txid.to_string()),
+        ],
+    )
+    .await
+    .ok();
+    assert_eq!(reply.txid, 42);
+
+    let headers = captured.lock().unwrap().headers.pop().unwrap();
+    let header = |name: &str| headers.get(name).unwrap().to_str().unwrap().to_string();
+    assert_eq!(header(FORWARDED_HEADER), "node-b");
+    assert_eq!(header(MIN_TXID_HEADER), created.txid.to_string());
+    let child = TraceContext::parse(&header(TRACEPARENT_HEADER)).unwrap();
+    assert_eq!(child.trace_id, incoming.trace_id);
+    assert_ne!(child.span_id, incoming.span_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn errors_carry_the_txid_and_protocol_codes() {
+    let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
+    let created = sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
+
+    let stale = sql(
+        &node.url,
+        "SELECT * FROM t",
+        &[(MIN_TXID_HEADER, (created.txid + 1000).to_string())],
+    )
+    .await;
+    assert_eq!(stale.status, 503);
+    assert_eq!(stale.txid, Some(created.txid));
+    assert_eq!(stale.error().code, ErrorCode::StaleRead);
+
+    let bad_sql = sql(&node.url, "SELEC nonsense", &[]).await;
+    assert_eq!(bad_sql.status, 400);
+    assert_eq!(bad_sql.txid, Some(created.txid));
+    assert_eq!(bad_sql.error().code, ErrorCode::BadRequest);
+
+    let bad_json = post_body(&node.url, QUERY_PATH, "{".to_string(), &[]).await;
+    assert_eq!(bad_json.status, 400);
+    assert_eq!(bad_json.error().code, ErrorCode::BadRequest);
+
+    let bad_header = sql(&node.url, "SELECT 1", &[(MIN_TXID_HEADER, "x".into())]).await;
+    assert_eq!(bad_header.error().code, ErrorCode::BadRequest);
+
+    let missing = post_body(
+        &node.url,
+        QUERY_PATH,
+        serde_json::json!({ "sql": "SELECT 1", "branch": "nope" }).to_string(),
+        &[],
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.error().code, ErrorCode::NotFound);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_check_reports_the_node() {
+    let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
+    let url = format!("{}{HEALTH_PATH}", node.url);
+    let (status, body) = tokio::task::spawn_blocking(move || {
+        let response = ureq::get(&url).call().unwrap();
+        (response.status(), response.into_string().unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["node_id"], "node-a");
+}
+
+fn grpc_request(sql: &str, min_txid: Option<u64>) -> tonic::Request<proto::QueryRequest> {
+    let mut request = tonic::Request::new(proto::QueryRequest {
+        sql: sql.to_string(),
+        branch: None,
+    });
+    if let Some(min_txid) = min_txid {
+        request
+            .metadata_mut()
+            .insert(MIN_TXID_HEADER, min_txid.to_string().parse().unwrap());
+    }
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grpc_query_matches_the_json_protocol() {
+    let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
+    let leader = start_node("node-a", Arc::clone(&store)).await;
+    let follower = start_node("node-b", Arc::clone(&store)).await;
+    let mut a = QueryClient::connect(leader.url.clone()).await.unwrap();
+    let mut b = QueryClient::connect(follower.url.clone()).await.unwrap();
+
+    a.query(grpc_request("CREATE TABLE t(i, r, s, x, n)", None))
+        .await
+        .unwrap();
+    let insert = b
+        .query(grpc_request(
+            "INSERT INTO t VALUES (-5, 1.5, 'text', x'00ff', NULL)",
+            None,
+        ))
+        .await
+        .unwrap();
+    let txid = metadata_txid(insert.metadata()).unwrap();
+    assert_eq!(insert.get_ref().txid, txid);
+    assert_eq!(insert.get_ref().changes, 1);
+
+    let select = b
+        .query(grpc_request("SELECT i, r, s, x, n FROM t", Some(txid)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(select.columns, ["i", "r", "s", "x", "n"]);
+    assert_eq!(select.branch, "main");
+    let row: Vec<SqlValue> = select.rows[0]
+        .values
+        .iter()
+        .cloned()
+        .map(SqlValue::from)
+        .collect();
+    assert_eq!(
+        row,
+        [
+            SqlValue::Integer(-5),
+            SqlValue::Real(1.5),
+            SqlValue::Text("text".into()),
+            SqlValue::Blob(vec![0, 255]),
+            SqlValue::Null,
+        ]
+    );
+
+    let status = b
+        .query(grpc_request("SELECT 1", Some(txid + 1000)))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(status_error_code(&status), Some(ErrorCode::StaleRead));
+    assert_eq!(metadata_txid(status.metadata()), Some(txid));
+}

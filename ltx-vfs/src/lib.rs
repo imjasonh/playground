@@ -12,7 +12,11 @@ pub mod pagemap;
 pub mod protocol;
 pub mod schema_diff;
 pub mod sequencer;
+#[cfg(feature = "server")]
+pub mod server;
 pub mod sql_ext;
 pub mod store;
+#[cfg(feature = "memmap2")]
+pub mod tier2_slab;
 pub mod vfs;
 mod wasm_libc;

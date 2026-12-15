@@ -6,3 +6,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 rustup target add wasm32-unknown-unknown
 cargo clippy --locked --target wasm32-unknown-unknown --no-default-features -- -D warnings
+
+cargo clippy --locked --all-targets --features memmap2 -- -D warnings
+cargo test --locked --features memmap2 --lib tier2_slab
+
+cargo clippy --locked --all-targets --features server -- -D warnings
+cargo test --locked --features server --lib server::
