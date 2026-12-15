@@ -139,35 +139,6 @@
   #close {
     margin-top: 12px;
   }
-  .diloco-section {
-    margin-top: 24px;
-    padding-top: 12px;
-    border-top: 1px solid var(--rule);
-  }
-  .diloco-toggle {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-  .diloco-status {
-    margin: 6px 0 10px;
-    color: var(--muted);
-    font-size: 0.9rem;
-  }
-  .diloco-status.error {
-    color: #c5221f;
-  }
-  .diloco-link {
-    color: var(--accent);
-    font-size: 0.9rem;
-    font-weight: 600;
-    text-decoration: none;
-  }
-  .diloco-link:hover {
-    text-decoration: underline;
-  }
   [hidden] {
     display: none !important;
   }
@@ -192,21 +163,5 @@
 <div id="group-row" class="action-row" hidden>
   <button id="group" class="primary" type="button">Group tabs</button>
   <button id="group-undo" class="secondary" type="button" hidden>Undo</button>
-</div>
-<section class="diloco-section">
-  <h2>DiLoCo compute</h2>
-  <label class="diloco-toggle">
-    <input id="diloco-enabled" type="checkbox">
-    <span>Contribute compute in background</span>
-  </label>
-  <p id="diloco-status" class="diloco-status" role="status">Off</p>
-  <a
-    id="diloco-link"
-    class="diloco-link"
-    href="https://imjasonh.github.io/playground/diloco/"
-    target="_blank"
-    rel="noopener noreferrer"
-  >Open DiLoCo dashboard ↗</a>
-</section>
-<script type="module" src="insights.js"></script>
+</div><script type="module" src="insights.js"></script>
 </html>
