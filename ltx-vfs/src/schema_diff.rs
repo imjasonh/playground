@@ -724,7 +724,7 @@ fn build_shadow_plan(
     let mut added_not_null_no_default = Vec::new();
     let mut newly_not_null_existing = Vec::new();
 
-    for sc in &src.columns {
+    for sc in src.columns.iter().filter(|c| !c.generated) {
         if let Some(tc) = tgt_by_norm.get(sc.norm_name.as_str()) {
             shared_columns.push(sc.name.clone());
             if sc.not_null && !tc.not_null {

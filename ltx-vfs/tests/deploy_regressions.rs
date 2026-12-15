@@ -348,6 +348,33 @@ fn added_columns_that_alter_table_rejects_are_shadow_copied() {
     );
 }
 
+#[test]
+fn shadow_copy_of_a_table_with_generated_columns() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, \
+           b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL); \
+         INSERT INTO t (id, a) VALUES (1, 3);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0), \
+           b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL, \
+           c INTEGER NOT NULL GENERATED ALWAYS AS (a + 1) STORED);",
+    );
+    eng.deploy("feat").expect("deploy");
+    eng.ok("main", "INSERT INTO t (id, a) VALUES (2, 5)");
+    assert_eq!(
+        eng.ok("main", "SELECT id, a, b, c FROM t ORDER BY id"),
+        [
+            [1, 3, 6, 4].map(SqlValue::Integer),
+            [2, 5, 10, 6].map(SqlValue::Integer)
+        ]
+    );
+}
+
 fn cut_off_deploy_fixture() -> (Engine, Arc<CutoffStore>) {
     let cutoff = Arc::new(CutoffStore {
         inner: Arc::new(MemObjectStore::new()),
