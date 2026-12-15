@@ -6,6 +6,7 @@ use super::*;
 use crate::engine::SqlValue;
 use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
+use crate::protocol::QueryRequest;
 use crate::protocol::QueryResponse;
 use crate::protocol::TraceContext;
 use crate::protocol::WireValue;
@@ -443,6 +444,40 @@ async fn a_runaway_query_stops_at_the_time_limit() {
     assert_eq!(write.txid, created.txid + 1);
     let rows = sql(&node.url, "SELECT v FROM t", &[]).await.ok();
     assert_eq!(values(&rows), vec![vec![SqlValue::Integer(2)]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_whose_caller_gave_up_does_not_run() {
+    let store = Arc::new(MemObjectStore::new());
+    let service = open_service("node-a", None, store, Duration::from_millis(300)).await;
+    let query = |sql: &str| QueryRequest {
+        sql: sql.to_string(),
+        branch: None,
+    };
+    let no_headers = |_: &str| None;
+    service
+        .query(query("CREATE TABLE t(v)"), no_headers)
+        .await
+        .unwrap();
+
+    let runaway = tokio::spawn({
+        let service = service.clone();
+        async move { service.query(query(RUNAWAY_SQL), no_headers).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(50),
+        service.query(query("INSERT INTO t VALUES (1)"), no_headers),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the insert finished during the runaway");
+    runaway.await.unwrap().unwrap_err();
+
+    let rows = service
+        .query(query("SELECT count(*) FROM t"), no_headers)
+        .await
+        .unwrap();
+    assert_eq!(values(&rows), vec![vec![SqlValue::Integer(0)]]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

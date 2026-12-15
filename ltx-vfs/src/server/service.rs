@@ -204,6 +204,9 @@ fn run_database(
     db.set_query_time_limit(Some(query_timeout));
     let adapter = SyncAsAsyncStore(&*store);
     while let Some(job) = jobs.blocking_recv() {
+        if job.reply.is_closed() {
+            continue;
+        }
         let branch = job.request.branch().to_string();
         let now = now_ms();
         let min_txid = (job.min_txid > 0).then_some(job.min_txid);
