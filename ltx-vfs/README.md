@@ -89,6 +89,26 @@ Authentication is decoupled behind the `AuthProvider`, `TokenProvider`, and `S3C
 
 Pass `--bucket gs://my-bucket/prefix` or `--bucket s3://my-bucket/prefix` to the CLI, or set `LTX_BUCKET` when loading `libltx_vfs` into `sqlite3`.
 
+## Browser runtime
+
+The `browser` feature, off by default, builds the engine for `wasm32-unknown-unknown` with a `#[wasm_bindgen]` `Database` class, so a page or a worker can query a database straight from object storage. [`examples/browser/`](examples/browser/) has a page that uses it.
+
+```js
+const db = await Database.open({
+  endpoint: "http://localhost:9000",
+  bucket: "ltx",
+  prefix: "tenant-a",
+  dbId: "app",
+});
+const { columns, rows, txid } = await db.query("SELECT * FROM todos", "main");
+```
+
+`query(sql, branch)` resolves to the same object as a `POST /v1/query` response, with the same encoding of large integers, special reals, and blobs. A failed query rejects with an `Error` whose `code` is a protocol error code and whose `retryable` says whether the same call may succeed later. `metrics()` returns the engine's counters and the OPFS cache's.
+
+- **Object storage:** `src/browser/http.rs` speaks the S3 REST API over `fetch()`: `GET` with `Range`, `HEAD`, `PUT` with `If-Match` or `If-None-Match: *` (a `412` is a lost compare-and-swap), `DELETE`, and `ListObjectsV2`. `ObjectUrls` builds each request URL (`PathStyleUrls` for S3-compatible endpoints). A `RequestSigner` can rewrite each request, for example to a presigned URL from a server you trust; from JavaScript, pass a `sign` function that receives `{method, url, headers}` and returns `{url, headers}` or a promise of it. A `fetch` function in the config replaces the global one. The bucket's CORS rules must allow the page's origin, the `GET`, `HEAD`, `PUT`, and `DELETE` methods, and the `Content-Type`, `Range`, `If-Match`, and `If-None-Match` request headers, and expose the `ETag` and `Last-Modified` response headers.
+- **OPFS segment cache:** `Tier2Store` keeps ranges of `*.ltx` segment objects in an Origin Private File System directory named `ltx-vfs-<dbId>`, which every tab of the origin shares, and evicts the least recently used ranges past `opfsBytes` (256 MiB by default; `0` turns the cache off). Segment keys are never reused, so a cached range never goes stale. Refs, leases, and `gc_lock.json` always go to object storage.
+- **One writer per origin:** before a query that may write, `Database` takes the Web Lock `ltx-vfs:<dbId>:<branch>` and holds it until the commit finishes. Reads take no lock. The origin's tabs share one writer ID, kept in `localStorage` as `ltx-vfs:writer-id`, so the branch's object-store lease treats them as one node, and another device or server that holds the lease gets back `not_leader` errors. Set `writerId` in a worker, where `localStorage` doesn't exist. Each `query` call is one lock scope, so send a multi-statement transaction as one call.
+
 ## Build and test
 
 To format-check, lint, test, and run the CLI benchmark locally, execute the following commands from `ltx-vfs/`:
@@ -100,6 +120,8 @@ cargo clippy --target wasm32-unknown-unknown --no-default-features -- -D warning
 cargo test
 cargo run -- bench --txs 200 --batch-size 50
 ```
+
+`bash scripts/ci.sh` adds the builds with other features and targets, including the `browser` feature's tests in headless Chrome. Those need `chromedriver` on `PATH` or in `CHROMEDRIVER`, and install the `wasm-bindgen-cli` version that matches `Cargo.lock`.
 
 To run the deterministic multi-isolate Wasm simulation and fault-injection exploration in `ltx-vfs/uatu/`, execute the following command from the repository root:
 
