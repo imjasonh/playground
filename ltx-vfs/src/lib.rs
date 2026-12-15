@@ -2,7 +2,10 @@
 //! sequencer, zero-copy `xFetch` two-tier cache, CoW branching, and online
 //! shadow-table schema promotion.
 
+pub mod auth;
 pub mod cache;
+#[cfg(feature = "cloud")]
+pub mod cloud_store;
 pub mod engine;
 pub mod ltx;
 pub mod pagemap;

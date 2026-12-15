@@ -63,6 +63,15 @@ The extension registers six SQL functions on every connection:
 | `ltx_fast_forward(source, target)` | Swings `refs/<target>.json` to `source`'s head manifest with `If-Match` when `target` has no diverged commits since `fork_manifest`. |
 | `ltx_revert_deploy(target)` | Restores `target` to `head_manifest.pre_deploy_manifest` at a bumped fencing `epoch`. |
 
+## Object store authentication
+
+Authentication is decoupled behind the `AuthProvider`, `TokenProvider`, and `S3CredentialProvider` traits in `src/auth.rs`, so custom strategies (such as presigned URL callbacks or SAS tokens) plug into `GcsObjectStore` and `S3ObjectStore` without changing the engine.
+
+- **Google Cloud Storage (`gs://<bucket>[/<prefix>]`):** `GcsObjectStore::from_env` uses `GcsAdcAuth::from_env`, which resolves Application Default Credentials in order: `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS` or `$HOME/.config/gcloud/application_default_credentials.json` (`authorized_user` refresh token or `service_account` RS256 JWT), and the GCE / Cloud Run metadata server (`GCE_METADATA_HOST` or `metadata.google.internal`). When `STORAGE_EMULATOR_HOST` is set, it uses `NoAuth`.
+- **Amazon S3 and S3-compatible stores (`s3://<bucket>[/<prefix>]`):** `S3ObjectStore::from_env` uses `S3SigV4Auth::from_env`, signing requests with AWS Signature Version 4 from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, `AWS_REGION` (or `AWS_DEFAULT_REGION`), and optional `AWS_ENDPOINT_URL` (path-style for R2, MinIO, or Tigris).
+
+Pass `--bucket gs://my-bucket/prefix` or `--bucket s3://my-bucket/prefix` to the CLI, or set `LTX_BUCKET` when loading `libltx_vfs` into `sqlite3`.
+
 ## Build and test
 
 To format-check, lint, test, and run the CLI benchmark locally, execute the following commands from `ltx-vfs/`:
@@ -80,3 +89,5 @@ To run the deterministic multi-isolate Wasm simulation and fault-injection explo
 ```bash
 bash .github/scripts/test-uatu-app.sh ltx-vfs
 ```
+
+See [`future-work.md`](future-work.md) for items from issue #938 planned for follow-up pull requests.

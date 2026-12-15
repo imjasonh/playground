@@ -4,16 +4,15 @@
 
 use clap::Parser;
 use clap::Subcommand;
+use ltx_vfs::cloud_store::open_store_from_uri;
 use ltx_vfs::engine::BranchMode;
 use ltx_vfs::engine::LtxDatabase;
 use ltx_vfs::engine::DEFAULT_GROUP_COMMIT_MAX_BYTES;
 use ltx_vfs::engine::DEFAULT_SHADOW_BACKFILL_CHUNK;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::store::poll_immediate;
-use ltx_vfs::store::FsObjectStore;
 use ltx_vfs::store::MemObjectStore;
 use ltx_vfs::store::SyncAsAsyncStore;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -25,9 +24,10 @@ use std::time::UNIX_EPOCH;
     about = "Object-storage-backed SQLite VFS CLI with CoW branching and online schema deploys"
 )]
 struct Cli {
-    /// Local directory acting as the object-storage bucket.
+    /// Object-storage bucket URI (`gs://bucket[/prefix]`, `s3://bucket[/prefix]`,
+    /// `memory://`) or local directory path.
     #[arg(long, default_value = ".ltx-bucket")]
-    bucket: PathBuf,
+    bucket: String,
 
     /// Database tenant prefix inside the bucket.
     #[arg(long, default_value = "app")]
@@ -110,7 +110,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     let now_ms = wall_now_ms();
-    let store = Arc::new(FsObjectStore::new(&cli.bucket).map_err(|e| e.to_string())?);
+    let store = open_store_from_uri(&cli.bucket).map_err(|e| e.to_string())?;
     let mut cfg = NodeConfig {
         node_id: format!("cli-{}", std::process::id()),
         db_id: cli.db.clone(),
@@ -127,7 +127,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut db = LtxDatabase::open_sync(
         format!("{}.db", cli.db),
         cfg,
-        Arc::clone(&store) as Arc<dyn ltx_vfs::store::SyncObjectStore>,
+        Arc::clone(&store),
         initial_branch,
         now_ms,
     )

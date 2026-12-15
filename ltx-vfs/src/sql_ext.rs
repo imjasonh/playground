@@ -699,7 +699,27 @@ pub unsafe extern "C" fn sqlite3_ltxvfs_init(
         return rc;
     }
     if !db.is_null() {
-        let store = Arc::new(crate::store::MemObjectStore::new());
+        let store: Arc<dyn SyncObjectStore> = {
+            #[cfg(feature = "cloud")]
+            {
+                if let Ok(uri) = std::env::var("LTX_BUCKET") {
+                    if !uri.trim().is_empty() {
+                        match crate::cloud_store::open_store_from_uri(&uri) {
+                            Ok(s) => s,
+                            Err(_) => return ffi::SQLITE_CANTOPEN,
+                        }
+                    } else {
+                        Arc::new(crate::store::MemObjectStore::new())
+                    }
+                } else {
+                    Arc::new(crate::store::MemObjectStore::new())
+                }
+            }
+            #[cfg(not(feature = "cloud"))]
+            {
+                Arc::new(crate::store::MemObjectStore::new())
+            }
+        };
         let node = crate::sequencer::NodeEngine::new(NodeConfig::default());
         let (ctx_id, _) = crate::vfs::register_context(
             "extension-default.db".to_string(),
