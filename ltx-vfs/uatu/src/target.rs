@@ -335,19 +335,22 @@ impl LtxVfsTarget {
             tier2_bytes: 0,
             ..NodeConfig::default()
         };
+        // A writer whose clock is behind the oracle's can commit to a branch after the
+        // oracle's clock passes the branch's expiry. The commit is durable all the same,
+        // so read it at a time when the branch is still live.
+        let verify_now_ms = match bref.expires_at_ms {
+            Some(expires_at_ms) if !bref.protected => self.last_now_ms.min(expires_at_ms - 1),
+            _ => self.last_now_ms,
+        };
         let mut verifier = match LtxDatabase::open_sync(
             format!("oracle-{step}.db"),
             cfg,
             view,
             &bref.branch,
-            self.last_now_ms,
+            verify_now_ms,
         ) {
             Ok(db) => db,
             Err(e) => {
-                // Branch might have just been marked expired relative to `last_now_ms`; skip if expired.
-                if bref.is_expired(self.last_now_ms) {
-                    return;
-                }
                 ledger.always("sqlite_integrity_check_ok", false, step, || {
                     format!("oracle failed to open branch '{}': {e}", bref.branch)
                 });
@@ -357,12 +360,12 @@ impl LtxVfsTarget {
 
         if manifest.db_size_pages > 0 {
             let ic_ok = verifier
-                .execute_sync("PRAGMA integrity_check;", self.last_now_ms)
+                .execute_sync("PRAGMA integrity_check;", verify_now_ms)
                 .ok()
                 .and_then(|qr| qr.rows.first().and_then(|r| r.first()).cloned())
                 == Some(SqlValue::Text("ok".to_string()));
             let fk_ok = verifier
-                .execute_sync("PRAGMA foreign_key_check;", self.last_now_ms)
+                .execute_sync("PRAGMA foreign_key_check;", verify_now_ms)
                 .is_ok_and(|qr| qr.rows.is_empty());
             ledger.always(
                 "sqlite_integrity_check_ok",
@@ -382,13 +385,13 @@ impl LtxVfsTarget {
             let has_orders = verifier
                 .execute_sync(
                     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orders';",
-                    self.last_now_ms,
+                    verify_now_ms,
                 )
                 .is_ok_and(|qr| !qr.rows.is_empty());
             if has_orders {
                 if let Ok(qr) = verifier.execute_sync(
                     "SELECT id, amount FROM orders ORDER BY id ASC;",
-                    self.last_now_ms,
+                    verify_now_ms,
                 ) {
                     for r in qr.rows {
                         if let (Some(SqlValue::Integer(id)), Some(SqlValue::Integer(amt))) =
