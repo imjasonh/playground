@@ -26,17 +26,23 @@ extern "C" fn __ltx_errno_location() -> *mut c_int {
     ptr::addr_of_mut!(ERRNO_VAL)
 }
 
-#[no_mangle]
-unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-    let payload = size.max(1);
-    let Some(total) = payload.checked_add(HEADER_BYTES) else {
+/// Allocates `size` bytes behind a header that records the layout's total size,
+/// which `free` and `realloc` read back.
+fn allocate(size: usize, zeroed: bool) -> *mut c_void {
+    let Some(total) = size.max(1).checked_add(HEADER_BYTES) else {
         return ptr::null_mut();
     };
     let Ok(layout) = Layout::from_size_align(total, ALIGN) else {
         return ptr::null_mut();
     };
     // SAFETY: `layout` has non-zero size and power-of-two alignment.
-    let base = unsafe { alloc(layout) };
+    let base = unsafe {
+        if zeroed {
+            alloc_zeroed(layout)
+        } else {
+            alloc(layout)
+        }
+    };
     if base.is_null() {
         return ptr::null_mut();
     }
@@ -48,26 +54,15 @@ unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 }
 
 #[no_mangle]
-unsafe extern "C" fn calloc(nmemb: usize, size: usize) -> *mut c_void {
-    let Some(bytes) = nmemb.checked_mul(size) else {
-        return ptr::null_mut();
-    };
-    let payload = bytes.max(1);
-    let Some(total) = payload.checked_add(HEADER_BYTES) else {
-        return ptr::null_mut();
-    };
-    let Ok(layout) = Layout::from_size_align(total, ALIGN) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: `layout` has non-zero size and power-of-two alignment.
-    let base = unsafe { alloc_zeroed(layout) };
-    if base.is_null() {
-        return ptr::null_mut();
-    }
-    // SAFETY: `base` has at least `HEADER_BYTES` writable bytes.
-    unsafe {
-        (base as *mut usize).write(total);
-        base.add(HEADER_BYTES) as *mut c_void
+extern "C" fn malloc(size: usize) -> *mut c_void {
+    allocate(size, false)
+}
+
+#[no_mangle]
+extern "C" fn calloc(nmemb: usize, size: usize) -> *mut c_void {
+    match nmemb.checked_mul(size) {
+        Some(bytes) => allocate(bytes, true),
+        None => ptr::null_mut(),
     }
 }
 
@@ -89,8 +84,7 @@ unsafe extern "C" fn free(p: *mut c_void) {
 #[no_mangle]
 unsafe extern "C" fn realloc(p: *mut c_void, new_size: usize) -> *mut c_void {
     if p.is_null() {
-        // SAFETY: Delegating null pointer to `malloc` per C standard.
-        return unsafe { malloc(new_size) };
+        return malloc(new_size);
     }
     if new_size == 0 {
         // SAFETY: `p` is non-null allocation from this allocator.
