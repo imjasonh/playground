@@ -34,6 +34,7 @@ url = { version = "2", optional = true }
 whbiab = { path = "../wehadababyitsaboy/rust", optional = true }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 
 [lints.rust]
