@@ -298,6 +298,25 @@ fn names_that_look_like_internal_ones_are_deployed() {
     assert_eq!(eng.names("main"), ["altx_seen", "t", "xltx_notes"]);
 }
 
+#[test]
+fn shadow_copy_of_a_quoted_non_ascii_column() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, \"café\" TEXT); INSERT INTO t VALUES (1, 'x');",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, \"café\" TEXT CHECK (\"café\" <> ''));",
+    );
+    eng.deploy("feat").expect("deploy");
+    assert_eq!(
+        eng.ok("main", "SELECT id, \"café\" FROM t"),
+        [[SqlValue::Integer(1), SqlValue::Text("x".into())]]
+    );
+}
+
 fn cut_off_deploy_fixture() -> (Engine, Arc<CutoffStore>) {
     let cutoff = Arc::new(CutoffStore {
         inner: Arc::new(MemObjectStore::new()),

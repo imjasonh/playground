@@ -288,17 +288,18 @@ fn unquote_ident_head(s: &str) -> Option<(String, &str)> {
         let close = if first == b'[' { b']' } else { first };
         let bytes = s.as_bytes();
         let mut i = 1usize;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while i < bytes.len() {
             if bytes[i] == close {
                 if i + 1 < bytes.len() && bytes[i + 1] == close && close != b']' {
-                    out.push(close as char);
+                    out.push(close);
                     i += 2;
                     continue;
                 }
-                return Some((out, &s[i + 1..]));
+                let name = String::from_utf8(out).expect("dropping ASCII quotes keeps UTF-8");
+                return Some((name, &s[i + 1..]));
             }
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
         }
         None
