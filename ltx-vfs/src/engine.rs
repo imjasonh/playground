@@ -57,6 +57,14 @@ const FORK_UNDO_ATTEMPTS: usize = 3;
 /// the ref.
 const FORK_PENDING_MS: i64 = 60_000;
 
+/// Hydration rounds in a row that may stage no new page before a statement
+/// gives up on its cold misses. Each round fetches the pages one run of the
+/// statement missed, so a scan over pages in many segments takes as many
+/// rounds as segments. A round that stages a page makes progress, and a
+/// statement touches finitely many pages, so only rounds without progress
+/// need a bound.
+const MAX_IDLE_HYDRATION_ROUNDS: usize = 8;
+
 /// Writes `new_ref`, the first ref of a branch or of a fork in progress, at
 /// `ref_key` and returns the ref's ETag.
 ///
@@ -253,6 +261,71 @@ fn sqlite_errmsg(db: *mut ffi::sqlite3) -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+/// Starts the message of the error that `_ltx_deploy_assert` raises.
+const DEPLOY_ASSERT_PREFIX: &str = "deploy cutover";
+
+/// SQL function `_ltx_deploy_assert(ok, message)`, which fails the statement
+/// with `message` when `ok` is false.
+unsafe extern "C" fn deploy_assert(
+    ctx: *mut ffi::sqlite3_context,
+    _argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    // SAFETY: SQLite passes the two arguments the function is registered with.
+    unsafe {
+        if ffi::sqlite3_value_int64(*argv) != 0 {
+            ffi::sqlite3_result_null(ctx);
+            return;
+        }
+        let message = ffi::sqlite3_value_text(*argv.add(1));
+        if message.is_null() {
+            ffi::sqlite3_result_error(ctx, c"deploy cutover check failed".as_ptr(), -1);
+        } else {
+            ffi::sqlite3_result_error(ctx, message as *const c_char, -1);
+        }
+    }
+}
+
+fn register_deploy_assert(db: *mut ffi::sqlite3) -> Result<(), EngineError> {
+    // SAFETY: `db` is an open connection, and the function keeps no user data.
+    let rc = unsafe {
+        ffi::sqlite3_create_function_v2(
+            db,
+            c"_ltx_deploy_assert".as_ptr(),
+            2,
+            ffi::SQLITE_UTF8,
+            ptr::null_mut(),
+            Some(deploy_assert),
+            None,
+            None,
+            None,
+        )
+    };
+    if rc != ffi::SQLITE_OK {
+        return Err(EngineError::Sqlite {
+            code: rc,
+            message: "failed to register _ltx_deploy_assert".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// SQL that drops the shadow tables and sync triggers of `plan`.
+fn shadow_cleanup_sql(plan: &DeployPlan) -> String {
+    let mut cleanup = String::from("BEGIN IMMEDIATE;");
+    for st in &plan.shadow_tables {
+        cleanup.push_str(&format!(
+            " DROP TRIGGER IF EXISTS {}; DROP TRIGGER IF EXISTS {}; DROP TRIGGER IF EXISTS {}; DROP TABLE IF EXISTS {};",
+            quote_ident(&format!("_ltx_trg_ins_{}", st.table_name)),
+            quote_ident(&format!("_ltx_trg_upd_{}", st.table_name)),
+            quote_ident(&format!("_ltx_trg_del_{}", st.table_name)),
+            quote_ident(&st.shadow_name),
+        ));
+    }
+    cleanup.push_str(" COMMIT;");
+    cleanup
 }
 
 fn exec_raw_step_multi(db: *mut ffi::sqlite3, sql: &str) -> Result<QueryResult, (i32, String)> {
@@ -718,11 +791,9 @@ impl LtxDatabase {
         // when needed so a cold-page cache miss (`SQLITE_IOERR_READ`) rolls back cleanly,
         // hydrates the coalesced byte range asynchronously, and retries deterministically.
         let started_in_autocommit = sqlite_in_autocommit(db);
-        let max_hydration_rounds = 64usize;
-        let mut round = 0usize;
+        let mut idle_rounds = 0usize;
 
         let mut query_res = loop {
-            round += 1;
             {
                 let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
                 g.pending_misses.clear();
@@ -750,14 +821,14 @@ impl LtxDatabase {
                         || (outcome.read_only
                             && !wrote
                             && sqlite_in_autocommit(db) == started_in_autocommit);
-                    if missed && can_rerun && round <= max_hydration_rounds {
+                    if missed && can_rerun && idle_rounds < MAX_IDLE_HYDRATION_ROUNDS {
                         if use_savepoint {
                             let _ = exec_raw_step_multi(
                                 db,
                                 "ROLLBACK TO _ltx_hydrate; RELEASE _ltx_hydrate;",
                             );
                         }
-                        self.hydrate_pending_async(store, now_ms).await?;
+                        idle_rounds = self.next_idle_rounds(store, idle_rounds, now_ms).await?;
                         continue;
                     }
                     if use_savepoint {
@@ -786,8 +857,8 @@ impl LtxDatabase {
                         )
                     };
 
-                    if retryable && round <= max_hydration_rounds {
-                        self.hydrate_pending_async(store, now_ms).await?;
+                    if retryable && idle_rounds < MAX_IDLE_HYDRATION_ROUNDS {
+                        idle_rounds = self.next_idle_rounds(store, idle_rounds, now_ms).await?;
                         continue;
                     }
 
@@ -1030,7 +1101,8 @@ impl LtxDatabase {
         now_ms: i64,
     ) -> Result<QueryResult, EngineError> {
         let started_in_autocommit = sqlite_in_autocommit(db);
-        for _ in 0..64 {
+        let mut idle_rounds = 0usize;
+        while idle_rounds < MAX_IDLE_HYDRATION_ROUNDS {
             {
                 let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
                 g.pending_misses.clear();
@@ -1061,7 +1133,7 @@ impl LtxDatabase {
                             .clear();
                         return Err(EngineError::Sqlite { code, message });
                     }
-                    self.hydrate_pending_async(store, now_ms).await?;
+                    idle_rounds = self.next_idle_rounds(store, idle_rounds, now_ms).await?;
                 }
             }
         }
@@ -1071,13 +1143,26 @@ impl LtxDatabase {
         })
     }
 
+    /// Hydrates the pending misses, and returns the count of hydration rounds
+    /// in a row, ending with this one, that staged no new page.
+    async fn next_idle_rounds<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        idle_rounds: usize,
+        now_ms: i64,
+    ) -> Result<usize, EngineError> {
+        let staged = self.hydrate_pending_async(store, now_ms).await?;
+        Ok(if staged > 0 { 0 } else { idle_rounds + 1 })
+    }
+
     /// Loads the branches and fetches the cold pages that the last statement
     /// asked the VFS for, and stages the pages for the statement's next run.
+    /// Returns how many of those pages weren't staged before.
     async fn hydrate_pending_async<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,
         now_ms: i64,
-    ) -> Result<(), EngineError> {
+    ) -> Result<usize, EngineError> {
         let (misses, branch_reqs) = {
             let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
             (
@@ -1089,15 +1174,18 @@ impl LtxDatabase {
             self.refresh_branch_async(store, &breq.branch, breq.snapshot_txid, now_ms)
                 .await?;
         }
+        let mut staged = 0usize;
         for plan in misses {
             let pages = self.hydrate_plan_async(store, &plan).await?;
             let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
             for (pgno, bytes) in pages {
-                g.statement_staging
-                    .insert(FrameKey::new(Arc::clone(&plan.segment_key), pgno), bytes);
+                let key = FrameKey::new(Arc::clone(&plan.segment_key), pgno);
+                if g.statement_staging.insert(key, bytes).is_none() {
+                    staged += 1;
+                }
             }
         }
-        Ok(())
+        Ok(staged)
     }
 
     async fn reset_connection_after_failed_commit<S: AsyncObjectStore + ?Sized>(
@@ -1515,7 +1603,7 @@ impl LtxDatabase {
             manifest.page_size,
             true,
         )?;
-        let sql = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_ltx_%' ORDER BY rowid;";
+        let sql = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_ltx\\_%' ESCAPE '\\' ORDER BY rowid;";
         let res = self
             .run_hydrating_internal_sql(store, ro_conn.db, sql, now_ms)
             .await;
@@ -1764,6 +1852,61 @@ impl LtxDatabase {
             });
         }
 
+        let applied = self
+            .apply_deploy_plan_async(
+                store,
+                target,
+                &plan,
+                &initial_target_objs,
+                chunk_rows,
+                now_ms,
+            )
+            .await;
+        let (final_state, total_backfill_batches) = match applied {
+            Ok(done) => done,
+            Err(e) => {
+                if !plan.shadow_tables.is_empty() {
+                    let _ = self
+                        .exec_deploy_step_with_cas_retry(
+                            store,
+                            target,
+                            &shadow_cleanup_sql(&plan),
+                            PreDeployPin::Keep,
+                            now_ms,
+                        )
+                        .await;
+                }
+                return Err(e);
+            }
+        };
+        let pre_deploy_manifest = final_state
+            .manifest
+            .pre_deploy_manifest
+            .clone()
+            .unwrap_or(initial_head);
+
+        Ok(DeployOutcome {
+            source_branch: source.to_string(),
+            target_branch: target.to_string(),
+            applied_changes: plan.rows.len(),
+            shadow_tables_copied: plan.shadow_tables.len(),
+            backfill_batches: total_backfill_batches,
+            new_tip_txid: final_state.manifest.tip_txid,
+            pre_deploy_manifest,
+        })
+    }
+
+    /// Runs the shadow copies and the cutover of `plan` on `target`, and
+    /// returns the committed state and the number of backfill batches.
+    async fn apply_deploy_plan_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        target: &str,
+        plan: &DeployPlan,
+        initial_target_objs: &[SchemaObject],
+        chunk_rows: usize,
+        now_ms: i64,
+    ) -> Result<(BranchState, usize), EngineError> {
         // The first commit that this deploy makes on `target` records the head it
         // replaces as the pre-deploy manifest, and the later commits carry that
         // forward. The head that `target` had when the deploy started can lose its
@@ -1857,15 +2000,21 @@ impl LtxDatabase {
                     _ => break,
                 };
 
-                let copy_where = match cursor_rowid {
-                    Some(last) => format!("WHERE rowid > {last} AND rowid <= {next_max}"),
-                    None => format!("WHERE rowid <= {next_max}"),
+                let range = match cursor_rowid {
+                    Some(last) => format!("rowid > {last} AND rowid <= {next_max}"),
+                    None => format!("rowid <= {next_max}"),
                 };
+                // A row that breaks a constraint of the new schema fails the
+                // step. The sync triggers already copied the rows they skip.
+                // Foreign keys stay off so rows that already broke one copy.
                 let backfill_sql = format!(
-                    "BEGIN IMMEDIATE; \
-                     INSERT OR IGNORE INTO {q_shd} ({insert_cols}) \
-                     SELECT {insert_cols} FROM {q_tbl} {copy_where} ORDER BY rowid ASC; \
-                     COMMIT;"
+                    "PRAGMA foreign_keys = OFF; \
+                     BEGIN IMMEDIATE; \
+                     INSERT INTO {q_shd} ({insert_cols}) \
+                     SELECT {insert_cols} FROM {q_tbl} WHERE {range} \
+                     AND rowid NOT IN (SELECT rowid FROM {q_shd} WHERE {range}) ORDER BY rowid ASC; \
+                     COMMIT; \
+                     PRAGMA foreign_keys = ON;"
                 );
                 self.exec_deploy_step_with_cas_retry(
                     store,
@@ -1896,32 +2045,22 @@ impl LtxDatabase {
             None => Vec::new(),
         };
         if current_target_objs != initial_target_objs {
-            // Another concurrent `ltx_deploy_branch` modified `target`'s schema while we backfilled!
-            // Clean up our shadow artifacts if any remain and abort cleanly.
-            let mut cleanup = String::from("BEGIN IMMEDIATE;");
-            for st in &plan.shadow_tables {
-                cleanup.push_str(&format!(
-                    " DROP TRIGGER IF EXISTS {}; DROP TRIGGER IF EXISTS {}; DROP TRIGGER IF EXISTS {}; DROP TABLE IF EXISTS {};",
-                    quote_ident(&format!("_ltx_trg_ins_{}", st.table_name)),
-                    quote_ident(&format!("_ltx_trg_upd_{}", st.table_name)),
-                    quote_ident(&format!("_ltx_trg_del_{}", st.table_name)),
-                    quote_ident(&st.shadow_name),
-                ));
-            }
-            cleanup.push_str(" COMMIT;");
-            let _ = self
-                .exec_deploy_step_with_cas_retry(
-                    store,
-                    target,
-                    &cleanup,
-                    PreDeployPin::Keep,
-                    now_ms,
-                )
-                .await;
+            // Another concurrent `ltx_deploy_branch` modified `target`'s schema while we backfilled.
             return Err(EngineError::SchemaConflict(format!(
                 "concurrent schema drift detected on target branch '{target}' during deploy"
             )));
         }
+
+        let known_fk_violations = self
+            .execute_async(
+                store,
+                Some(target),
+                None,
+                "PRAGMA foreign_key_check;",
+                now_ms,
+            )
+            .await?
+            .rows;
 
         let mut cutover = String::from("PRAGMA foreign_keys = OFF; BEGIN EXCLUSIVE;");
         for ddl in &plan.direct_pre_ddl {
@@ -1929,12 +2068,28 @@ impl LtxDatabase {
             cutover.push_str(ddl.trim().trim_end_matches(';'));
             cutover.push(';');
         }
+        // Legacy rename skips re-parsing the views and triggers that name a
+        // shadowed table, which fail while the table is dropped.
+        cutover.push_str(" PRAGMA legacy_alter_table = ON;");
         for st in &plan.shadow_tables {
             let trg_ins = quote_ident(&format!("_ltx_trg_ins_{}", st.table_name));
             let trg_upd = quote_ident(&format!("_ltx_trg_upd_{}", st.table_name));
             let trg_del = quote_ident(&format!("_ltx_trg_del_{}", st.table_name));
             let q_tbl = quote_ident(&st.table_name);
             let q_shd = quote_ident(&st.shadow_name);
+            let message = format!(
+                "{DEPLOY_ASSERT_PREFIX} would lose or resurrect rows of table {}",
+                st.table_name
+            )
+            .replace('\'', "''");
+            // REPLACE writes on the table and new UNIQUE constraints can make
+            // the shadow table drop or keep rows that the sync triggers miss.
+            cutover.push_str(&format!(
+                " SELECT _ltx_deploy_assert(\
+                    NOT EXISTS (SELECT rowid FROM {q_tbl} EXCEPT SELECT rowid FROM {q_shd}) \
+                    AND NOT EXISTS (SELECT rowid FROM {q_shd} EXCEPT SELECT rowid FROM {q_tbl}), \
+                    '{message}');"
+            ));
             cutover.push_str(&format!(
                 " DROP TRIGGER IF EXISTS {trg_ins}; \
                   DROP TRIGGER IF EXISTS {trg_upd}; \
@@ -1943,6 +2098,7 @@ impl LtxDatabase {
                   ALTER TABLE {q_shd} RENAME TO {q_tbl};"
             ));
         }
+        cutover.push_str(" PRAGMA legacy_alter_table = OFF;");
         for ddl in &plan.direct_post_ddl {
             cutover.push(' ');
             cutover.push_str(ddl.trim().trim_end_matches(';'));
@@ -1951,23 +2107,16 @@ impl LtxDatabase {
         cutover.push_str(" PRAGMA foreign_key_check;");
 
         let final_state = self
-            .exec_cutover_with_fk_check(store, target, &cutover, pre_deploy, now_ms)
+            .exec_cutover_with_fk_check(
+                store,
+                target,
+                &cutover,
+                &known_fk_violations,
+                pre_deploy,
+                now_ms,
+            )
             .await?;
-        let pre_deploy_manifest = final_state
-            .manifest
-            .pre_deploy_manifest
-            .clone()
-            .unwrap_or(initial_head);
-
-        Ok(DeployOutcome {
-            source_branch: source.to_string(),
-            target_branch: target.to_string(),
-            applied_changes: plan.rows.len(),
-            shadow_tables_copied: plan.shadow_tables.len(),
-            backfill_batches: total_backfill_batches,
-            new_tip_txid: final_state.manifest.tip_txid,
-            pre_deploy_manifest,
-        })
+        Ok((final_state, total_backfill_batches))
     }
 
     async fn exec_deploy_step_with_cas_retry<S: AsyncObjectStore + ?Sized>(
@@ -1997,6 +2146,17 @@ impl LtxDatabase {
                 {
                     Ok(_) => return self.refresh_branch_async(store, branch, None, now_ms).await,
                     Err(e) => {
+                        // A failed step can leave the shared connection with
+                        // foreign keys off.
+                        let _ = self
+                            .execute_async(
+                                store,
+                                Some(branch),
+                                None,
+                                "PRAGMA foreign_keys = ON;",
+                                now_ms,
+                            )
+                            .await;
                         last_err = Some(e);
                         continue;
                     }
@@ -2065,6 +2225,7 @@ impl LtxDatabase {
         store: &S,
         branch: &str,
         cutover_without_commit: &str,
+        known_fk_violations: &[Vec<SqlValue>],
         pre_deploy: PreDeployPin,
         now_ms: i64,
     ) -> Result<BranchState, EngineError> {
@@ -2087,6 +2248,7 @@ impl LtxDatabase {
                 page_size,
                 false,
             )?;
+            register_deploy_assert(conn.db)?;
             let check_res = self
                 .run_hydrating_internal_sql(store, conn.db, cutover_without_commit, now_ms)
                 .await;
@@ -2098,10 +2260,22 @@ impl LtxDatabase {
                         .lock()
                         .expect("SharedVfsContext mutex")
                         .group_commit_mode = false;
-                    return Err(e);
+                    return Err(match e {
+                        EngineError::Sqlite { message, .. }
+                            if message.starts_with(DEPLOY_ASSERT_PREFIX) =>
+                        {
+                            EngineError::SchemaConflict(message)
+                        }
+                        other => other,
+                    });
                 }
             };
-            if !qr.rows.is_empty() {
+            // Violations that were there before the deploy don't block it.
+            let new_violation = qr
+                .rows
+                .iter()
+                .find(|row| !known_fk_violations.contains(row));
+            if let Some(violation) = new_violation {
                 let _ = exec_raw_step_multi(conn.db, "ROLLBACK; PRAGMA foreign_keys = ON;");
                 {
                     let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
@@ -2109,8 +2283,7 @@ impl LtxDatabase {
                     g.group_batches.remove(branch);
                 }
                 return Err(EngineError::SchemaConflict(format!(
-                    "PRAGMA foreign_key_check failed during deploy cutover: {:?}",
-                    qr.rows[0]
+                    "PRAGMA foreign_key_check failed during deploy cutover: {violation:?}"
                 )));
             }
             let commit_res = self

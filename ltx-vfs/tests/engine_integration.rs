@@ -1214,3 +1214,93 @@ fn commit_does_not_write_over_a_segment_that_a_gc_sweep_is_deleting() {
     let mut reader = LtxDatabase::new_sans_io("r.db", make_cfg("node-r", "tenant1", 64), 1_600);
     assert_eq!(count_notes(&mut reader, &store, "main", 1_600), 3);
 }
+
+/// Commits each of `rows` rows of a page-sized blob in its own transaction, so
+/// the leaves of `wide` lie in `rows` different L0 segments.
+fn seed_one_leaf_per_segment(db: &mut LtxDatabase, store: &MemObjectStore, rows: i64) {
+    let adapter = SyncAsAsyncStore(store);
+    poll_immediate(db.execute_async(
+        &adapter,
+        Some("main"),
+        None,
+        "CREATE TABLE wide (id INTEGER PRIMARY KEY, pad BLOB NOT NULL);",
+        1_000,
+    ))
+    .unwrap();
+    for i in 1..=rows {
+        poll_immediate(db.execute_async(
+            &adapter,
+            Some("main"),
+            None,
+            &format!("INSERT INTO wide (id, pad) VALUES ({i}, zeroblob(3000));"),
+            1_000 + i,
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn cold_scan_hydrates_pages_from_more_than_64_segments() {
+    let store = MemObjectStore::new();
+    let adapter = SyncAsAsyncStore(&store);
+    let mut writer = LtxDatabase::new_sans_io("wide.db", make_cfg("node-w", "wide", 64), 1_000);
+    seed_one_leaf_per_segment(&mut writer, &store, 100);
+
+    let mut reader = LtxDatabase::new_sans_io("wide-r.db", make_cfg("node-r", "wide", 64), 2_000);
+    let res = poll_immediate(reader.execute_async(
+        &adapter,
+        Some("main"),
+        None,
+        "SELECT COUNT(*), SUM(length(pad)) FROM wide;",
+        2_000,
+    ))
+    .unwrap();
+    assert_eq!(
+        res.rows[0],
+        vec![SqlValue::Integer(100), SqlValue::Integer(300_000)]
+    );
+}
+
+#[test]
+fn cold_deploy_copies_a_table_whose_pages_span_more_than_64_segments() {
+    let store = MemObjectStore::new();
+    let adapter = SyncAsAsyncStore(&store);
+    let mut writer = LtxDatabase::new_sans_io("wide.db", make_cfg("node-w", "wide", 64), 1_000);
+    seed_one_leaf_per_segment(&mut writer, &store, 100);
+    poll_immediate(writer.create_branch_async(
+        &adapter,
+        "feat",
+        "main",
+        BranchMode::SchemaOnly,
+        None,
+        2_000,
+    ))
+    .unwrap();
+    poll_immediate(writer.execute_async(
+        &adapter,
+        Some("feat"),
+        None,
+        "ALTER TABLE wide ADD COLUMN tag TEXT NOT NULL DEFAULT 'x' CHECK (tag <> '');",
+        2_010,
+    ))
+    .unwrap();
+
+    let mut deployer = LtxDatabase::new_sans_io("wide-d.db", make_cfg("node-w", "wide", 64), 2_100);
+    poll_immediate(deployer.deploy_branch_async(&adapter, "feat", "main", 1_000, 2_100)).unwrap();
+    let res = poll_immediate(deployer.execute_async(
+        &adapter,
+        Some("main"),
+        None,
+        "SELECT COUNT(*), SUM(length(pad)), MIN(tag) FROM wide;",
+        2_200,
+    ))
+    .unwrap();
+    assert_eq!(
+        res.rows[0],
+        vec![
+            SqlValue::Integer(100),
+            SqlValue::Integer(300_000),
+            SqlValue::Text("x".to_string())
+        ]
+    );
+}

@@ -1,0 +1,1 @@
+{"crc64":"4a14775954af5aac","doc":{"branch":"feature","parent_branch":"main","fork_txid":4,"fork_manifest":"manifests/000000004-e1-main.json","head_manifest":"manifests/000000006-e1-feature.json","lease_key":"leases/feature.json","protected":false,"created_at_ms":1000,"expires_at_ms":90000,"state":{"forking":{"until_ms":5000}}}}

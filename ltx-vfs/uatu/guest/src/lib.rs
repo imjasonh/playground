@@ -1,5 +1,6 @@
 //! Deterministic `wasm32-unknown-unknown` Uatu poll guest embedding upstream
-//! C `sqlite3.c` and `ltx-vfs` with a 12-page Tier 1 zero-copy `xFetch` cache.
+//! C `sqlite3.c` and `ltx-vfs`, with the zero-copy `xFetch` cache sizes that
+//! the host sets for each isolate.
 
 #[path = "../../../../uatu/src/abi.rs"]
 mod abi;
@@ -28,6 +29,7 @@ use protocol::HostResp;
 use protocol::ObjMetaWire;
 use protocol::PutCondWire;
 use protocol::RowOp;
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -69,6 +71,8 @@ thread_local! {
     static IO_BRIDGE: RefCell<IoBridge> = RefCell::new(IoBridge::default());
     static ACTIVE_TASK: RefCell<Option<BoxedTask>> = const { RefCell::new(None) };
     static ISOLATE: RefCell<Option<IsolateState>> = const { RefCell::new(None) };
+    static RETRIES: Cell<u32> = const { Cell::new(0) };
+    static MAX_READ_BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
 struct HostCallFuture {
@@ -107,6 +111,72 @@ async fn host_call(req: HostReq) -> HostResp {
     .await
 }
 
+/// Sends a request, and sends it again after a storage error as many times
+/// as the isolate's `retries` allows.
+async fn retried_call(req: HostReq) -> HostResp {
+    let mut retries = RETRIES.with(Cell::get);
+    loop {
+        let resp = host_call(req.clone()).await;
+        if retries == 0 || !matches!(resp, HostResp::StorageErr(_)) {
+            return resp;
+        }
+        retries -= 1;
+    }
+}
+
+/// Reads `len` bytes of `key` at `offset`, in ranges of at most the
+/// isolate's `max_read_bytes`.
+async fn read_range(key: String, offset: u64, len: u64) -> HostResp {
+    let max = MAX_READ_BYTES.with(Cell::get);
+    if max == 0 || len <= max {
+        return retried_call(HostReq::R2GetRange { key, offset, len }).await;
+    }
+    let end = offset.saturating_add(len);
+    let mut out = Vec::new();
+    let mut at = offset;
+    while at < end {
+        let n = max.min(end - at);
+        match retried_call(HostReq::R2GetRange {
+            key: key.clone(),
+            offset: at,
+            len: n,
+        })
+        .await
+        {
+            HostResp::BytesOpt(Some(b)) => {
+                let short = (b.len() as u64) < n;
+                out.extend_from_slice(&b);
+                if short {
+                    break;
+                }
+                at += n;
+            }
+            other => return other,
+        }
+    }
+    HostResp::BytesOpt(Some(out))
+}
+
+/// Reads all of `key`. A segment bigger than the isolate's `max_read_bytes`
+/// is read in ranges after a HEAD.
+async fn read_object(key: String) -> HostResp {
+    let max = MAX_READ_BYTES.with(Cell::get);
+    if max > 0 && key.ends_with(".ltx") {
+        match retried_call(HostReq::R2Head { key: key.clone() }).await {
+            HostResp::MetaOpt(Some(m)) if m.size > max => {
+                return match read_range(key, 0, m.size).await {
+                    HostResp::BytesOpt(Some(b)) => HostResp::ObjOpt(Some((b, m))),
+                    HostResp::BytesOpt(None) => HostResp::ObjOpt(None),
+                    other => other,
+                };
+            }
+            HostResp::StorageErr(e) => return HostResp::StorageErr(e),
+            _ => {}
+        }
+    }
+    retried_call(HostReq::R2GetWithMeta { key }).await
+}
+
 fn noop_waker() -> Waker {
     fn clone(_: *const ()) -> RawWaker {
         RawWaker::new(std::ptr::null(), &VTABLE)
@@ -139,7 +209,7 @@ impl AsyncObjectStore for GuestR2Store {
     ) -> BoxFuture<'a, Result<StoredObjectOpt, StoreError>> {
         let k = key.to_string();
         Box::pin(async move {
-            match host_call(HostReq::R2GetWithMeta { key: k }).await {
+            match read_object(k).await {
                 HostResp::ObjOpt(opt) => Ok(opt.map(|(b, m)| (b, wire_to_meta(m)))),
                 HostResp::StorageErr(e) => Err(StoreError::Transient(e)),
                 other => Err(StoreError::Permanent(format!(
@@ -157,13 +227,7 @@ impl AsyncObjectStore for GuestR2Store {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         let k = key.to_string();
         Box::pin(async move {
-            match host_call(HostReq::R2GetRange {
-                key: k,
-                offset,
-                len,
-            })
-            .await
-            {
+            match read_range(k, offset, len).await {
                 HostResp::BytesOpt(opt) => Ok(opt),
                 HostResp::StorageErr(e) => Err(StoreError::Transient(e)),
                 other => Err(StoreError::Permanent(format!(
@@ -176,7 +240,7 @@ impl AsyncObjectStore for GuestR2Store {
     fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>> {
         let k = key.to_string();
         Box::pin(async move {
-            match host_call(HostReq::R2Head { key: k }).await {
+            match retried_call(HostReq::R2Head { key: k }).await {
                 HostResp::MetaOpt(opt) => Ok(opt.map(wire_to_meta)),
                 HostResp::StorageErr(e) => Err(StoreError::Transient(e)),
                 other => Err(StoreError::Permanent(format!(
@@ -199,15 +263,29 @@ impl AsyncObjectStore for GuestR2Store {
             PutCondition::IfNoneMatchStar => PutCondWire::IfNoneMatchStar,
             PutCondition::IfMatch(etag) => PutCondWire::IfMatch(etag),
         };
+        // A write to a new key is safe to send again: a retry of an
+        // `If-None-Match: *` segment write that already landed gets a 412,
+        // and the sequencer picks another key. A retry of any other
+        // conditional write would report a conflict that its first try
+        // caused.
+        let retry = match &cond_wire {
+            PutCondWire::Unconditional => true,
+            PutCondWire::IfNoneMatchStar => k.ends_with(".ltx"),
+            PutCondWire::IfMatch(_) => false,
+        };
         Box::pin(async move {
-            match host_call(HostReq::R2PutConditional {
+            let req = HostReq::R2PutConditional {
                 key: k,
                 data,
                 condition: cond_wire,
                 now_ms,
-            })
-            .await
-            {
+            };
+            let resp = if retry {
+                retried_call(req).await
+            } else {
+                host_call(req).await
+            };
+            match resp {
                 HostResp::CasCommitted(m) => Ok(CasWriteOutcome::Committed(wire_to_meta(m))),
                 HostResp::CasConflict(cur) => {
                     Ok(CasWriteOutcome::PreconditionFailed { current_etag: cur })
@@ -239,7 +317,7 @@ impl AsyncObjectStore for GuestR2Store {
     ) -> BoxFuture<'a, Result<Vec<ObjectMeta>, StoreError>> {
         let p = prefix.to_string();
         Box::pin(async move {
-            match host_call(HostReq::R2ListPrefix { prefix: p }).await {
+            match retried_call(HostReq::R2ListPrefix { prefix: p }).await {
                 HostResp::List(items) => Ok(items.into_iter().map(wire_to_meta).collect()),
                 HostResp::StorageErr(e) => Err(StoreError::Transient(e)),
                 other => Err(StoreError::Permanent(format!(
@@ -255,22 +333,24 @@ async fn take_or_init_db() -> LtxDatabase {
     if let Some(db) = existing {
         return db;
     }
-    let iso_id = match host_call(HostReq::RegisterIsolate).await {
-        HostResp::IsolateId(id) => id,
-        _ => 0,
+    let iso = match host_call(HostReq::RegisterIsolate).await {
+        HostResp::Isolate(iso) => iso,
+        other => panic!("unexpected RegisterIsolate response: {other:?}"),
     };
+    RETRIES.with(|r| r.set(iso.retries));
+    MAX_READ_BYTES.with(|m| m.set(iso.max_read_bytes));
     let cfg = NodeConfig {
-        node_id: format!("iso-{iso_id}"),
+        node_id: iso.node_id,
         db_id: "dst".to_string(),
-        // Tight 12-page Tier 1 RAM arena exercises S3-FIFO eviction and xFetch pin safety!
-        tier1_frames: 12,
-        tier2_bytes: 64 * 1024,
-        lease_ttl_ms: 4_000,
+        tier1_frames: iso.tier1_frames,
+        tier2_bytes: iso.tier2_bytes,
+        prefetch_max_bytes: iso.prefetch_max_bytes,
+        lease_ttl_ms: iso.lease_ttl_ms,
         l0_compact_threshold: 3,
         gc_grace_ms: 60_000,
         ..NodeConfig::default()
     };
-    LtxDatabase::new_sans_io(format!("dst-{iso_id}.db"), cfg, current_now_ms())
+    LtxDatabase::new_sans_io(format!("dst-{}.db", iso.id), cfg, current_now_ms())
 }
 
 fn return_db(db: LtxDatabase) {
@@ -543,10 +623,13 @@ async fn run_op(op: GuestOp) -> GuestResult {
                 Err(e) => rejected(&db, e),
             }
         }
-        GuestOp::DeployBranch { source, target } => {
-            // Use 15-row backfill chunks so concurrent OLTP writes and crashes interleave across chunks!
+        GuestOp::DeployBranch {
+            source,
+            target,
+            chunk_rows,
+        } => {
             match db
-                .deploy_branch_async(&store, &source, &target, 15, now_ms)
+                .deploy_branch_async(&store, &source, &target, chunk_rows, now_ms)
                 .await
             {
                 Ok(out) => GuestResult::Deployed {
