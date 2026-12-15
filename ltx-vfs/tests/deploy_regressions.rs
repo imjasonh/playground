@@ -183,6 +183,37 @@ fn shadow_copy_refuses_rows_that_break_a_new_unique_constraint() {
 }
 
 #[test]
+fn foreign_key_violations_from_before_the_deploy_do_not_block_it() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); \
+         CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p(id)); \
+         INSERT INTO p VALUES (1); \
+         PRAGMA foreign_keys = OFF; \
+         INSERT INTO c VALUES (1, 1), (2, 99); \
+         PRAGMA foreign_keys = ON;",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE c; \
+         CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p(id), \
+           CHECK (id > 0)); \
+         CREATE TABLE notes (id INTEGER PRIMARY KEY);",
+    );
+    eng.deploy("feat").expect("deploy");
+    assert_eq!(
+        eng.ok("main", "SELECT id, p_id FROM c ORDER BY id"),
+        [
+            [SqlValue::Integer(1), SqlValue::Integer(1)],
+            [SqlValue::Integer(2), SqlValue::Integer(99)]
+        ]
+    );
+    assert!(eng.names("main").contains(&"notes".to_string()));
+}
+
+#[test]
 fn names_that_look_like_internal_ones_are_deployed() {
     let mut eng = Engine::new();
     eng.ok(

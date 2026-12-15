@@ -1974,12 +1974,15 @@ impl LtxDatabase {
                 };
                 // A row that breaks a constraint of the new schema fails the
                 // step. The sync triggers already copied the rows they skip.
+                // Foreign keys stay off so rows that already broke one copy.
                 let backfill_sql = format!(
-                    "BEGIN IMMEDIATE; \
+                    "PRAGMA foreign_keys = OFF; \
+                     BEGIN IMMEDIATE; \
                      INSERT INTO {q_shd} ({insert_cols}) \
                      SELECT {insert_cols} FROM {q_tbl} WHERE {range} \
                      AND rowid NOT IN (SELECT rowid FROM {q_shd} WHERE {range}) ORDER BY rowid ASC; \
-                     COMMIT;"
+                     COMMIT; \
+                     PRAGMA foreign_keys = ON;"
                 );
                 self.exec_deploy_step_with_cas_retry(
                     store,
@@ -2015,6 +2018,17 @@ impl LtxDatabase {
                 "concurrent schema drift detected on target branch '{target}' during deploy"
             )));
         }
+
+        let known_fk_violations = self
+            .execute_async(
+                store,
+                Some(target),
+                None,
+                "PRAGMA foreign_key_check;",
+                now_ms,
+            )
+            .await?
+            .rows;
 
         let mut cutover = String::from("PRAGMA foreign_keys = OFF; BEGIN EXCLUSIVE;");
         for ddl in &plan.direct_pre_ddl {
@@ -2061,7 +2075,14 @@ impl LtxDatabase {
         cutover.push_str(" PRAGMA foreign_key_check;");
 
         let final_state = self
-            .exec_cutover_with_fk_check(store, target, &cutover, pre_deploy, now_ms)
+            .exec_cutover_with_fk_check(
+                store,
+                target,
+                &cutover,
+                &known_fk_violations,
+                pre_deploy,
+                now_ms,
+            )
             .await?;
         Ok((final_state, total_backfill_batches))
     }
@@ -2093,6 +2114,17 @@ impl LtxDatabase {
                 {
                     Ok(_) => return self.refresh_branch_async(store, branch, None, now_ms).await,
                     Err(e) => {
+                        // A failed step can leave the shared connection with
+                        // foreign keys off.
+                        let _ = self
+                            .execute_async(
+                                store,
+                                Some(branch),
+                                None,
+                                "PRAGMA foreign_keys = ON;",
+                                now_ms,
+                            )
+                            .await;
                         last_err = Some(e);
                         continue;
                     }
@@ -2161,6 +2193,7 @@ impl LtxDatabase {
         store: &S,
         branch: &str,
         cutover_without_commit: &str,
+        known_fk_violations: &[Vec<SqlValue>],
         pre_deploy: PreDeployPin,
         now_ms: i64,
     ) -> Result<BranchState, EngineError> {
@@ -2205,7 +2238,12 @@ impl LtxDatabase {
                     });
                 }
             };
-            if let Some(violation) = qr.rows.first() {
+            // Violations that were there before the deploy don't block it.
+            let new_violation = qr
+                .rows
+                .iter()
+                .find(|row| !known_fk_violations.contains(row));
+            if let Some(violation) = new_violation {
                 let _ = exec_raw_step_multi(conn.db, "ROLLBACK; PRAGMA foreign_keys = ON;");
                 {
                     let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
