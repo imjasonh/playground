@@ -293,6 +293,16 @@ fn sqlite_errmsg(db: *mut ffi::sqlite3) -> String {
 /// Starts the message of the error that `_ltx_deploy_assert` raises.
 const DEPLOY_ASSERT_PREFIX: &str = "deploy cutover";
 
+/// Selects the `sqlite_schema` rows that a deploy compares: neither SQLite's
+/// own objects nor the shadow tables and triggers of a deploy.
+const DEPLOYED_SCHEMA_FILTER: &str = "sql IS NOT NULL \
+     AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+     AND name NOT LIKE '\\_ltx\\_%' ESCAPE '\\'";
+
+/// How many times a deploy step runs before it gives up on losing the race
+/// to commit.
+const DEPLOY_STEP_ATTEMPTS: usize = 8;
+
 /// SQL function `_ltx_deploy_assert(ok, message)`, which fails the statement
 /// with `message` when `ok` is false.
 unsafe extern "C" fn deploy_assert(
@@ -1763,46 +1773,48 @@ impl LtxDatabase {
             .branches
             .insert((synthetic_branch.clone(), None), snap_state);
 
-        let ro_conn = open_raw_connection(
+        let res = match open_raw_connection(
             &self.db_filename,
             self.ctx_id,
             &synthetic_branch,
             None,
             manifest.page_size,
             true,
-        )?;
-        let sql = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_ltx\\_%' ESCAPE '\\' ORDER BY rowid;";
-        let res = self
-            .run_hydrating_internal_sql(store, ro_conn.db, sql, now_ms)
-            .await;
-        drop(ro_conn);
+        ) {
+            Ok(conn) => {
+                let sql = format!(
+                    "SELECT type, name, tbl_name, sql FROM sqlite_schema \
+                     WHERE {DEPLOYED_SCHEMA_FILTER} ORDER BY rowid;"
+                );
+                self.run_hydrating_internal_sql(store, conn.db, &sql, now_ms)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
         self.ctx
             .lock()
             .expect("SharedVfsContext mutex")
             .branches
             .remove(&(synthetic_branch, None));
 
-        let qr = res?;
-        let mut out = Vec::with_capacity(qr.rows.len());
-        for row in qr.rows {
-            if row.len() >= 4 {
-                if let (
+        Ok(res?
+            .rows
+            .into_iter()
+            .filter_map(|row| match <[SqlValue; 4]>::try_from(row).ok()? {
+                [
                     SqlValue::Text(object_type),
                     SqlValue::Text(name),
                     SqlValue::Text(tbl_name),
-                    SqlValue::Text(ddl),
-                ) = (&row[0], &row[1], &row[2], &row[3])
-                {
-                    out.push(SchemaObject {
-                        object_type: object_type.clone(),
-                        name: name.clone(),
-                        tbl_name: tbl_name.clone(),
-                        sql: ddl.clone(),
-                    });
-                }
-            }
-        }
-        Ok(out)
+                    SqlValue::Text(sql),
+                ] => Some(SchemaObject {
+                    object_type,
+                    name,
+                    tbl_name,
+                    sql,
+                }),
+                _ => None,
+            })
+            .collect())
     }
 
     /// Computes the 3-way schema diff and live-row constraint validation between
@@ -2038,10 +2050,11 @@ impl LtxDatabase {
             Err(e) => {
                 if !plan.shadow_tables.is_empty() {
                     let _ = self
-                        .exec_deploy_step_with_cas_retry(
+                        .run_deploy_step(
                             store,
                             target,
                             &shadow_cleanup_sql(&plan),
+                            None,
                             PreDeployPin::Keep,
                             now_ms,
                         )
@@ -2147,7 +2160,7 @@ impl LtxDatabase {
                 quote_ident(&trg_upd),
                 quote_ident(&trg_del),
             );
-            self.exec_deploy_step_with_cas_retry(store, target, &setup_sql, pre_deploy, now_ms)
+            self.run_deploy_step(store, target, &setup_sql, None, pre_deploy, now_ms)
                 .await?;
             pre_deploy = PreDeployPin::Keep;
 
@@ -2184,13 +2197,13 @@ impl LtxDatabase {
                      INSERT INTO {q_shd} ({insert_cols}) \
                      SELECT {insert_cols} FROM {q_tbl} WHERE {range} \
                      AND rowid NOT IN (SELECT rowid FROM {q_shd} WHERE {range}) ORDER BY rowid ASC; \
-                     COMMIT; \
-                     PRAGMA foreign_keys = ON;"
+                     COMMIT;"
                 );
-                self.exec_deploy_step_with_cas_retry(
+                self.run_deploy_step(
                     store,
                     target,
                     &backfill_sql,
+                    None,
                     PreDeployPin::Keep,
                     now_ms,
                 )
@@ -2201,25 +2214,6 @@ impl LtxDatabase {
                     break;
                 }
             }
-        }
-
-        // Phase 3.3 & Phase 4: Verify zero concurrent schema drift on `target`, execute single
-        // atomic cutover transaction, and check `PRAGMA foreign_key_check`.
-        let latest_target = self
-            .refresh_branch_async(store, target, None, now_ms)
-            .await?;
-        let current_target_objs = match &latest_target.branch_ref {
-            Some(tref) => {
-                self.extract_schema_for_manifest_async(store, &tref.head_manifest, now_ms)
-                    .await?
-            }
-            None => Vec::new(),
-        };
-        if current_target_objs != initial_target_objs {
-            // Another concurrent `ltx_deploy_branch` modified `target`'s schema while we backfilled.
-            return Err(EngineError::SchemaConflict(format!(
-                "concurrent schema drift detected on target branch '{target}' during deploy"
-            )));
         }
 
         let known_fk_violations = self
@@ -2233,7 +2227,24 @@ impl LtxDatabase {
             .await?
             .rows;
 
-        let mut cutover = String::from("PRAGMA foreign_keys = OFF; BEGIN EXCLUSIVE;");
+        // The plan holds only for the schema it was made from. The check runs in
+        // the cutover transaction, so each retry checks the head it commits on.
+        let planned_schema = initial_target_objs
+            .iter()
+            .map(|o| [&*o.object_type, &o.name, &o.tbl_name, &o.sql].join("\x1f"))
+            .collect::<Vec<_>>()
+            .join("\x1e");
+        let mut cutover = format!(
+            "PRAGMA foreign_keys = OFF; BEGIN EXCLUSIVE; \
+             SELECT _ltx_deploy_assert(coalesce((\
+                 SELECT group_concat(type || char(31) || name || char(31) || tbl_name \
+                     || char(31) || sql, char(30) ORDER BY rowid) \
+                 FROM sqlite_schema WHERE {DEPLOYED_SCHEMA_FILTER}), '') = '{}', \
+                 '{}');",
+            planned_schema.replace('\'', "''"),
+            format!("{DEPLOY_ASSERT_PREFIX} found a concurrent schema change on branch {target}")
+                .replace('\'', "''"),
+        );
         for ddl in &plan.direct_pre_ddl {
             cutover.push(' ');
             cutover.push_str(ddl.trim().trim_end_matches(';'));
@@ -2278,11 +2289,11 @@ impl LtxDatabase {
         cutover.push_str(" PRAGMA foreign_key_check;");
 
         let final_state = self
-            .exec_cutover_with_fk_check(
+            .run_deploy_step(
                 store,
                 target,
                 &cutover,
-                &known_fk_violations,
+                Some(&known_fk_violations),
                 pre_deploy,
                 now_ms,
             )
@@ -2337,223 +2348,108 @@ impl LtxDatabase {
             return Ok(names);
         }
         drops.push_str(" COMMIT;");
-        self.exec_deploy_step_with_cas_retry(store, target, &drops, PreDeployPin::Keep, now_ms)
+        self.run_deploy_step(store, target, &drops, None, PreDeployPin::Keep, now_ms)
             .await?;
         Ok(names)
     }
 
-    async fn exec_deploy_step_with_cas_retry<S: AsyncObjectStore + ?Sized>(
+    /// Runs one deploy step on a new connection to `branch` and commits what it
+    /// wrote, running it again on the new head when the commit loses the race.
+    ///
+    /// For a cutover, pass the foreign key violations that `branch` had before
+    /// the deploy. `sql` then leaves its transaction open after a final
+    /// `PRAGMA foreign_key_check`, and the step fails on any other violation.
+    async fn run_deploy_step<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,
         branch: &str,
         sql: &str,
+        known_fk_violations: Option<&[Vec<SqlValue>]>,
         pre_deploy: PreDeployPin,
         now_ms: i64,
     ) -> Result<BranchState, EngineError> {
-        let mut last_err = None;
-        for _ in 0..8 {
+        let mut attempt = 1;
+        loop {
             let st = self
                 .refresh_branch_async(store, branch, None, now_ms)
                 .await?;
-            let page_size = st.manifest.page_size;
-            let is_sync = self
-                .ctx
-                .lock()
-                .expect("SharedVfsContext mutex")
-                .sync_store
-                .is_some();
-            if is_sync && pre_deploy == PreDeployPin::Keep {
-                match self
-                    .execute_async(store, Some(branch), None, sql, now_ms)
-                    .await
-                {
-                    Ok(_) => return self.refresh_branch_async(store, branch, None, now_ms).await,
-                    Err(e) => {
-                        // A failed step can leave the shared connection with
-                        // foreign keys off.
-                        let _ = self
-                            .execute_async(
-                                store,
-                                Some(branch),
-                                None,
-                                "PRAGMA foreign_keys = ON;",
-                                now_ms,
-                            )
-                            .await;
-                        last_err = Some(e);
-                        continue;
-                    }
-                }
-            }
-
-            // Run under explicit batch capture so we can attach `pre_deploy` and retry on 412 CAS!
             {
                 let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
                 g.group_commit_mode = true;
                 g.group_batches.remove(branch);
             }
-            let conn = open_raw_connection(
-                &self.db_filename,
-                self.ctx_id,
-                branch,
-                None,
-                page_size,
-                false,
-            )?;
-            let step_res = self
-                .run_hydrating_internal_sql(store, conn.db, sql, now_ms)
+            let ran = self
+                .run_deploy_sql(store, &st, sql, known_fk_violations, now_ms)
                 .await;
-            drop(conn);
-            let batch_opt = {
+            let batch = {
                 let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
                 g.group_commit_mode = false;
                 g.group_batches.remove(branch)
             };
-            step_res?;
-            if let Some(batch) = batch_opt {
-                match self
-                    .commit_batch_async(store, branch, &batch, pre_deploy, now_ms)
-                    .await
-                {
-                    Ok(committed) => {
-                        // Invalidate primary connection so it picks up the newly deployed schema!
-                        self.conn.take();
-                        return Ok(committed);
-                    }
-                    Err(
-                        err @ EngineError::Sequencer(
-                            SequencerError::CasConflict(_)
-                            | SequencerError::LeaseHeldByOther { .. }
-                            | SequencerError::Fenced { .. },
-                        ),
-                    ) => {
-                        last_err = Some(err);
-                        continue;
-                    }
-                    Err(other) => return Err(other),
-                }
-            } else {
+            ran?;
+            let Some(batch) = batch else {
                 return Ok(st);
+            };
+            match self
+                .commit_batch_async(store, branch, &batch, pre_deploy, now_ms)
+                .await
+            {
+                Ok(committed) => {
+                    // The open connection caches the schema from before the step.
+                    self.conn = None;
+                    return Ok(committed);
+                }
+                Err(EngineError::Sequencer(
+                    SequencerError::CasConflict(_)
+                    | SequencerError::LeaseHeldByOther { .. }
+                    | SequencerError::Fenced { .. },
+                )) if attempt < DEPLOY_STEP_ATTEMPTS => attempt += 1,
+                Err(err) => return Err(err),
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            EngineError::Sequencer(SequencerError::CasConflict(format!(
-                "deploy step exceeded CAS retry budget on '{branch}'"
-            )))
-        }))
     }
 
-    async fn exec_cutover_with_fk_check<S: AsyncObjectStore + ?Sized>(
+    /// Runs `sql` for [`Self::run_deploy_step`] on a new connection to `st`.
+    /// Closing the connection rolls back a transaction that `sql` left open.
+    async fn run_deploy_sql<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,
-        branch: &str,
-        cutover_without_commit: &str,
-        known_fk_violations: &[Vec<SqlValue>],
-        pre_deploy: PreDeployPin,
+        st: &BranchState,
+        sql: &str,
+        known_fk_violations: Option<&[Vec<SqlValue>]>,
         now_ms: i64,
-    ) -> Result<BranchState, EngineError> {
-        let mut last_err = None;
-        for _ in 0..6 {
-            let st = self
-                .refresh_branch_async(store, branch, None, now_ms)
-                .await?;
-            let page_size = st.manifest.page_size;
-            {
-                let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
-                g.group_commit_mode = true;
-                g.group_batches.remove(branch);
-            }
-            let conn = open_raw_connection(
-                &self.db_filename,
-                self.ctx_id,
-                branch,
-                None,
-                page_size,
-                false,
-            )?;
-            register_deploy_assert(conn.db)?;
-            let check_res = self
-                .run_hydrating_internal_sql(store, conn.db, cutover_without_commit, now_ms)
-                .await;
-            let qr = match check_res {
-                Ok(qr) => qr,
-                Err(e) => {
-                    let _ = exec_raw_step_multi(conn.db, "ROLLBACK; PRAGMA foreign_keys = ON;");
-                    self.ctx
-                        .lock()
-                        .expect("SharedVfsContext mutex")
-                        .group_commit_mode = false;
-                    return Err(match e {
-                        EngineError::Sqlite { message, .. }
-                            if message.starts_with(DEPLOY_ASSERT_PREFIX) =>
-                        {
-                            EngineError::SchemaConflict(message)
-                        }
-                        other => other,
-                    });
-                }
-            };
-            // Violations that were there before the deploy don't block it.
-            let new_violation = qr
-                .rows
-                .iter()
-                .find(|row| !known_fk_violations.contains(row));
-            if let Some(violation) = new_violation {
-                let _ = exec_raw_step_multi(conn.db, "ROLLBACK; PRAGMA foreign_keys = ON;");
+    ) -> Result<(), EngineError> {
+        let conn = open_raw_connection(
+            &self.db_filename,
+            self.ctx_id,
+            &st.branch,
+            None,
+            st.manifest.page_size,
+            false,
+        )?;
+        register_deploy_assert(conn.db)?;
+        let fk_check = self
+            .run_hydrating_internal_sql(store, conn.db, sql, now_ms)
+            .await
+            .map_err(|e| match e {
+                EngineError::Sqlite { message, .. }
+                    if message.starts_with(DEPLOY_ASSERT_PREFIX) =>
                 {
-                    let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
-                    g.group_commit_mode = false;
-                    g.group_batches.remove(branch);
+                    EngineError::SchemaConflict(message)
                 }
-                return Err(EngineError::SchemaConflict(format!(
-                    "PRAGMA foreign_key_check failed during deploy cutover: {violation:?}"
-                )));
-            }
-            let commit_res = self
-                .run_hydrating_internal_sql(
-                    store,
-                    conn.db,
-                    "COMMIT; PRAGMA foreign_keys = ON;",
-                    now_ms,
-                )
-                .await;
-            drop(conn);
-            let batch_opt = {
-                let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
-                g.group_commit_mode = false;
-                g.group_batches.remove(branch)
-            };
-            commit_res?;
-            if let Some(batch) = batch_opt {
-                match self
-                    .commit_batch_async(store, branch, &batch, pre_deploy, now_ms)
-                    .await
-                {
-                    Ok(committed) => {
-                        self.conn.take();
-                        return Ok(committed);
-                    }
-                    Err(
-                        err @ EngineError::Sequencer(
-                            SequencerError::CasConflict(_)
-                            | SequencerError::LeaseHeldByOther { .. }
-                            | SequencerError::Fenced { .. },
-                        ),
-                    ) => {
-                        last_err = Some(err);
-                        continue;
-                    }
-                    Err(other) => return Err(other),
-                }
-            } else {
-                return Ok(st);
-            }
+                other => other,
+            })?;
+        let Some(known) = known_fk_violations else {
+            return Ok(());
+        };
+        if let Some(violation) = fk_check.rows.iter().find(|row| !known.contains(row)) {
+            return Err(EngineError::SchemaConflict(format!(
+                "PRAGMA foreign_key_check failed during deploy cutover: {violation:?}"
+            )));
         }
-        Err(last_err.unwrap_or_else(|| {
-            EngineError::Sequencer(SequencerError::CasConflict(
-                "cutover CAS retry budget exhausted".to_string(),
-            ))
-        }))
+        self.run_hydrating_internal_sql(store, conn.db, "COMMIT;", now_ms)
+            .await?;
+        Ok(())
     }
 
     /// Atomically fast-forwards `target` to `source`'s head manifest via `If-Match` **only if**

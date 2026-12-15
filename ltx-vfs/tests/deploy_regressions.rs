@@ -554,3 +554,89 @@ fn removing_deploy_leftovers_through_sql_and_on_a_clean_branch() {
         ["ltx_shadow_orders", "orders", "trg_orders"]
     );
 }
+
+/// Commits a trigger on `t` through another connection to `main` just before
+/// the `race_at`th write of `main`'s ref.
+struct RaceStore {
+    inner: Arc<MemObjectStore>,
+    ref_puts: AtomicUsize,
+    race_at: usize,
+}
+
+impl SyncObjectStore for RaceStore {
+    fn get_with_meta(&self, key: &str) -> Result<StoredObjectOpt, StoreError> {
+        self.inner.get_with_meta(key)
+    }
+
+    fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_range(key, offset, len)
+    }
+
+    fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        self.inner.head(key)
+    }
+
+    fn put_conditional(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        condition: PutCondition,
+        now_ms: i64,
+    ) -> Result<CasWriteOutcome, StoreError> {
+        if key.ends_with("refs/main.json")
+            && self.ref_puts.fetch_add(1, Ordering::SeqCst) + 1 == self.race_at
+        {
+            Engine::over(self.inner.clone()).ok(
+                "main",
+                "CREATE TRIGGER audit AFTER INSERT ON t BEGIN SELECT 1; END;",
+            );
+        }
+        self.inner.put_conditional(key, data, condition, now_ms)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.inner.list_prefix(prefix)
+    }
+}
+
+/// Deploys a shadow copy of `t` over a [`RaceStore`], and returns the store
+/// and the result.
+fn deploy_racing_a_trigger(race_at: usize) -> (Arc<RaceStore>, Engine, Result<(), EngineError>) {
+    let store = Arc::new(RaceStore {
+        inner: Arc::new(MemObjectStore::new()),
+        ref_puts: AtomicUsize::new(0),
+        race_at,
+    });
+    let mut eng = Engine::over(store.clone());
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (1, 1), (2, 2);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0));",
+    );
+    store.ref_puts.store(0, Ordering::SeqCst);
+    let deployed = eng.deploy("feat");
+    (store, eng, deployed)
+}
+
+#[test]
+fn schema_change_that_races_the_cutover_commit_fails_the_deploy() {
+    let (store, _, deployed) = deploy_racing_a_trigger(usize::MAX);
+    deployed.expect("deploy without a race");
+    let cutover = store.ref_puts.load(Ordering::SeqCst);
+
+    let (_, mut eng, deployed) = deploy_racing_a_trigger(cutover);
+    let err = deployed.expect_err("the cutover would drop the new trigger");
+    assert!(
+        matches!(err, EngineError::SchemaConflict(_)),
+        "unexpected error: {err}"
+    );
+    assert_eq!(eng.names("main"), ["audit", "t"]);
+}
