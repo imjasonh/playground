@@ -156,12 +156,8 @@ fn fetch_stub(s3: MockS3) -> Function {
             return Err("the HTTP cache could answer this request".into());
         }
         let mut req = SignableRequest::new(method, url.as_string().unwrap());
-        let entries = get(&init, "headers").unchecked_into::<Headers>().entries();
-        while let Ok(step) = entries.next() {
-            if step.done() {
-                break;
-            }
-            let pair = Array::from(&step.value());
+        for pair in Array::from(&get(&init, "headers")).iter() {
+            let pair = Array::from(&pair);
             req.set_header(
                 pair.get(0).as_string().unwrap(),
                 pair.get(1).as_string().unwrap(),

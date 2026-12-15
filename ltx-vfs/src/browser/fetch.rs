@@ -76,17 +76,13 @@ impl FetchTransport {
             .map_err(|e| js_error("fetch", &e))?
             .dyn_into()
             .map_err(|_| StoreError::Permanent("fetch() didn't return a Response".to_string()))?;
-        let mut headers = Vec::new();
-        let entries = response.headers().entries();
-        while let Ok(step) = entries.next() {
-            if step.done() {
-                break;
-            }
-            let pair = Array::from(&step.value());
-            if let (Some(name), Some(value)) = (pair.get(0).as_string(), pair.get(1).as_string()) {
-                headers.push((name, value));
-            }
-        }
+        let headers = Array::from(&response.headers())
+            .iter()
+            .filter_map(|pair| {
+                let pair = Array::from(&pair);
+                Some((pair.get(0).as_string()?, pair.get(1).as_string()?))
+            })
+            .collect();
         let buffer = response
             .array_buffer()
             .map_err(|e| js_error("Response.arrayBuffer", &e))?;
