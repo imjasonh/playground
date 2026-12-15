@@ -1,19 +1,21 @@
 //! W3C trace propagation from a query to the object-store requests it makes.
 //!
 //! A [`TraceScope`] holds the trace context of the query in progress. A
-//! [`QueryTracer`] sets it for the length of one [`LtxDatabase::execute_async`]
-//! call and returns a [`QuerySpan`]. [`TracingAuth`] wraps the
-//! [`AuthProvider`] of a cloud store and gives each request a child
-//! `traceparent` of that query's span.
+//! [`QueryTracer`] sets it for the length of one query and returns a
+//! [`QuerySpan`]. [`TracingAuth`] wraps the [`AuthProvider`] of a cloud store
+//! and gives each request a child `traceparent` of that query's span. A
+//! transport that also times its requests reports them with
+//! [`TraceScope::record_request`], and they come back in
+//! [`QuerySpan::requests`].
 //!
-//! The scope is a value shared between the tracer and the store's auth, not a
+//! The scope is a value shared between the tracer and the store, not a
 //! thread-local, so it works on `wasm32` and with any executor. Give each
 //! database handle its own scope: requests made while two queries share a
 //! scope can't be told apart.
 //!
-//! Spans are plain serializable records; this module doesn't export them.
-//! OpenTelemetry's `SpanBuilder` assigns its own span IDs, which would break
-//! the parent links that the `traceparent` headers already carry.
+//! Spans are plain serializable records with the IDs that the `traceparent`
+//! headers carried. A [`SpanSink`] exports them; `crate::otlp` sends them to
+//! an OTLP collector.
 
 use crate::auth::AuthError;
 use crate::auth::AuthProvider;
@@ -28,6 +30,7 @@ use crate::sequencer::NodeConfig;
 use crate::store::AsyncObjectStore;
 use serde::Deserialize;
 use serde::Serialize;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -77,6 +80,7 @@ struct ScopeState {
     current: Option<TraceContext>,
     ids: SpanIds,
     requests: u64,
+    finished: Vec<RequestSpan>,
 }
 
 /// The trace context of the query in progress, shared by a [`QueryTracer`]
@@ -93,6 +97,7 @@ impl TraceScope {
                 current: None,
                 ids: SpanIds::new(seed),
                 requests: 0,
+                finished: Vec::new(),
             })),
         }
     }
@@ -123,6 +128,17 @@ impl TraceScope {
     /// Returns how many requests have received a child context.
     pub fn requests(&self) -> u64 {
         self.lock().requests
+    }
+
+    /// Records a finished request whose `traceparent` came from
+    /// [`Self::request_context`]. The query in progress returns it in
+    /// [`QuerySpan::requests`].
+    pub fn record_request(&self, span: RequestSpan) {
+        self.lock().finished.push(span);
+    }
+
+    fn take_requests(&self) -> Vec<RequestSpan> {
+        std::mem::take(&mut self.lock().finished)
     }
 
     fn start(&self, parent: Option<TraceContext>) -> TraceContext {
@@ -173,6 +189,40 @@ pub struct QuerySpan {
     pub start_micros: u64,
     pub end_micros: u64,
     pub attributes: QueryAttributes,
+    /// Store requests that a transport timed, children of this span.
+    #[serde(default)]
+    pub requests: Vec<RequestSpan>,
+}
+
+impl QuerySpan {
+    /// Returns the span's own context, the parent of calls made on its
+    /// behalf.
+    pub fn context(&self) -> Option<TraceContext> {
+        let flags = if self.sampled { "01" } else { "00" };
+        TraceContext::parse(&format!("00-{}-{}-{flags}", self.trace_id, self.span_id))
+    }
+}
+
+/// One object-store request made inside a query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestSpan {
+    /// The span ID that the request's `traceparent` carried.
+    pub span_id: String,
+    pub method: String,
+    /// The request URL without its query string.
+    pub url: String,
+    /// The response status, or `None` when no response arrived.
+    pub status: Option<u16>,
+    pub error: Option<String>,
+    pub start_micros: u64,
+    pub end_micros: u64,
+}
+
+/// Receives finished query spans. Called after each traced query, off the
+/// SQLite lock, so it may enqueue work but should not wait on the network
+/// unless the process is about to be frozen.
+pub trait SpanSink: Send + Sync {
+    fn export(&self, span: QuerySpan);
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -244,14 +294,40 @@ impl QueryTracer {
         sql: &str,
         now_ms: i64,
     ) -> (Result<QueryResult, EngineError>, QuerySpan) {
+        self.trace(
+            parent,
+            branch,
+            min_txid,
+            now_ms,
+            db.execute_async(store, branch, min_txid, sql, now_ms),
+        )
+        .await
+    }
+
+    /// Awaits `query`, a call into one database such as
+    /// [`LtxDatabase::execute_standalone_async`], in a child span of
+    /// `parent`, or in a new trace when `parent` is `None`. `branch` and
+    /// `min_txid` are what the query asked for.
+    pub async fn trace<F>(
+        &self,
+        parent: Option<TraceContext>,
+        branch: Option<&str>,
+        min_txid: Option<u64>,
+        now_ms: i64,
+        query: F,
+    ) -> (Result<QueryResult, EngineError>, QuerySpan)
+    where
+        F: Future<Output = Result<QueryResult, EngineError>>,
+    {
         let context = self.scope.start(parent);
         let requests_before = self.scope.requests();
+        self.scope.take_requests();
         let start_micros = self.now_micros(now_ms);
         let current = CurrentGuard {
             scope: &self.scope,
             previous: self.scope.replace(Some(context)),
         };
-        let result = db.execute_async(store, branch, min_txid, sql, now_ms).await;
+        let result = query.await;
         drop(current);
         let end_micros = self.now_micros(now_ms).max(start_micros);
 
@@ -281,6 +357,7 @@ impl QueryTracer {
             start_micros,
             end_micros,
             attributes,
+            requests: self.scope.take_requests(),
         };
         (result, span)
     }
@@ -568,6 +645,53 @@ mod tests {
         assert!(scope.current().is_some());
         drop(query);
         assert_eq!(scope.current(), None);
+    }
+
+    #[test]
+    fn recorded_requests_come_back_as_children_of_their_query() {
+        let scope = TraceScope::new(9);
+        let tracer = QueryTracer::new(&NodeConfig::default(), scope.clone());
+        let request = |path: &str| {
+            let context = scope.request_context().expect("inside the query");
+            scope.record_request(RequestSpan {
+                span_id: context.span_id_hex(),
+                method: "GET".to_string(),
+                url: format!("https://store.test/{path}"),
+                status: Some(200),
+                error: None,
+                start_micros: 1,
+                end_micros: 2,
+            });
+            context
+        };
+        // A request outside any query is not recorded.
+        assert_eq!(scope.request_context(), None);
+        scope.record_request(RequestSpan {
+            span_id: "stale".to_string(),
+            method: "GET".to_string(),
+            url: String::new(),
+            status: None,
+            error: None,
+            start_micros: 0,
+            end_micros: 0,
+        });
+
+        let (_, span) = poll_immediate(tracer.trace(None, Some("main"), None, 1, async {
+            let a = request("a");
+            let b = request("b");
+            assert_eq!(a.trace_id, b.trace_id);
+            Err(EngineError::InvalidArgument("boom".to_string()))
+        }));
+        let ids: Vec<&str> = span.requests.iter().map(|r| r.span_id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(!ids.contains(&"stale"));
+        assert_eq!(span.attributes.store_requests, 2);
+        assert_eq!(span.attributes.error.as_deref(), Some("boom"));
+
+        let (_, next) = poll_immediate(tracer.trace(None, None, None, 1, async {
+            Err(EngineError::InvalidArgument("again".to_string()))
+        }));
+        assert!(next.requests.is_empty());
     }
 
     #[test]
