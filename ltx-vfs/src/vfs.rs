@@ -872,7 +872,7 @@ unsafe extern "C" fn main_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) ->
     if file.lock_level == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
         // Lock-free MVCC snapshot clone (`Arc::clone`) from the active branch head.
         let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
-        let prev_ptr = Arc::as_ptr(&file.snapshot_pagemap);
+        let prev_head = file.snapshot_head.clone();
         if file.snapshot_txid.is_none() {
             if let Some(sync_store) = ctx.sync_store.clone() {
                 if !ctx.group_commit_mode {
@@ -892,7 +892,10 @@ unsafe extern "C" fn main_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         if let Some(st) = ctx.branches.get(&(file.branch.clone(), file.snapshot_txid)) {
             (file.snapshot_pagemap, file.snapshot_head) = snapshot_of(st);
         }
-        let changed_externally = Arc::as_ptr(&file.snapshot_pagemap) != prev_ptr;
+        // Compare manifests, not `PageMap` pointers: the node rebuilds the page
+        // map of an empty branch, or of a manifest it dropped from its cache, on
+        // every resolve.
+        let changed_externally = file.snapshot_head != prev_head;
         drop(ctx);
         if changed_externally || file.force_cache_bust {
             file.bump_virtual_cookies();
