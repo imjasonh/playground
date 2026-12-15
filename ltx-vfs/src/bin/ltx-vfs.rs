@@ -1,17 +1,14 @@
 //! Command-line interface for running SQL queries, CoW branching, online schema
-//! deploys, compaction, GC sweeps, and deterministic I/O benchmarks against an
-//! object-storage bucket directory.
+//! deploys, compaction, and GC sweeps against a database in object storage.
 
 use clap::Parser;
 use clap::Subcommand;
 use ltx_vfs::cloud_store::open_store_from_uri;
 use ltx_vfs::engine::BranchMode;
 use ltx_vfs::engine::LtxDatabase;
-use ltx_vfs::engine::DEFAULT_GROUP_COMMIT_MAX_BYTES;
 use ltx_vfs::engine::DEFAULT_SHADOW_BACKFILL_CHUNK;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::store::poll_immediate;
-use ltx_vfs::store::MemObjectStore;
 use ltx_vfs::store::SyncAsAsyncStore;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -93,13 +90,6 @@ enum Command {
         #[arg(long, default_value_t = 600_000)]
         grace_ms: i64,
     },
-    /// Run deterministic I/O amplification, group-commit coalescing, and cold-lookup benchmarks.
-    Bench {
-        #[arg(long, default_value_t = 200)]
-        txs: usize,
-        #[arg(long, default_value_t = 50)]
-        batch_size: usize,
-    },
 }
 
 fn wall_now_ms() -> i64 {
@@ -110,10 +100,6 @@ fn wall_now_ms() -> i64 {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    if let Command::Bench { txs, batch_size } = cli.command {
-        return run_bench(txs, batch_size);
-    }
-
     let now_ms = wall_now_ms();
     let store = open_store_from_uri(&cli.bucket).map_err(|e| e.to_string())?;
     let mut cfg = NodeConfig {
@@ -229,94 +215,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
             );
         }
-        Command::Bench { .. } => unreachable!(),
     }
-    Ok(())
-}
-
-fn run_bench(txs: usize, batch_size: usize) -> Result<(), String> {
-    let store = Arc::new(MemObjectStore::new());
-    let adapter = SyncAsAsyncStore(&*store);
-    let writer_cfg = NodeConfig {
-        node_id: "bench-leader".to_string(),
-        db_id: "bench".to_string(),
-        ..NodeConfig::default()
-    };
-    let mut writer = LtxDatabase::new_sans_io("bench.db", writer_cfg, 1_000);
-    poll_immediate(writer.execute_async(
-        &adapter,
-        Some("main"),
-        None,
-        "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT NOT NULL); CREATE INDEX idx_kv_v ON kv(v);",
-        1_000,
-    ))
-    .map_err(|e| e.to_string())?;
-
-    let (_, puts_before) = store.op_counts();
-    let chunk = batch_size.max(1);
-    let mut id = 1usize;
-    while id <= txs {
-        let end = (id + chunk - 1).min(txs);
-        let stmts: Vec<String> = (id..=end)
-            .map(|k| format!("INSERT INTO kv(k, v) VALUES ({k}, 'payload-{k:06}')"))
-            .collect();
-        poll_immediate(writer.execute_group_commit_async(
-            &adapter,
-            "main",
-            &stmts,
-            DEFAULT_GROUP_COMMIT_MAX_BYTES,
-            1_100,
-        ))
-        .map_err(|e| e.to_string())?;
-        id = end + 1;
-    }
-    let (_, puts_after) = store.op_counts();
-    let w_metrics = writer.metrics();
-
-    // Cold follower point lookup benchmark.
-    let (gets_before, _) = store.op_counts();
-    let reader_cfg = NodeConfig {
-        node_id: "bench-cold-reader".to_string(),
-        db_id: "bench".to_string(),
-        ..NodeConfig::default()
-    };
-    let mut cold_reader = LtxDatabase::new_sans_io("bench-reader.db", reader_cfg, 1_200);
-    let target_key = (txs / 2).max(1);
-    let qr = poll_immediate(cold_reader.execute_async(
-        &adapter,
-        Some("main"),
-        None,
-        &format!("SELECT v FROM kv WHERE k = {target_key};"),
-        1_200,
-    ))
-    .map_err(|e| e.to_string())?;
-    assert_eq!(qr.rows.len(), 1);
-    let (gets_after_cold, _) = store.op_counts();
-
-    // Warm Tier 1 zero-copy read pass.
-    for k in 1..=txs.min(50) {
-        poll_immediate(cold_reader.execute_async(
-            &adapter,
-            Some("main"),
-            None,
-            &format!("SELECT v FROM kv WHERE k = {k};"),
-            1_200,
-        ))
-        .map_err(|e| e.to_string())?;
-    }
-    let r_metrics = cold_reader.metrics();
-
-    println!(
-        "group_commit: txs={txs} batch_size={chunk} object_puts={} coalesce_savings={:.1}%",
-        puts_after - puts_before,
-        w_metrics.batch_coalesce_savings_ratio() * 100.0
-    );
-    println!(
-        "cold_point_lookup: object_gets={} origin_range_reads={} warm_xfetch_zero_copy={:.1}%",
-        gets_after_cold - gets_before,
-        r_metrics.vfs_reads_t3_origin,
-        r_metrics.xfetch_zero_copy_ratio() * 100.0
-    );
     Ok(())
 }
 

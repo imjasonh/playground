@@ -298,14 +298,13 @@ const { columns, rows, txid } = await db.query("SELECT * FROM todos", "main");
 
 ## Build and test
 
-To format-check, lint, test, and run the CLI benchmark locally, execute the following commands from `ltx-vfs/`:
+To format-check, lint, and test locally, execute the following commands from `ltx-vfs/`:
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown --no-default-features -- -D warnings
 cargo test
-cargo run -- bench --txs 200 --batch-size 50
 bash scripts/ci.sh
 ```
 
