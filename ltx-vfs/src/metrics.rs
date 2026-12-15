@@ -42,8 +42,6 @@ pub enum CacheTier {
 }
 
 impl CacheTier {
-    pub const ALL: [Self; 3] = [Self::Tier1, Self::Tier2, Self::Origin];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Tier1 => "tier1",
@@ -53,8 +51,7 @@ impl CacheTier {
     }
 }
 
-/// The page kind label value.
-pub fn page_kind_str(kind: PageKind) -> &'static str {
+fn page_kind_str(kind: PageKind) -> &'static str {
     match kind {
         PageKind::Header => "header",
         PageKind::Interior => "interior",
@@ -135,7 +132,35 @@ impl Labels {
             op: Some(op),
         }
     }
+
+    /// Returns the name and value of each label that is set.
+    pub fn pairs(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        [
+            self.tier.map(|t| ("tier", t.as_str())),
+            self.page_kind.map(|k| ("page_kind", page_kind_str(k))),
+            self.op.map(|op| ("op", op.as_str())),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
+
+const PAGE_READ_SERIES: [Labels; 5] = [
+    Labels::tier1(PageKind::Header),
+    Labels::tier1(PageKind::Interior),
+    Labels::tier1(PageKind::Leaf),
+    Labels::tier(CacheTier::Tier2),
+    Labels::tier(CacheTier::Origin),
+];
+
+const STORE_REQUEST_SERIES: [Labels; 6] = [
+    Labels::op(StoreOp::Get),
+    Labels::op(StoreOp::GetRange),
+    Labels::op(StoreOp::Head),
+    Labels::op(StoreOp::Put),
+    Labels::op(StoreOp::Delete),
+    Labels::op(StoreOp::List),
+];
 
 /// A monotonic count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -203,6 +228,15 @@ impl Counter {
             Self::GcDeletedSegments => "ltx_gc_deleted_segments",
             Self::ChecksumFailures => "ltx_checksum_failures",
             Self::StoreRequests => "ltx_store_requests",
+        }
+    }
+
+    /// Returns the label sets that the engine reports this counter with.
+    pub fn series(self) -> &'static [Labels] {
+        match self {
+            Self::PageReads => &PAGE_READ_SERIES,
+            Self::StoreRequests => &STORE_REQUEST_SERIES,
+            _ => &[Labels::NONE],
         }
     }
 
