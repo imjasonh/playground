@@ -855,14 +855,15 @@ pub struct S3Config {
 impl S3Config {
     pub fn from_env(bucket: impl Into<String>, prefix: impl Into<String>) -> Self {
         let bucket = bucket.into();
-        let region = crate::auth::region_from_env();
-        let custom_endpoint = std::env::var("AWS_ENDPOINT_URL")
-            .or_else(|_| std::env::var("AWS_ENDPOINT_URL_S3"))
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        let (endpoint, path_style) = match custom_endpoint {
+        let (endpoint, path_style) = match crate::auth::s3_endpoint_from_env() {
             Some(ep) => (ep.trim_end_matches('/').to_string(), true),
-            None => (format!("https://s3.{region}.amazonaws.com"), false),
+            None => (
+                format!(
+                    "https://s3.{}.amazonaws.com",
+                    crate::auth::region_from_env()
+                ),
+                false,
+            ),
         };
         Self {
             bucket,
@@ -895,7 +896,8 @@ impl S3Store<UreqTransport> {
     }
 
     /// Creates an [`S3ObjectStore`] from standard AWS settings: `AWS_REGION`,
-    /// `AWS_ENDPOINT_URL`, and credentials from [`S3SigV4Auth::from_env`].
+    /// `AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL`, and credentials from
+    /// [`S3SigV4Auth::from_env`].
     pub fn from_env(bucket: impl Into<String>, prefix: impl Into<String>) -> Self {
         let cfg = S3Config::from_env(bucket, prefix);
         let auth: Arc<dyn AuthProvider> = Arc::new(S3SigV4Auth::from_env());

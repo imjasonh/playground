@@ -55,6 +55,15 @@ pub(crate) fn region_from_env() -> String {
     region_with(&process_env())
 }
 
+/// Returns `AWS_ENDPOINT_URL_S3`, or else `AWS_ENDPOINT_URL`.
+pub(crate) fn s3_endpoint_from_env() -> Option<String> {
+    s3_endpoint_with(&process_env())
+}
+
+fn s3_endpoint_with(env: &EnvLookup) -> Option<String> {
+    env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL"))
+}
+
 fn region_with(env: &EnvLookup) -> String {
     env("AWS_REGION")
         .or_else(|| env("AWS_DEFAULT_REGION"))
@@ -923,6 +932,24 @@ mod tests {
             ),
         )
         .with_header("Content-Type", "text/xml")
+    }
+
+    #[test]
+    fn service_specific_s3_endpoint_wins_over_the_global_one() {
+        let global = "http://global:9000";
+        let s3 = "http://s3-only:9000";
+        assert_eq!(
+            s3_endpoint_with(&env_of(&[
+                ("AWS_ENDPOINT_URL", global),
+                ("AWS_ENDPOINT_URL_S3", s3),
+            ])),
+            Some(s3.to_string())
+        );
+        assert_eq!(
+            s3_endpoint_with(&env_of(&[("AWS_ENDPOINT_URL", global)])),
+            Some(global.to_string())
+        );
+        assert_eq!(s3_endpoint_with(&env_of(&[])), None);
     }
 
     #[test]

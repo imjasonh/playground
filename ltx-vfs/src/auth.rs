@@ -1229,6 +1229,8 @@ pub use aws::default_s3_credential_provider;
 #[cfg(feature = "cloud")]
 pub(crate) use aws::region_from_env;
 #[cfg(feature = "cloud")]
+pub(crate) use aws::s3_endpoint_from_env;
+#[cfg(feature = "cloud")]
 pub use aws::EcsS3CredentialProvider;
 #[cfg(feature = "cloud")]
 pub use aws::ImdsS3CredentialProvider;
