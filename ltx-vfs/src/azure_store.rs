@@ -378,10 +378,12 @@ pub(crate) fn open_azure_uri(parsed: AzureUri) -> Result<AzureBlobObjectStore, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::AuthError;
     use crate::auth::PresignedUrl;
     use crate::auth::PresignedUrlAuth;
     use crate::store::SyncObjectStore as _;
     use crate::test_http;
+    use url::Url;
 
     #[test]
     fn azure_store_with_sas_runs_full_sqlite_roundtrip() {
@@ -406,8 +408,7 @@ mod tests {
             q.get("sig") == Some(&format!("{}:{}", req.method, req.path()))
         });
         let presigner = |method: HttpMethod, url: &str, now: u64| {
-            let parsed =
-                url::Url::parse(url).map_err(|e| crate::auth::AuthError::Signing(e.to_string()))?;
+            let parsed = Url::parse(url).map_err(|e| AuthError::Signing(e.to_string()))?;
             let sep = if parsed.query().is_some() { '&' } else { '?' };
             Ok(PresignedUrl::new(
                 format!(
