@@ -89,6 +89,87 @@ Authentication is decoupled behind the `AuthProvider`, `TokenProvider`, and `S3C
 
 Pass `--bucket gs://my-bucket/prefix` or `--bucket s3://my-bucket/prefix` to the CLI, or set `LTX_BUCKET` when loading `libltx_vfs` into `sqlite3`.
 
+## Serve a database
+
+### Choose the bucket per connection
+
+The `bucket=` URI parameter opens a store for that connection, and takes precedence over `LTX_BUCKET`:
+
+```sql
+ATTACH DATABASE 'file:app.db?vfs=ltx&bucket=gs://my-bucket/prefix&branch=main' AS app;
+```
+
+`bucket=` takes the same URIs as `--bucket`: `gs://`, `s3://`, `memory://`, `file://<path>`, or a directory path. The database's ID in the bucket is the `db=` parameter, or the file name without its extension (`app` here). Connections that name the same file, bucket, and database share one node. A store that can't be opened fails the open with `SQLITE_CANTOPEN`. Without the `cloud` feature, only `memory://` and directories work.
+
+### Run the server
+
+The `server` feature builds `ltx-vfs-server`, which serves one database on one port:
+
+- `POST /v1/query`: the [HTTP query protocol](#http-query-protocol).
+- `/ltx.v1.Query/Query`: the same call over gRPC, defined in [`proto/ltx/v1/query.proto`](proto/ltx/v1/query.proto). Request metadata carries the protocol's headers, response metadata carries `x-ltx-txid`, and a failed call carries the protocol's error code in `x-ltx-error-code`. `ltx_vfs::server::grpc::QueryClient` is a Rust client.
+- `GET /healthz`: `200` while the database thread runs.
+
+```bash
+cargo run --release --no-default-features --features server --bin ltx-vfs-server -- \
+  --bucket gs://my-bucket/prefix --db app --advertise-url http://10.0.0.5:8080
+```
+
+| Flag | Variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--bucket` | `LTX_BUCKET` | none | The bucket URI. |
+| `--db` | `LTX_DB` | `app` | The database's ID in the bucket. |
+| `--node-id` | `LTX_NODE_ID` | random | The node's ID, unique among the nodes that share the bucket. |
+| `--advertise-url` | `LTX_ADVERTISE_URL` | none | The base URL where other nodes reach this one. The node writes it into its leases as `leader_url`. |
+| `--port` | `PORT` | `8080` | The port to listen on, on every interface. |
+| `--tier2-bytes` | `LTX_TIER2_BYTES` | 64 MiB | The size of the Tier 2 page cache. |
+| `--tier2-slab` | `LTX_TIER2_SLAB` | none | A file to hold Tier 2 as a memory-mapped ring slab. |
+
+A dedicated thread owns the database and runs its queries one at a time, so the object store's blocking calls never run on an async worker. When a write fails because another live node holds the branch's lease, the node forwards the query to that lease's `leader_url`, adds its ID to `x-ltx-forwarded-by`, and sends a child of the incoming `traceparent`. If the lease has no `leader_url`, or that node is unreachable, the query fails with `not_leader`.
+
+### Keep Tier 2 across restarts
+
+With the `memmap2` feature, `ltx_vfs::tier2_slab::Tier2RingSlab` keeps Tier 2 pages in a memory-mapped file: fixed-size slots that a writer fills in a ring, and an in-memory index that readers probe without a lock. Each slot holds a checksummed header and the page's CRC64. Opening the file again rebuilds the index from the slots that check out and drops torn or corrupt ones. Pass a slab to nodes through `NodeConfig::tier2_cache`. Only one process can open a slab file at a time. The slab holds only segment pages, which are immutable, never refs, leases, or `gc_lock.json`.
+
+### Deploy to Cloud Run
+
+[`Containerfile`](Containerfile) builds `ltx-vfs-server` on a distroless image that runs as a non-root user. Build it from the repository root:
+
+```bash
+docker build -f ltx-vfs/Containerfile -t REGION-docker.pkg.dev/PROJECT/REPO/ltx-vfs-server .
+docker push REGION-docker.pkg.dev/PROJECT/REPO/ltx-vfs-server
+```
+
+Cloud Run can't address one instance, so run two services: a writer with one instance, and readers that scale out and forward writes to the writer.
+
+1. Give a service account `roles/storage.objectUser` on the bucket.
+1. Deploy the writer. `--use-http2` sends cleartext HTTP/2 to the container, which gRPC needs and the JSON protocol accepts:
+
+    ```bash
+    gcloud run deploy ltx-writer --image REGION-docker.pkg.dev/PROJECT/REPO/ltx-vfs-server \
+      --service-account SA_EMAIL --max-instances 1 --use-http2 \
+      --ingress internal --allow-unauthenticated \
+      --set-env-vars LTX_BUCKET=gs://my-bucket/prefix,LTX_DB=app
+    ```
+
+1. Set the writer's advertised URL to its own URL:
+
+    ```bash
+    gcloud run services update ltx-writer --update-env-vars \
+      LTX_ADVERTISE_URL=$(gcloud run services describe ltx-writer --format 'value(status.url)')
+    ```
+
+1. Deploy the readers with the same image, without `LTX_ADVERTISE_URL`, and with VPC egress so that their forwarded writes reach the writer's internal ingress:
+
+    ```bash
+    gcloud run deploy ltx-reader --image REGION-docker.pkg.dev/PROJECT/REPO/ltx-vfs-server \
+      --service-account SA_EMAIL --use-http2 --network NETWORK --subnet SUBNET \
+      --vpc-egress all-traffic --set-env-vars LTX_BUCKET=gs://my-bucket/prefix,LTX_DB=app
+    ```
+
+Forwarded queries carry no identity token, which is why the writer allows unauthenticated requests and relies on internal ingress. During a writer rollout, the new instance forwards writes to the old one until the old one's lease expires. A forwarded write that the service URL routes back to the new instance fails with `loop_detected`, so clients should retry writes for a few seconds after a rollout.
+
+Cloud Run has no local disk. A `--tier2-slab` file lives in memory, counts against the instance's memory limit, and goes away with the instance, so use a slab on hosts with local SSDs.
+
 ## Build and test
 
 To format-check, lint, test, and run the CLI benchmark locally, execute the following commands from `ltx-vfs/`:
@@ -99,7 +180,10 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown --no-default-features -- -D warnings
 cargo test
 cargo run -- bench --txs 200 --batch-size 50
+bash scripts/ci.sh
 ```
+
+`scripts/ci.sh` also lints and tests the `memmap2` and `server` features.
 
 To run the deterministic multi-isolate Wasm simulation and fault-injection exploration in `ltx-vfs/uatu/`, execute the following command from the repository root:
 
