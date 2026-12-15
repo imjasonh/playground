@@ -1,18 +1,23 @@
 //! Command-line interface for running SQL queries, CoW branching, online schema
-//! deploys, compaction, GC sweeps, and deterministic I/O benchmarks against an
-//! object-storage bucket directory.
+//! deploys, compaction, and GC sweeps against a database in object storage.
 
 use clap::Parser;
 use clap::Subcommand;
 use ltx_vfs::cloud_store::open_store_from_uri;
 use ltx_vfs::engine::BranchMode;
 use ltx_vfs::engine::LtxDatabase;
-use ltx_vfs::engine::DEFAULT_GROUP_COMMIT_MAX_BYTES;
 use ltx_vfs::engine::DEFAULT_SHADOW_BACKFILL_CHUNK;
+use ltx_vfs::pagemap::encode_metadata;
+use ltx_vfs::pagemap::LeaseDoc;
+use ltx_vfs::sequencer::read_metadata;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::store::poll_immediate;
-use ltx_vfs::store::MemObjectStore;
+use ltx_vfs::store::PutCondition;
 use ltx_vfs::store::SyncAsAsyncStore;
+use ltx_vfs::store::SyncObjectStore;
+use serde::Serialize;
+use std::error::Error;
+use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -21,15 +26,15 @@ use std::time::UNIX_EPOCH;
 #[derive(Parser)]
 #[command(
     name = "ltx-vfs",
-    about = "Object-storage-backed SQLite VFS CLI with CoW branching and online schema deploys"
+    about = "Query, branch, and deploy a SQLite database in object storage"
 )]
 struct Cli {
-    /// Object-storage bucket URI (`gs://bucket[/prefix]`, `s3://bucket[/prefix]`,
-    /// `memory://`) or local directory path.
+    /// Bucket URI (`gs://bucket[/prefix]`, `s3://bucket[/prefix]`, or
+    /// `memory://`) or a directory.
     #[arg(long, default_value = ".ltx-bucket")]
     bucket: String,
 
-    /// Database tenant prefix inside the bucket.
+    /// Database ID in the bucket.
     #[arg(long, default_value = "app")]
     db: String,
 
@@ -50,8 +55,9 @@ enum Command {
         name: String,
         #[arg(long, default_value = "main")]
         parent: String,
-        #[arg(long, default_value = "cow")]
-        mode: String,
+        /// `cow` or `schema_only`.
+        #[arg(long, default_value = "cow", value_parser = BranchMode::parse)]
+        mode: BranchMode,
     },
     /// Delete an unprotected branch.
     BranchDelete { name: String },
@@ -93,38 +99,74 @@ enum Command {
         #[arg(long, default_value_t = 600_000)]
         grace_ms: i64,
     },
-    /// Run deterministic I/O amplification, group-commit coalescing, and cold-lookup benchmarks.
-    Bench {
-        #[arg(long, default_value_t = 200)]
-        txs: usize,
-        #[arg(long, default_value_t = 50)]
-        batch_size: usize,
-    },
 }
 
-fn wall_now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
+fn print_json(out: &mut dyn Write, value: &impl Serialize) -> Result<(), Box<dyn Error>> {
+    serde_json::to_writer_pretty(&mut *out, value)?;
+    writeln!(out)?;
+    Ok(())
 }
 
-fn run(cli: Cli) -> Result<(), String> {
-    if let Command::Bench { txs, batch_size } = cli.command {
-        return run_bench(txs, batch_size);
+/// Expires the writer leases that `node_id` holds in database `db`. Each
+/// command runs as a new node, so without this the next command can't write
+/// until the lease's TTL passes.
+fn release_leases(
+    store: &dyn SyncObjectStore,
+    db: &str,
+    node_id: &str,
+    now_ms: i64,
+) -> Result<(), Box<dyn Error>> {
+    let adapter = SyncAsAsyncStore(store);
+    for object in store.list_prefix(&format!("{db}/leases/"))? {
+        let Some((mut lease, meta)) =
+            poll_immediate(read_metadata::<LeaseDoc, _>(&adapter, &object.key))?
+        else {
+            continue;
+        };
+        if lease.leader_id != node_id {
+            continue;
+        }
+        lease.expires_at_ms = 0;
+        // A failed precondition means another node took the lease, so it is
+        // no longer ours to release.
+        store.put_conditional(
+            &object.key,
+            encode_metadata(&lease),
+            PutCondition::IfMatch(meta.etag),
+            now_ms,
+        )?;
     }
+    Ok(())
+}
 
-    let now_ms = wall_now_ms();
-    let store = open_store_from_uri(&cli.bucket).map_err(|e| e.to_string())?;
+fn run(cli: Cli, node_id: String, out: &mut dyn Write) -> Result<(), Box<dyn Error>> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after 1970")
+        .as_millis() as i64;
+    let store = open_store_from_uri(&cli.bucket)?;
+    let db = cli.db.clone();
+    let result = run_command(cli, Arc::clone(&store), node_id.clone(), now_ms, out);
+    let released = release_leases(&*store, &db, &node_id, now_ms);
+    result?;
+    released
+}
+
+fn run_command(
+    cli: Cli,
+    store: Arc<dyn SyncObjectStore>,
+    node_id: String,
+    now_ms: i64,
+    out: &mut dyn Write,
+) -> Result<(), Box<dyn Error>> {
     let mut cfg = NodeConfig {
-        node_id: format!("cli-{}", std::process::id()),
+        node_id,
         db_id: cli.db.clone(),
         ..NodeConfig::default()
     };
     if let Command::Gc { grace_ms } = &cli.command {
         cfg.gc_grace_ms = *grace_ms;
     }
-
     let initial_branch = match &cli.command {
         Command::Sql { branch, .. } | Command::Compact { branch } => branch.as_str(),
         _ => "main",
@@ -135,198 +177,142 @@ fn run(cli: Cli) -> Result<(), String> {
         Arc::clone(&store),
         initial_branch,
         now_ms,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     let adapter = SyncAsAsyncStore(&*store);
 
     match cli.command {
         Command::Sql { sql, .. } => {
-            let res = db.execute_sync(&sql, now_ms).map_err(|e| e.to_string())?;
+            let res = db.execute_sync(&sql, now_ms)?;
             if !res.columns.is_empty() {
-                println!("{}", res.columns.join("\t"));
+                writeln!(out, "{}", res.columns.join("\t"))?;
                 for row in &res.rows {
-                    let formatted: Vec<String> = row.iter().map(ToString::to_string).collect();
-                    println!("{}", formatted.join("\t"));
+                    let cells: Vec<String> = row.iter().map(ToString::to_string).collect();
+                    writeln!(out, "{}", cells.join("\t"))?;
                 }
             }
-            println!(
+            writeln!(
+                out,
                 "(branch={}, tip_txid={}, changes={})",
                 res.active_branch, res.tip_txid, res.changes
-            );
+            )?;
         }
         Command::BranchCreate { name, parent, mode } => {
-            let parsed_mode = BranchMode::parse(&mode)?;
-            let bref = poll_immediate(db.create_branch_async(
-                &adapter,
-                &name,
-                &parent,
-                parsed_mode,
-                None,
-                now_ms,
-            ))
-            .map_err(|e| e.to_string())?;
-            println!(
+            let bref = poll_immediate(
+                db.create_branch_async(&adapter, &name, &parent, mode, None, now_ms),
+            )?;
+            writeln!(
+                out,
                 "created branch '{}' from '{}' at txid {} ({})",
                 bref.branch, parent, bref.fork_txid, bref.head_manifest
-            );
+            )?;
         }
         Command::BranchDelete { name } => {
-            poll_immediate(db.delete_branch_async(&adapter, &name, now_ms))
-                .map_err(|e| e.to_string())?;
-            println!("deleted branch '{name}'");
+            poll_immediate(db.delete_branch_async(&adapter, &name, now_ms))?;
+            writeln!(out, "deleted branch '{name}'")?;
         }
         Command::DeployDiff { source, target } => {
-            let rows = poll_immediate(db.deploy_diff_async(&adapter, &source, &target, now_ms))
-                .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
-            );
+            let rows = poll_immediate(db.deploy_diff_async(&adapter, &source, &target, now_ms))?;
+            print_json(out, &rows)?;
         }
         Command::Deploy { source, target } => {
-            let out = poll_immediate(db.deploy_branch_async(
+            let summary = poll_immediate(db.deploy_branch_async(
                 &adapter,
                 &source,
                 &target,
                 DEFAULT_SHADOW_BACKFILL_CHUNK,
                 now_ms,
-            ))
-            .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
+            ))?;
+            print_json(out, &summary)?;
         }
         Command::DeployCleanup { target } => {
             let removed =
-                poll_immediate(db.remove_deploy_leftovers_async(&adapter, &target, now_ms))
-                    .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&removed).map_err(|e| e.to_string())?
-            );
+                poll_immediate(db.remove_deploy_leftovers_async(&adapter, &target, now_ms))?;
+            print_json(out, &removed)?;
         }
         Command::FastForward { source, target } => {
-            let tip = poll_immediate(db.fast_forward_async(&adapter, &source, &target, now_ms))
-                .map_err(|e| e.to_string())?;
-            println!("fast-forwarded '{target}' to '{source}' (tip_txid={tip})");
+            let tip = poll_immediate(db.fast_forward_async(&adapter, &source, &target, now_ms))?;
+            writeln!(
+                out,
+                "fast-forwarded '{target}' to '{source}' (tip_txid={tip})"
+            )?;
         }
         Command::Revert { target } => {
-            let tip = poll_immediate(db.revert_deploy_async(&adapter, &target, now_ms))
-                .map_err(|e| e.to_string())?;
-            println!("reverted '{target}' to pre-deploy snapshot (tip_txid={tip})");
+            let tip = poll_immediate(db.revert_deploy_async(&adapter, &target, now_ms))?;
+            writeln!(
+                out,
+                "reverted '{target}' to pre-deploy snapshot (tip_txid={tip})"
+            )?;
         }
         Command::Compact { branch } => {
-            let did = poll_immediate(db.compact_branch_async(&adapter, &branch, true, now_ms))
-                .map_err(|e| e.to_string())?;
-            println!("compacted '{branch}': {did}");
+            let compacted =
+                poll_immediate(db.compact_branch_async(&adapter, &branch, true, now_ms))?;
+            writeln!(out, "compacted '{branch}': {compacted}")?;
         }
         Command::Gc { .. } => {
-            let report =
-                poll_immediate(db.gc_sweep_async(&adapter, now_ms)).map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-            );
+            print_json(out, &poll_immediate(db.gc_sweep_async(&adapter, now_ms))?)?;
         }
-        Command::Bench { .. } => unreachable!(),
     }
-    Ok(())
-}
-
-fn run_bench(txs: usize, batch_size: usize) -> Result<(), String> {
-    let store = Arc::new(MemObjectStore::new());
-    let adapter = SyncAsAsyncStore(&*store);
-    let writer_cfg = NodeConfig {
-        node_id: "bench-leader".to_string(),
-        db_id: "bench".to_string(),
-        ..NodeConfig::default()
-    };
-    let mut writer = LtxDatabase::new_sans_io("bench.db", writer_cfg, 1_000);
-    poll_immediate(writer.execute_async(
-        &adapter,
-        Some("main"),
-        None,
-        "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT NOT NULL); CREATE INDEX idx_kv_v ON kv(v);",
-        1_000,
-    ))
-    .map_err(|e| e.to_string())?;
-
-    let (_, puts_before) = store.op_counts();
-    let chunk = batch_size.max(1);
-    let mut id = 1usize;
-    while id <= txs {
-        let end = (id + chunk - 1).min(txs);
-        let stmts: Vec<String> = (id..=end)
-            .map(|k| format!("INSERT INTO kv(k, v) VALUES ({k}, 'payload-{k:06}')"))
-            .collect();
-        poll_immediate(writer.execute_group_commit_async(
-            &adapter,
-            "main",
-            &stmts,
-            DEFAULT_GROUP_COMMIT_MAX_BYTES,
-            1_100,
-        ))
-        .map_err(|e| e.to_string())?;
-        id = end + 1;
-    }
-    let (_, puts_after) = store.op_counts();
-    let w_metrics = writer.metrics();
-
-    // Cold follower point lookup benchmark.
-    let (gets_before, _) = store.op_counts();
-    let reader_cfg = NodeConfig {
-        node_id: "bench-cold-reader".to_string(),
-        db_id: "bench".to_string(),
-        ..NodeConfig::default()
-    };
-    let mut cold_reader = LtxDatabase::new_sans_io("bench-reader.db", reader_cfg, 1_200);
-    let target_key = (txs / 2).max(1);
-    let qr = poll_immediate(cold_reader.execute_async(
-        &adapter,
-        Some("main"),
-        None,
-        &format!("SELECT v FROM kv WHERE k = {target_key};"),
-        1_200,
-    ))
-    .map_err(|e| e.to_string())?;
-    assert_eq!(qr.rows.len(), 1);
-    let (gets_after_cold, _) = store.op_counts();
-
-    // Warm Tier 1 zero-copy read pass.
-    for k in 1..=txs.min(50) {
-        poll_immediate(cold_reader.execute_async(
-            &adapter,
-            Some("main"),
-            None,
-            &format!("SELECT v FROM kv WHERE k = {k};"),
-            1_200,
-        ))
-        .map_err(|e| e.to_string())?;
-    }
-    let r_metrics = cold_reader.metrics();
-
-    println!(
-        "group_commit: txs={txs} batch_size={chunk} object_puts={} coalesce_savings={:.1}%",
-        puts_after - puts_before,
-        w_metrics.batch_coalesce_savings_ratio() * 100.0
-    );
-    println!(
-        "cold_point_lookup: object_gets={} origin_range_reads={} warm_xfetch_zero_copy={:.1}%",
-        gets_after_cold - gets_before,
-        r_metrics.vfs_reads_t3_origin,
-        r_metrics.xfetch_zero_copy_ratio() * 100.0
-    );
     Ok(())
 }
 
 fn main() -> ExitCode {
     let (cli, _ping) = whbiab::parse::<Cli>(env!("CARGO_PKG_VERSION"));
-    match run(cli) {
+    let node_id = format!("cli-{}", std::process::id());
+    match run(cli, node_id, &mut std::io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_as(node_id: &str, bucket: &str, args: &[&str]) -> Result<String, String> {
+        let cli = Cli::try_parse_from(["ltx-vfs", "--bucket", bucket].iter().chain(args))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        run(cli, node_id.to_string(), &mut out).map_err(|e| e.to_string())?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    fn run_args(bucket: &str, args: &[&str]) -> Result<String, String> {
+        run_as("cli-test", bucket, args)
+    }
+
+    #[test]
+    fn commands_print_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().to_str().unwrap();
+        let sql = |s: &str| run_args(bucket, &["sql", s]).unwrap();
+        sql("CREATE TABLE t (x INTEGER)");
+        assert_eq!(
+            sql("INSERT INTO t VALUES (1), (2); SELECT x, x * 2 AS y FROM t"),
+            "x\ty\n1\t2\n2\t4\n(branch=main, tip_txid=2, changes=2)\n"
+        );
+        let created = run_args(bucket, &["branch-create", "dev", "--mode", "schema_only"]).unwrap();
+        assert!(
+            created.starts_with("created branch 'dev' from 'main'"),
+            "{created}"
+        );
+        let diff: serde_json::Value =
+            serde_json::from_str(&run_args(bucket, &["deploy-diff", "dev"]).unwrap()).unwrap();
+        assert!(diff.is_array());
+        let err = run_args(bucket, &["branch-create", "x", "--mode", "deep"]).unwrap_err();
+        assert!(err.contains("unsupported branch mode 'deep'"), "{err}");
+    }
+
+    #[test]
+    fn a_command_can_write_right_after_another_process_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().to_str().unwrap();
+        run_as("cli-1", bucket, &["sql", "CREATE TABLE t (x INTEGER)"]).unwrap();
+        run_as("cli-2", bucket, &["sql", "INSERT INTO t VALUES (1)"]).unwrap();
+        run_as("cli-3", bucket, &["--db", "other", "sql", "SELECT 1"]).unwrap();
+        let out = run_as("cli-4", bucket, &["sql", "SELECT count(*) FROM t"]).unwrap();
+        assert!(out.starts_with("count(*)\n1\n"), "{out}");
     }
 }
