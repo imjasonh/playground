@@ -697,13 +697,15 @@ pub unsafe fn register_ltx_sql_functions(
 
     for &(name, n_arg, func) in funcs {
         let ud = Box::into_raw(Box::new(FnUserData { ctx_id: cid })) as *mut c_void;
+        // Direct-only keeps a view or trigger in a database's schema from
+        // changing branches when someone reads it.
         // SAFETY: Registering UTF-8 SQL scalar function with destructor `free_userdata`.
         let rc = unsafe {
             ffi::sqlite3_create_function_v2(
                 db,
                 name.as_ptr(),
                 n_arg,
-                ffi::SQLITE_UTF8,
+                ffi::SQLITE_UTF8 | ffi::SQLITE_DIRECTONLY,
                 ud,
                 Some(func),
                 None,

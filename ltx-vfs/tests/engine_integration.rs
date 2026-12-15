@@ -716,6 +716,37 @@ fn a_transaction_after_a_leading_comment_runs_in_async_mode() {
 }
 
 #[test]
+fn views_and_triggers_cannot_call_branch_control_functions() {
+    let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
+    let mut db = LtxDatabase::open_sync(
+        "direct.db",
+        make_cfg("node-d", "tenant1", 64),
+        Arc::clone(&store),
+        "main",
+        1_000,
+    )
+    .unwrap();
+    db.execute_sync(
+        "CREATE TABLE t (x); \
+         CREATE VIEW forks AS SELECT ltx_create_branch('forked', 'main'); \
+         CREATE TRIGGER cleanup AFTER INSERT ON t BEGIN SELECT ltx_deploy_cleanup('main'); END;",
+        1_010,
+    )
+    .unwrap();
+    for (sql, function) in [
+        ("SELECT * FROM forks", "ltx_create_branch"),
+        ("INSERT INTO t VALUES (1)", "ltx_deploy_cleanup"),
+    ] {
+        let err = db.execute_sync(sql, 1_020).expect_err(sql).to_string();
+        assert!(err.contains(&format!("unsafe use of {function}")), "{err}");
+    }
+    let adapter = SyncAsAsyncStore(&*store);
+    assert!(poll_immediate(db.delete_branch_async(&adapter, "forked", 1_030)).is_err());
+    db.execute_sync("SELECT ltx_create_branch('forked', 'main', NULL)", 1_040)
+        .unwrap();
+}
+
+#[test]
 fn commit_fails_when_the_branch_moved_after_the_transaction_read_it() {
     let store = Arc::new(MemObjectStore::new());
     let adapter = SyncAsAsyncStore(&*store);
