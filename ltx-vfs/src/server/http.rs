@@ -1,7 +1,6 @@
 //! The JSON front end: `POST /v1/query` and `GET /healthz`.
 
 use crate::protocol::ErrorCode;
-use crate::protocol::ErrorResponse;
 use crate::protocol::QueryRequest;
 use crate::protocol::TXID_HEADER;
 use crate::server::service::LtxService;
@@ -13,10 +12,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::Json;
-use serde::Serialize;
+use serde_json::json;
 
-/// Path of the health check.
-pub const HEALTH_PATH: &str = "/healthz";
+pub(super) const HEALTH_PATH: &str = "/healthz";
 
 pub(super) async fn query(
     State(service): State<LtxService>,
@@ -26,13 +24,9 @@ pub(super) async fn query(
     let request: QueryRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(err) => {
-            return failure_response(QueryFailure {
-                error: ErrorResponse {
-                    code: ErrorCode::BadRequest,
-                    message: format!("request body: {err}"),
-                },
-                txid: service.database().known_txid("main"),
-            });
+            let message = format!("request body: {err}");
+            let txid = service.known_txid("main");
+            return failure_response(QueryFailure::new(ErrorCode::BadRequest, message, txid));
         }
     };
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
@@ -56,34 +50,13 @@ fn failure_response(failure: QueryFailure) -> Response {
         .into_response()
 }
 
-#[derive(Serialize)]
-struct Health<'a> {
-    status: &'a str,
-    node_id: &'a str,
-}
-
 pub(super) async fn health(State(service): State<LtxService>) -> Response {
-    let running = service.database().is_running();
-    let status = if running {
-        StatusCode::OK
+    let (status, text) = if service.is_running() {
+        (StatusCode::OK, "ok")
     } else {
-        StatusCode::SERVICE_UNAVAILABLE
+        (StatusCode::SERVICE_UNAVAILABLE, "database task stopped")
     };
-    let body = Health {
-        status: if running {
-            "ok"
-        } else {
-            "database task stopped"
-        },
-        node_id: service.node_id(),
-    };
-    (
-        status,
-        [(
-            TXID_HEADER,
-            service.database().known_txid("main").to_string(),
-        )],
-        Json(body),
-    )
-        .into_response()
+    let txid = service.known_txid("main").to_string();
+    let body = json!({ "status": text, "node_id": service.node_id() });
+    (status, [(TXID_HEADER, txid)], Json(body)).into_response()
 }
