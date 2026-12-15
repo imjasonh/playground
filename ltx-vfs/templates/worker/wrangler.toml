@@ -32,6 +32,14 @@ bindings = [{ name = "LTX_SEQUENCER", class_name = "LtxSequencer" }]
 tag = "v1"
 new_sqlite_classes = ["LtxSequencer"]
 
+# Optional. With this binding, each request writes the node's metrics since
+# its last request to the dataset: a reads, a writes, and a latency data
+# point, indexed by LTX_DB_ID. The README lists the columns. Analytics Engine
+# creates the dataset on the first write.
+[[analytics_engine_datasets]]
+binding = "LTX_METRICS"
+dataset = "ltx_vfs_metrics"
+
 [observability]
 enabled = true
 head_sampling_rate = 1

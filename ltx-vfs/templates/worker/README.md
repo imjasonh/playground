@@ -27,6 +27,9 @@ directory to start a Worker of your own.
    lease expires (3 seconds by default). Use the sequencer for any database
    that more than one client writes.
 
+1. To skip metrics, delete the `[[analytics_engine_datasets]]` table. See
+   [Metrics and traces](#metrics-and-traces).
+
 Outside this repository, change the `ltx-vfs` path dependency in
 `Cargo.toml` to your checkout, and point `C_INCLUDE_PATH` in
 `.cargo/config.toml` at that checkout's `c-shim` directory.
@@ -49,3 +52,39 @@ curl -s localhost:8787/v1/query -d '{"sql": "SELECT count(*) FROM notes"}'
 
 The `@ltx-vfs/worker` client in `../../sdk/worker` speaks the same protocol
 from another Worker or from Node.js.
+
+## Metrics and traces
+
+With the `LTX_METRICS` binding, each node counts its engine's work and its R2
+requests in an `AnalyticsReporter`. After each request, the node writes what
+changed since its previous request to the `ltx_vfs_metrics` dataset as up to
+three data points. The dataset is created on the first write. Each point has
+`LTX_DB_ID` as its index, its kind in `blob1`, and the node ID (`edge-…` or
+`seq-…`) in `blob2`. Counters are deltas, so sum them; the `l0_segments`
+gauge is the current value.
+
+| `blob1` | Doubles, from `double1` |
+| --- | --- |
+| `reads` | `tier1_header_reads`, `tier1_interior_reads`, `tier1_leaf_reads`, `tier2_reads`, `origin_range_reads`, `xfetch_hits`, `xread_copies`, `prefetch_fetched_bytes`, `prefetch_consumed_bytes`, `checksum_failures`, `store_get`, `store_get_range`, `store_head`, `store_put`, `store_delete`, `store_list` |
+| `writes` | `batches`, `batch_transactions`, `dirty_pages_in`, `unique_pages_written`, `manifest_cas_conflicts`, `lease_acquisitions`, `fenced_demotions`, `compaction_runs`, `gc_sweeps`, `gc_deleted_segments`, `l0_segments` |
+| `latency` | For commits, Tier 3 range fetches, and R2 requests: the count, the total in milliseconds, and the median and 99th percentile in milliseconds |
+
+The `store_*` columns count R2 requests. Ranges that the Cache API serves
+don't count. For example, R2 reads per node over the last hour, with the
+[SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/):
+
+```sql
+SELECT blob2 AS node, SUM(_sample_interval * (double11 + double12)) AS r2_reads
+FROM ltx_vfs_metrics
+WHERE blob1 = 'reads' AND timestamp > NOW() - INTERVAL '1' HOUR
+GROUP BY node
+```
+
+The Workers runtime advances `Date.now()` only across I/O, so latencies are
+whole milliseconds and count waiting on R2, not CPU time.
+
+`[observability.traces]` turns on Workers Traces, which records each
+invocation with its `fetch`, R2, Cache API, and Durable Object calls. The
+`worker` crate has no API for custom spans, so queries don't appear as spans
+of their own. A write that a node forwards to the sequencer carries a child
+of the request's `traceparent`, or a new root.

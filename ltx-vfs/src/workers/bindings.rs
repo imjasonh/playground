@@ -6,7 +6,11 @@
 //! - [`WorkerForwarder`] sends queries with `fetch`, or to a Durable Object.
 //! - [`serve_query`] answers one `POST /v1/query` request with an
 //!   [`EdgeNode`].
+//! - [`WorkerClock`] times latencies, and `worker::AnalyticsEngineDataset` is
+//!   a [`DatasetWriter`], for an [`crate::workers::analytics::AnalyticsReporter`].
 
+use crate::metrics::analytics_engine::DataPoint;
+use crate::metrics::Clock;
 use crate::protocol::FORWARDED_HEADER;
 use crate::protocol::MIN_TXID_HEADER;
 use crate::protocol::QUERY_PATH;
@@ -15,6 +19,7 @@ use crate::protocol::TXID_HEADER;
 use crate::store::AsyncObjectStore;
 use crate::store::BoxFuture;
 use crate::store::StoreError;
+use crate::workers::analytics::DatasetWriter;
 use crate::workers::edge::EdgeNode;
 use crate::workers::edge::EdgeRequest;
 use crate::workers::edge::EdgeResponse;
@@ -35,6 +40,8 @@ use worker::js_sys::Uint8Array;
 use worker::wasm_bindgen::JsCast;
 use worker::wasm_bindgen::JsValue;
 use worker::wasm_bindgen_futures::JsFuture;
+use worker::AnalyticsEngineDataPointBuilder;
+use worker::AnalyticsEngineDataset;
 use worker::Bucket;
 use worker::Cache;
 use worker::Fetch;
@@ -60,6 +67,29 @@ fn js_error(e: JsValue) -> StoreError {
 /// Returns the current time in milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
     worker::Date::now().as_millis() as i64
+}
+
+/// A [`Clock`] over `Date.now()`. The Workers runtime advances it only
+/// across I/O, so it times store requests and commits in whole milliseconds,
+/// and CPU work as zero.
+pub struct WorkerClock;
+
+impl Clock for WorkerClock {
+    fn now_micros(&self) -> u64 {
+        worker::Date::now().as_millis() * 1000
+    }
+}
+
+impl DatasetWriter for AnalyticsEngineDataset {
+    fn write_data_point(&self, point: &DataPoint) -> Result<(), String> {
+        let indexes: Vec<&str> = point.indexes.iter().map(String::as_str).collect();
+        let built = AnalyticsEngineDataPointBuilder::new()
+            .indexes(indexes)
+            .doubles(point.doubles.iter().copied())
+            .blobs(point.blobs.iter().map(String::as_str))
+            .build();
+        AnalyticsEngineDataset::write_data_point(self, &built).map_err(|e| e.to_string())
+    }
 }
 
 /// Returns `N` bytes from `crypto.getRandomValues`.
