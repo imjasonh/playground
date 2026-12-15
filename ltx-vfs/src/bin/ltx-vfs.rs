@@ -67,6 +67,11 @@ enum Command {
         #[arg(long, default_value = "main")]
         target: String,
     },
+    /// Remove the shadow tables and sync triggers that a failed deploy left on target.
+    DeployCleanup {
+        #[arg(default_value = "main")]
+        target: String,
+    },
     /// Fast-forward target to source when target has no diverged commits.
     FastForward {
         source: String,
@@ -190,6 +195,15 @@ fn run(cli: Cli) -> Result<(), String> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+        }
+        Command::DeployCleanup { target } => {
+            let removed =
+                poll_immediate(db.remove_deploy_leftovers_async(&adapter, &target, now_ms))
+                    .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&removed).map_err(|e| e.to_string())?
             );
         }
         Command::FastForward { source, target } => {

@@ -524,7 +524,7 @@ impl LtxVfsTarget {
             return;
         };
         // A writer on another isolate can take the target's lease while the deploy runs. The
-        // deploy then can't commit its cleanup, and the next deploy removes what it left.
+        // deploy then can't commit its cleanup, and the caller's cleanup can fail the same way.
         let GuestOp::DeployBranch { target, .. } = &meta.op else {
             return;
         };
@@ -1537,7 +1537,11 @@ impl Target for LtxVfsTarget {
                 fenced,
                 checksum_failures,
                 active_borrows,
+                leftovers_removed,
             } => {
+                if leftovers_removed > 0 {
+                    ledger.sometimes("deploy_leftovers_removed_by_caller", true);
+                }
                 ledger.always(
                     "zero_xfetch_borrow_leaks",
                     active_borrows == 0,

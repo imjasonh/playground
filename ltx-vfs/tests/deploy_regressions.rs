@@ -7,20 +7,88 @@ use ltx_vfs::engine::QueryResult;
 use ltx_vfs::engine::SqlValue;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::store::poll_immediate;
+use ltx_vfs::store::CasWriteOutcome;
 use ltx_vfs::store::MemObjectStore;
+use ltx_vfs::store::ObjectMeta;
+use ltx_vfs::store::PutCondition;
+use ltx_vfs::store::StoreError;
+use ltx_vfs::store::StoredObjectOpt;
 use ltx_vfs::store::SyncAsAsyncStore;
 use ltx_vfs::store::SyncObjectStore;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+/// Fails every write after the `commits_left`th commit to `main`, until `heal`. This is what a
+/// deploy sees when a writer on another node fences it out after its setup commit.
+struct CutoffStore {
+    inner: Arc<MemObjectStore>,
+    commits_left: AtomicUsize,
+    cut: AtomicBool,
+}
+
+impl CutoffStore {
+    fn heal(&self) {
+        self.commits_left.store(usize::MAX, Ordering::SeqCst);
+        self.cut.store(false, Ordering::SeqCst);
+    }
+}
+
+impl SyncObjectStore for CutoffStore {
+    fn get_with_meta(&self, key: &str) -> Result<StoredObjectOpt, StoreError> {
+        self.inner.get_with_meta(key)
+    }
+
+    fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_range(key, offset, len)
+    }
+
+    fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        self.inner.head(key)
+    }
+
+    fn put_conditional(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        condition: PutCondition,
+        now_ms: i64,
+    ) -> Result<CasWriteOutcome, StoreError> {
+        if self.cut.load(Ordering::SeqCst) {
+            return Err(StoreError::Transient("cut off".to_string()));
+        }
+        let out = self.inner.put_conditional(key, data, condition, now_ms);
+        if key.ends_with("refs/main.json")
+            && out.is_ok()
+            && self.commits_left.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            self.cut.store(true, Ordering::SeqCst);
+        }
+        out
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.inner.list_prefix(prefix)
+    }
+}
+
 struct Engine {
-    store: Arc<MemObjectStore>,
+    store: Arc<dyn SyncObjectStore>,
     db: LtxDatabase,
     now: i64,
 }
 
 impl Engine {
     fn new() -> Self {
-        let store = Arc::new(MemObjectStore::new());
+        Self::over(Arc::new(MemObjectStore::new()))
+    }
+
+    fn over(store: Arc<dyn SyncObjectStore>) -> Self {
         let cfg = NodeConfig {
             node_id: "node-reg".to_string(),
             db_id: "reg".to_string(),
@@ -30,14 +98,8 @@ impl Engine {
             gc_grace_ms: 600_000,
             ..NodeConfig::default()
         };
-        let db = LtxDatabase::open_sync(
-            "reg.db",
-            cfg,
-            Arc::clone(&store) as Arc<dyn SyncObjectStore>,
-            "main",
-            10_000,
-        )
-        .expect("open main");
+        let db = LtxDatabase::open_sync("reg.db", cfg, Arc::clone(&store), "main", 10_000)
+            .expect("open main");
         Self {
             store,
             db,
@@ -83,6 +145,12 @@ impl Engine {
                 .deploy_branch_async(&adapter, source, "main", 2, now),
         )
         .map(|_| ())
+    }
+
+    fn remove_leftovers(&mut self, branch: &str) -> Result<Vec<String>, EngineError> {
+        let now = self.tick();
+        let adapter = SyncAsAsyncStore(&*self.store);
+        poll_immediate(self.db.remove_deploy_leftovers_async(&adapter, branch, now))
     }
 
     fn names(&mut self, branch: &str) -> Vec<String> {
@@ -228,4 +296,127 @@ fn names_that_look_like_internal_ones_are_deployed() {
     );
     eng.deploy("feat").expect("deploy");
     assert_eq!(eng.names("main"), ["altx_seen", "t", "xltx_notes"]);
+}
+
+fn cut_off_deploy_fixture() -> (Engine, Arc<CutoffStore>) {
+    let cutoff = Arc::new(CutoffStore {
+        inner: Arc::new(MemObjectStore::new()),
+        commits_left: AtomicUsize::new(usize::MAX),
+        cut: AtomicBool::new(false),
+    });
+    let mut eng = Engine::over(Arc::clone(&cutoff) as Arc<dyn SyncObjectStore>);
+    eng.ok(
+        "main",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL); \
+         INSERT INTO orders VALUES (1, 10), (2, 10);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE orders; \
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount > 0) UNIQUE);",
+    );
+    (eng, cutoff)
+}
+
+/// Runs a deploy that fails on `UNIQUE` and then loses every write after its setup commit, so
+/// its own cleanup can't commit.
+fn deploy_that_cannot_clean_up() -> Engine {
+    let (mut eng, cutoff) = cut_off_deploy_fixture();
+    cutoff.commits_left.store(1, Ordering::SeqCst);
+    let err = eng
+        .deploy("feat")
+        .expect_err("the duplicate amounts break UNIQUE");
+    assert!(
+        err.to_string().contains("UNIQUE"),
+        "unexpected error: {err}"
+    );
+    assert!(cutoff.cut.load(Ordering::SeqCst), "the cutoff never fired");
+    cutoff.heal();
+    eng
+}
+
+fn leftovers() -> Vec<String> {
+    [
+        "_ltx_shadow_orders",
+        "_ltx_trg_del_orders",
+        "_ltx_trg_ins_orders",
+        "_ltx_trg_upd_orders",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+#[test]
+fn leftover_shadow_objects_fail_writes_that_the_new_schema_rejects() {
+    let mut eng = deploy_that_cannot_clean_up();
+    let names = eng.names("main");
+    assert!(names.starts_with(&leftovers()), "no leftovers: {names:?}");
+
+    // The old schema accepts these rows. The shadow table's CHECK rejects them through the
+    // sync triggers.
+    for sql in [
+        "INSERT INTO orders VALUES (3, -5)",
+        "UPDATE orders SET amount = -1 WHERE id = 1",
+    ] {
+        let err = eng.exec("main", sql).expect_err(sql);
+        assert!(err.to_string().contains("CHECK constraint"), "{sql}: {err}");
+    }
+    // Writes the new schema accepts, and deletes, still go through.
+    eng.ok("main", "INSERT INTO orders VALUES (4, 7)");
+    eng.ok("main", "DELETE FROM orders WHERE id = 2");
+}
+
+#[test]
+fn removing_deploy_leftovers_restores_writes_and_keeps_rows() {
+    let mut eng = deploy_that_cannot_clean_up();
+    let mut removed = eng.remove_leftovers("main").expect("cleanup");
+    removed.sort();
+    assert_eq!(removed, leftovers());
+    assert_eq!(eng.names("main"), ["orders"]);
+    assert_eq!(
+        eng.ok("main", "SELECT id, amount FROM orders ORDER BY id"),
+        [
+            [SqlValue::Integer(1), SqlValue::Integer(10)],
+            [SqlValue::Integer(2), SqlValue::Integer(10)],
+        ]
+    );
+    eng.ok("main", "INSERT INTO orders VALUES (3, -5)");
+    eng.ok("main", "UPDATE orders SET amount = -1 WHERE id = 1");
+
+    // A second call finds nothing and commits nothing.
+    let tip = eng.exec("main", "SELECT 1").expect("tip").tip_txid;
+    assert_eq!(
+        eng.remove_leftovers("main").expect("again"),
+        Vec::<String>::new()
+    );
+    assert_eq!(eng.exec("main", "SELECT 1").expect("tip").tip_txid, tip);
+}
+
+#[test]
+fn removing_deploy_leftovers_through_sql_and_on_a_clean_branch() {
+    let mut eng = deploy_that_cannot_clean_up();
+    assert_eq!(
+        eng.ok("main", "SELECT ltx_deploy_cleanup('main')"),
+        [[SqlValue::Integer(4)]]
+    );
+    assert_eq!(eng.names("main"), ["orders"]);
+    assert_eq!(
+        eng.ok("main", "SELECT ltx_deploy_cleanup('main')"),
+        [[SqlValue::Integer(0)]]
+    );
+    // The user's own objects stay, including ones that look like the internal ones.
+    eng.ok(
+        "main",
+        "CREATE TABLE ltx_shadow_orders (id INTEGER PRIMARY KEY); \
+         CREATE TRIGGER trg_orders AFTER INSERT ON orders BEGIN SELECT 1; END;",
+    );
+    assert_eq!(
+        eng.remove_leftovers("main").expect("cleanup"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        eng.names("main"),
+        ["ltx_shadow_orders", "orders", "trg_orders"]
+    );
 }

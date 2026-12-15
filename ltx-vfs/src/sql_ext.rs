@@ -1,5 +1,5 @@
 //! SQLite scalar functions (`ltx_create_branch`, `ltx_delete_branch`,
-//! `ltx_deploy_branch`, `ltx_fast_forward`, `ltx_revert_deploy`), the eponymous
+//! `ltx_deploy_branch`, `ltx_fast_forward`, `ltx_revert_deploy`, `ltx_deploy_cleanup`), the eponymous
 //! `ltx_deploy_diff(source, target)` virtual table, and the C-ABI loadable
 //! extension entrypoint (`sqlite3_ltxvfs_init`).
 
@@ -373,6 +373,48 @@ unsafe extern "C" fn sql_revert_deploy(
     }
 }
 
+unsafe extern "C" fn sql_deploy_cleanup(
+    ctx: *mut ffi::sqlite3_context,
+    argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    if argc != 1 {
+        // SAFETY: Valid `ctx`.
+        unsafe { set_result_error(ctx, "ltx_deploy_cleanup expects (target)") };
+        return;
+    }
+    // SAFETY: Extracting user data and arg 0.
+    let (ud, Some(target)) = (unsafe {
+        let ud = fn_user_data(ctx);
+        (ud, arg_text(argv, 0))
+    }) else {
+        // SAFETY: Valid `ctx`.
+        unsafe { set_result_error(ctx, "target branch name must be non-null") };
+        return;
+    };
+
+    let (mut helper, store, now_ms) = match open_helper_db(ud.ctx_id) {
+        Ok(t) => t,
+        Err(msg) => {
+            // SAFETY: Valid `ctx`.
+            unsafe { set_result_error(ctx, &msg) };
+            return;
+        }
+    };
+    let adapter = SyncAsAsyncStore(&*store);
+    match poll_immediate(helper.remove_deploy_leftovers_async(&adapter, &target, now_ms)) {
+        Ok(removed) => {
+            sync_parent_ctx_branches(ud.ctx_id, &[&target]);
+            // SAFETY: Valid `ctx`.
+            unsafe { ffi::sqlite3_result_int64(ctx, removed.len() as i64) };
+        }
+        Err(e) => {
+            // SAFETY: Valid `ctx`.
+            unsafe { set_result_error(ctx, &e.to_string()) };
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Eponymous Table-Valued Virtual Table: `ltx_deploy_diff(source, target)`
 // ---------------------------------------------------------------------------
@@ -650,6 +692,7 @@ pub unsafe fn register_ltx_sql_functions(
         (c"ltx_deploy_branch", 2, sql_deploy_branch),
         (c"ltx_fast_forward", 2, sql_fast_forward),
         (c"ltx_revert_deploy", 1, sql_revert_deploy),
+        (c"ltx_deploy_cleanup", 1, sql_deploy_cleanup),
     ];
 
     for &(name, n_arg, func) in funcs {

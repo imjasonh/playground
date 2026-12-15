@@ -124,6 +124,9 @@ pub enum GuestResult {
         fenced: bool,
         checksum_failures: u64,
         active_borrows: usize,
+        /// Deploy objects that the caller removed after a failed deploy.
+        #[serde(default)]
+        leftovers_removed: usize,
     },
 }
 

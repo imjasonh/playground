@@ -2287,6 +2287,58 @@ impl LtxDatabase {
         Ok((final_state, total_backfill_batches))
     }
 
+    /// Drops the shadow tables and sync triggers that a deploy left on `target`, and returns
+    /// their names. A deploy removes its own when it fails, but it can't when the writer lease
+    /// moves to another node first or the process dies. Until they go, the triggers copy every
+    /// write into a shadow table that has the new schema's constraints, so a write that the new
+    /// `CHECK` or `NOT NULL` rejects fails on `target` too.
+    ///
+    /// Call this only when no deploy of `target` is running, such as after a deploy returned an
+    /// error: it removes the objects that a running deploy depends on. It changes nothing, and
+    /// commits nothing, when there is nothing to remove.
+    pub async fn remove_deploy_leftovers_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        target: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, EngineError> {
+        validate_branch_name(target).map_err(EngineError::InvalidArgument)?;
+        let found = self
+            .execute_async(
+                store,
+                Some(target),
+                None,
+                "SELECT type, name FROM sqlite_schema \
+                 WHERE type IN ('table', 'trigger') \
+                 AND (name LIKE '\\_ltx\\_shadow\\_%' ESCAPE '\\' \
+                      OR name LIKE '\\_ltx\\_trg\\_%' ESCAPE '\\') \
+                 ORDER BY type DESC, rowid;",
+                now_ms,
+            )
+            .await?;
+        let mut names = Vec::new();
+        let mut drops = String::from("BEGIN IMMEDIATE;");
+        for row in &found.rows {
+            let [SqlValue::Text(kind), SqlValue::Text(name)] = row.as_slice() else {
+                continue;
+            };
+            let what = if kind == "trigger" {
+                "TRIGGER"
+            } else {
+                "TABLE"
+            };
+            drops.push_str(&format!(" DROP {what} IF EXISTS {};", quote_ident(name)));
+            names.push(name.clone());
+        }
+        if names.is_empty() {
+            return Ok(names);
+        }
+        drops.push_str(" COMMIT;");
+        self.exec_deploy_step_with_cas_retry(store, target, &drops, PreDeployPin::Keep, now_ms)
+            .await?;
+        Ok(names)
+    }
+
     async fn exec_deploy_step_with_cas_retry<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,

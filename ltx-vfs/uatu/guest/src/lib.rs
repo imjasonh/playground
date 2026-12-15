@@ -374,6 +374,7 @@ fn rejected(db: &LtxDatabase, err: EngineError) -> GuestResult {
         fenced,
         checksum_failures: m.ltx_checksum_failures_total,
         active_borrows: db.active_xfetch_borrows(),
+        leftovers_removed: 0,
     }
 }
 
@@ -707,7 +708,30 @@ async fn run_op(op: GuestOp) -> GuestResult {
                     backfill_batches: out.backfill_batches,
                     tip_txid: out.new_tip_txid,
                 },
-                Err(e) => rejected(&db, e),
+                Err(e) => {
+                    // The deploy cleans up after itself unless it lost the lease or the store
+                    // failed, so the caller removes what is left.
+                    let removed = db
+                        .remove_deploy_leftovers_async(&store, &target, now_ms)
+                        .await
+                        .map_or(0, |names| names.len());
+                    match rejected(&db, e) {
+                        GuestResult::Rejected {
+                            reason,
+                            fenced,
+                            checksum_failures,
+                            active_borrows,
+                            ..
+                        } => GuestResult::Rejected {
+                            reason,
+                            fenced,
+                            checksum_failures,
+                            active_borrows,
+                            leftovers_removed: removed,
+                        },
+                        other => other,
+                    }
+                }
             }
         }
         GuestOp::RevertDeploy { target } => {

@@ -54,7 +54,7 @@ ATTACH DATABASE 'file:app.db?branch=main&txid=120' AS base;
 
 When `PRAGMA ltx_branch` switches branches outside an active transaction, the VFS synthesizes a monotonic Page 1 `change_counter` and `schema_cookie` offset so SQLite flushes its connection page cache and reloads `sqlite_schema`. Calling `PRAGMA ltx_branch` inside an open transaction returns `SQLITE_BUSY`.
 
-The extension registers six SQL functions on every connection:
+The extension registers seven SQL functions on every connection:
 
 | SQL function | Behavior |
 | --- | --- |
@@ -63,6 +63,7 @@ The extension registers six SQL functions on every connection:
 | `ltx_deploy_diff(source, target)` | Table-valued function returning `(seq, change_type, object_type, object_name, ddl_sql, requires_table_copy, conflict_reason)` from a 3-way diff across `fork_txid`, `target`, and `source`, including live-row checks for new `UNIQUE`, `NOT NULL`, and `CHECK` constraints. |
 | `ltx_deploy_branch(source, target)` | Runs a 4-phase Deploy Request. Category A changes run as direct DDL. Category B table rewrites create `_ltx_shadow_<T>` with live `INSERT`, `UPDATE`, and `DELETE` sync triggers, backfill rows in bounded chunks, verify `PRAGMA foreign_key_check` at cutover, and record `pre_deploy_manifest`. |
 | `ltx_fast_forward(source, target)` | Swings `refs/<target>.json` to `source`'s head manifest with `If-Match` when `target` has no diverged commits since `fork_manifest`. |
+| `ltx_deploy_cleanup(target)` | Drops the `_ltx_shadow_*` tables and `_ltx_trg_*` triggers that a failed deploy left on `target`, and returns how many it dropped. Call it after a deploy fails, with no other deploy of `target` running. |
 | `ltx_revert_deploy(target)` | Restores `target` to `head_manifest.pre_deploy_manifest` at a bumped fencing `epoch`. |
 
 ## Guides
@@ -318,7 +319,7 @@ bash .github/scripts/test-uatu-app.sh ltx-vfs
 
 The harness also sends client requests the way the HTTP server runs them: a few statements of plain SQL, with transaction control, `SAVEPOINT`, errors, `ATTACH`, temp tables, and pragma changes, on the server's one shared connection. After each request it checks that the connection is outside a transaction, has nothing attached, holds no temp objects, and has its pragmas back at the values a new connection has. It then reads on the same connection and checks that the rows match a snapshot that a commit made durable. Acknowledged changes must also be in object storage. To make the harness catch another kind of leaked state, add it to `SessionState` in `src/engine.rs`.
 
-A second target, `LtxVfsTarget::deploy_focused`, spends most of its operations on feature branches, their DDL, and deploys onto `main`. Some of the DDL rebuilds `orders` with a `UNIQUE` column that the shadow copy can't fill, so those deploys fail. Every commit that a deploy makes to its target must leave the rows of the head it replaced. A deploy that succeeds must leave no `_ltx_*` table, trigger, or index in its last commit. A deploy that its own SQL or plan refused, with no other deploy overlapping and no injected storage fault, must restore the schema it started from and leave none either. A writer on another isolate can take the target's lease while a deploy runs. The deploy can't commit its cleanup then, and the next deploy removes what it left, so the check skips a deploy whose target moved after its last commit.
+A second target, `LtxVfsTarget::deploy_focused`, spends most of its operations on feature branches, their DDL, and deploys onto `main`. Some of the DDL rebuilds `orders` with a `UNIQUE` column that the shadow copy can't fill, so those deploys fail. Every commit that a deploy makes to its target must leave the rows of the head it replaced. A deploy that succeeds must leave no `_ltx_*` table, trigger, or index in its last commit. A deploy that its own SQL or plan refused, with no other deploy overlapping and no injected storage fault, must restore the schema it started from and leave none either. A writer on another isolate can take the target's lease while a deploy runs, and the deploy can't commit its cleanup then. The guest calls `remove_deploy_leftovers_async` after each failed deploy, as a server would, and the check skips a deploy whose target moved after its last commit. Leftovers that stay would make a write fail when it breaks a `CHECK` or `NOT NULL` of the new schema, because the sync triggers copy every write into the shadow table, so `ltx_deploy_cleanup` is the way to remove them.
 
 ## Fuzzing and soak testing
 
