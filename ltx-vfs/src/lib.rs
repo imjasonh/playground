@@ -22,3 +22,5 @@ pub mod store;
 pub mod tier2_slab;
 pub mod vfs;
 mod wasm_libc;
+#[cfg(feature = "workers")]
+pub mod workers;

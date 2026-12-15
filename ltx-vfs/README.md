@@ -89,6 +89,29 @@ Authentication is decoupled behind the `AuthProvider`, `TokenProvider`, and `S3C
 
 Pass `--bucket gs://my-bucket/prefix` or `--bucket s3://my-bucket/prefix` to the CLI, or set `LTX_BUCKET` when loading `libltx_vfs` into `sqlite3`.
 
+## Cloudflare Workers runtime
+
+The `workers` Cargo feature, off by default, runs ltx-vfs in a Cloudflare Worker on wasm32 with R2 as the only durable state. Build it with `--no-default-features --features workers`. Everything except `src/workers/bindings.rs` is plain Rust that compiles and tests natively against fakes.
+
+| Module | Purpose |
+| --- | --- |
+| `workers::r2` | `R2ObjectStore`, an `AsyncObjectStore` over an R2 binding. Puts with `If-Match` or `If-None-Match: *` map R2's failed precondition to `PreconditionFailed`. Also covers `Range` reads, `head`, `delete`, and paginated `list`. |
+| `workers::segment_cache` | `SegmentCacheStore` serves `get_range` for `.ltx` segment keys from a `RangeCache`, filling it on a miss. Refs, leases, and `gc_lock.json` change in place, so they always go to the inner store. |
+| `workers::classify` | `is_read_only` sends a statement to the local node only when every statement in it is `SELECT`, a `WITH` that ends in `SELECT`, `EXPLAIN`, or a read-only `PRAGMA`. Anything else, including `ltx_*` functions other than `ltx_deploy_diff`, counts as a write. |
+| `workers::edge` | `EdgeNode::handle` serves the [HTTP query protocol](#http-query-protocol). It runs reads locally and honors `x-ltx-min-txid`. It forwards writes, with `x-ltx-forwarded-by` and a child `traceparent`, to the lease holder's `leader_url` or to a sequencer, and runs a write itself when no other node holds a live lease. |
+| `workers::bindings` | wasm32 only. Connects the traits above to `worker::Bucket`, `caches.default` (`CacheApi`), `fetch`, and Durable Object stubs (`WorkerForwarder`). `serve_query` turns a `worker::Request` into a response. |
+
+Writes route one of two ways:
+
+- **Durable Object sequencer.** `WriteRoute::Sequencer` sends every write to the Durable Object named by `idFromName(db_id)`, which runs it on its own `EdgeNode`. The Durable Object keeps nothing in its own storage: a replacement instance takes the writer lease from R2 once the old one expires.
+- **Lease only.** `WriteRoute::Lease` uses no Durable Object. Isolates have no URL that other isolates can reach, so a write on an isolate that doesn't hold the lease fails with `not_leader` until the lease expires (3 seconds by default). Use this route only for a database with one writer at a time.
+
+The Cache API is per data center and stores nothing on `workers.dev`, so `SegmentCacheStore` helps only on a custom domain. Its keys are URLs under a base you choose that encode the object key and the byte range.
+
+SQLite can't wait on R2 inside a SQL function, so on wasm32 the `ltx_*` control functions in [SQL functions and branch routing](#sql-functions-and-branch-routing) return an error. A Worker that creates, deploys, or deletes branches calls `LtxDatabase::create_branch_async` and the other `_async` methods itself.
+
+[`templates/worker/`](templates/worker/README.md) is a Worker crate that wires these together with an R2 bucket and an optional sequencer. [`sdk/worker/`](sdk/worker/README.md) is `@ltx-vfs/worker`, a TypeScript client that decodes `$int`, `$real`, and `$hex` values, retries retryable errors with backoff, and sends the highest `x-ltx-txid` it has seen on each branch as `x-ltx-min-txid`. `bash scripts/ci.sh` lints the feature for wasm32, runs its native tests, builds the template and checks that every wasm import is wasm-bindgen glue, and tests the client.
+
 ## Serve a database
 
 ### Choose the bucket per connection

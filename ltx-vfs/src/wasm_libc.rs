@@ -340,31 +340,10 @@ unsafe extern "C" fn qsort(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn log(x: f64) -> f64 {
-    x.ln()
-}
-
-#[no_mangle]
-pub extern "C" fn log10(x: f64) -> f64 {
-    x.log10()
-}
-
-#[no_mangle]
-pub extern "C" fn log2(x: f64) -> f64 {
-    x.log2()
-}
-
-#[no_mangle]
-pub extern "C" fn exp(x: f64) -> f64 {
-    x.exp()
-}
-
-#[no_mangle]
-pub extern "C" fn pow(x: f64, y: f64) -> f64 {
-    x.powf(y)
-}
-
+// Only functions that wasm has an instruction for belong here. The other libm
+// symbols come from compiler_builtins: `f64::round`, `f64::ln`, and the rest
+// compile to calls to the C symbol of the same name, so a definition here
+// would call itself.
 #[no_mangle]
 pub extern "C" fn sqrt(x: f64) -> f64 {
     x.sqrt()
@@ -381,83 +360,8 @@ pub extern "C" fn ceil(x: f64) -> f64 {
 }
 
 #[no_mangle]
-pub extern "C" fn round(x: f64) -> f64 {
-    x.round()
-}
-
-#[no_mangle]
 pub extern "C" fn trunc(x: f64) -> f64 {
     x.trunc()
-}
-
-#[no_mangle]
-pub extern "C" fn fmod(x: f64, y: f64) -> f64 {
-    x % y
-}
-
-#[no_mangle]
-pub extern "C" fn sin(x: f64) -> f64 {
-    x.sin()
-}
-
-#[no_mangle]
-pub extern "C" fn cos(x: f64) -> f64 {
-    x.cos()
-}
-
-#[no_mangle]
-pub extern "C" fn tan(x: f64) -> f64 {
-    x.tan()
-}
-
-#[no_mangle]
-pub extern "C" fn asin(x: f64) -> f64 {
-    x.asin()
-}
-
-#[no_mangle]
-pub extern "C" fn acos(x: f64) -> f64 {
-    x.acos()
-}
-
-#[no_mangle]
-pub extern "C" fn atan(x: f64) -> f64 {
-    x.atan()
-}
-
-#[no_mangle]
-pub extern "C" fn atan2(y: f64, x: f64) -> f64 {
-    y.atan2(x)
-}
-
-#[no_mangle]
-pub extern "C" fn sinh(x: f64) -> f64 {
-    x.sinh()
-}
-
-#[no_mangle]
-pub extern "C" fn cosh(x: f64) -> f64 {
-    x.cosh()
-}
-
-#[no_mangle]
-pub extern "C" fn tanh(x: f64) -> f64 {
-    x.tanh()
-}
-
-#[no_mangle]
-pub extern "C" fn asinh(x: f64) -> f64 {
-    x.asinh()
-}
-
-#[no_mangle]
-pub extern "C" fn acosh(x: f64) -> f64 {
-    x.acosh()
-}
-
-#[no_mangle]
-pub extern "C" fn atanh(x: f64) -> f64 {
-    x.atanh()
 }
 
 #[no_mangle]

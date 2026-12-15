@@ -26,6 +26,7 @@ required-features = ["server"]
 default = ["cli", "cloud"]
 cli = ["dep:clap", "dep:whbiab", "cloud"]
 cloud = ["dep:base64", "dep:ring", "dep:ureq", "dep:url"]
+workers = ["dep:worker"]
 memmap2 = ["dep:memmap2"]
 server = [
     "cloud",
@@ -83,6 +84,7 @@ web-sys = { version = "0.3", optional = true, features = [
   "StorageManager",
   "WritableStream",
 ] }
+worker = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
