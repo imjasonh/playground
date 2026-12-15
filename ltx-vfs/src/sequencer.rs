@@ -85,6 +85,12 @@ pub enum SequencerError {
     CasConflict(String),
     GcRaceDetected(String),
     CorruptMetadata(String),
+    /// A manifest's page size differs from this node's `NodeConfig::page_size`, which sizes
+    /// the Tier 1 frames.
+    PageSizeMismatch {
+        manifest: u32,
+        configured: u32,
+    },
 }
 
 impl fmt::Display for SequencerError {
@@ -116,6 +122,13 @@ impl fmt::Display for SequencerError {
             Self::CasConflict(msg) => write!(f, "CAS precondition conflict: {msg}"),
             Self::GcRaceDetected(msg) => write!(f, "GC race prevented: {msg}"),
             Self::CorruptMetadata(msg) => write!(f, "corrupt storage metadata: {msg}"),
+            Self::PageSizeMismatch {
+                manifest,
+                configured,
+            } => write!(
+                f,
+                "the database uses {manifest}-byte pages but this node is configured for {configured}-byte pages; set NodeConfig::page_size to {manifest}"
+            ),
         }
     }
 }
@@ -375,6 +388,12 @@ impl NodeEngine {
                 "missing manifest object {full}"
             )));
         };
+        if manifest.page_size != self.cfg.page_size {
+            return Err(SequencerError::PageSizeMismatch {
+                manifest: manifest.page_size,
+                configured: self.cfg.page_size,
+            });
+        }
         self.manifest_cache
             .insert(manifest_rel.to_string(), manifest.clone());
         Ok(manifest)

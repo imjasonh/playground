@@ -1304,3 +1304,40 @@ fn cold_deploy_copies_a_table_whose_pages_span_more_than_64_segments() {
         ]
     );
 }
+
+#[test]
+fn a_node_configured_for_another_page_size_gets_an_error_instead_of_aborting() {
+    let store = MemObjectStore::new();
+    let adapter = SyncAsAsyncStore(&store);
+    let mut cfg = make_cfg("node-w", "sizes", 64);
+    cfg.page_size = 8192;
+    let mut writer = LtxDatabase::new_sans_io("sizes.db", cfg, 1_000);
+    poll_immediate(writer.execute_async(
+        &adapter,
+        Some("main"),
+        None,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (v) VALUES ('a'), ('b');",
+        1_100,
+    ))
+    .unwrap();
+
+    let mut reader = LtxDatabase::new_sans_io("sizes-r.db", make_cfg("node-r", "sizes", 64), 2_000);
+    let err = poll_immediate(reader.execute_async(
+        &adapter,
+        Some("main"),
+        None,
+        "SELECT COUNT(*) FROM t;",
+        2_100,
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::Sequencer(SequencerError::PageSizeMismatch {
+                manifest: 8192,
+                configured: 4096,
+            })
+        ),
+        "{err:?}"
+    );
+}

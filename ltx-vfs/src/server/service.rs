@@ -249,7 +249,8 @@ fn classify(err: &EngineError) -> (ErrorCode, bool) {
             SequencerError::Store(StoreError::Transient(_)) => (ErrorCode::Unavailable, false),
             SequencerError::Store(StoreError::Permanent(_))
             | SequencerError::Ltx(_)
-            | SequencerError::CorruptMetadata(_) => (ErrorCode::Internal, false),
+            | SequencerError::CorruptMetadata(_)
+            | SequencerError::PageSizeMismatch { .. } => (ErrorCode::Internal, false),
         },
         // A commit that the VFS couldn't finish, for example because another
         // node holds the lease, fails SQLite's sync with `SQLITE_BUSY`.

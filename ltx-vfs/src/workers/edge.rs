@@ -292,7 +292,9 @@ pub fn error_code(e: &EngineError) -> ErrorCode {
         EngineError::Sequencer(s) => match s {
             SequencerError::Store(StoreError::Transient(_)) => ErrorCode::Unavailable,
             SequencerError::Store(StoreError::Permanent(_)) => ErrorCode::Internal,
-            SequencerError::Ltx(_) | SequencerError::CorruptMetadata(_) => ErrorCode::Internal,
+            SequencerError::Ltx(_)
+            | SequencerError::CorruptMetadata(_)
+            | SequencerError::PageSizeMismatch { .. } => ErrorCode::Internal,
             SequencerError::InvalidBranch(_)
             | SequencerError::BranchAlreadyExists(_)
             | SequencerError::ProtectedBranch(_) => ErrorCode::BadRequest,

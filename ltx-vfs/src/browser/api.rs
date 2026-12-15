@@ -102,7 +102,8 @@ pub fn error_response(err: &EngineError) -> ErrorResponse {
             SequencerError::Store(StoreError::Transient(_)) => ErrorCode::Unavailable,
             SequencerError::Store(StoreError::Permanent(_))
             | SequencerError::Ltx(_)
-            | SequencerError::CorruptMetadata(_) => ErrorCode::Internal,
+            | SequencerError::CorruptMetadata(_)
+            | SequencerError::PageSizeMismatch { .. } => ErrorCode::Internal,
             SequencerError::InvalidBranch(_)
             | SequencerError::BranchAlreadyExists(_)
             | SequencerError::ProtectedBranch(_) => ErrorCode::BadRequest,
