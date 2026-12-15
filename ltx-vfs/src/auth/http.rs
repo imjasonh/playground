@@ -55,11 +55,48 @@ pub(super) fn oauth_token(
     })
 }
 
-/// Returns the error for an unexpected status from a credential endpoint.
+/// Returns the error for an unexpected status from a credential endpoint:
+/// [`AuthError::TokenExchange`] for statuses worth retrying (408, 429, and
+/// 5xx), and [`AuthError::InvalidCredentials`] for the rest.
 pub(super) fn status_error(what: &str, resp: &HttpResponse) -> AuthError {
-    AuthError::TokenExchange(format!(
+    let msg = format!(
         "{what} returned HTTP {}: {}",
         resp.status,
         body_snippet(&resp.body)
-    ))
+    );
+    match resp.status {
+        408 | 429 | 500.. => AuthError::TokenExchange(msg),
+        _ => AuthError::InvalidCredentials(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejections_are_permanent_and_overloads_are_retryable() {
+        let error = |status| {
+            status_error(
+                "STS",
+                &HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: b"nope".to_vec(),
+                },
+            )
+        };
+        for status in [400, 401, 403, 404] {
+            assert!(
+                matches!(error(status), AuthError::InvalidCredentials(ref m) if m == &format!("STS returned HTTP {status}: nope")),
+                "{status}"
+            );
+        }
+        for status in [408, 429, 500, 503] {
+            assert!(
+                matches!(error(status), AuthError::TokenExchange(_)),
+                "{status}"
+            );
+        }
+    }
 }

@@ -564,6 +564,7 @@ mod cloud_auth {
     use super::BASE64_STANDARD;
     use super::BASE64_URL_NO_PAD;
     use super::RSA_PKCS1_SHA256;
+    use crate::cloud_store::SendError;
     use base64::Engine as _;
     use std::sync::Arc;
 
@@ -780,7 +781,12 @@ mod cloud_auth {
             );
             let headers = [("Metadata-Flavor".to_string(), "Google".to_string())];
             let resp = http::call(HttpMethod::Get, &url, &headers, &[], Duration::from_secs(2))
-                .map_err(|e| AuthError::TokenExchange(e.into_message()))?;
+                .map_err(|e| match e {
+                    SendError::Unreachable(m) => {
+                        AuthError::MissingCredentials(format!("metadata server unreachable: {m}"))
+                    }
+                    SendError::Other(m) => AuthError::TokenExchange(m),
+                })?;
             http::oauth_token("metadata server", &resp, now_secs)
         }
     }
@@ -1249,6 +1255,15 @@ mod tests {
         auth.authorize(&mut req3, 1_250).expect("auth3");
         assert_eq!(req3.header("Authorization"), Some("Bearer tok-2"));
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn unreachable_metadata_server_means_no_credentials() {
+        let port = crate::test_http::closed_port();
+        let gce = GceMetadataTokenProvider::with_host(format!("127.0.0.1:{port}"));
+        let err = gce.access_token(0).expect_err("nothing listens");
+        assert!(matches!(err, AuthError::MissingCredentials(_)), "{err:?}");
     }
 
     #[cfg(feature = "cloud")]

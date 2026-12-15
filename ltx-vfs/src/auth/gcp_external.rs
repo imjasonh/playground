@@ -405,7 +405,7 @@ mod tests {
             .access_token(STORAGE_SCOPE, 0)
             .expect_err("sts 400");
         assert!(
-            matches!(err, AuthError::TokenExchange(ref m) if m.contains("invalid_grant")),
+            matches!(err, AuthError::InvalidCredentials(ref m) if m.contains("invalid_grant")),
             "{err}"
         );
     }
