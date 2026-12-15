@@ -89,6 +89,78 @@ Authentication is decoupled behind the `AuthProvider`, `TokenProvider`, and `S3C
 
 Pass `--bucket gs://my-bucket/prefix` or `--bucket s3://my-bucket/prefix` to the CLI, or set `LTX_BUCKET` when loading `libltx_vfs` into `sqlite3`.
 
+## Metrics and tracing
+
+`EngineMetrics` keeps the engine's counters, the L0 segment gauge, and latency histograms, and `LtxDatabase::metrics()` returns a copy. To send the same values somewhere else as well, give the node a `MetricsSink` in `NodeConfig::telemetry` (or call `LtxDatabase::set_telemetry`). The engine calls the sink where it updates `EngineMetrics`, with static names, enum labels, and numeric values, so a sink call doesn't allocate. Latency observations for commits, Tier 3 range fetches, and store requests need a `Clock` in the same `Telemetry`. Without a clock, the engine records no latency. `InstrumentedStore` wraps any store and counts its requests by operation.
+
+These exporters are off by default:
+
+| Feature | What it adds |
+| --- | --- |
+| `prometheus` | `PrometheusExporter::render` writes `EngineMetrics` in the Prometheus text exposition format, with optional constant labels such as `node` or `db`. |
+| `otel` | `OtelSink`, a `MetricsSink` that records each value on OpenTelemetry metrics API instruments from a `Meter`. |
+| `analytics-engine` | `data_points` turns two `EngineMetrics` snapshots into Workers Analytics Engine data points (reads, writes, and latency), within its limits of 20 blobs, 20 doubles, and a 96-byte index. Each point serializes as the argument to `writeDataPoint`. Counters are the difference between the snapshots. |
+
+`src/trace.rs` carries W3C Trace Context through a query without thread-local state, so it works on `wasm32`. `TraceScope` holds the current trace context for a database handle. `TracingAuth` wraps an `AuthProvider` and adds a `traceparent` header with a new child span to each object-store request. `QueryTracer::execute` runs a query under a parent context from the `traceparent` request header (or a new root), and returns a `QuerySpan` with start and end times from the injected clock, the parent span ID, and attributes such as `min_txid`, `tip_txid`, and the number of store requests. `QuerySpan` serializes to JSON. It isn't exported through OpenTelemetry, because the OpenTelemetry API can't set the span IDs that the object-store requests already carry.
+
+## Benchmarks
+
+`ltx-bench` measures five scenarios against any store that `--store` accepts (`memory://`, a directory, `gs://`, or `s3://`):
+
+| Scenario | What it measures |
+| --- | --- |
+| `tps` | Group commit: transactions per second, batch latency, and store requests per batch. |
+| `cold` | Point lookups on a 100 MB database, each from a new node with empty caches: p50 and p99 latency and store requests per lookup. `--compact` compacts the database first. |
+| `fanout` | Warm point lookups from `--readers` threads, each with its own node. |
+| `failover` | The leader stops without releasing its lease. A standby retries the lease every `--failover-poll-ms` until it can write, and the recovery time is the wait plus the takeover. |
+| `hotpath` | Full scans with no sink and with a counting sink, and the cost of one metrics update. |
+
+For example, to run every scenario on the memory store with the S3 latency profile:
+
+```bash
+cargo run --release --bin ltx-bench -- --latency s3 --compact --out results.json
+```
+
+`--latency gcs`, `s3`, or `r2` wraps the store in a decorator that sleeps before each request: a first-byte time for the operation, plus transfer time, with jitter and an occasional slow request. The profiles are estimates of same-region latency, not measurements. The results go to `--out` as JSON. With `--slo`, `ltx-bench` checks the results against a thresholds file, adds the checks to the report, and exits with status 1 when a check fails or a named metric is missing:
+
+```json
+{"thresholds": {"cold_lookup.p99_ms": {"max": 500}, "group_commit.tps": {"min": 100}}}
+```
+
+`bench/slo-smoke.json` is the check that `scripts/ci.sh` runs. `bench/slo-gcs.json` holds targets for a run against Cloud Storage.
+
+### Local results
+
+These results come from a release build on the Cloud Agent VM with `--compact` and the default sizes: 2,000 transactions in batches of 50, a 100 MB database (100,000 rows), 50 cold lookups, 4 readers with 200 lookups each, and a 3-second lease. Latencies are in milliseconds.
+
+| Store | Latency | Commits/s | Batch p50 / p99 | Cold lookup p50 / p99 | Requests per cold lookup | Fan-out reads/s | Fan-out p50 / p99 | Failover recovery |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Memory | none | 90,385 | 0.5 / 0.7 | 4.1 / 4.9 | 6 | 45,002 | 0.07 / 0.15 | 3,000 |
+| Memory | GCS | 199 | 238.1 / 485.9 | 195.9 / 332.1 | 6 | 122 | 30.16 / 37.81 | 3,334 |
+| Memory | S3 | 330 | 144.3 / 289.0 | 137.4 / 227.6 | 6 | 182 | 20.09 / 25.48 | 3,202 |
+| Memory | R2 | 192 | 248.3 / 496.1 | 228.9 / 386.5 | 6 | 106 | 35.04 / 43.98 | 3,348 |
+| Directory | none | 35,680 | 1.4 / 1.6 | 4.2 / 4.9 | 6 | 24,925 | 0.12 / 0.20 | 3,001 |
+| Directory | GCS | 199 | 238.5 / 485.8 | 197.5 / 333.2 | 6 | 125 | 30.30 / 38.04 | 3,335 |
+| Directory | S3 | 328 | 145.2 / 289.8 | 138.1 / 228.5 | 6 | 187 | 20.11 / 25.96 | 3,203 |
+| Directory | R2 | 192 | 248.3 / 497.0 | 229.0 / 386.4 | 6 | 104 | 35.07 / 43.95 | 3,348 |
+
+Each group commit makes 5 store requests, 3 of them writes, and each warm read makes 1. Without `--compact`, the cold database has 26 L0 segments, and a cold lookup on the memory store with the GCS profile makes 31 requests and takes 952 ms at p50 and 1,232 ms at p99. The `hotpath` scenario measured between 232 and 239 µs per 2,000-row scan with no sink, and a counting sink changed that by between -1.9% and +2.1% across the eight runs. One metrics update takes 2.4 ns with no sink and 15.7 ns with a counting sink.
+
+### Run against cloud storage
+
+The cloud scenarios haven't been run yet. To run them, use a VM or job in the bucket's region so that the numbers don't include internet latency:
+
+- **Cloud Storage:** with Application Default Credentials, run `ltx-bench --store gs://<bucket>/bench --slo bench/slo-gcs.json --out gcs.json`.
+- **Amazon S3:** with the `AWS_*` variables from [Object store authentication](#object-store-authentication), run `ltx-bench --store s3://<bucket>/bench --out s3.json`.
+- **Cloudflare R2:** set `AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com`, `AWS_REGION=auto`, and an R2 API token's keys, then run `ltx-bench --store s3://<bucket>/bench --out r2.json`. Outside Cloudflare, this measures R2 from wherever `ltx-bench` runs, not from a Worker.
+
+Each run writes databases under the `--run-id` prefix, which defaults to `bench-<start time>`. Delete that prefix afterward.
+
+To measure a deployed node end to end, pass its base URL with `--endpoint`. `ltx-bench` then sends the `tps`, `cold`, and `fanout` scenarios as `POST /v1/query` requests. Each request carries a new root `traceparent` and the highest `x-ltx-txid` seen so far as `x-ltx-min-txid`, and retries the error codes that the protocol marks as retryable. The results are `remote_write`, `remote_lookup`, and `remote_fanout`, each with `count`, `per_second`, `p50_ms`, and `p99_ms`. The `failover` and `hotpath` scenarios need direct access to the store, so remote mode skips them.
+
+- **Cloud Run with Cloud Storage or S3:** deploy a node in the bucket's region and run `ltx-bench --endpoint https://<service>.run.app --scenarios tps,cold,fanout`. To measure failover, run the `failover` scenario with `--store` against the same bucket from that region.
+- **Workers with R2:** run `ltx-bench --endpoint https://<worker>.<account>.workers.dev --scenarios tps,cold,fanout`. Requests that the Worker sends to R2 don't appear in `ltx-bench`'s request counts. If the Worker writes `data_points` to Analytics Engine, read the counts there.
+
 ## Build and test
 
 To format-check, lint, test, and run the CLI benchmark locally, execute the following commands from `ltx-vfs/`:
