@@ -15,6 +15,8 @@ pub mod cloud_store;
 pub mod engine;
 pub mod ltx;
 pub mod metrics;
+#[cfg(feature = "otlp")]
+pub mod otlp;
 pub mod pagemap;
 pub mod protocol;
 pub mod schema_diff;

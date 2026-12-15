@@ -5,13 +5,19 @@
 //! it. With the `LTX_SEQUENCER` Durable Object binding, every write goes to
 //! the one `LtxSequencer` instance for the database. Without it, an isolate
 //! runs a write itself when no other node holds a live writer lease.
+//!
+//! With the `LTX_METRICS` Analytics Engine binding, each request writes the
+//! node's metrics since the last request to that dataset.
 
+use ltx_vfs::metrics::InstrumentedStore;
 use ltx_vfs::sequencer::NodeConfig;
+use ltx_vfs::workers::analytics::AnalyticsReporter;
 use ltx_vfs::workers::bindings::now_ms;
 use ltx_vfs::workers::bindings::random_bytes;
 use ltx_vfs::workers::bindings::serve_query;
 use ltx_vfs::workers::bindings::CacheApi;
 use ltx_vfs::workers::bindings::WorkerBucket;
+use ltx_vfs::workers::bindings::WorkerClock;
 use ltx_vfs::workers::bindings::WorkerForwarder;
 use ltx_vfs::workers::edge::EdgeNode;
 use ltx_vfs::workers::edge::WriteRoute;
@@ -19,11 +25,14 @@ use ltx_vfs::workers::r2::R2ObjectStore;
 use ltx_vfs::workers::segment_cache::SegmentCacheStore;
 use std::cell::OnceCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use worker::console_warn;
 use worker::durable_object;
 use worker::event;
 use worker::Context;
 use worker::DurableObject;
 use worker::Env;
+use worker::ObjectNamespace;
 use worker::Request;
 use worker::Response;
 use worker::State;
@@ -31,33 +40,77 @@ use worker::State;
 const BUCKET_BINDING: &str = "LTX_BUCKET";
 const SEQUENCER_BINDING: &str = "LTX_SEQUENCER";
 const TOKEN_SECRET: &str = "LTX_AUTH_TOKEN";
+const METRICS_BINDING: &str = "LTX_METRICS";
 
-type Store = SegmentCacheStore<R2ObjectStore<WorkerBucket>, CacheApi>;
+type Store = SegmentCacheStore<InstrumentedStore<R2ObjectStore<WorkerBucket>>, CacheApi>;
 
 thread_local! {
-    static EDGE_NODE: OnceCell<Rc<EdgeNode>> = const { OnceCell::new() };
+    static EDGE_NODE: OnceCell<Rc<Node>> = const { OnceCell::new() };
 }
 
-fn node_config(env: &Env, role: &str) -> worker::Result<NodeConfig> {
-    let suffix: String = random_bytes::<8>()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok(NodeConfig {
-        node_id: format!("{role}-{suffix}"),
-        db_id: env.var("LTX_DB_ID")?.to_string(),
-        ..NodeConfig::default()
-    })
+/// An `EdgeNode` and the reporter that counts its work.
+struct Node {
+    edge: EdgeNode,
+    metrics: AnalyticsReporter,
 }
 
-fn store(env: &Env) -> worker::Result<Store> {
-    let bucket = R2ObjectStore::new(WorkerBucket(env.bucket(BUCKET_BINDING)?));
-    let cache_url = env.var("LTX_CACHE_URL")?.to_string();
-    Ok(SegmentCacheStore::new(
-        bucket,
-        CacheApi::default(),
-        cache_url,
-    ))
+impl Node {
+    fn new(env: &Env, role: &str, route: WriteRoute) -> worker::Result<Self> {
+        let suffix: String = random_bytes::<8>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let node_id = format!("{role}-{suffix}");
+        let db_id = env.var("LTX_DB_ID")?.to_string();
+        let metrics = AnalyticsReporter::new(db_id.clone(), vec![node_id.clone()]);
+        let cfg = NodeConfig {
+            node_id,
+            db_id,
+            telemetry: metrics.telemetry(Some(Arc::new(WorkerClock))),
+            ..NodeConfig::default()
+        };
+        Ok(Self {
+            edge: EdgeNode::new(cfg, route, now_ms()),
+            metrics,
+        })
+    }
+
+    fn store(&self, env: &Env) -> worker::Result<Store> {
+        let bucket = R2ObjectStore::new(WorkerBucket(env.bucket(BUCKET_BINDING)?));
+        let counted = InstrumentedStore::new(
+            Arc::new(bucket),
+            self.metrics.telemetry(Some(Arc::new(WorkerClock))),
+        );
+        let cache_url = env.var("LTX_CACHE_URL")?.to_string();
+        Ok(SegmentCacheStore::new(
+            counted,
+            CacheApi::default(),
+            cache_url,
+        ))
+    }
+
+    async fn serve(
+        &self,
+        env: &Env,
+        sequencer: Option<ObjectNamespace>,
+        token: Option<&str>,
+        req: Request,
+    ) -> worker::Result<Response> {
+        let response = serve_query(
+            &self.edge,
+            &self.store(env)?,
+            &WorkerForwarder(sequencer),
+            token,
+            req,
+        )
+        .await;
+        if let Ok(dataset) = env.analytics_engine(METRICS_BINDING) {
+            if let Err(e) = self.metrics.report(&dataset) {
+                console_warn!("ltx-vfs: writing to {METRICS_BINDING} failed: {e}");
+            }
+        }
+        response
+    }
 }
 
 #[event(fetch)]
@@ -71,19 +124,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response
             } else {
                 WriteRoute::Lease
             };
-            let node = Rc::new(EdgeNode::new(node_config(&env, "edge")?, route, now_ms()));
+            let node = Rc::new(Node::new(&env, "edge", route)?);
             EDGE_NODE.with(|cell| cell.get_or_init(|| node).clone())
         }
     };
     let token = env.secret(TOKEN_SECRET)?.to_string();
-    serve_query(
-        &node,
-        &store(&env)?,
-        &WorkerForwarder(sequencer),
-        Some(&token),
-        req,
-    )
-    .await
+    node.serve(&env, sequencer, Some(&token), req).await
 }
 
 /// The write sequencer for one database. Its state lives in R2, not in
@@ -92,7 +138,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response
 #[durable_object]
 pub struct LtxSequencer {
     env: Env,
-    node: OnceCell<EdgeNode>,
+    node: OnceCell<Node>,
 }
 
 impl DurableObject for LtxSequencer {
@@ -107,11 +153,10 @@ impl DurableObject for LtxSequencer {
         let node = match self.node.get() {
             Some(node) => node,
             None => {
-                let node =
-                    EdgeNode::new(node_config(&self.env, "seq")?, WriteRoute::Lease, now_ms());
+                let node = Node::new(&self.env, "seq", WriteRoute::Lease)?;
                 self.node.get_or_init(|| node)
             }
         };
-        serve_query(node, &store(&self.env)?, &WorkerForwarder(None), None, req).await
+        node.serve(&self.env, None, None, req).await
     }
 }

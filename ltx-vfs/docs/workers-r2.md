@@ -111,6 +111,14 @@ isolate when you need read-your-writes.
 The protocol has no bound parameters. When you build SQL from input, quote
 every value yourself.
 
+## Metrics and traces
+
+The template's `LTX_METRICS` binding sends each node's engine metrics and R2
+request counts to Workers Analytics Engine after every request, and its
+`[observability]` tables turn on Workers Logs and Workers Traces. The
+[template's README](../templates/worker/README.md#metrics-and-traces) lists
+the data point columns and has an example query.
+
 ## Limits
 
 - SQLite can't wait on R2 inside a SQL function, so the `ltx_*` branch

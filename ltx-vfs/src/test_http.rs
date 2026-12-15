@@ -202,8 +202,17 @@ type Objects<V> = (u64, BTreeMap<String, (Vec<u8>, V)>);
 /// Fake GCS JSON API for bucket `test-bucket`. `POST /token` answers an
 /// OAuth refresh with `bearer`; every other request must carry it.
 pub fn fake_gcs(bearer: &'static str) -> MockServer {
+    fake_gcs_observed(bearer, |_| {})
+}
+
+/// [`fake_gcs`] that shows each request to `observe` before answering it.
+pub fn fake_gcs_observed<F>(bearer: &'static str, observe: F) -> MockServer
+where
+    F: Fn(&MockRequest) + Send + Sync + 'static,
+{
     let objects: Mutex<Objects<u64>> = Mutex::new((0, BTreeMap::new()));
     spawn(move |req| {
+        observe(&req);
         if req.method == "POST" && req.path() == "/token" {
             let form = req.form();
             assert_eq!(

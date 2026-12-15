@@ -4,6 +4,10 @@ use super::grpc::status_error_code;
 use super::grpc::QueryClient;
 use super::http::HEALTH_PATH;
 use super::*;
+use crate::auth::GcsAdcAuth;
+use crate::cloud_store::GcsConfig;
+use crate::cloud_store::GcsStore;
+use crate::cloud_store::UreqTransport;
 use crate::engine::SqlValue;
 use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
@@ -19,6 +23,10 @@ use crate::sequencer::NodeConfig;
 use crate::store::FsObjectStore;
 use crate::store::MemObjectStore;
 use crate::store::SyncObjectStore;
+use crate::test_http;
+use crate::trace::QuerySpan;
+use crate::trace::SpanSink;
+use crate::trace::TraceScope;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::Json;
@@ -636,4 +644,93 @@ async fn attach_is_disabled_in_server_mode() {
     assert_eq!(values(&scratch), vec![vec![SqlValue::Integer(0)]]);
     sql(&node.url, "VACUUM", &[]).await.ok();
     assert_eq!(std::fs::read_dir(local.path()).unwrap().count(), 0);
+}
+
+#[derive(Default)]
+struct CollectSpans(Mutex<Vec<QuerySpan>>);
+
+impl SpanSink for CollectSpans {
+    fn export(&self, span: QuerySpan) {
+        self.0.lock().unwrap().push(span);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_span_parents_the_store_requests_it_makes() {
+    let headers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&headers);
+    let gcs = test_http::fake_gcs_observed("trace-tok", move |req| {
+        if let Some(traceparent) = req.header(TRACEPARENT_HEADER) {
+            seen.lock().unwrap().push(traceparent.to_string());
+        }
+    });
+    let adc_json = serde_json::json!({
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "refresh",
+        "token_uri": format!("{}/token", gcs.url),
+    })
+    .to_string();
+    let scope = TraceScope::new(11);
+    let store: Arc<dyn SyncObjectStore> = Arc::new(GcsStore::with_transport(
+        GcsConfig::new("test-bucket", "traced").with_endpoint(&gcs.url),
+        Arc::new(GcsAdcAuth::from_adc_json(adc_json)),
+        UreqTransport::new().with_trace(scope.clone()),
+    ));
+    let spans = Arc::new(CollectSpans::default());
+    let tracing = Tracing {
+        scope,
+        spans: Some(Arc::clone(&spans) as Arc<dyn SpanSink>),
+    };
+    let cfg = NodeConfig {
+        node_id: "node-a".to_string(),
+        db_id: "app".to_string(),
+        ..NodeConfig::default()
+    };
+    let service = tokio::task::spawn_blocking(move || LtxService::open_traced(cfg, store, tracing))
+        .await
+        .unwrap()
+        .unwrap();
+    let (listener, url) = listen().await;
+    let (_stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+
+    let incoming = TraceContext::new_root([9; 24]);
+    sql(
+        &url,
+        "CREATE TABLE t(v); INSERT INTO t VALUES (1)",
+        &[(TRACEPARENT_HEADER, incoming.to_string())],
+    )
+    .await
+    .ok();
+
+    let span = spans
+        .0
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("the query was exported");
+    assert_eq!(span.trace_id, incoming.trace_id_hex());
+    assert_eq!(span.parent_span_id, Some(incoming.span_id_hex()));
+    assert!(span.attributes.changes > 0);
+    assert!(!span.requests.is_empty());
+    assert_eq!(span.attributes.store_requests, span.requests.len() as u64);
+    let sent: Vec<TraceContext> = headers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|h| TraceContext::parse(h).unwrap())
+        .collect();
+    for request in &span.requests {
+        let header = sent
+            .iter()
+            .find(|c| c.span_id_hex() == request.span_id)
+            .expect("each recorded request sent its own span ID");
+        assert_eq!(header.trace_id, incoming.trace_id);
+        assert!(request.status.is_some(), "{request:?}");
+        assert!(request.url.starts_with(&gcs.url) && !request.url.contains('?'));
+    }
 }

@@ -35,11 +35,21 @@ cloud = ["dep:base64", "dep:ring", "dep:ureq", "dep:url"]
 prometheus = []
 analytics-engine = []
 otel = ["dep:opentelemetry"]
-workers = ["dep:worker"]
+# OTLP/HTTP export configured from the standard `OTEL_*` environment variables.
+otlp = [
+    "otel",
+    "cloud",
+    "dep:async-trait",
+    "dep:opentelemetry-http",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+]
+workers = ["analytics-engine", "dep:worker"]
 memmap2 = ["dep:memmap2"]
 server = [
     "cloud",
     "memmap2",
+    "otlp",
     "dep:axum",
     "dep:clap",
     "clap/env",
@@ -59,11 +69,15 @@ async-http = ["cloud", "dep:reqwest", "dep:tokio"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"], optional = true }
+async-trait = { version = "0.1", optional = true }
 base64 = { version = "0.22", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 memmap2 = { version = "0.9", optional = true }
-opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "trace"], optional = true }
+opentelemetry-http = { version = "0.33", default-features = false, optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "metrics", "trace"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "trace"], optional = true }
 prost = { version = "0.14", optional = true }
 ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -103,6 +117,12 @@ worker = { version = "0.8", optional = true }
 proptest = { version = "1", default-features = false, features = ["std"] }
 rusqlite = "0.32"
 tempfile = "3"
+
+# The OTLP tests decode what the exporter sends. opentelemetry-proto brings
+# in the SDK and its `rand`, which doesn't build for wasm32-unknown-unknown.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "metrics", "trace"] }
+prost = "0.14"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

@@ -12,7 +12,9 @@ mod service;
 #[cfg(test)]
 mod tests;
 
+pub use service::random_seed;
 pub use service::LtxService;
+pub use service::Tracing;
 
 use crate::protocol::QUERY_PATH;
 use axum::routing::get;

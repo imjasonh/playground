@@ -15,6 +15,7 @@ use crate::auth::HttpMethod;
 use crate::auth::NoAuth;
 use crate::auth::S3SigV4Auth;
 use crate::auth::SignableRequest;
+use crate::protocol::TRACEPARENT_HEADER;
 use crate::snapshot_store::SnapshotStore;
 use crate::store::BoxFuture;
 use crate::store::CasWriteOutcome;
@@ -24,6 +25,8 @@ use crate::store::ObjectMeta;
 use crate::store::PutCondition;
 use crate::store::StoreError;
 use crate::store::SyncObjectStore;
+use crate::trace::RequestSpan;
+use crate::trace::TraceScope;
 use serde::Deserialize;
 use std::io::Read as _;
 use std::sync::Arc;
@@ -38,6 +41,13 @@ pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
 }
 
@@ -198,6 +208,7 @@ pub trait HttpTransport: Send + Sync {
 #[derive(Clone)]
 pub struct UreqTransport {
     agent: ureq::Agent,
+    trace: Option<TraceScope>,
 }
 
 impl UreqTransport {
@@ -210,10 +221,47 @@ impl UreqTransport {
     }
 
     pub fn with_agent(agent: ureq::Agent) -> Self {
-        Self { agent }
+        Self { agent, trace: None }
+    }
+
+    /// Sends a child `traceparent` of the query in progress in `scope` with
+    /// each request, before auth signs it, and records the request with
+    /// [`TraceScope::record_request`].
+    pub fn with_trace(mut self, scope: TraceScope) -> Self {
+        self.trace = Some(scope);
+        self
     }
 
     fn execute(
+        &self,
+        auth: &dyn AuthProvider,
+        mut req: SignableRequest,
+    ) -> Result<HttpResponse, StoreError> {
+        let Some((scope, context)) = self
+            .trace
+            .as_ref()
+            .and_then(|scope| Some((scope, scope.request_context()?)))
+        else {
+            return self.send_once(auth, req);
+        };
+        req.set_header(TRACEPARENT_HEADER, context.to_string());
+        let method = req.method.as_str().to_string();
+        let url = req.url.split('?').next().unwrap_or_default().to_string();
+        let start_micros = now_unix_micros();
+        let result = self.send_once(auth, req);
+        scope.record_request(RequestSpan {
+            span_id: context.span_id_hex(),
+            method,
+            url,
+            status: result.as_ref().ok().map(|r| r.status),
+            error: result.as_ref().err().map(ToString::to_string),
+            start_micros,
+            end_micros: now_unix_micros(),
+        });
+        result
+    }
+
+    fn send_once(
         &self,
         auth: &dyn AuthProvider,
         mut req: SignableRequest,
@@ -1091,7 +1139,23 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
 /// - `memory://` -> [`MemObjectStore`]
 /// - `file://<path>` or any local path -> [`FsObjectStore`]
 pub fn open_store_from_uri(uri: &str) -> Result<Arc<dyn SyncObjectStore>, StoreError> {
-    if let Some(remote) = open_remote_uri(uri, UreqTransport::new()) {
+    open_store_over(uri, UreqTransport::new())
+}
+
+/// Like [`open_store_from_uri`], and an HTTP store's requests carry and
+/// record the trace context of the query in progress in `scope`.
+pub fn open_traced_store_from_uri(
+    uri: &str,
+    scope: TraceScope,
+) -> Result<Arc<dyn SyncObjectStore>, StoreError> {
+    open_store_over(uri, UreqTransport::new().with_trace(scope))
+}
+
+fn open_store_over(
+    uri: &str,
+    transport: UreqTransport,
+) -> Result<Arc<dyn SyncObjectStore>, StoreError> {
+    if let Some(remote) = open_remote_uri(uri, transport) {
         return Ok(match remote? {
             RemoteStore::Gcs(s) => Arc::new(s),
             RemoteStore::S3(s) => Arc::new(s),
