@@ -14,6 +14,8 @@ Each database tenant `<db_id>` stores its state under `<db_id>/`:
 - `<db_id>/<branch>/l{0,1,2}/<min>-<max>-e<epoch>.ltx`: Immutable LTX v2 segment files containing a 64-byte CRC64-checked header, sorted 4 KB page frames, a sorted page index with per-frame CRC64 checksums at `index_offset`, and a 16-byte file CRC64 trailer.
 - `<db_id>/gc_lock.json`: Short-lived mark-and-sweep coordination document that prevents `ltx_create_branch` from referencing segments in an active garbage-collection deletion batch.
 
+Each `.json` object is an envelope, `{"crc64":"<16 hex digits>","doc":<document>}`, where `crc64` is the CRC64 of the document's bytes. A reader rejects an envelope whose checksum doesn't match and fetches it up to 3 times before it reports corrupt metadata.
+
 ## Cache, prefetching, and group commit
 
 - **MVCC `PageMap`.** Each manifest compiles into a structural-sharing `Arc<PageMap>` chunked in 64-page leaves. On `xLock(SHARED)`, the VFS clones the `Arc<PageMap>` pointer without blocking concurrent compaction.
