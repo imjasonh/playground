@@ -8,8 +8,6 @@ use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
 use crate::protocol::QueryResponse;
 use crate::sequencer::NodeConfig;
-use crate::sequencer::SequencerError;
-use crate::store::StoreError;
 use serde::Deserialize;
 
 /// Default OPFS cache budget: 256 MiB.
@@ -87,33 +85,7 @@ pub fn query_response_json(result: QueryResult) -> String {
 
 /// Classifies an engine error with the codes of the HTTP protocol.
 pub fn error_response(err: &EngineError) -> ErrorResponse {
-    const SQLITE_BUSY: i32 = 5;
-    const SQLITE_LOCKED: i32 = 6;
-    const SQLITE_IOERR: i32 = 10;
-    let code = match err {
-        EngineError::Sqlite { code, .. } => match code & 0xff {
-            SQLITE_BUSY | SQLITE_LOCKED => ErrorCode::Conflict,
-            SQLITE_IOERR => ErrorCode::Unavailable,
-            _ => ErrorCode::BadRequest,
-        },
-        EngineError::StaleRead { .. } => ErrorCode::StaleRead,
-        EngineError::SchemaConflict(_) | EngineError::InvalidArgument(_) => ErrorCode::BadRequest,
-        EngineError::Sequencer(e) => match e {
-            SequencerError::Store(StoreError::Transient(_)) => ErrorCode::Unavailable,
-            SequencerError::Store(StoreError::Permanent(_))
-            | SequencerError::Ltx(_)
-            | SequencerError::CorruptMetadata(_)
-            | SequencerError::PageSizeMismatch { .. } => ErrorCode::Internal,
-            SequencerError::InvalidBranch(_)
-            | SequencerError::BranchAlreadyExists(_)
-            | SequencerError::ProtectedBranch(_) => ErrorCode::BadRequest,
-            SequencerError::BranchNotFound(_) => ErrorCode::NotFound,
-            SequencerError::LeaseHeldByOther { .. } => ErrorCode::NotLeader,
-            SequencerError::Fenced { .. }
-            | SequencerError::CasConflict(_)
-            | SequencerError::GcRaceDetected(_) => ErrorCode::Conflict,
-        },
-    };
+    let code = ErrorCode::for_engine_error(err);
     ErrorResponse {
         code,
         message: err.to_string(),
@@ -144,6 +116,8 @@ mod tests {
     use super::*;
     use crate::engine::SqlValue;
     use crate::ltx::LtxError;
+    use crate::sequencer::SequencerError;
+    use crate::store::StoreError;
 
     #[test]
     fn config_parses_with_defaults_and_rejects_mistakes() {

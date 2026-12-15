@@ -259,6 +259,58 @@ impl From<SequencerError> for EngineError {
     }
 }
 
+/// How long a branch remembers an idempotency key: 24 hours. A retry with the key after
+/// that runs the request again.
+pub const IDEMPOTENCY_KEY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The reserved table that records each idempotency key with the result of its request.
+/// Schema extraction, schema-only branches, and deploys leave out `_ltx_` names.
+const IDEMPOTENCY_TABLE: &str = "_ltx_idempotency";
+
+/// The most expired idempotency keys that one recording write prunes.
+const IDEMPOTENCY_PRUNE_BATCH: usize = 64;
+
+/// Checks that an idempotency key is 1 to 128 characters from `[A-Za-z0-9._:-]`, such as a
+/// UUID.
+pub fn validate_idempotency_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 128 {
+        return Err(format!(
+            "idempotency key must be 1..=128 characters, got length {}",
+            key.len()
+        ));
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err("idempotency key contains characters outside [A-Za-z0-9._:-]".to_string());
+    }
+    Ok(())
+}
+
+/// Puts the VFS in group commit mode, so that every transaction a request commits joins one
+/// batch per branch, until it drops.
+struct GroupCommitScope(Arc<Mutex<SharedVfsContext>>);
+
+impl GroupCommitScope {
+    fn start(ctx: &Arc<Mutex<SharedVfsContext>>) -> Self {
+        let mut g = ctx.lock().expect("SharedVfsContext mutex");
+        g.group_commit_mode = true;
+        g.group_batches.clear();
+        drop(g);
+        Self(Arc::clone(ctx))
+    }
+}
+
+impl Drop for GroupCommitScope {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .expect("SharedVfsContext mutex")
+            .group_commit_mode = false;
+    }
+}
+
 struct RawSqliteConn {
     db: *mut ffi::sqlite3,
 }
@@ -866,12 +918,42 @@ impl LtxDatabase {
         sql: &str,
         now_ms: i64,
     ) -> Result<QueryResult, EngineError> {
+        self.execute_standalone_keyed_async(store, target_branch, min_txid, sql, None, now_ms)
+            .await
+    }
+
+    /// Runs [`execute_standalone_async`](Self::execute_standalone_async) for a request that
+    /// may carry a client's idempotency key.
+    ///
+    /// A request with a key that writes records the key and its result in
+    /// `_ltx_idempotency`, in the same commit as its writes. A later request on the branch
+    /// with the same key, within [`IDEMPOTENCY_KEY_TTL_MS`], returns that result, with the
+    /// commit's transaction ID, and runs nothing. A request that writes nothing records
+    /// nothing. A request with a key can't change branches or end inside a transaction.
+    pub async fn execute_standalone_keyed_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        target_branch: Option<&str>,
+        min_txid: Option<u64>,
+        sql: &str,
+        idempotency_key: Option<&str>,
+        now_ms: i64,
+    ) -> Result<QueryResult, EngineError> {
         self.deadline
             .set(self.query_time_limit.map(|limit| Instant::now() + limit));
         let result = self
-            .execute_async(store, target_branch, min_txid, sql, now_ms)
+            .execute_keyed_async(store, target_branch, min_txid, sql, idempotency_key, now_ms)
             .await;
         self.deadline.set(None);
+        if idempotency_key.is_some() && result.is_err() {
+            // SQLite saw the request's earlier transactions commit, so its cache holds pages
+            // that no commit made durable.
+            let discarded = !std::mem::take(&mut self.ctx().group_batches).is_empty();
+            if let (true, Ok(branch)) = (discarded, self.current_conn_branch()) {
+                self.reset_connection_after_failed_commit(store, &branch, now_ms)
+                    .await;
+            }
+        }
         let left_transaction_open = self.reset_session();
         match result {
             Err(e) => Err(e),
@@ -968,6 +1050,22 @@ impl LtxDatabase {
         sql: &str,
         now_ms: i64,
     ) -> Result<QueryResult, EngineError> {
+        self.execute_keyed_async(store, target_branch, min_txid, sql, None, now_ms)
+            .await
+    }
+
+    async fn execute_keyed_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        target_branch: Option<&str>,
+        min_txid: Option<u64>,
+        sql: &str,
+        idempotency_key: Option<&str>,
+        now_ms: i64,
+    ) -> Result<QueryResult, EngineError> {
+        if let Some(key) = idempotency_key {
+            validate_idempotency_key(key).map_err(EngineError::InvalidArgument)?;
+        }
         self.set_now_ms(now_ms);
         let desired_branch = match target_branch {
             Some(b) => {
@@ -1024,6 +1122,27 @@ impl LtxDatabase {
                 .await;
             self.synced_manifest = Some(target_manifest_id);
         }
+
+        // A request with an idempotency key collects every transaction it commits, and then
+        // the key's record, in one batch, so that one commit makes them durable together.
+        let _keyed_request = match idempotency_key {
+            Some(key) => {
+                if !sqlite_in_autocommit(db) {
+                    return Err(EngineError::InvalidArgument(
+                        "a request with an idempotency key can't run inside a transaction"
+                            .to_string(),
+                    ));
+                }
+                if let Some(recorded) = self
+                    .recorded_result_async(store, db, &desired_branch, key, now_ms)
+                    .await?
+                {
+                    return Ok(recorded);
+                }
+                Some(GroupCommitScope::start(&self.ctx))
+            }
+            None => None,
+        };
 
         let is_sync_backed = self.ctx().sync_store.is_some();
 
@@ -1114,6 +1233,10 @@ impl LtxDatabase {
             }
         };
 
+        if let Some(key) = idempotency_key {
+            self.record_idempotency_key_async(store, db, &desired_branch, key, &query_res, now_ms)
+                .await?;
+        }
         let pending_commits: Vec<(String, crate::pagemap::BatchBuffer)> = {
             let mut g = self.ctx();
             g.statement_staging.clear();
@@ -1133,6 +1256,15 @@ impl LtxDatabase {
             {
                 self.reset_connection_after_failed_commit(store, &bname, now_ms)
                     .await;
+                // A sync-backed VFS commits in xSync and reports a failed commit as
+                // SQLITE_BUSY, which servers read as "forward to the leader". A keyed
+                // request commits here instead, so it reports the failure the same way.
+                if is_sync_backed {
+                    return Err(EngineError::Sqlite {
+                        code: ffi::SQLITE_BUSY,
+                        message: format!("database is locked ({err})"),
+                    });
+                }
                 return Err(err);
             }
         }
@@ -1404,6 +1536,132 @@ impl LtxDatabase {
             }
         }
         Ok(staged)
+    }
+
+    /// Returns the result that an earlier request on `branch` recorded under `key`, unless
+    /// that record expired.
+    async fn recorded_result_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        db: *mut ffi::sqlite3,
+        branch: &str,
+        key: &str,
+        now_ms: i64,
+    ) -> Result<Option<QueryResult>, EngineError> {
+        let table = self
+            .run_hydrating_internal_sql(
+                store,
+                db,
+                &format!(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '{IDEMPOTENCY_TABLE}';"
+                ),
+                now_ms,
+            )
+            .await?;
+        if table.rows.is_empty() {
+            return Ok(None);
+        }
+        let found = self
+            .run_hydrating_internal_sql(
+                store,
+                db,
+                &format!(
+                    "SELECT response FROM {IDEMPOTENCY_TABLE} \
+                     WHERE branch = '{branch}' AND key = '{key}' AND expires_at_ms > {now_ms};"
+                ),
+                now_ms,
+            )
+            .await?;
+        match found.rows.first().and_then(|row| row.first()) {
+            Some(SqlValue::Text(json)) => {
+                serde_json::from_str(json)
+                    .map(Some)
+                    .map_err(|e| EngineError::Sqlite {
+                        code: ffi::SQLITE_CORRUPT,
+                        message: format!("the result recorded for idempotency key '{key}': {e}"),
+                    })
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Records `key` and `result` on `branch` in the batch of pages that the request's own
+    /// transactions wrote, so that the request's commit makes the record durable too. Prunes
+    /// up to [`IDEMPOTENCY_PRUNE_BATCH`] expired records in the same transaction. Records
+    /// nothing for a request that wrote nothing.
+    async fn record_idempotency_key_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        db: *mut ffi::sqlite3,
+        branch: &str,
+        key: &str,
+        result: &QueryResult,
+        now_ms: i64,
+    ) -> Result<(), EngineError> {
+        if !sqlite_in_autocommit(db) {
+            return Err(EngineError::InvalidArgument(
+                "the request ended inside a transaction; end it with COMMIT or ROLLBACK"
+                    .to_string(),
+            ));
+        }
+        let active_branch = self.current_conn_branch()?;
+        let (tx_before, tip_txid) = {
+            let g = self.ctx.lock().expect("SharedVfsContext mutex");
+            if g.group_batches.is_empty() {
+                return Ok(());
+            }
+            if active_branch != branch || g.group_batches.keys().any(|b| b != branch) {
+                return Err(EngineError::InvalidArgument(
+                    "a request with an idempotency key can't change branches".to_string(),
+                ));
+            }
+            let tx_before = g.group_batches.get(branch).map_or(0, |b| b.tx_count());
+            let tip_txid = g
+                .branches
+                .get(&(branch.to_string(), None))
+                .map_or(0, |s| s.manifest.tip_txid);
+            (tx_before, tip_txid)
+        };
+        // The commit takes transaction IDs `tip_txid + 1 ..= tip_txid + tx_count`, and the
+        // record is the batch's last transaction.
+        let tx_count = tx_before + 1;
+        let mut recorded = result.clone();
+        recorded.tip_txid = tip_txid + tx_count;
+        recorded.active_branch = branch.to_string();
+        let response = serde_json::to_string(&recorded)
+            .expect("QueryResult serializes")
+            .replace('\'', "''");
+        let expires_at_ms = now_ms.saturating_add(IDEMPOTENCY_KEY_TTL_MS);
+        let sql = format!(
+            "BEGIN IMMEDIATE; \
+             CREATE TABLE IF NOT EXISTS {IDEMPOTENCY_TABLE} (branch TEXT NOT NULL, key TEXT NOT NULL, \
+             expires_at_ms INTEGER NOT NULL, txid INTEGER NOT NULL, response TEXT NOT NULL, \
+             PRIMARY KEY (branch, key)) WITHOUT ROWID; \
+             CREATE INDEX IF NOT EXISTS {IDEMPOTENCY_TABLE}_expiry ON {IDEMPOTENCY_TABLE} (expires_at_ms); \
+             DELETE FROM {IDEMPOTENCY_TABLE} WHERE (branch, key) IN (SELECT branch, key \
+             FROM {IDEMPOTENCY_TABLE} WHERE expires_at_ms <= {now_ms} LIMIT {IDEMPOTENCY_PRUNE_BATCH}); \
+             INSERT OR REPLACE INTO {IDEMPOTENCY_TABLE} VALUES \
+             ('{branch}', '{key}', {expires_at_ms}, {}, '{response}'); \
+             COMMIT;",
+            recorded.tip_txid
+        );
+        self.run_hydrating_internal_sql(store, db, &sql, now_ms)
+            .await?;
+        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+        let batch = g
+            .group_batches
+            .get_mut(branch)
+            .filter(|b| b.tx_count() <= tx_count)
+            .ok_or_else(|| EngineError::Sqlite {
+                code: ffi::SQLITE_INTERNAL,
+                message: format!(
+                    "recording idempotency key '{key}' didn't join the request's batch"
+                ),
+            })?;
+        while batch.tx_count() < tx_count {
+            batch.record_tx_committed();
+        }
+        Ok(())
     }
 
     async fn reset_connection_after_failed_commit<S: AsyncObjectStore + ?Sized>(

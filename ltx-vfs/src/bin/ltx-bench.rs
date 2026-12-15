@@ -819,6 +819,7 @@ impl Remote {
         let body = serde_json::to_string(&QueryRequest {
             sql: sql.to_string(),
             branch: None,
+            idempotency_key: None,
         })?;
         let mut last = String::new();
         for attempt in 0..5 {

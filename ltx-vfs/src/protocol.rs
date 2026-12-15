@@ -16,8 +16,11 @@
 //! nodes forward to each other forever. Every hop passes [`TRACEPARENT_HEADER`]
 //! on as a child of the span it received (see [`TraceContext`]).
 
+use crate::engine::EngineError;
 use crate::engine::QueryResult;
 use crate::engine::SqlValue;
+use crate::sequencer::SequencerError;
+use crate::store::StoreError;
 use serde::Deserialize;
 use serde::Serialize;
 use std::fmt;
@@ -46,6 +49,12 @@ pub struct QueryRequest {
     /// Branch to run on. A missing branch means `main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// A key that the client generates for one logical request and sends again with each
+    /// retry of it. A write with a key applies once: a retry of it within 24 hours returns
+    /// the first response, with the same `txid`. See
+    /// [`LtxDatabase::execute_standalone_keyed_async`](crate::engine::LtxDatabase::execute_standalone_keyed_async).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl QueryRequest {
@@ -121,6 +130,57 @@ impl ErrorCode {
             self,
             Self::StaleRead | Self::NotLeader | Self::Conflict | Self::Unavailable
         )
+    }
+
+    /// Returns the code that reports `err` to a client, the same on every
+    /// runtime.
+    ///
+    /// A failure that sending the request again can fix is retryable: another
+    /// node holding or taking the lease (`not_leader`, so the client
+    /// re-routes), a lost race (`conflict`), or an object store or I/O
+    /// failure (`unavailable`). A deploy whose schemas conflict is
+    /// `bad_request`, because it fails the same way until someone changes a
+    /// branch.
+    pub fn for_engine_error(err: &EngineError) -> Self {
+        // SQLite's primary result codes, from the low byte of an extended code.
+        const SQLITE_INTERNAL: i32 = 2;
+        const SQLITE_BUSY: i32 = 5;
+        const SQLITE_LOCKED: i32 = 6;
+        const SQLITE_IOERR: i32 = 10;
+        const SQLITE_CORRUPT: i32 = 11;
+        const SQLITE_CANTOPEN: i32 = 14;
+        const SQLITE_PROTOCOL: i32 = 15;
+        const SQLITE_NOTADB: i32 = 26;
+        match err {
+            // A commit that the VFS couldn't finish, for example because
+            // another node holds the lease, fails SQLite's sync with
+            // SQLITE_BUSY.
+            EngineError::Sqlite { code, .. } => match code & 0xff {
+                SQLITE_BUSY | SQLITE_LOCKED => Self::Conflict,
+                SQLITE_IOERR | SQLITE_CANTOPEN | SQLITE_PROTOCOL => Self::Unavailable,
+                SQLITE_CORRUPT | SQLITE_NOTADB | SQLITE_INTERNAL => Self::Internal,
+                _ => Self::BadRequest,
+            },
+            EngineError::Sequencer(e) => match e {
+                SequencerError::Store(StoreError::Transient(_)) => Self::Unavailable,
+                SequencerError::Store(StoreError::Permanent(_))
+                | SequencerError::Ltx(_)
+                | SequencerError::CorruptMetadata(_)
+                | SequencerError::PageSizeMismatch { .. } => Self::Internal,
+                SequencerError::InvalidBranch(_)
+                | SequencerError::BranchAlreadyExists(_)
+                | SequencerError::ProtectedBranch(_) => Self::BadRequest,
+                SequencerError::BranchNotFound(_) => Self::NotFound,
+                SequencerError::LeaseHeldByOther { .. } | SequencerError::Fenced { .. } => {
+                    Self::NotLeader
+                }
+                SequencerError::CasConflict(_) | SequencerError::GcRaceDetected(_) => {
+                    Self::Conflict
+                }
+            },
+            EngineError::SchemaConflict(_) | EngineError::InvalidArgument(_) => Self::BadRequest,
+            EngineError::StaleRead { .. } => Self::StaleRead,
+        }
     }
 }
 
@@ -441,6 +501,131 @@ mod tests {
         assert_eq!(ErrorCode::StaleRead.http_status(), 503);
         assert!(ErrorCode::StaleRead.is_retryable());
         assert!(!ErrorCode::BadRequest.is_retryable());
+    }
+
+    #[test]
+    fn every_engine_error_has_one_code() {
+        let sqlite = |code| EngineError::Sqlite {
+            code,
+            message: String::new(),
+        };
+        let seq = EngineError::Sequencer;
+        let s = String::new;
+        let cases = [
+            (sqlite(1), ErrorCode::BadRequest),
+            (sqlite(19 | (8 << 8)), ErrorCode::BadRequest),
+            (sqlite(5), ErrorCode::Conflict),
+            (sqlite(6), ErrorCode::Conflict),
+            (sqlite(10 | (12 << 8)), ErrorCode::Unavailable),
+            (sqlite(14), ErrorCode::Unavailable),
+            (sqlite(15), ErrorCode::Unavailable),
+            (sqlite(2), ErrorCode::Internal),
+            (sqlite(11), ErrorCode::Internal),
+            (sqlite(26), ErrorCode::Internal),
+            (
+                seq(SequencerError::Store(StoreError::Transient(s()))),
+                ErrorCode::Unavailable,
+            ),
+            (
+                seq(SequencerError::Store(StoreError::Permanent(s()))),
+                ErrorCode::Internal,
+            ),
+            (
+                seq(SequencerError::Ltx(crate::ltx::LtxError::InvalidPageSize(
+                    3,
+                ))),
+                ErrorCode::Internal,
+            ),
+            (
+                seq(SequencerError::InvalidBranch(s())),
+                ErrorCode::BadRequest,
+            ),
+            (
+                seq(SequencerError::BranchNotFound(s())),
+                ErrorCode::NotFound,
+            ),
+            (
+                seq(SequencerError::BranchAlreadyExists(s())),
+                ErrorCode::BadRequest,
+            ),
+            (
+                seq(SequencerError::ProtectedBranch(s())),
+                ErrorCode::BadRequest,
+            ),
+            (
+                seq(SequencerError::LeaseHeldByOther {
+                    branch: s(),
+                    holder: s(),
+                    epoch: 1,
+                    expires_at_ms: 1,
+                }),
+                ErrorCode::NotLeader,
+            ),
+            (
+                seq(SequencerError::Fenced {
+                    branch: s(),
+                    local_epoch: 1,
+                    remote_epoch: 2,
+                }),
+                ErrorCode::NotLeader,
+            ),
+            (seq(SequencerError::CasConflict(s())), ErrorCode::Conflict),
+            (
+                seq(SequencerError::GcRaceDetected(s())),
+                ErrorCode::Conflict,
+            ),
+            (
+                seq(SequencerError::CorruptMetadata(s())),
+                ErrorCode::Internal,
+            ),
+            (
+                seq(SequencerError::PageSizeMismatch {
+                    manifest: 4096,
+                    configured: 8192,
+                }),
+                ErrorCode::Internal,
+            ),
+            (EngineError::SchemaConflict(s()), ErrorCode::BadRequest),
+            (
+                EngineError::StaleRead {
+                    required_txid: 2,
+                    actual_txid: 1,
+                },
+                ErrorCode::StaleRead,
+            ),
+            (EngineError::InvalidArgument(s()), ErrorCode::BadRequest),
+        ];
+
+        // Fails to compile when a variant is added, until the table covers it.
+        fn variant(e: &EngineError) -> &'static str {
+            match e {
+                EngineError::Sqlite { .. } => "Sqlite",
+                EngineError::Sequencer(s) => match s {
+                    SequencerError::Store(_) => "Store",
+                    SequencerError::Ltx(_) => "Ltx",
+                    SequencerError::InvalidBranch(_) => "InvalidBranch",
+                    SequencerError::BranchNotFound(_) => "BranchNotFound",
+                    SequencerError::BranchAlreadyExists(_) => "BranchAlreadyExists",
+                    SequencerError::ProtectedBranch(_) => "ProtectedBranch",
+                    SequencerError::LeaseHeldByOther { .. } => "LeaseHeldByOther",
+                    SequencerError::Fenced { .. } => "Fenced",
+                    SequencerError::CasConflict(_) => "CasConflict",
+                    SequencerError::GcRaceDetected(_) => "GcRaceDetected",
+                    SequencerError::CorruptMetadata(_) => "CorruptMetadata",
+                    SequencerError::PageSizeMismatch { .. } => "PageSizeMismatch",
+                },
+                EngineError::SchemaConflict(_) => "SchemaConflict",
+                EngineError::StaleRead { .. } => "StaleRead",
+                EngineError::InvalidArgument(_) => "InvalidArgument",
+            }
+        }
+        let covered: std::collections::BTreeSet<_> =
+            cases.iter().map(|(e, _)| variant(e)).collect();
+        assert_eq!(covered.len(), 16, "{covered:?}");
+
+        for (err, want) in &cases {
+            assert_eq!(ErrorCode::for_engine_error(err), *want, "{err:?}");
+        }
     }
 
     #[test]

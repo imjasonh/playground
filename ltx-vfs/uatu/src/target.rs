@@ -54,6 +54,12 @@ const QUIET_RECOVERY_MS: i64 = 2 * DEFAULT_OP_DEADLINE_MS;
 /// Ids that the default workload's write batches draw from.
 const ROW_IDS: usize = 90;
 
+/// The first `orders` id of the rows that keyed requests upsert. No other op writes them.
+const KEYED_ROW_BASE: i64 = 10_000;
+
+/// How many recent idempotency keys the workload sends again.
+const KEYS_TO_RESEND: usize = 6;
+
 type RowSnapshot = Vec<(i64, i64)>;
 
 /// Per-operation metadata tracked by the harness alongside each Wasm guest execution.
@@ -73,6 +79,8 @@ pub struct OpMeta {
     pub deploy_base_head: Option<String>,
     /// The head that the deploy's latest commit to its target made.
     pub deploy_last_head: Option<String>,
+    /// How many reverts of `main` had committed when this op started.
+    pub reverts_at_spawn: u64,
 }
 
 /// Fault-free read-only view over [`SimR2`] used by the host oracle to run
@@ -229,6 +237,18 @@ pub struct LtxVfsTarget {
     /// Whether most generated ops walk a feature branch through branch, DDL, and deploy, so a
     /// short run reaches deploys that the general mix rarely does.
     pub deploy_focus: bool,
+    /// Whether most generated ops are keyed requests, many of them sent again.
+    pub keyed_focus: bool,
+    /// The `orders` id of each idempotency key that a keyed request has used.
+    pub keyed_ids: BTreeMap<String, i64>,
+    /// The latest keys, which later keyed requests send again, as a client whose response
+    /// was lost does, sometimes while the first request is still in flight.
+    pub keys_to_resend: Vec<String>,
+    /// The first transaction ID that a request with each key returned, and how many reverts
+    /// of `main` had committed when that request started.
+    pub keyed_first_txid: BTreeMap<String, (u64, u64)>,
+    /// How many reverts of `main` have committed. A revert takes idempotency records with it.
+    pub main_reverts: u64,
 }
 
 /// One row of `sqlite_schema`: `(type, name, tbl_name)`.
@@ -237,7 +257,13 @@ pub type SchemaEntry = (String, String, String);
 /// Whether `entry` belongs to a deploy in progress: a shadow table, a sync trigger, or an
 /// index that SQLite made for one.
 fn is_deploy_artifact(entry: &SchemaEntry) -> bool {
-    entry.1.starts_with("_ltx_") || entry.2.starts_with("_ltx_")
+    !is_idempotency_record(entry) && (entry.1.starts_with("_ltx_") || entry.2.starts_with("_ltx_"))
+}
+
+/// Whether `entry` is the table of idempotency keys, or its index, which the first keyed
+/// write on a branch creates.
+fn is_idempotency_record(entry: &SchemaEntry) -> bool {
+    entry.2 == "_ltx_idempotency"
 }
 
 /// The schema objects of `entry`s that a deploy leaves in place: everything but
@@ -245,7 +271,9 @@ fn is_deploy_artifact(entry: &SchemaEntry) -> bool {
 fn user_objects(entries: &[SchemaEntry]) -> Vec<&SchemaEntry> {
     entries
         .iter()
-        .filter(|e| !is_deploy_artifact(e) && !e.1.starts_with("sqlite_"))
+        .filter(|e| {
+            !is_deploy_artifact(e) && !is_idempotency_record(e) && !e.1.starts_with("sqlite_")
+        })
         .collect()
 }
 
@@ -298,6 +326,11 @@ impl LtxVfsTarget {
             overlapped_deploys: BTreeSet::new(),
             schema_by_manifest: BTreeMap::new(),
             deploy_focus: false,
+            keyed_focus: false,
+            keyed_ids: BTreeMap::new(),
+            keys_to_resend: Vec::new(),
+            keyed_first_txid: BTreeMap::new(),
+            main_reverts: 0,
         }
     }
 
@@ -305,6 +338,14 @@ impl LtxVfsTarget {
     pub fn deploy_focused(faults: R2FaultConfig) -> Self {
         Self {
             deploy_focus: true,
+            ..Self::new(faults)
+        }
+    }
+
+    /// A target that spends most ops on keyed requests, half of which send a recent key again.
+    pub fn keyed_focused(faults: R2FaultConfig) -> Self {
+        Self {
+            keyed_focus: true,
             ..Self::new(faults)
         }
     }
@@ -385,6 +426,23 @@ impl LtxVfsTarget {
             }
         }
         ops
+    }
+
+    /// Draws a keyed request: a new key, or a recent one sent again.
+    fn keyed_request_op(&mut self, choices: &mut Choices) -> GuestOp {
+        if !self.keys_to_resend.is_empty() && choices.chance(500, 1000) {
+            let key = self.keys_to_resend[choices.gen_range(self.keys_to_resend.len())].clone();
+            let id = self.keyed_ids[&key];
+            return GuestOp::KeyedRequest { key, id };
+        }
+        let id = KEYED_ROW_BASE + self.keyed_ids.len() as i64;
+        let key = format!("k{id}");
+        self.keyed_ids.insert(key.clone(), id);
+        self.keys_to_resend.push(key.clone());
+        if self.keys_to_resend.len() > KEYS_TO_RESEND {
+            self.keys_to_resend.remove(0);
+        }
+        GuestOp::KeyedRequest { key, id }
     }
 
     /// Draws one client request: a few statements, mixing row changes with transaction
@@ -769,6 +827,26 @@ impl LtxVfsTarget {
             }
         }
 
+        // A keyed request inserts its row with amount 0 and adds 1 each time it applies again.
+        let reapplied: Vec<&(i64, i64)> = rows
+            .iter()
+            .filter(|(id, amount)| *id >= KEYED_ROW_BASE && *amount != 0)
+            .collect();
+        ledger.always(
+            "keyed_request_applies_at_most_once",
+            reapplied.is_empty(),
+            step,
+            || {
+                format!(
+                    "branch '{}' at {} has keyed rows that applied more than once: {reapplied:?}",
+                    bref.branch, bref.head_manifest
+                )
+            },
+        );
+        if matches!(meta.op, GuestOp::RevertDeploy { .. }) && bref.branch == "main" {
+            self.main_reverts += 1;
+        }
+
         let mut objects: Vec<SchemaEntry> = Vec::new();
         if manifest.db_size_pages > 0 {
             if let Ok(qr) = verifier.execute_sync(
@@ -897,11 +975,15 @@ impl Target for LtxVfsTarget {
             }
         } else if let Some(op) = self.deploy_focus_op(choices) {
             op
+        } else if self.keyed_focus && choices.chance(600, 1000) {
+            self.keyed_request_op(choices)
         } else if choices.chance(200, 1000) {
             self.request_op(choices)
         } else {
             let roll = choices.gen_range(100);
-            if roll < 34 {
+            if roll < 34 && choices.chance(300, 1000) {
+                self.keyed_request_op(choices)
+            } else if roll < 34 {
                 // Group-committed OLTP write batch on `main` or an existing feature branch.
                 let branch = if choices.chance(750, 1000) {
                     "main".to_string()
@@ -1031,6 +1113,7 @@ impl Target for LtxVfsTarget {
                 faults_at_spawn,
                 deploy_base_head: None,
                 deploy_last_head: None,
+                reverts_at_spawn: self.main_reverts,
             },
             label,
         )
@@ -1048,6 +1131,13 @@ impl Target for LtxVfsTarget {
         }
         if active_metas.len() >= 2 {
             ledger.sometimes("concurrent_multi_isolate_ops", true);
+        }
+        let mut keys_in_flight = BTreeSet::new();
+        let duplicate_in_flight = active_metas.iter().any(
+            |m| matches!(&m.op, GuestOp::KeyedRequest { key, .. } if !keys_in_flight.insert(key)),
+        );
+        if duplicate_in_flight {
+            ledger.sometimes("concurrent_duplicate_keyed_requests", true);
         }
         self.open_deploys = active_metas
             .iter()
@@ -1264,6 +1354,44 @@ impl Target for LtxVfsTarget {
                     ledger.discharge(WRITE_COMMITS_AFTER_QUIET, "main");
                 }
                 format!("write_ok({branch}, txid={tip_txid}, coalesced={coalesced_pages})")
+            }
+            GuestResult::KeyedRequestDone {
+                key,
+                txid,
+                error,
+                active_borrows,
+            } => {
+                ledger.always(
+                    "zero_xfetch_borrow_leaks",
+                    active_borrows == 0,
+                    ctx.step,
+                    || format!("leaked {active_borrows} xFetch borrows after KeyedRequestDone"),
+                );
+                let Some(txid) = txid else {
+                    return format!("keyed_err({key}, {})", error.unwrap_or_default());
+                };
+                ledger.sometimes("keyed_request_committed", true);
+                // A revert of `main` can drop the key's record, and then the key runs again.
+                let reverts = self.main_reverts;
+                let reverted = |since: u64| since != reverts;
+                match self.keyed_first_txid.get(&key).copied() {
+                    Some((first, since))
+                        if !reverted(since) && !reverted(meta.reverts_at_spawn) =>
+                    {
+                        ledger.always(
+                            "keyed_retry_returns_first_txid",
+                            txid == first,
+                            ctx.step,
+                            || format!("key {key} first returned txid={first}, then txid={txid}"),
+                        );
+                        ledger.sometimes("keyed_retry_replayed", true);
+                    }
+                    _ => {
+                        self.keyed_first_txid
+                            .insert(key.clone(), (txid, meta.reverts_at_spawn));
+                    }
+                }
+                format!("keyed_ok({key}, txid={txid})")
             }
             GuestResult::RequestDone {
                 branch,
@@ -1669,6 +1797,7 @@ fn op_label(op: &GuestOp) -> String {
         GuestOp::DeployBranch { source, target, .. } => format!("deploy({source}->{target})"),
         GuestOp::RevertDeploy { target } => format!("revert({target})"),
         GuestOp::Request { branch, sql } => format!("request({branch}, {} bytes)", sql.len()),
+        GuestOp::KeyedRequest { key, .. } => format!("keyed_request({key})"),
         GuestOp::CompactAndGc { branch, run_gc } => format!("maint({branch}, gc={run_gc})"),
     }
 }

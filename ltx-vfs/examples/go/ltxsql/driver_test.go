@@ -57,6 +57,44 @@ func TestRetriesRetryableErrorsAndSendsMinTxID(t *testing.T) {
 	}
 }
 
+func TestRetriesALostResponseWithTheSameIdempotencyKey(t *testing.T) {
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req queryRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		keys = append(keys, req.IdempotencyKey)
+		if len(keys) == 1 {
+			// The write ran, but the response never arrives.
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set(txIDHeader, "9")
+		_, _ = w.Write([]byte(`{"columns":[],"rows":[],"changes":1,"txid":9,"branch":"main"}`))
+	}))
+	defer srv.Close()
+
+	db, err := sql.Open("ltx", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for range 2 {
+		if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(keys) != 3 || keys[0] == "" || keys[0] != keys[1] || keys[1] == keys[2] {
+		t.Errorf("idempotency keys = %q, want one key for both attempts of the first statement and another for the second", keys)
+	}
+}
+
 func TestDoesNotRetryOtherErrors(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

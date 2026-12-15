@@ -145,6 +145,7 @@ mod tests {
             "request_leaves_pragmas_unchanged",
             "request_read_matches_linearizable_snapshot",
             "acked_request_durable_in_r2",
+            "keyed_request_applies_at_most_once",
         ] {
             assert!(
                 report.ledger.always.get(property).is_some_and(|c| c.0 > 0),
@@ -212,6 +213,52 @@ mod tests {
             assert!(
                 *report.ledger.sometimes.get(point).unwrap_or(&0) > 0,
                 "expected deploys to reach {point}"
+            );
+        }
+    }
+
+    /// Sends keyed requests to `main` while instances crash, and sends recent keys again, as a
+    /// client whose response was lost does, sometimes while the first request is in flight.
+    /// Every committed head must show each keyed row applied once, and a retry must get the
+    /// first request's transaction ID.
+    #[test]
+    fn a_retried_keyed_request_applies_once() {
+        let engine = load_engine().expect("build/load ltx-vfs guest wasm");
+        let cfg = ExploreConfig {
+            root_seed: 13,
+            branches: 12,
+            steps_per_branch: 120,
+            max_corpus: 16,
+            sim: SimConfig::request_scoped(3),
+            quiet_ticks: 18,
+            max_drain_ticks: 2_000,
+            stop_on_first_violation: false,
+        };
+        let target = LtxVfsTarget::keyed_focused(R2FaultConfig::none());
+        let report = explore(&engine, &target, &cfg).expect("explore");
+
+        assert!(
+            report.findings.is_empty(),
+            "expected zero invariant violations, got {:?}",
+            report.findings
+        );
+        for property in [
+            "keyed_request_applies_at_most_once",
+            "keyed_retry_returns_first_txid",
+        ] {
+            assert!(
+                report.ledger.always.get(property).is_some_and(|c| c.0 > 0),
+                "expected keyed requests to check {property}"
+            );
+        }
+        for point in [
+            "keyed_request_committed",
+            "keyed_retry_replayed",
+            "concurrent_duplicate_keyed_requests",
+        ] {
+            assert!(
+                *report.ledger.sometimes.get(point).unwrap_or(&0) > 0,
+                "expected keyed requests to reach {point}"
             );
         }
     }

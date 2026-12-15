@@ -29,10 +29,8 @@ use crate::protocol::QUERY_PATH;
 use crate::sequencer::read_metadata;
 use crate::sequencer::DbKeys;
 use crate::sequencer::NodeConfig;
-use crate::sequencer::SequencerError;
 use crate::store::AsyncObjectStore;
 use crate::store::BoxFuture;
-use crate::store::StoreError;
 use crate::workers::lock::LocalMutex;
 use std::fmt;
 
@@ -245,7 +243,14 @@ impl EdgeNode {
         let mut db = self.db.lock().await;
         let min_txid = (min_txid > 0).then_some(min_txid);
         match db
-            .execute_standalone_async(store, Some(query.branch()), min_txid, &query.sql, now_ms)
+            .execute_standalone_keyed_async(
+                store,
+                Some(query.branch()),
+                min_txid,
+                &query.sql,
+                query.idempotency_key.as_deref(),
+                now_ms,
+            )
             .await
         {
             Ok(result) => {
@@ -286,45 +291,12 @@ impl EdgeNode {
     }
 }
 
-fn error_code(e: &EngineError) -> ErrorCode {
-    const SQLITE_BUSY: i32 = 5;
-    const SQLITE_LOCKED: i32 = 6;
-    const SQLITE_IOERR: i32 = 10;
-    match e {
-        EngineError::Sqlite { code, .. } => match code & 0xff {
-            SQLITE_BUSY | SQLITE_LOCKED => ErrorCode::Conflict,
-            SQLITE_IOERR => ErrorCode::Unavailable,
-            _ => ErrorCode::BadRequest,
-        },
-        EngineError::Sequencer(s) => match s {
-            SequencerError::Store(StoreError::Transient(_)) => ErrorCode::Unavailable,
-            SequencerError::Store(StoreError::Permanent(_)) => ErrorCode::Internal,
-            SequencerError::Ltx(_)
-            | SequencerError::CorruptMetadata(_)
-            | SequencerError::PageSizeMismatch { .. } => ErrorCode::Internal,
-            SequencerError::InvalidBranch(_)
-            | SequencerError::BranchAlreadyExists(_)
-            | SequencerError::ProtectedBranch(_) => ErrorCode::BadRequest,
-            SequencerError::BranchNotFound(_) => ErrorCode::NotFound,
-            SequencerError::LeaseHeldByOther { .. } | SequencerError::Fenced { .. } => {
-                ErrorCode::NotLeader
-            }
-            SequencerError::CasConflict(_) | SequencerError::GcRaceDetected(_) => {
-                ErrorCode::Conflict
-            }
-        },
-        EngineError::SchemaConflict(_) => ErrorCode::Conflict,
-        EngineError::StaleRead { .. } => ErrorCode::StaleRead,
-        EngineError::InvalidArgument(_) => ErrorCode::BadRequest,
-    }
-}
-
 fn engine_error(e: EngineError) -> EdgeResponse {
     let txid = match &e {
         EngineError::StaleRead { actual_txid, .. } => Some(*actual_txid),
         _ => None,
     };
-    EdgeResponse::error(error_code(&e), e.to_string(), txid)
+    EdgeResponse::error(ErrorCode::for_engine_error(&e), e.to_string(), txid)
 }
 
 #[cfg(test)]
@@ -370,6 +342,7 @@ mod tests {
         sequencer: Option<&'n EdgeNode>,
         now_ms: Cell<i64>,
         sent: RefCell<Vec<(ForwardTarget, ForwardRequest)>>,
+        lose_next_response: Cell<bool>,
     }
 
     impl<'n> Router<'n> {
@@ -380,14 +353,26 @@ mod tests {
                 sequencer: None,
                 now_ms: Cell::new(1_000),
                 sent: RefCell::default(),
+                lose_next_response: Cell::new(false),
             }
         }
 
         fn send(&self, to: &EdgeNode, sql: &str, min_txid: Option<u64>) -> EdgeResponse {
+            self.send_keyed(to, sql, min_txid, None)
+        }
+
+        fn send_keyed(
+            &self,
+            to: &EdgeNode,
+            sql: &str,
+            min_txid: Option<u64>,
+            idempotency_key: Option<&str>,
+        ) -> EdgeResponse {
             let req = EdgeRequest {
                 body: serde_json::to_vec(&QueryRequest {
                     sql: sql.to_string(),
                     branch: None,
+                    idempotency_key: idempotency_key.map(str::to_string),
                 })
                 .unwrap(),
                 min_txid: min_txid.map(|t| t.to_string()),
@@ -423,9 +408,13 @@ mod tests {
                     forwarded_by: Some(request.forwarded_by),
                     traceparent: Some(request.traceparent),
                 };
-                Ok(to
+                let response = to
                     .handle(self.store, self, req, self.now_ms.get(), [9; 24])
-                    .await)
+                    .await;
+                if self.lose_next_response.replace(false) {
+                    return Err("connection reset".to_string());
+                }
+                Ok(response)
             })
         }
     }
@@ -554,6 +543,28 @@ mod tests {
     }
 
     #[test]
+    fn a_write_whose_response_was_lost_applies_once_when_retried() {
+        let store = store();
+        let edge = node("edge-1", None, WriteRoute::Sequencer);
+        let seq = node("seq-tenant", None, WriteRoute::Lease);
+        let mut router = Router::new(&store);
+        router.sequencer = Some(&seq);
+        ok(&router.send(&edge, "CREATE TABLE t (x)", None));
+
+        let insert = "INSERT INTO t VALUES (1)";
+        router.lose_next_response.set(true);
+        let lost = router.send_keyed(&edge, insert, None, Some("req-1"));
+        assert_eq!(err(&lost).code, ErrorCode::Unavailable);
+        let retried = ok(&router.send_keyed(&edge, insert, None, Some("req-1")));
+        let again = ok(&router.send_keyed(&edge, insert, None, Some("req-1")));
+        assert_eq!(again.txid, retried.txid);
+        assert_eq!(again.changes, 1);
+
+        let read = ok(&router.send(&edge, "SELECT count(*) FROM t", Some(retried.txid)));
+        assert_eq!(read.rows, vec![vec![WireValue(SqlValue::Integer(1))]]);
+    }
+
+    #[test]
     fn refuses_loops_bad_requests_and_unreachable_leaders() {
         let store = store();
         let a = node("node-a", Some("https://a.test"), WriteRoute::Lease);
@@ -611,56 +622,6 @@ mod tests {
             body.message
         );
         assert_eq!(router.sent.borrow()[0].1.forwarded_by, "node-b");
-    }
-
-    #[test]
-    fn engine_errors_map_to_protocol_codes() {
-        let cases = [
-            (
-                EngineError::Sqlite {
-                    code: 1,
-                    message: "syntax".into(),
-                },
-                ErrorCode::BadRequest,
-            ),
-            (
-                EngineError::Sqlite {
-                    code: 5 | (1 << 8),
-                    message: "busy".into(),
-                },
-                ErrorCode::Conflict,
-            ),
-            (
-                EngineError::Sequencer(SequencerError::Store(StoreError::Transient("x".into()))),
-                ErrorCode::Unavailable,
-            ),
-            (
-                EngineError::Sequencer(SequencerError::BranchNotFound("x".into())),
-                ErrorCode::NotFound,
-            ),
-            (
-                EngineError::Sequencer(SequencerError::Fenced {
-                    branch: "main".into(),
-                    local_epoch: 1,
-                    remote_epoch: 2,
-                }),
-                ErrorCode::NotLeader,
-            ),
-            (
-                EngineError::Sequencer(SequencerError::CasConflict("x".into())),
-                ErrorCode::Conflict,
-            ),
-            (
-                EngineError::StaleRead {
-                    required_txid: 2,
-                    actual_txid: 1,
-                },
-                ErrorCode::StaleRead,
-            ),
-        ];
-        for (e, want) in cases {
-            assert_eq!(error_code(&e), want, "{e}");
-        }
     }
 
     #[test]

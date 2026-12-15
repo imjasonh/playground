@@ -16,11 +16,16 @@
 //
 // The protocol has no bound parameters either, so the driver writes each ?
 // argument into the statement as a quoted literal.
+//
+// Each statement carries a random idempotency key, and every retry of it sends
+// the same key. A write whose response was lost therefore applies once, and the
+// retry returns the first response, as long as it comes within 24 hours.
 package ltxsql
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -65,6 +70,7 @@ func (e *Error) Error() string {
 
 // Retryable reports whether sending the same request again can succeed, which
 // is true for the codes that the protocol marks as retryable.
+// A request that failed before a response arrived is retried too.
 func (e *Error) Retryable() bool {
 	switch e.Code {
 	case "stale_read", "not_leader", "conflict", "unavailable":
@@ -164,9 +170,17 @@ func (result) LastInsertId() (int64, error) {
 func (r result) RowsAffected() (int64, error) { return r.changes, nil }
 
 type queryRequest struct {
-	SQL    string `json:"sql"`
-	Branch string `json:"branch"`
+	SQL            string `json:"sql"`
+	Branch         string `json:"branch"`
+	IdempotencyKey string `json:"idempotency_key"`
 }
+
+// transportError is a request that failed before a response arrived. The
+// server may have run it, so only a request with an idempotency key retries.
+type transportError struct{ err error }
+
+func (e *transportError) Error() string { return "ltxsql: " + e.err.Error() }
+func (e *transportError) Unwrap() error { return e.err }
 
 type queryResponse struct {
 	Columns []string            `json:"columns"`
@@ -179,22 +193,22 @@ type errorResponse struct {
 	Message string `json:"message"`
 }
 
-// query sends the statement and, for a retryable error, sends it again with
-// exponential backoff until the attempts run out or ctx ends.
+// query sends the statement and, for a retryable error or a lost response,
+// sends it again with the same idempotency key and exponential backoff until
+// the attempts run out or ctx ends.
 func (c *connector) query(ctx context.Context, query string, args []driver.NamedValue) (*queryResponse, error) {
 	statement, err := interpolate(query, args)
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(queryRequest{SQL: statement, Branch: c.branch})
+	body, err := json.Marshal(queryRequest{SQL: statement, Branch: c.branch, IdempotencyKey: rand.Text()})
 	if err != nil {
 		return nil, err
 	}
 	delay := firstRetryDelay
 	for attempt := 1; ; attempt++ {
 		resp, err := c.post(ctx, body)
-		var qerr *Error
-		if err == nil || !errors.As(err, &qerr) || !qerr.Retryable() || attempt >= c.retries {
+		if err == nil || !retryable(ctx, err) || attempt >= c.retries {
 			return resp, err
 		}
 		timer := time.NewTimer(delay)
@@ -208,6 +222,15 @@ func (c *connector) query(ctx context.Context, query string, args []driver.Named
 	}
 }
 
+func retryable(ctx context.Context, err error) bool {
+	var qerr *Error
+	if errors.As(err, &qerr) {
+		return qerr.Retryable()
+	}
+	var terr *transportError
+	return errors.As(err, &terr) && ctx.Err() == nil
+}
+
 func (c *connector) post(ctx context.Context, body []byte) (*queryResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -219,12 +242,12 @@ func (c *connector) post(ctx context.Context, body []byte) (*queryResponse, erro
 	}
 	res, err := c.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("ltxsql: %w", err)
+		return nil, &transportError{err: err}
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, fmt.Errorf("ltxsql: read response: %w", err)
+		return nil, &transportError{err: fmt.Errorf("read response: %w", err)}
 	}
 	if res.StatusCode != http.StatusOK {
 		var e errorResponse

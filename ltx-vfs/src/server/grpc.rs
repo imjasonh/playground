@@ -43,6 +43,8 @@ pub mod proto {
         pub sql: String,
         #[prost(string, optional, tag = "2")]
         pub branch: Option<String>,
+        #[prost(string, optional, tag = "3")]
+        pub idempotency_key: Option<String>,
     }
 
     /// A SQL value. A value with no `kind` is `NULL`.
@@ -191,6 +193,7 @@ impl UnaryService<proto::QueryRequest> for QueryMethod {
             let query = protocol::QueryRequest {
                 sql: message.sql,
                 branch: message.branch,
+                idempotency_key: message.idempotency_key,
             };
             let response = service.query(query, header).await.map_err(failure_status)?;
             let txid = response.txid;

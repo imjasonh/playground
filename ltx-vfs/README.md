@@ -75,7 +75,26 @@ The extension registers seven SQL functions on every connection:
 
 ## HTTP query protocol
 
-`src/protocol.rs` defines how clients, edge forwarders, and the node that holds a branch's writer lease exchange queries. A client sends `POST /v1/query` with `{"sql": "...", "branch": "main"}` and gets back `{"columns", "rows", "changes", "txid", "branch"}`. A failed query returns `{"code", "message"}`, where `code` is one of `bad_request`, `not_found`, `stale_read`, `not_leader`, `loop_detected`, `conflict`, `unavailable`, or `internal`. Each request stands alone. A request can wrap its statements in `BEGIN` and `COMMIT`, but one that ends inside a transaction is rolled back and fails with `bad_request`. The request has no bound parameters, so a client that builds SQL from user input has to quote the values itself.
+`src/protocol.rs` defines how clients, edge forwarders, and the node that holds a branch's writer lease exchange queries. A client sends `POST /v1/query` with `{"sql": "...", "branch": "main", "idempotency_key": "..."}` and gets back `{"columns", "rows", "changes", "txid", "branch"}`. A failed query returns `{"code", "message"}`, where `code` is one of `bad_request`, `not_found`, `stale_read`, `not_leader`, `loop_detected`, `conflict`, `unavailable`, or `internal`. `ErrorCode::for_engine_error` gives every engine error the same code on Workers, the server, and the browser:
+- Another node holding or taking the writer lease is `not_leader`, so the client re-routes.
+- A lost commit race or a busy database is `conflict`.
+- An object store or I/O failure is `unavailable`.
+- Corrupt data or metadata is `internal`.
+- A deploy whose schemas conflict is `bad_request`, because it fails the same way until a branch changes.
+
+Clients retry `stale_read`, `not_leader`, `conflict`, and `unavailable`, and a request whose response never arrived when it carries an idempotency key. Each request stands alone. A request can wrap its statements in `BEGIN` and `COMMIT`, but one that ends inside a transaction is rolled back and fails with `bad_request`. The request has no bound parameters, so a client that builds SQL from user input has to quote the values itself.
+
+### Retries and idempotency keys
+
+A write can commit even when its response never reaches the client, so a retry without more information could apply it twice. `idempotency_key` (optional; 1 to 128 characters from `[A-Za-z0-9._:-]`) makes a retry safe. The node that holds the branch's writer lease records the key and the response in the request's own commit, in the reserved `_ltx_idempotency` table on that branch. A request that commits always has its record, and a request that fails has none. A later request with the same key on the same branch returns the recorded response, `txid` included, and runs nothing. A duplicate that races the first either finds the first's record or loses the commit race and finds the record when it retries, so the request applies once. This holds the same way on the Workers edge, through the sequencer, and on the server on Cloud Run or Lambda, because the lease holder records the key wherever the write runs.
+
+- A key lasts 24 hours from its commit. A request with an expired key runs again. Each write that records a key also prunes up to 64 expired ones.
+- A request that writes nothing records nothing, so read-only requests need no key. Sending one costs a lookup.
+- A keyed request can't end inside a transaction or switch branches with `PRAGMA ltx_branch`; it fails with `bad_request`.
+- A fork copies `_ltx_idempotency` with the rest of the data, but a record answers only requests on the branch that recorded it. Schema extraction, schema-only branches, and deploys skip `_ltx_` tables.
+- Reverting a deploy restores the branch's earlier head, records included, so a request recorded after that head runs again when it's retried.
+
+Generate one random key for each logical request and send the same key on each retry of it. The TypeScript client and the Go driver do this, so they also retry a request whose connection failed. Over gRPC, the key is the `idempotency_key` field of `QueryRequest`.
 
 | Header | Direction | Meaning |
 | --- | --- | --- |
@@ -358,6 +377,8 @@ bash .github/scripts/test-uatu-app.sh ltx-vfs
 The harness also sends client requests the way the HTTP server runs them: a few statements of plain SQL, with transaction control, `SAVEPOINT`, errors, `ATTACH`, temp tables, and pragma changes, on the server's one shared connection. After each request it checks that the connection is outside a transaction, has nothing attached, holds no temp objects, and has its pragmas back at the values a new connection has. It then reads on the same connection and checks that the rows match a snapshot that a commit made durable. Acknowledged changes must also be in object storage. To make the harness catch another kind of leaked state, add it to `SessionState` in `src/engine.rs`.
 
 A second target, `LtxVfsTarget::deploy_focused`, spends most of its operations on feature branches, their DDL, and deploys onto `main`. Some of the DDL rebuilds `orders` with a `UNIQUE` column that the shadow copy can't fill, so those deploys fail. Every commit that a deploy makes to its target must leave the rows of the head it replaced. A deploy that succeeds must leave no `_ltx_*` table, trigger, or index in its last commit. A deploy that its own SQL or plan refused, with no other deploy overlapping and no injected storage fault, must restore the schema it started from and leave none either. A writer on another isolate can take the target's lease while a deploy runs, and the deploy can't commit its cleanup then. The guest calls `remove_deploy_leftovers_async` after each failed deploy, as a server would, and the check skips a deploy whose target moved after its last commit. Leftovers that stay would make a write fail when it breaks a `CHECK` or `NOT NULL` of the new schema, because the sync triggers copy every write into the shadow table, so `ltx_deploy_cleanup` is the way to remove them.
+
+Both targets also send keyed requests: each upserts its own `orders` row on `main` with an idempotency key, inserting it with amount 0 and adding 1 each time it applies again. Half of them send one of the six latest keys again, as a client whose response was lost does, and sometimes the first request with that key is still in flight on another isolate. Every committed head that the oracle reads must show each keyed row at amount 0, and a retry must get the transaction ID that the first request with its key returned, unless a revert of `main` landed in between and took the record with it. A third target, `LtxVfsTarget::keyed_focused`, spends most of its operations on keyed requests while isolates crash.
 
 ## Fuzzing and soak testing
 
