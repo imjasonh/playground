@@ -4,6 +4,8 @@
 
 use crate::auth::HttpMethod;
 use crate::auth::SignableRequest;
+use crate::browser::fetch::FetchTransport;
+use crate::browser::http::HttpTransport;
 use crate::browser::mock_s3::MockS3;
 use crate::browser::opfs::OpfsRangeCache;
 use crate::browser::tier2::RangeCache;
@@ -136,6 +138,9 @@ fn fetch_stub(s3: MockS3) -> Function {
             Some("DELETE") => HttpMethod::Delete,
             other => return Err(format!("unexpected method {other:?}").into()),
         };
+        if get(&init, "cache").as_string().as_deref() != Some("no-store") {
+            return Err("the HTTP cache could answer this request".into());
+        }
         let mut req = SignableRequest::new(method, url.as_string().unwrap());
         let entries = get(&init, "headers").unchecked_into::<Headers>().entries();
         while let Ok(step) = entries.next() {
@@ -171,6 +176,19 @@ fn fetch_stub(s3: MockS3) -> Function {
     Closure::<dyn Fn(JsValue, JsValue) -> Result<JsValue, JsValue>>::new(respond)
         .into_js_value()
         .unchecked_into()
+}
+
+#[wasm_bindgen_test]
+async fn requests_skip_the_http_cache() {
+    let transport = FetchTransport::with_function(fetch_stub(MockS3::new("bucket")));
+    let resp = transport
+        .send(SignableRequest::new(
+            HttpMethod::Get,
+            "http://s3.test/bucket/key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 404);
 }
 
 fn config(s3: &MockS3, db_id: &str, extra: &[(&str, JsValue)]) -> JsValue {

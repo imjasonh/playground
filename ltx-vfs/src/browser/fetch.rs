@@ -17,6 +17,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Headers;
+use web_sys::RequestCache;
 use web_sys::RequestInit;
 use web_sys::Response;
 
@@ -44,6 +45,9 @@ impl FetchTransport {
     async fn send_request(&self, req: SignableRequest) -> Result<HttpResponse, StoreError> {
         let init = RequestInit::new();
         init.set_method(req.method.as_str());
+        // Refs, leases, and manifests change in place, and without
+        // Cache-Control the HTTP cache may still reuse a stale copy.
+        init.set_cache(RequestCache::NoStore);
         let headers = Headers::new().map_err(|e| js_error("Headers", &e))?;
         for (name, value) in &req.headers {
             headers
