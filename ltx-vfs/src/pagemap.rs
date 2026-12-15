@@ -471,20 +471,30 @@ pub struct PrefetchPlan {
 pub struct BatchBuffer {
     page_size: u32,
     db_size_pages: u32,
+    base_head: Option<String>,
     dirty_pages: BTreeMap<u32, Vec<u8>>,
     total_dirty_writes: u64,
     tx_count: u64,
 }
 
 impl BatchBuffer {
-    pub fn new(page_size: u32, db_size_pages: u32) -> Self {
+    /// Starts a batch of pages written against the snapshot whose manifest is
+    /// `base_head`, or against a branch with no commits when it is `None`.
+    pub fn new(page_size: u32, db_size_pages: u32, base_head: Option<String>) -> Self {
         Self {
             page_size,
             db_size_pages,
+            base_head,
             dirty_pages: BTreeMap::new(),
             total_dirty_writes: 0,
             tx_count: 0,
         }
+    }
+
+    /// The manifest of the snapshot that the batch's transactions read. The pages
+    /// are whole page images, so they're only valid on top of that manifest.
+    pub fn base_head(&self) -> Option<&str> {
+        self.base_head.as_deref()
     }
 
     pub fn page_size(&self) -> u32 {
@@ -656,7 +666,7 @@ mod tests {
 
     #[test]
     fn batch_buffer_coalesces_repeated_page_updates() {
-        let mut batch = BatchBuffer::new(4096, 0);
+        let mut batch = BatchBuffer::new(4096, 0, None);
         for i in 0..100u8 {
             batch.write_page(2, &vec![i; 4096]);
             batch.record_tx_committed();

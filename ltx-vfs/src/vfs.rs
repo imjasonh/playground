@@ -262,6 +262,9 @@ struct MainDbFile {
     read_only: bool,
     lock_level: c_int,
     snapshot_pagemap: Arc<PageMap>,
+    /// The manifest that `snapshot_pagemap` was built from. A batch of this file's
+    /// writes commits only while the branch's head is still this manifest.
+    snapshot_head: Option<String>,
     local_batch: Option<BatchBuffer>,
     /// Monotonic offset added to Page 1 `change_counter` and `schema_cookie` on reads
     /// and subtracted on writes so `PRAGMA ltx_branch` invalidates SQLite's pager cleanly.
@@ -290,6 +293,15 @@ fn page1_counters(page: &[u8]) -> Option<(u32, u32)> {
     }
     let field = |off: usize| u32::from_be_bytes(page[off..off + 4].try_into().expect("4 bytes"));
     Some((field(CHANGE_COUNTER_OFFSET), field(SCHEMA_COOKIE_OFFSET)))
+}
+
+/// Returns the page map and head manifest of `state`, which a file keeps as its
+/// snapshot.
+fn snapshot_of(state: &BranchState) -> (Arc<PageMap>, Option<String>) {
+    (
+        Arc::clone(&state.pagemap),
+        state.head_manifest().map(str::to_string),
+    )
 }
 
 impl MainDbFile {
@@ -603,16 +615,18 @@ unsafe extern "C" fn main_write(
     let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
     if ctx.group_commit_mode {
         let init_pages = file.snapshot_pagemap.db_size_pages();
+        let base_head = file.snapshot_head.clone();
         let batch = ctx
             .group_batches
             .entry(file.branch.clone())
-            .or_insert_with(|| BatchBuffer::new(page_size, init_pages));
+            .or_insert_with(|| BatchBuffer::new(page_size, init_pages, base_head));
         batch.write_page(pgno, &clean_page);
     } else {
         let init_pages = file.snapshot_pagemap.db_size_pages();
+        let base_head = file.snapshot_head.clone();
         let batch = file
             .local_batch
-            .get_or_insert_with(|| BatchBuffer::new(page_size, init_pages));
+            .get_or_insert_with(|| BatchBuffer::new(page_size, init_pages, base_head));
         batch.write_page(pgno, &clean_page);
     }
     ffi::SQLITE_OK
@@ -638,16 +652,18 @@ unsafe extern "C" fn main_truncate(
     let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
     if ctx.group_commit_mode {
         let init_pages = file.snapshot_pagemap.db_size_pages();
+        let base_head = file.snapshot_head.clone();
         let batch = ctx
             .group_batches
             .entry(file.branch.clone())
-            .or_insert_with(|| BatchBuffer::new(page_size, init_pages));
+            .or_insert_with(|| BatchBuffer::new(page_size, init_pages, base_head));
         batch.truncate_pages(new_pages);
     } else {
         let init_pages = file.snapshot_pagemap.db_size_pages();
+        let base_head = file.snapshot_head.clone();
         let batch = file
             .local_batch
-            .get_or_insert_with(|| BatchBuffer::new(page_size, init_pages));
+            .get_or_insert_with(|| BatchBuffer::new(page_size, init_pages, base_head));
         batch.truncate_pages(new_pages);
     }
     ffi::SQLITE_OK
@@ -702,7 +718,7 @@ unsafe extern "C" fn main_sync(p_file: *mut ffi::sqlite3_file, _flags: c_int) ->
         now_ms,
     )) {
         Ok(new_state) => {
-            file.snapshot_pagemap = Arc::clone(&new_state.pagemap);
+            (file.snapshot_pagemap, file.snapshot_head) = snapshot_of(&new_state);
             refresh_cached_branch_in_ctx(&mut ctx, new_state);
             ffi::SQLITE_OK
         }
@@ -714,7 +730,7 @@ unsafe extern "C" fn main_sync(p_file: *mut ffi::sqlite3_file, _flags: c_int) ->
                         .resolve_branch(&adapter, &file.branch, None, now_ms),
                 )
             {
-                file.snapshot_pagemap = Arc::clone(&fresh.pagemap);
+                (file.snapshot_pagemap, file.snapshot_head) = snapshot_of(&fresh);
                 refresh_cached_branch_in_ctx(&mut ctx, fresh);
             }
             file.bump_virtual_cookies();
@@ -782,7 +798,7 @@ unsafe extern "C" fn main_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) ->
             }
         }
         if let Some(st) = ctx.branches.get(&(file.branch.clone(), file.snapshot_txid)) {
-            file.snapshot_pagemap = Arc::clone(&st.pagemap);
+            (file.snapshot_pagemap, file.snapshot_head) = snapshot_of(st);
         }
         let changed_externally = Arc::as_ptr(&file.snapshot_pagemap) != prev_ptr;
         drop(ctx);
@@ -909,7 +925,7 @@ unsafe extern "C" fn main_file_control(
                     file.branch = target_branch.to_string();
                     file.snapshot_txid = None;
                     file.read_only = false;
-                    file.snapshot_pagemap = Arc::clone(&st.pagemap);
+                    (file.snapshot_pagemap, file.snapshot_head) = snapshot_of(&st);
                     file.bump_virtual_cookies();
                     // SAFETY: Return new branch name to caller.
                     unsafe {
@@ -1351,13 +1367,15 @@ unsafe extern "C" fn vfs_open(
     };
 
     let read_only = (flags & ffi::SQLITE_OPEN_READONLY) != 0 || snapshot_txid.is_some();
+    let (snapshot_pagemap, snapshot_head) = snapshot_of(&branch_state);
     let main_file = MainDbFile {
         ctx,
         branch,
         snapshot_txid,
         read_only,
         lock_level: ffi::SQLITE_LOCK_NONE,
-        snapshot_pagemap: Arc::clone(&branch_state.pagemap),
+        snapshot_pagemap,
+        snapshot_head,
         local_batch: None,
         virtual_bump: 0,
         max_observed_cookie: 0,

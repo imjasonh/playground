@@ -186,6 +186,16 @@ pub struct BranchState {
     pub pagemap: Arc<PageMap>,
 }
 
+impl BranchState {
+    /// The manifest that the branch's ref names, or `None` for a branch with no
+    /// commits.
+    pub fn head_manifest(&self) -> Option<&str> {
+        self.branch_ref
+            .as_ref()
+            .map(|branch_ref| branch_ref.head_manifest.as_str())
+    }
+}
+
 /// Configuration for a stateless compute node's VFS cache and sequencer.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -522,6 +532,17 @@ impl NodeEngine {
         now_ms: i64,
     ) -> Result<BranchState, SequencerError> {
         let branch = &state.branch;
+        // The ref CAS below only catches a commit that lands after `state` was
+        // read. A commit that landed between the transaction's snapshot and
+        // `state` would have its pages overwritten by this batch's older images.
+        if batch.base_head() != state.head_manifest() {
+            self.metrics.sequencer_manifest_cas_conflicts_total += 1;
+            return Err(SequencerError::CasConflict(format!(
+                "branch '{branch}' moved from {} to {} after the transaction read it",
+                batch.base_head().unwrap_or("no commits"),
+                state.head_manifest().unwrap_or("no commits"),
+            )));
+        }
         let epoch = self
             .ensure_lease(store, branch, state.manifest.epoch, now_ms)
             .await?;

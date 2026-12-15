@@ -640,3 +640,74 @@ fn schema_cookie_stored_after_a_branch_switch_does_not_wrap() {
         );
     }
 }
+
+#[test]
+fn commit_fails_when_the_branch_moved_after_the_transaction_read_it() {
+    let store = Arc::new(MemObjectStore::new());
+    let adapter = SyncAsAsyncStore(&*store);
+    let run = |db: &mut LtxDatabase, sql: &str, now_ms: i64| {
+        poll_immediate(db.execute_async(&adapter, Some("main"), None, sql, now_ms))
+    };
+    let balance = |now_ms: i64| {
+        let mut reader =
+            LtxDatabase::new_sans_io("r.db", make_cfg("node-r", "tenant1", 64), now_ms);
+        let ic = run(&mut reader, "PRAGMA integrity_check;", now_ms).unwrap();
+        assert_eq!(ic.rows[0], vec![SqlValue::Text("ok".to_string())]);
+        run(
+            &mut reader,
+            "SELECT balance FROM accounts WHERE id = 1;",
+            now_ms,
+        )
+        .unwrap()
+        .rows[0][0]
+            .clone()
+    };
+
+    let mut node_a = LtxDatabase::new_sans_io("a.db", make_cfg("node-a", "tenant1", 64), 1_000);
+    run(
+        &mut node_a,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
+         INSERT INTO accounts VALUES (1, 10);",
+        1_000,
+    )
+    .unwrap();
+
+    // Node A reads the balance in a transaction that it leaves open.
+    run(
+        &mut node_a,
+        "BEGIN IMMEDIATE; UPDATE accounts SET balance = balance + 1 WHERE id = 1;",
+        1_000,
+    )
+    .unwrap();
+
+    // Node A's lease expires, and node B commits to the branch.
+    let mut node_b = LtxDatabase::new_sans_io("b.db", make_cfg("node-b", "tenant1", 64), 10_000);
+    run(
+        &mut node_b,
+        "UPDATE accounts SET balance = balance + 100 WHERE id = 1;",
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(balance(10_000), SqlValue::Integer(110));
+
+    // Node A's pages come from the snapshot before node B's commit. Committing them
+    // on top of node B's would undo that commit.
+    let stale = run(&mut node_a, "COMMIT;", 20_000);
+    assert!(
+        matches!(
+            stale,
+            Err(EngineError::Sequencer(SequencerError::CasConflict(_)))
+        ),
+        "a commit from a stale snapshot didn't conflict: {stale:?}"
+    );
+    assert_eq!(balance(20_000), SqlValue::Integer(110));
+
+    // Node A's next transaction reads node B's commit.
+    run(
+        &mut node_a,
+        "UPDATE accounts SET balance = balance + 1 WHERE id = 1;",
+        20_000,
+    )
+    .unwrap();
+    assert_eq!(balance(20_000), SqlValue::Integer(111));
+}
