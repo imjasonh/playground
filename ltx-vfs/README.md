@@ -107,4 +107,43 @@ To run the deterministic multi-isolate Wasm simulation and fault-injection explo
 bash .github/scripts/test-uatu-app.sh ltx-vfs
 ```
 
+## Fuzzing and soak testing
+
+Three test suites go past the unit and integration tests: coverage-guided fuzzing of the decoders, a differential suite for schema deploys, and a deterministic simulation soak at production scale. CI runs only the differential suite with `cargo test`; run the other two by hand after a change to the code they cover.
+
+### Decoder fuzzing
+
+`fuzz/` holds two [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets. `ltx_segment` decodes LTX v2 segments and the index tails that a cold reader fetches, and `metadata` decodes the checksummed metadata envelopes and their JSON documents. Each target recomputes checksums on some inputs, so mutations reach the structural checks behind them, and checks that anything it decodes encodes back the same. `fuzz/seed.sh` writes the committed seeds in `fuzz/seeds/` from small SQLite databases.
+
+To fuzz both targets for five minutes each, run the following command from `ltx-vfs/`:
+
+```bash
+FUZZ_SECONDS=300 fuzz/run.sh
+```
+
+`run.sh` uses the nightly toolchain in `FUZZ_TOOLCHAIN` (default `nightly-2026-11-09`). It fails when a target finds an input that panics, runs for more than 10 seconds, or allocates more than 256 MB at once, and saves that input in `fuzz/artifacts/`. Pass target names to fuzz only those.
+
+### Differential deploy suite
+
+`tests/ddl_differential.rs` runs 275 schema migrations through `ltx_deploy_diff` and `ltx_deploy_branch`, and checks each against plain SQLite. A case forks `feat` from `main`, migrates `feat`, changes `main` and writes live rows on it, and then deploys `feat` onto `main`. Replaying the same migration on a plain SQLite copy of `main` gives the schema and rows the deploy must produce. A conflict that the deploy reports must be one that the replay also hits, and a deploy that fails must leave `main` unchanged.
+
+### Simulation soak
+
+The uatu harness in `uatu/` has a soak scale that CI doesn't run. At soak scale, `main` holds 50,000 rows, 20 writers update it while a branch that rebuilds the table (it drops a column and adds a `CHECK` constraint) deploys through a shadow table in chunks of 10,000 rows, and the deploy is reverted after cutover. The faults are rarer than at CI scale, so a deploy finishes: transient, permanent, and unknown-outcome object store errors, brownouts, bit flips, stale listings, isolate crashes, and clock jumps past the lease. Each check compares `main` with a model of the rows that the writers and the deploy committed.
+
+The soak scale differs from CI scale in three ways that let a deploy run thousands of ticks:
+
+- Every isolate uses the same node ID, so the writer lease moves between isolates without waiting out its TTL. Only a clock jump past the lease bumps the epoch.
+- Reads of large objects are split into 32 KB ranges, and the simulated network carries bodies as base64, because uatu delivers a host call with a fixed fuel budget.
+- Isolates retry reads, listings, unconditional writes, and writes of new segment keys up to three times. They never retry a write that is conditional on an ETag.
+
+To run 100,000 forks in eight parallel jobs and save a recipe for each violation, run the following command from `ltx-vfs/uatu/`:
+
+```bash
+cargo run --release -- soak --jobs 8 --forks 100000 --fork-ticks 200 \
+    --forks-per-checkpoint 24 --db /tmp/soak-db
+```
+
+A trunk runs 40,000 ticks (`--trunk-ticks`) from one seed. Every 1,000 ticks (`--checkpoint`), it takes a snapshot and runs short forks from it, each with its own fault seed. A checkpoint taken while a deploy or a revert is in flight gets `--forks-per-checkpoint` forks, and other checkpoints get a quarter as many. A job peaks at about 2.6 GB of memory. The soak prints each property that a fork violates and the command that replays its recipe. To run the other harness commands, such as `explore` and `replay`, on the soak target, set `LTX_UATU_SOAK=1`.
+
 See [`future-work.md`](future-work.md) for items from issue #938 planned for follow-up pull requests.
