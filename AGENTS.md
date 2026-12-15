@@ -49,6 +49,7 @@ playground/
 ├── life-stl/              # Rust CLI: Game of Life → printable STL (Z = time)
 ├── liquid/                # Go TUI: particle liquid you push and pull with the mouse
 ├── litestream/            # Go: fork of benbjohnson/litestream (git subtree + patches; see PATCHES.md)
+├── ltx-vfs/               # Rust crate, CLI, and loadable SQLite extension: object-storage VFS with CoW branching and online schema promotion (not a Pages app)
 ├── mapvelopes/            # Rust Cloudflare Worker: envelope PDFs with a route map
 ├── tank-commander/        # Rust CLI: Tank Commander balance/fun simulator (skirmish/platoon/combined)
 ├── uatu/                  # Rust: deterministic Wasm hypervisor + explorer; harnesses in <app>/uatu/, Go SDK in uatu/go/, Rust SDK in uatu/rust/
@@ -159,6 +160,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `git-server/` | no | Rust Cloudflare Worker; no `index.html` |
 | `git-fuse/` | no | Rust CLI (FUSE); no `index.html` |
 | `life-stl/` | no | Rust CLI (STL generator); no `index.html` |
+| `ltx-vfs/` | no | Rust crate, CLI, and loadable SQLite extension: object-storage VFS with CoW branching and online schema promotion; no `index.html` |
 | `tank-commander/` | no | Rust CLI (Tank Commander balance/fun simulator); no `index.html` |
 | `uatu/` | no | Rust CLI and library (deterministic Wasm hypervisor and explorer); no `index.html` |
 | `uatu-cf/` | no | Rust library (Cloudflare models for uatu harnesses); no `index.html` |
@@ -1175,6 +1177,7 @@ bundle exec fastlane test
 | `git-server/` | git smart-HTTP server on R2 + Durable Objects — Cloudflare Worker | `cargo test` (incl. real-git integration) + clippy + wasm build |
 | `git-fuse/` | read-only FUSE adapter for git-server (mount commits/refs as files) — CLI, not a Worker | `cargo test` (incl. e2e over real FUSE mounts; skips without `/dev/fuse`) + clippy |
 | `life-stl/` | Conway's Game of Life → 3D-printable STL (Z = time); self-supporting causality braces (default) or breakaway supports | `cargo test` + clippy; the uatu job runs `tests/uatu.rs` (mesh properties) under uatu |
+| `ltx-vfs/` | Object-storage SQLite VFS (`cdylib`, `rlib`, and CLI) over upstream `sqlite3.c`: LTX v2 page segments with CRC64 checksums, 4 KB-aligned `xFetch` / `xUnfetch` Tier 1 S3-FIFO arena and Tier 2 segment cache, ETag CAS writer lease with storage-level epoch fencing, group-commit page coalescing, zero-copy CoW and schema-only branching, and online shadow-table schema promotion (`ltx_deploy_branch`) | `cargo test` + clippy + `wasm32-unknown-unknown` build; the uatu job runs `ltx-vfs/uatu` (multi-node crash, split-brain fencing, bit-flip corruption, and concurrent branch deploy properties) |
 | `tank-commander/` | Monte Carlo simulator for [Tank Commander](https://github.com/imjasonh/tank-commander) — skirmish 1v1, platoon 3v3, combined arms (drama + stalemate metrics) | `cargo test` + clippy |
 | `uatu/` | Deterministic Wasm hypervisor and coverage-guided explorer. Runs many instances of a guest with fuel limits, a virtual clock, edge coverage, and exact snapshots, and checks `always`, `sometimes`, and `eventually` properties. Guests speak a poll ABI or are WASI commands, with host calls through Asyncify (`uatu.call`); `uatu fuzz` fuzzes any WASI program. Every run records its choices, so failures replay, shrink, and go to a failure database. `uatu exec` runs a `GOOS=wasip1` Go test binary (`go test -exec 'uatu exec'`) or a `wasm32-wasip1` libtest binary (Cargo's runner) many times per test, with draws and properties from the Go SDK in `uatu/go` or the Rust SDK in `uatu/rust`, and shrinks the first failing run. Harnesses live in `<app>/uatu/` (`git-server/uatu` and `rails-server/uatu`) | `cargo test` + clippy (WAT fixtures, including a hand-asyncified guest and a guest that draws through `uatu.draw`) |
 | `uatu-cf/` | Library of simulated Cloudflare services for uatu harnesses: an R2 bucket and a KV namespace with fault injection, and Durable Object storage faults | `cargo test` + clippy |

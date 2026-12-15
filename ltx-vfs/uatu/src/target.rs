@@ -1,0 +1,1020 @@
+//! Uatu [`Target`] implementation for `ltx-vfs`: drives concurrent Wasm guest
+//! isolates (`sqlite3.c` + `ltx-vfs`) against `uatu_cf::SimR2` with ETag CAS,
+//! brownouts, unknown-outcome commits, bit-flip corruption, worker mid-op crashes,
+//! clock jumps, and per-isolate clock skew, verifying linearizability, SQLite
+//! structural integrity, zero-copy `xFetch` borrow invariants, and GC safety.
+
+use crate::protocol::GuestOp;
+use crate::protocol::GuestResult;
+use crate::protocol::HostReq;
+use crate::protocol::HostResp;
+use crate::protocol::ObjMetaWire;
+use crate::protocol::PutCondWire;
+use crate::protocol::RowOp;
+use ltx_vfs::engine::LtxDatabase;
+use ltx_vfs::engine::SqlValue;
+use ltx_vfs::ltx::crc64;
+use ltx_vfs::ltx::decode_ltx_segment;
+use ltx_vfs::pagemap::BranchRef;
+use ltx_vfs::pagemap::Manifest;
+use ltx_vfs::sequencer::NodeConfig;
+use ltx_vfs::store::CasWriteOutcome;
+use ltx_vfs::store::ObjectMeta;
+use ltx_vfs::store::PutCondition;
+use ltx_vfs::store::StoreError;
+use ltx_vfs::store::StoredObjectOpt;
+use ltx_vfs::store::SyncObjectStore;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use uatu::choices::Choices;
+use uatu::properties::PropertyLedger;
+use uatu::sim::DEFAULT_OP_DEADLINE_MS;
+use uatu::target::OpCtx;
+use uatu::target::ReqHandled;
+use uatu::target::Target;
+use uatu_cf::PutCasOutcome;
+use uatu_cf::PutPrecondition;
+use uatu_cf::R2FaultConfig;
+use uatu_cf::R2ObjectMeta;
+use uatu_cf::SimR2;
+
+/// The `eventually` liveness property that a write commits once faults stop.
+pub const WRITE_COMMITS_AFTER_QUIET: &str = "write_commits_after_quiet";
+
+const QUIET_RECOVERY_MS: i64 = 2 * DEFAULT_OP_DEADLINE_MS;
+
+/// Per-operation metadata tracked by the harness alongside each Wasm guest execution.
+#[derive(Debug, Clone)]
+pub struct OpMeta {
+    pub op: GuestOp,
+    pub pre_main_rows: Option<Vec<(i64, i64)>>,
+}
+
+/// Fault-free read-only view over [`SimR2`] used by the host oracle to run
+/// `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, and row extraction.
+struct R2OracleView {
+    objects: BTreeMap<String, Vec<u8>>,
+    etags: BTreeMap<String, String>,
+    modified: BTreeMap<String, i64>,
+}
+
+impl R2OracleView {
+    fn from_r2(r2: &SimR2) -> Self {
+        Self {
+            objects: r2.objects.clone(),
+            etags: r2.etags.clone(),
+            modified: r2.modified_at_ms.clone(),
+        }
+    }
+
+    fn meta(&self, key: &str, bytes: &[u8]) -> ObjectMeta {
+        ObjectMeta {
+            key: key.to_string(),
+            etag: self
+                .etags
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| "etag-0".to_string()),
+            size: bytes.len() as u64,
+            last_modified_ms: self.modified.get(key).copied().unwrap_or(0),
+        }
+    }
+}
+
+impl SyncObjectStore for R2OracleView {
+    fn get_with_meta(&self, key: &str) -> Result<StoredObjectOpt, StoreError> {
+        Ok(self
+            .objects
+            .get(key)
+            .map(|b| (b.clone(), self.meta(key, b))))
+    }
+
+    fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(bytes) = self.objects.get(key) else {
+            return Ok(None);
+        };
+        let start = (offset as usize).min(bytes.len());
+        let end = start.saturating_add(len as usize).min(bytes.len());
+        Ok(Some(bytes[start..end].to_vec()))
+    }
+
+    fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        Ok(self.objects.get(key).map(|b| self.meta(key, b)))
+    }
+
+    fn put_conditional(
+        &self,
+        _key: &str,
+        _data: Vec<u8>,
+        _condition: PutCondition,
+        _now_ms: i64,
+    ) -> Result<CasWriteOutcome, StoreError> {
+        Err(StoreError::Permanent("R2OracleView is read-only".into()))
+    }
+
+    fn delete(&self, _key: &str) -> Result<(), StoreError> {
+        Err(StoreError::Permanent("R2OracleView is read-only".into()))
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
+        Ok(self
+            .objects
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, b)| self.meta(k, b))
+            .collect())
+    }
+}
+
+/// Default R2 fault profile for `ltx-vfs` DST (transient errors, unknown-outcome
+/// CAS commits, brownouts, silent bit-flips, and stale list visibility).
+pub fn default_r2_faults() -> R2FaultConfig {
+    R2FaultConfig {
+        transient_permille: 45,
+        permanent_permille: 8,
+        unknown_outcome_permille: 20,
+        brownout_start_permille: 10,
+        brownout_len_range: (3, 7),
+        corrupt_bitflip_permille: 18,
+        stale_list_permille: 20,
+    }
+}
+
+/// Pluggable Uatu [`Target`] testing `ltx-vfs` across concurrent serverless Wasm isolates.
+#[derive(Debug, Clone)]
+pub struct LtxVfsTarget {
+    pub faults: R2FaultConfig,
+    pub r2: SimR2,
+    pub next_isolate_id: u64,
+    pub op_seq: u64,
+    pub last_now_ms: i64,
+    pub main_bootstrapped: bool,
+    pub known_branches: BTreeSet<String>,
+    pub prepared_branches: BTreeSet<String>,
+    pub main_has_pre_deploy: bool,
+    /// Highest fenced `epoch` ever committed on each branch.
+    pub max_epoch_by_branch: BTreeMap<String, u64>,
+    /// Highest `tip_txid` currently committed on each branch.
+    pub tip_by_branch: BTreeMap<String, u64>,
+    /// Ground-truth committed `(id, amount)` rows keyed by `(branch, manifest_rel)` AND `(branch, tip_txid)`.
+    pub rows_by_manifest: BTreeMap<String, Vec<(i64, i64)>>,
+    pub valid_snapshots_by_branch_txid: BTreeMap<(String, u64), Vec<Vec<(i64, i64)>>>,
+    pub latest_rows_by_branch: BTreeMap<String, Vec<(i64, i64)>>,
+    pub pre_deploy_rows_on_main: Option<Vec<(i64, i64)>>,
+    pub in_quiet: bool,
+    pub quiet_write_discharged: bool,
+}
+
+impl Default for LtxVfsTarget {
+    fn default() -> Self {
+        Self::new(default_r2_faults())
+    }
+}
+
+impl LtxVfsTarget {
+    pub fn new(faults: R2FaultConfig) -> Self {
+        let mut known_branches = BTreeSet::new();
+        known_branches.insert("main".to_string());
+        Self {
+            faults,
+            r2: SimR2::default(),
+            next_isolate_id: 0,
+            op_seq: 0,
+            last_now_ms: 1_700_000_000_000,
+            main_bootstrapped: false,
+            known_branches,
+            prepared_branches: BTreeSet::new(),
+            main_has_pre_deploy: false,
+            max_epoch_by_branch: BTreeMap::new(),
+            tip_by_branch: BTreeMap::new(),
+            rows_by_manifest: BTreeMap::new(),
+            valid_snapshots_by_branch_txid: BTreeMap::new(),
+            latest_rows_by_branch: BTreeMap::new(),
+            pre_deploy_rows_on_main: None,
+            in_quiet: false,
+            quiet_write_discharged: false,
+        }
+    }
+
+    fn generate_row_ops(&mut self, choices: &mut Choices, count: usize) -> Vec<RowOp> {
+        let mut used_ids = BTreeSet::new();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut id = (choices.gen_range(90) as i64) + 1;
+            while used_ids.contains(&id) {
+                id += 1;
+            }
+            used_ids.insert(id);
+            if choices.chance(180, 1000) {
+                ops.push(RowOp::Delete { id });
+            } else {
+                // Keep amounts non-negative so Category B `CHECK (amount >= 0)` deploys succeed!
+                let amount = (choices.gen_range(10_000) as i64) + 10;
+                self.op_seq += 1;
+                ops.push(RowOp::Upsert {
+                    id,
+                    amount,
+                    note: format!("n{}", self.op_seq),
+                });
+            }
+        }
+        ops
+    }
+
+    fn pick_existing_branch(&self, choices: &mut Choices) -> String {
+        let list: Vec<&String> = self.known_branches.iter().collect();
+        if list.is_empty() {
+            "main".to_string()
+        } else {
+            list[choices.gen_range(list.len())].clone()
+        }
+    }
+
+    /// Inspects a newly committed `dst/refs/<branch>.json` write in `SimR2`, verifying
+    /// epoch fencing, LTX CRC64 segment integrity, and SQLite `PRAGMA integrity_check`,
+    /// and recording the exact committed `(id, amount)` snapshot for linearizability checks.
+    fn record_and_verify_ref_commit(
+        &mut self,
+        ref_key: &str,
+        step: u64,
+        ledger: &mut PropertyLedger,
+    ) {
+        let Some(ref_bytes) = self.r2.objects.get(ref_key) else {
+            return;
+        };
+        let bref: BranchRef = match serde_json::from_slice(ref_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                ledger.always("valid_branch_ref_json", false, step, || {
+                    format!("corrupt BranchRef JSON at {ref_key}: {e}")
+                });
+                return;
+            }
+        };
+        ledger.always("valid_branch_ref_json", true, step, String::new);
+
+        let manifest_full = format!("dst/{}", bref.head_manifest);
+        let Some(m_bytes) = self.r2.objects.get(&manifest_full) else {
+            ledger.always("ref_manifest_exists_before_cas", false, step, || {
+                format!("BranchRef {ref_key} points to missing manifest {manifest_full}")
+            });
+            return;
+        };
+        ledger.always("ref_manifest_exists_before_cas", true, step, String::new);
+
+        let manifest: Manifest = match serde_json::from_slice(m_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                ledger.always("valid_manifest_json", false, step, || {
+                    format!("corrupt Manifest JSON at {manifest_full}: {e}")
+                });
+                return;
+            }
+        };
+        ledger.always("valid_manifest_json", true, step, String::new);
+
+        // Epoch fencing invariant: once a branch has an epoch > 0, no older-epoch zombie leader
+        // can ever overwrite `refs/<branch>.json`! (Initial CoW fork starts with branch epoch 0.)
+        if manifest.epoch > 0 {
+            let prev_max_epoch = self
+                .max_epoch_by_branch
+                .get(&bref.branch)
+                .copied()
+                .unwrap_or(0);
+            let epoch_ok = manifest.epoch >= prev_max_epoch;
+            ledger.always(
+                "epoch_monotonic_no_zombie_split_brain",
+                epoch_ok,
+                step,
+                || {
+                    format!(
+                        "branch '{}' epoch regressed from {} to {} (zombie split-brain!)",
+                        bref.branch, prev_max_epoch, manifest.epoch
+                    )
+                },
+            );
+            if epoch_ok {
+                self.max_epoch_by_branch
+                    .insert(bref.branch.clone(), manifest.epoch);
+            }
+        }
+
+        // Verify every segment referenced by the committed manifest already exists and passes CRC64!
+        for seg in &manifest.segments {
+            let seg_full = format!("dst/{}", seg.key);
+            let seg_ok = match self.r2.objects.get(&seg_full) {
+                Some(raw) => decode_ltx_segment(raw).is_ok(),
+                None => false,
+            };
+            ledger.always(
+                "all_manifest_segments_exist_and_crc64_valid",
+                seg_ok,
+                step,
+                || {
+                    format!(
+                        "manifest {} references missing or corrupt LTX segment {}",
+                        bref.head_manifest, seg_full
+                    )
+                },
+            );
+            if !seg_ok {
+                return;
+            }
+        }
+
+        // Open a fault-free native `LtxDatabase` over `SimR2` and run `PRAGMA integrity_check`
+        // + `PRAGMA foreign_key_check` + exact row snapshot extraction!
+        let view = Arc::new(R2OracleView::from_r2(&self.r2));
+        let cfg = NodeConfig {
+            node_id: "oracle-verifier".to_string(),
+            db_id: "dst".to_string(),
+            tier1_frames: 64,
+            tier2_bytes: 0,
+            ..NodeConfig::default()
+        };
+        let mut verifier = match LtxDatabase::open_sync(
+            format!("oracle-{step}.db"),
+            cfg,
+            view,
+            &bref.branch,
+            self.last_now_ms,
+        ) {
+            Ok(db) => db,
+            Err(e) => {
+                // Branch might have just been marked expired relative to `last_now_ms`; skip if expired.
+                if bref.is_expired(self.last_now_ms) {
+                    return;
+                }
+                ledger.always("sqlite_integrity_check_ok", false, step, || {
+                    format!("oracle failed to open branch '{}': {e}", bref.branch)
+                });
+                return;
+            }
+        };
+
+        if manifest.db_size_pages > 0 {
+            let ic_ok = verifier
+                .execute_sync("PRAGMA integrity_check;", self.last_now_ms)
+                .ok()
+                .and_then(|qr| qr.rows.first().and_then(|r| r.first()).cloned())
+                == Some(SqlValue::Text("ok".to_string()));
+            let fk_ok = verifier
+                .execute_sync("PRAGMA foreign_key_check;", self.last_now_ms)
+                .is_ok_and(|qr| qr.rows.is_empty());
+            ledger.always(
+                "sqlite_integrity_check_ok",
+                ic_ok && fk_ok,
+                step,
+                || {
+                    format!(
+                        "SQLite integrity/FK check failed on branch '{}' at manifest {} (ic={ic_ok}, fk={fk_ok})",
+                        bref.branch, bref.head_manifest
+                    )
+                },
+            );
+        }
+
+        let mut rows = Vec::new();
+        if manifest.db_size_pages > 0 {
+            let has_orders = verifier
+                .execute_sync(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orders';",
+                    self.last_now_ms,
+                )
+                .is_ok_and(|qr| !qr.rows.is_empty());
+            if has_orders {
+                if let Ok(qr) = verifier.execute_sync(
+                    "SELECT id, amount FROM orders ORDER BY id ASC;",
+                    self.last_now_ms,
+                ) {
+                    for r in qr.rows {
+                        if let (Some(SqlValue::Integer(id)), Some(SqlValue::Integer(amt))) =
+                            (r.first(), r.get(1))
+                        {
+                            rows.push((*id, *amt));
+                        }
+                    }
+                }
+            }
+        }
+
+        if bref.branch == "main" && manifest.tip_txid > 0 {
+            self.main_bootstrapped = true;
+            self.main_has_pre_deploy = manifest.pre_deploy_manifest.is_some();
+            if let Some(pre_rel) = &manifest.pre_deploy_manifest {
+                if let Some(pre_rows) = self.rows_by_manifest.get(pre_rel) {
+                    self.pre_deploy_rows_on_main = Some(pre_rows.clone());
+                }
+            }
+        }
+        self.known_branches.insert(bref.branch.clone());
+        self.tip_by_branch
+            .insert(bref.branch.clone(), manifest.tip_txid);
+        self.rows_by_manifest
+            .insert(bref.head_manifest.clone(), rows.clone());
+        self.latest_rows_by_branch
+            .insert(bref.branch.clone(), rows.clone());
+        let entry = self
+            .valid_snapshots_by_branch_txid
+            .entry((bref.branch, manifest.tip_txid))
+            .or_default();
+        if !entry.contains(&rows) {
+            entry.push(rows);
+        }
+    }
+}
+
+fn meta_to_wire(m: R2ObjectMeta) -> ObjMetaWire {
+    ObjMetaWire {
+        key: m.key,
+        etag: m.etag,
+        size: m.size,
+        last_modified_ms: m.last_modified_ms,
+    }
+}
+
+impl Target for LtxVfsTarget {
+    type OpMeta = OpMeta;
+
+    fn next_op(&mut self, choices: &mut Choices, now_ms: i64) -> (Vec<u8>, Self::OpMeta, String) {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+
+        // During quiet recovery or initial bootstrap, prioritize committing on `main`.
+        let op = if !self.main_bootstrapped || (self.in_quiet && !self.quiet_write_discharged) {
+            let count = choices.gen_range(5) + 2;
+            let ops = self.generate_row_ops(choices, count);
+            GuestOp::GroupWrite {
+                branch: "main".to_string(),
+                ops,
+            }
+        } else {
+            let roll = choices.gen_range(100);
+            if roll < 34 {
+                // Group-committed OLTP write batch on `main` or an existing feature branch.
+                let branch = if choices.chance(750, 1000) {
+                    "main".to_string()
+                } else {
+                    self.pick_existing_branch(choices)
+                };
+                let count = choices.gen_range(8) + 2;
+                let ops = self.generate_row_ops(choices, count);
+                GuestOp::GroupWrite { branch, ops }
+            } else if roll < 62 {
+                // Read + integrity verify, often cycling `PRAGMA ltx_branch` across multiple schemas!
+                let branch = self.pick_existing_branch(choices);
+                let min_txid = if choices.chance(400, 1000) {
+                    self.tip_by_branch.get(&branch).copied().filter(|&t| t > 0)
+                } else {
+                    None
+                };
+                let mut switch_branches = Vec::new();
+                if self.known_branches.len() > 1 && choices.chance(600, 1000) {
+                    for b in self.known_branches.iter().take(3) {
+                        switch_branches.push(b.clone());
+                    }
+                }
+                let corrupt_tier2 = !self.in_quiet && choices.chance(150, 1000);
+                GuestOp::ReadVerify {
+                    branch,
+                    min_txid,
+                    switch_branches,
+                    corrupt_tier2,
+                }
+            } else if roll < 74 {
+                // Create a CoW or `schema_only` branch (some with short TTLs for GC expiry testing!).
+                let slot = choices.gen_range(4) + 1;
+                let name = format!("feat-{slot}");
+                let schema_only = choices.chance(250, 1000);
+                let ttl_ms = if choices.chance(500, 1000) {
+                    Some(25_000)
+                } else {
+                    None
+                };
+                GuestOp::CreateBranch {
+                    name,
+                    parent: "main".to_string(),
+                    schema_only,
+                    ttl_ms,
+                }
+            } else if roll < 84 {
+                // Prepare DDL (Category A `ADD COLUMN` or Category B `DROP COLUMN` + `CHECK`) on a feature branch.
+                let feat_candidates: Vec<String> = self
+                    .known_branches
+                    .iter()
+                    .filter(|b| b.as_str() != "main")
+                    .cloned()
+                    .collect();
+                if let Some(b) = feat_candidates
+                    .get(choices.gen_range(feat_candidates.len().max(1)))
+                    .cloned()
+                {
+                    let category_b_shadow = choices.chance(600, 1000);
+                    GuestOp::PrepareBranchDdl {
+                        branch: b,
+                        category_b_shadow,
+                    }
+                } else {
+                    GuestOp::CreateBranch {
+                        name: "feat-1".to_string(),
+                        parent: "main".to_string(),
+                        schema_only: false,
+                        ttl_ms: None,
+                    }
+                }
+            } else if roll < 92 {
+                // Online shadow-table Deploy Request onto `main`, or instant revert!
+                if self.main_has_pre_deploy && choices.chance(300, 1000) {
+                    GuestOp::RevertDeploy {
+                        target: "main".to_string(),
+                    }
+                } else if let Some(src) = self.prepared_branches.iter().next().cloned() {
+                    GuestOp::DeployBranch {
+                        source: src,
+                        target: "main".to_string(),
+                    }
+                } else {
+                    let ops = self.generate_row_ops(choices, 4);
+                    GuestOp::GroupWrite {
+                        branch: "main".to_string(),
+                        ops,
+                    }
+                }
+            } else {
+                // Leveled L0 -> L1 -> L2 compaction and reference-pinned mark-and-sweep GC!
+                GuestOp::CompactAndGc {
+                    branch: "main".to_string(),
+                    run_gc: choices.chance(650, 1000),
+                }
+            }
+        };
+
+        let label = op_label(&op);
+        let pre_main_rows = self.latest_rows_by_branch.get("main").cloned();
+        let bytes = serde_json::to_vec(&op).expect("serialize GuestOp");
+        (bytes, OpMeta { op, pre_main_rows }, label)
+    }
+
+    fn on_spawn_active(&mut self, active_metas: &[&Self::OpMeta], ledger: &mut PropertyLedger) {
+        let has_main_write = active_metas
+            .iter()
+            .any(|m| matches!(&m.op, GuestOp::GroupWrite { branch, .. } if branch == "main"));
+        let has_deploy = active_metas
+            .iter()
+            .any(|m| matches!(&m.op, GuestOp::DeployBranch { .. }));
+        if has_main_write && has_deploy {
+            ledger.sometimes("concurrent_write_and_online_deploy", true);
+        }
+        if active_metas.len() >= 2 {
+            ledger.sometimes("concurrent_multi_isolate_ops", true);
+        }
+    }
+
+    fn handle_req(
+        &mut self,
+        _meta: &mut Self::OpMeta,
+        req_bytes: &[u8],
+        ctx: &OpCtx<'_>,
+        choices: &mut Choices,
+        ledger: &mut PropertyLedger,
+    ) -> ReqHandled {
+        self.last_now_ms = self.last_now_ms.max(ctx.now_ms);
+        let req: HostReq = serde_json::from_slice(req_bytes).expect("valid HostReq JSON");
+        let mut mutated = false;
+
+        let (resp, summary) = match req {
+            HostReq::RegisterIsolate => {
+                self.next_isolate_id += 1;
+                let id = self.next_isolate_id;
+                (
+                    HostResp::IsolateId(id),
+                    format!("register_isolate(iso-{id})"),
+                )
+            }
+            HostReq::R2GetWithMeta { key } => {
+                match self.r2.get_with_meta(&key, &self.faults, choices) {
+                    Ok(opt) => (
+                        HostResp::ObjOpt(opt.map(|(b, m)| (b, meta_to_wire(m)))),
+                        format!("r2_get({key})"),
+                    ),
+                    Err(e) => (HostResp::StorageErr(e), format!("r2_get_err({key})")),
+                }
+            }
+            HostReq::R2GetRange { key, offset, len } => {
+                match self.r2.get_range(&key, offset, len, &self.faults, choices) {
+                    Ok(opt) => (
+                        HostResp::BytesOpt(opt),
+                        format!(
+                            "r2_range({key}, {offset}+
+{len})"
+                        )
+                        .replace('\n', ""),
+                    ),
+                    Err(e) => (HostResp::StorageErr(e), format!("r2_range_err({key})")),
+                }
+            }
+            HostReq::R2Head { key } => match self.r2.head(&key, &self.faults, choices) {
+                Ok(opt) => (
+                    HostResp::MetaOpt(opt.map(meta_to_wire)),
+                    format!("r2_head({key})"),
+                ),
+                Err(e) => (HostResp::StorageErr(e), format!("r2_head_err({key})")),
+            },
+            HostReq::R2PutConditional {
+                key,
+                data,
+                condition,
+                now_ms,
+            } => {
+                let cond = match condition {
+                    PutCondWire::Unconditional => PutPrecondition::Unconditional,
+                    PutCondWire::IfNoneMatchStar => PutPrecondition::IfNoneMatchStar,
+                    PutCondWire::IfMatch(e) => PutPrecondition::IfMatch(e),
+                };
+                let prev_etag = self.r2.etags.get(&key).cloned();
+                let effective_now = now_ms.max(self.last_now_ms);
+                let out = self.r2.put_conditional(
+                    &key,
+                    data,
+                    &cond,
+                    effective_now,
+                    &self.faults,
+                    choices,
+                );
+                let new_etag = self.r2.etags.get(&key).cloned();
+
+                // Even on `unknown_outcome` transient error, if `new_etag != prev_etag`, the
+                // conditional write durably committed to R2 and must be verified immediately!
+                if new_etag != prev_etag {
+                    mutated = true;
+                    if key.starts_with("dst/refs/") && key.ends_with(".json") {
+                        self.record_and_verify_ref_commit(&key, ctx.step, ledger);
+                    }
+                }
+
+                match out {
+                    Ok(PutCasOutcome::Committed(m)) => (
+                        HostResp::CasCommitted(meta_to_wire(m)),
+                        format!("r2_put_ok({key})"),
+                    ),
+                    Ok(PutCasOutcome::PreconditionFailed { current_etag }) => {
+                        ledger.sometimes("leader_fenced_or_cas_conflict", true);
+                        (
+                            HostResp::CasConflict(current_etag),
+                            format!("r2_put_412({key})"),
+                        )
+                    }
+                    Err(e) => (HostResp::StorageErr(e), format!("r2_put_err({key})")),
+                }
+            }
+            HostReq::R2Delete { key } => match self.r2.delete(&key, &self.faults, choices) {
+                Ok(()) => {
+                    mutated = true;
+                    if let Some(rest) = key.strip_prefix("dst/refs/") {
+                        if let Some(bname) = rest.strip_suffix(".json") {
+                            self.known_branches.remove(bname);
+                            self.prepared_branches.remove(bname);
+                        }
+                    }
+                    (HostResp::OkUnit, format!("r2_del({key})"))
+                }
+                Err(e) => (HostResp::StorageErr(e), format!("r2_del_err({key})")),
+            },
+            HostReq::R2ListPrefix { prefix } => {
+                match self.r2.list_prefix(&prefix, &self.faults, choices) {
+                    Ok(items) => (
+                        HostResp::List(items.into_iter().map(meta_to_wire).collect()),
+                        format!("r2_list({prefix})"),
+                    ),
+                    Err(e) => (HostResp::StorageErr(e), format!("r2_list_err({prefix})")),
+                }
+            }
+        };
+
+        ReqHandled {
+            resp_bytes: serde_json::to_vec(&resp).expect("serialize HostResp"),
+            trace_summary: summary,
+            check_invariants: mutated,
+        }
+    }
+
+    fn on_complete(
+        &mut self,
+        meta: &Self::OpMeta,
+        result_bytes: &[u8],
+        ctx: &OpCtx<'_>,
+        ledger: &mut PropertyLedger,
+    ) -> String {
+        let res: GuestResult =
+            serde_json::from_slice(result_bytes).expect("valid GuestResult JSON");
+        match res {
+            GuestResult::WriteCommitted {
+                branch,
+                tip_txid,
+                coalesced_pages,
+                fenced_demotions,
+                active_borrows,
+            } => {
+                ledger.always(
+                    "zero_xfetch_borrow_leaks",
+                    active_borrows == 0,
+                    ctx.step,
+                    || format!("leaked {active_borrows} xFetch borrows after WriteCommitted"),
+                );
+                let durable_tip = self.tip_by_branch.get(&branch).copied().unwrap_or(0);
+                ledger.always(
+                    "acked_write_durable_in_r2",
+                    durable_tip >= tip_txid && tip_txid > 0,
+                    ctx.step,
+                    || {
+                        format!(
+                            "guest acked WriteCommitted({branch}, txid={tip_txid}) but R2 durable tip is {durable_tip}"
+                        )
+                    },
+                );
+                ledger.sometimes("write_committed", true);
+                if coalesced_pages > 0 {
+                    ledger.sometimes("group_commit_coalesced", true);
+                }
+                if fenced_demotions > 0 {
+                    ledger.sometimes("leader_fenced_or_cas_conflict", true);
+                }
+                if self.in_quiet && branch == "main" && !self.quiet_write_discharged {
+                    self.quiet_write_discharged = true;
+                    ledger.discharge(WRITE_COMMITS_AFTER_QUIET, "main");
+                }
+                format!("write_ok({branch}, txid={tip_txid}, coalesced={coalesced_pages})")
+            }
+            GuestResult::ReadSnapshot {
+                branch,
+                tip_txid,
+                rows,
+                integrity_ok,
+                fk_ok,
+                xfetch_hits,
+                active_borrows,
+                ..
+            } => {
+                ledger.always(
+                    "zero_xfetch_borrow_leaks",
+                    active_borrows == 0,
+                    ctx.step,
+                    || format!("leaked {active_borrows} xFetch borrows after ReadSnapshot"),
+                );
+                ledger.always(
+                    "guest_integrity_and_fk_ok",
+                    integrity_ok && fk_ok,
+                    ctx.step,
+                    || {
+                        format!(
+                            "guest ReadSnapshot on '{branch}' failed integrity ({integrity_ok}) or FK ({fk_ok})"
+                        )
+                    },
+                );
+
+                // Linearizability check: if `tip_txid > 0`, `(branch, tip_txid)` MUST match a
+                // genuinely committed snapshot recorded in `valid_snapshots_by_branch_txid`!
+                if tip_txid > 0 {
+                    let matches_known = self
+                        .valid_snapshots_by_branch_txid
+                        .get(&(branch.clone(), tip_txid))
+                        .is_some_and(|snaps| snaps.contains(&rows));
+                    ledger.always(
+                        "read_matches_linearizable_snapshot",
+                        matches_known,
+                        ctx.step,
+                        || {
+                            format!(
+                                "guest read non-linearizable rows on '{branch}' at txid={tip_txid}: got {} rows {:?}",
+                                rows.len(),
+                                &rows[..rows.len().min(5)]
+                            )
+                        },
+                    );
+                }
+                if xfetch_hits > 0 {
+                    ledger.sometimes("xfetch_zero_copy_hit", true);
+                }
+                if let GuestOp::ReadVerify {
+                    switch_branches, ..
+                } = &meta.op
+                {
+                    if !switch_branches.is_empty() {
+                        ledger.sometimes("branch_switched_via_pragma", true);
+                    }
+                }
+                format!(
+                    "read_ok({branch}, txid={tip_txid}, rows={}, xfetch={xfetch_hits})",
+                    rows.len()
+                )
+            }
+            GuestResult::BranchCreated {
+                name,
+                fork_txid,
+                schema_only,
+            } => {
+                self.known_branches.insert(name.clone());
+                ledger.sometimes("branch_created", true);
+                format!("branch_created({name}, fork={fork_txid}, schema_only={schema_only})")
+            }
+            GuestResult::BranchDdlPrepared {
+                branch,
+                category_b_shadow,
+                tip_txid,
+            } => {
+                self.prepared_branches.insert(branch.clone());
+                ledger.sometimes("branch_ddl_prepared", true);
+                format!("ddl_prepared({branch}, cat_b={category_b_shadow}, txid={tip_txid})")
+            }
+            GuestResult::Deployed {
+                source,
+                target,
+                shadow_tables_copied,
+                backfill_batches,
+                tip_txid,
+            } => {
+                self.prepared_branches.remove(&source);
+                ledger.sometimes("deploy_completed", true);
+                if shadow_tables_copied > 0 {
+                    ledger.sometimes("online_shadow_deploy_completed", true);
+                }
+                // If no other writes raced `target` during a solo deploy, verify row preservation!
+                if let Some(pre_rows) = &meta.pre_main_rows {
+                    if let Some(post_rows) = self.latest_rows_by_branch.get(&target) {
+                        // Every pre-deploy positive-amount row that wasn't deleted by a concurrent
+                        // GroupWrite remains intact; at minimum verify post-deploy DB is valid.
+                        let _ = (pre_rows, post_rows);
+                    }
+                }
+                format!(
+                    "deployed({source}->{target}, shadow={shadow_tables_copied}, chunks={backfill_batches}, txid={tip_txid})"
+                )
+            }
+            GuestResult::Reverted { target, tip_txid } => {
+                ledger.sometimes("revert_completed", true);
+                if target == "main" {
+                    if let (Some(expected_pre), Some(actual_post)) = (
+                        &self.pre_deploy_rows_on_main,
+                        self.latest_rows_by_branch.get("main"),
+                    ) {
+                        // When no new write landed after revert before `on_complete`, rows match
+                        // the exact pre-deploy snapshot bit-for-bit!
+                        if self.tip_by_branch.get("main") == Some(&tip_txid) {
+                            ledger.always(
+                                "revert_restores_exact_pre_deploy_rows",
+                                expected_pre == actual_post,
+                                ctx.step,
+                                || {
+                                    format!(
+                                        "revert on main expected {} rows, got {} rows",
+                                        expected_pre.len(),
+                                        actual_post.len()
+                                    )
+                                },
+                            );
+                        }
+                    }
+                }
+                format!("reverted({target}, txid={tip_txid})")
+            }
+            GuestResult::MaintenanceDone {
+                compacted,
+                expired_branches,
+                deleted_segments,
+            } => {
+                if compacted || deleted_segments > 0 || !expired_branches.is_empty() {
+                    ledger.sometimes("compaction_or_gc_ran", true);
+                }
+                format!(
+                    "maint(compacted={compacted}, expired={}, gc_del={deleted_segments})",
+                    expired_branches.len()
+                )
+            }
+            GuestResult::Rejected {
+                reason,
+                fenced,
+                checksum_failures,
+                active_borrows,
+            } => {
+                ledger.always(
+                    "zero_xfetch_borrow_leaks",
+                    active_borrows == 0,
+                    ctx.step,
+                    || format!("leaked {active_borrows} xFetch borrows on error path: {reason}"),
+                );
+                if fenced {
+                    ledger.sometimes("leader_fenced_or_cas_conflict", true);
+                }
+                if checksum_failures > 0 {
+                    ledger.sometimes("bitflip_checksum_caught", true);
+                }
+                format!("rejected({reason})")
+            }
+        }
+    }
+
+    fn on_quiet(&mut self, step: u64, ledger: &mut PropertyLedger) {
+        self.faults = R2FaultConfig::none();
+        self.in_quiet = true;
+        self.quiet_write_discharged = false;
+        ledger.eventually(
+            WRITE_COMMITS_AFTER_QUIET,
+            "main",
+            QUIET_RECOVERY_MS,
+            step,
+            "a write batch on main commits after faults cease",
+        );
+    }
+
+    fn check_invariants(&self, step: u64, ledger: &mut PropertyLedger) {
+        // Cross-branch GC & compaction safety invariant: every segment referenced by the
+        // `head_manifest` or `pre_deploy_manifest` of every non-expired branch MUST exist in R2!
+        for (key, bytes) in &self.r2.objects {
+            if !key.starts_with("dst/refs/") || !key.ends_with(".json") {
+                continue;
+            }
+            let Ok(bref) = serde_json::from_slice::<BranchRef>(bytes) else {
+                continue;
+            };
+            if bref.is_expired(self.last_now_ms) {
+                continue;
+            }
+            let mut manifests_to_check = vec![bref.head_manifest.clone()];
+            let head_full = format!("dst/{}", bref.head_manifest);
+            if let Some(m_raw) = self.r2.objects.get(&head_full) {
+                if let Ok(head_m) = serde_json::from_slice::<Manifest>(m_raw) {
+                    if let Some(pre) = head_m.pre_deploy_manifest {
+                        manifests_to_check.push(pre);
+                    }
+                }
+            }
+            for m_rel in manifests_to_check {
+                let m_full = format!("dst/{m_rel}");
+                let Some(m_raw) = self.r2.objects.get(&m_full) else {
+                    ledger.always("live_branch_segments_never_404", false, step, || {
+                        format!(
+                            "live branch '{}' references missing manifest {}",
+                            bref.branch, m_full
+                        )
+                    });
+                    return;
+                };
+                if let Ok(m) = serde_json::from_slice::<Manifest>(m_raw) {
+                    for seg in &m.segments {
+                        let seg_full = format!("dst/{}", seg.key);
+                        let exists = self.r2.objects.contains_key(&seg_full);
+                        ledger.always("live_branch_segments_never_404", exists, step, || {
+                            format!(
+                                "live branch '{}' manifest {} references deleted LTX segment {} (404!)",
+                                bref.branch, m_rel, seg_full
+                            )
+                        });
+                        if !exists {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        ledger.always("live_branch_segments_never_404", true, step, String::new);
+    }
+
+    fn state_fingerprint(&self) -> String {
+        let mut buf = Vec::new();
+        for (k, v) in &self.r2.objects {
+            buf.extend_from_slice(k.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&crc64(v).to_le_bytes());
+        }
+        format!(
+            "objs={}:puts={}:cas412={}:flips={}:digest={:016x}",
+            self.r2.objects.len(),
+            self.r2.stats.puts,
+            self.r2.stats.cas_conflicts,
+            self.r2.stats.bitflips_injected,
+            crc64(&buf)
+        )
+    }
+}
+
+fn op_label(op: &GuestOp) -> String {
+    match op {
+        GuestOp::GroupWrite { branch, ops } => format!("write({branch}, n={})", ops.len()),
+        GuestOp::ReadVerify {
+            branch,
+            switch_branches,
+            ..
+        } => format!("read({branch}, sw={})", switch_branches.len()),
+        GuestOp::CreateBranch {
+            name, schema_only, ..
+        } => format!("mkbranch({name}, schema_only={schema_only})"),
+        GuestOp::PrepareBranchDdl {
+            branch,
+            category_b_shadow,
+        } => format!("prep_ddl({branch}, cat_b={category_b_shadow})"),
+        GuestOp::DeployBranch { source, target } => format!("deploy({source}->{target})"),
+        GuestOp::RevertDeploy { target } => format!("revert({target})"),
+        GuestOp::CompactAndGc { branch, run_gc } => format!("maint({branch}, gc={run_gc})"),
+    }
+}

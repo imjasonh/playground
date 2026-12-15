@@ -1,0 +1,1484 @@
+//! Upstream C SQLite VFS (`sqlite3_vfs` + `sqlite3_io_methods` v3) supporting
+//! zero-copy `xFetch`/`xUnfetch`, WAL header masking, `ATTACH` URI branch/txid
+//! routing, and dynamic `PRAGMA ltx_branch` switching with virtual cookie synthesis.
+
+use crate::cache::FrameKey;
+use crate::ltx::DEFAULT_PAGE_SIZE;
+use crate::pagemap::validate_branch_name;
+use crate::pagemap::BatchBuffer;
+use crate::pagemap::PageMap;
+use crate::pagemap::PrefetchPlan;
+use crate::sequencer::BranchState;
+use crate::sequencer::NodeConfig;
+use crate::sequencer::NodeEngine;
+use crate::store::poll_immediate;
+use crate::store::SyncAsAsyncStore;
+use crate::store::SyncObjectStore;
+use libsqlite3_sys as ffi;
+use std::collections::BTreeMap;
+use std::ffi::c_char;
+use std::ffi::c_int;
+use std::ffi::c_void;
+use std::ffi::CStr;
+use std::ffi::CString;
+use std::ptr;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+pub const LTX_VFS_NAME: &CStr = c"ltx";
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Branch resolution request queued when an async Sans-I/O guest switches or
+/// attaches a branch not yet cached in memory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PendingBranchResolve {
+    pub branch: String,
+    pub snapshot_txid: Option<u64>,
+}
+
+/// Shared VFS runtime state backing all main/attached connections on one node.
+pub struct SharedVfsContext {
+    pub ctx_id: u64,
+    pub db_filename: String,
+    pub node: NodeEngine,
+    pub sync_store: Option<Arc<dyn SyncObjectStore>>,
+    pub now_ms: i64,
+    pub branches: BTreeMap<(String, Option<u64>), BranchState>,
+    /// Temporary pages hydrated during the current async SQL statement execution.
+    pub statement_staging: BTreeMap<FrameKey, Vec<u8>>,
+    /// Coalesced range fetches needed before retrying an async SQL statement.
+    pub pending_misses: Vec<PrefetchPlan>,
+    /// Branch metadata fetches needed before retrying an async SQL statement.
+    pub pending_branches: Vec<PendingBranchResolve>,
+    /// When `true`, `xSync` defers network commits to the outer group-commit batcher.
+    pub group_commit_mode: bool,
+    /// Active group-commit dirty buffer shared across batched transactions on a branch.
+    pub group_batches: BTreeMap<String, BatchBuffer>,
+    pub last_error: Option<String>,
+}
+
+impl SharedVfsContext {
+    pub fn new(
+        ctx_id: u64,
+        db_filename: String,
+        node: NodeEngine,
+        sync_store: Option<Arc<dyn SyncObjectStore>>,
+        now_ms: i64,
+    ) -> Self {
+        Self {
+            ctx_id,
+            db_filename,
+            node,
+            sync_store,
+            now_ms,
+            branches: BTreeMap::new(),
+            statement_staging: BTreeMap::new(),
+            pending_misses: Vec::new(),
+            pending_branches: Vec::new(),
+            group_commit_mode: false,
+            group_batches: BTreeMap::new(),
+            last_error: None,
+        }
+    }
+
+    pub fn ensure_branch_loaded(
+        &mut self,
+        branch: &str,
+        snapshot_txid: Option<u64>,
+    ) -> Result<BranchState, c_int> {
+        let key = (branch.to_string(), snapshot_txid);
+        if let Some(st) = self.branches.get(&key) {
+            return Ok(st.clone());
+        }
+        if let Some(sync_store) = self.sync_store.clone() {
+            let store_adapter = SyncAsAsyncStore(&*sync_store);
+            match poll_immediate(self.node.resolve_branch(
+                &store_adapter,
+                branch,
+                snapshot_txid,
+                self.now_ms,
+            )) {
+                Ok(st) => {
+                    self.branches.insert(key, st.clone());
+                    Ok(st)
+                }
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                    Err(ffi::SQLITE_ERROR)
+                }
+            }
+        } else {
+            let req = PendingBranchResolve {
+                branch: branch.to_string(),
+                snapshot_txid,
+            };
+            if !self.pending_branches.contains(&req) {
+                self.pending_branches.push(req);
+            }
+            Err(ffi::SQLITE_IOERR)
+        }
+    }
+}
+
+#[derive(Default)]
+struct VfsRegistry {
+    by_id: BTreeMap<u64, Arc<Mutex<SharedVfsContext>>>,
+    by_name: BTreeMap<String, Arc<Mutex<SharedVfsContext>>>,
+}
+
+static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
+static REGISTRY: OnceLock<Mutex<VfsRegistry>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<VfsRegistry> {
+    REGISTRY.get_or_init(|| Mutex::new(VfsRegistry::default()))
+}
+
+pub fn register_context(
+    db_filename: String,
+    node: NodeEngine,
+    sync_store: Option<Arc<dyn SyncObjectStore>>,
+    now_ms: i64,
+) -> (u64, Arc<Mutex<SharedVfsContext>>) {
+    let id = NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed);
+    let ctx = Arc::new(Mutex::new(SharedVfsContext::new(
+        id,
+        db_filename.clone(),
+        node,
+        sync_store,
+        now_ms,
+    )));
+    let mut reg = registry().lock().expect("VfsRegistry mutex");
+    reg.by_id.insert(id, Arc::clone(&ctx));
+    reg.by_name.insert(db_filename, Arc::clone(&ctx));
+    (id, ctx)
+}
+
+pub fn unregister_context(ctx_id: u64) {
+    let mut reg = registry().lock().expect("VfsRegistry mutex");
+    if let Some(ctx) = reg.by_id.remove(&ctx_id) {
+        let name = ctx
+            .lock()
+            .expect("SharedVfsContext mutex")
+            .db_filename
+            .clone();
+        if let Some(existing) = reg.by_name.get(&name) {
+            if Arc::ptr_eq(existing, &ctx) {
+                reg.by_name.remove(&name);
+            }
+        }
+    }
+}
+
+pub fn lookup_context_by_id(ctx_id: u64) -> Option<Arc<Mutex<SharedVfsContext>>> {
+    let reg = registry().lock().expect("VfsRegistry mutex");
+    reg.by_id.get(&ctx_id).cloned()
+}
+
+fn resolve_or_create_context(
+    filename: &str,
+    ctx_param: Option<u64>,
+    db_param: Option<String>,
+    bucket_param: Option<String>,
+) -> Result<Arc<Mutex<SharedVfsContext>>, c_int> {
+    {
+        let reg = registry().lock().expect("VfsRegistry mutex");
+        if let Some(id) = ctx_param {
+            if let Some(c) = reg.by_id.get(&id) {
+                return Ok(Arc::clone(c));
+            }
+        }
+        if let Some(c) = reg.by_name.get(filename) {
+            return Ok(Arc::clone(c));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(bucket_dir) = bucket_param {
+        let db_id = db_param.unwrap_or_else(|| {
+            std::path::Path::new(filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("default")
+                .to_string()
+        });
+        let store =
+            crate::store::FsObjectStore::new(bucket_dir).map_err(|_| ffi::SQLITE_CANTOPEN)?;
+        let cfg = NodeConfig {
+            node_id: format!("ext-pid-{}", std::process::id()),
+            db_id,
+            ..NodeConfig::default()
+        };
+        let node = NodeEngine::new(cfg);
+        let (_, ctx) = register_context(filename.to_string(), node, Some(Arc::new(store)), 1_000);
+        return Ok(ctx);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    let _ = (db_param, bucket_param);
+
+    // Fallback ephemeral in-memory object store for bare `sqlite3_open_v2` calls.
+    let db_id = std::path::Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("default")
+        .to_string();
+    let store = Arc::new(crate::store::MemObjectStore::new());
+    let cfg = NodeConfig {
+        db_id,
+        ..NodeConfig::default()
+    };
+    let (_, ctx) = register_context(
+        filename.to_string(),
+        NodeEngine::new(cfg),
+        Some(store),
+        1_000,
+    );
+    Ok(ctx)
+}
+
+// ---------------------------------------------------------------------------
+// File state structures placed inside SQLite's `sqlite3_file` allocation
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct LtxCFile {
+    base: ffi::sqlite3_file,
+    kind: FileKind,
+}
+
+enum FileKind {
+    Main(Box<MainDbFile>),
+    Temp(Box<MemTempFile>),
+}
+
+struct MainDbFile {
+    ctx: Arc<Mutex<SharedVfsContext>>,
+    branch: String,
+    snapshot_txid: Option<u64>,
+    read_only: bool,
+    lock_level: c_int,
+    snapshot_pagemap: Arc<PageMap>,
+    local_batch: Option<BatchBuffer>,
+    /// Monotonic offset added to Page 1 `change_counter` and `schema_cookie` on reads
+    /// and subtracted on writes so `PRAGMA ltx_branch` invalidates SQLite's pager cleanly.
+    virtual_bump: u32,
+    max_observed_cookie: u32,
+    max_observed_change: u32,
+    force_cache_bust: bool,
+}
+
+#[derive(Default)]
+struct MemTempFile {
+    buf: Vec<u8>,
+    lock_level: c_int,
+}
+
+impl MainDbFile {
+    fn bump_virtual_cookies(&mut self) {
+        let floor = self.max_observed_cookie.max(self.max_observed_change);
+        self.virtual_bump = self.virtual_bump.max(floor).wrapping_add(16);
+        self.force_cache_bust = true;
+    }
+
+    fn apply_page1_virtual_header(&mut self, file_offset: usize, dst: &mut [u8]) {
+        // Mask WAL read/write versions at offsets 18..20 (`0x02` -> `0x01`) so any snapshot
+        // opens without `-shm` coordination.
+        for wal_off in [18usize, 19usize] {
+            if wal_off >= file_offset && wal_off < file_offset + dst.len() {
+                let rel = wal_off - file_offset;
+                if dst[rel] == 2 {
+                    dst[rel] = 1;
+                }
+            }
+        }
+
+        // Only rewrite change_counter (24..28) and schema_cookie (40..44) when the buffer
+        // covers those fields on an initialized SQLite header.
+        if file_offset == 0 && dst.len() >= 44 && &dst[..16] == SQLITE_HEADER_MAGIC {
+            let raw_change = u32::from_be_bytes(dst[24..28].try_into().expect("4 bytes"));
+            let raw_cookie = u32::from_be_bytes(dst[40..44].try_into().expect("4 bytes"));
+            let virt_change = raw_change.wrapping_add(self.virtual_bump);
+            let virt_cookie = raw_cookie.wrapping_add(self.virtual_bump);
+            self.max_observed_change = self.max_observed_change.max(virt_change);
+            self.max_observed_cookie = self.max_observed_cookie.max(virt_cookie);
+            dst[24..28].copy_from_slice(&virt_change.to_be_bytes());
+            dst[40..44].copy_from_slice(&virt_cookie.to_be_bytes());
+        }
+    }
+
+    fn unmask_page1_for_storage(&self, page_bytes: &[u8]) -> Vec<u8> {
+        let mut clean = page_bytes.to_vec();
+        if clean.len() >= 44 && &clean[..16] == SQLITE_HEADER_MAGIC && self.virtual_bump > 0 {
+            let virt_change = u32::from_be_bytes(clean[24..28].try_into().expect("4 bytes"));
+            let virt_cookie = u32::from_be_bytes(clean[40..44].try_into().expect("4 bytes"));
+            let raw_change = virt_change.wrapping_sub(self.virtual_bump);
+            let raw_cookie = virt_cookie.wrapping_sub(self.virtual_bump);
+            clean[24..28].copy_from_slice(&raw_change.to_be_bytes());
+            clean[40..44].copy_from_slice(&raw_cookie.to_be_bytes());
+        }
+        clean
+    }
+}
+
+/// Invalidates all open `MainDbFile` handles on `ctx` by bumping a generation counter
+/// via `branches` refresh. Called when a fenced write rolls back or an external deploy swings refs.
+pub fn refresh_cached_branch_in_ctx(ctx: &mut SharedVfsContext, state: BranchState) {
+    ctx.branches.insert((state.branch.clone(), None), state);
+}
+
+unsafe fn as_ltx_file<'a>(p_file: *mut ffi::sqlite3_file) -> &'a mut LtxCFile {
+    // SAFETY: Every `sqlite3_file` using `MAIN_IO_METHODS` or `TEMP_IO_METHODS` was
+    // initialized in `vfs_open` as an `LtxCFile`.
+    unsafe { &mut *(p_file as *mut LtxCFile) }
+}
+
+unsafe fn uri_param(z_name: *const c_char, param: &CStr) -> Option<String> {
+    if z_name.is_null() {
+        return None;
+    }
+    // SAFETY: `z_name` is SQLite's open URI filename block and `param` is NUL-terminated.
+    let val_ptr = unsafe { ffi::sqlite3_uri_parameter(z_name, param.as_ptr()) };
+    if val_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `sqlite3_uri_parameter` returns a NUL-terminated string owned by SQLite.
+        Some(
+            unsafe { CStr::from_ptr(val_ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main DB `sqlite3_io_methods` (Version 3 with xFetch / xUnfetch)
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn main_close(p_file: *mut ffi::sqlite3_file) -> c_int {
+    // SAFETY: Dropping the `FileKind` constructed in `vfs_open` via `ptr::drop_in_place`.
+    unsafe {
+        let f = p_file as *mut LtxCFile;
+        ptr::drop_in_place(&mut (*f).kind);
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_read(
+    p_file: *mut ffi::sqlite3_file,
+    z_buf: *mut c_void,
+    i_amt: c_int,
+    i_ofst: ffi::sqlite3_int64,
+) -> c_int {
+    if i_amt <= 0 || i_ofst < 0 {
+        return ffi::SQLITE_OK;
+    }
+    let amt = i_amt as usize;
+    let offset = i_ofst as u64;
+    // SAFETY: SQLite provides a writable `z_buf` of `i_amt` bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(z_buf as *mut u8, amt) };
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    };
+
+    let ctx_arc = Arc::clone(&file.ctx);
+    let mut ctx = ctx_arc.lock().expect("SharedVfsContext mutex");
+    let page_size = file.snapshot_pagemap.page_size() as u64;
+
+    // Determine effective database size in bytes (including uncommitted writes).
+    let active_pages = if ctx.group_commit_mode {
+        ctx.group_batches
+            .get(&file.branch)
+            .map(|b| b.db_size_pages())
+            .unwrap_or_else(|| file.snapshot_pagemap.db_size_pages())
+    } else if let Some(b) = &file.local_batch {
+        b.db_size_pages()
+    } else {
+        file.snapshot_pagemap.db_size_pages()
+    };
+    let file_size = (active_pages as u64) * page_size;
+
+    if offset >= file_size {
+        dst.fill(0);
+        return ffi::SQLITE_IOERR_SHORT_READ;
+    }
+
+    let pgno = ((offset / page_size) as u32) + 1;
+    let in_page_off = (offset % page_size) as usize;
+    if in_page_off + amt > page_size as usize {
+        // Sub-page reads in SQLite never straddle page boundaries except header probes, which
+        // lie within bytes 0..100 of page 1. Zero-fill if ever exceeded.
+        dst.fill(0);
+        return ffi::SQLITE_IOERR_SHORT_READ;
+    }
+
+    // 1. Check active dirty BatchBuffer overlay first.
+    if ctx.group_commit_mode {
+        if let Some(batch) = ctx.group_batches.get(&file.branch) {
+            if let Some(dirty) = batch.read_page(pgno) {
+                dst.copy_from_slice(&dirty[in_page_off..in_page_off + amt]);
+                if pgno == 1 {
+                    file.apply_page1_virtual_header(in_page_off, dst);
+                }
+                return ffi::SQLITE_OK;
+            }
+        }
+    } else if let Some(batch) = &file.local_batch {
+        if let Some(dirty) = batch.read_page(pgno) {
+            dst.copy_from_slice(&dirty[in_page_off..in_page_off + amt]);
+            if pgno == 1 {
+                file.apply_page1_virtual_header(in_page_off, dst);
+            }
+            return ffi::SQLITE_OK;
+        }
+    }
+
+    // 2. Look up immutable SegmentSlice in the pinned MVCC PageMap.
+    let Some(slice) = file.snapshot_pagemap.lookup(pgno).cloned() else {
+        dst.fill(0);
+        return ffi::SQLITE_OK;
+    };
+    let fk = FrameKey::new(Arc::clone(&slice.segment_key), pgno);
+
+    // 3. Tier 1 S3-FIFO RAM hit.
+    if let Some(cached) = ctx.node.tier1.get_copy(&fk) {
+        dst.copy_from_slice(&cached[in_page_off..in_page_off + amt]);
+        ctx.node.metrics.record_t1_hit(slice.page_kind);
+        ctx.node.metrics.vfs_xread_copies += 1;
+        ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
+        if pgno == 1 {
+            file.apply_page1_virtual_header(in_page_off, dst);
+        }
+        return ffi::SQLITE_OK;
+    }
+
+    // 4. Tier 2 warm slab hit.
+    if let Some(warm) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
+        let owned = warm.to_vec();
+        ctx.node.tier1.insert(fk, slice.page_kind, &owned);
+        ctx.node.metrics.vfs_reads_t2_warm += 1;
+        ctx.node.metrics.vfs_xread_copies += 1;
+        ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
+        dst.copy_from_slice(&owned[in_page_off..in_page_off + amt]);
+        if pgno == 1 {
+            file.apply_page1_virtual_header(in_page_off, dst);
+        }
+        return ffi::SQLITE_OK;
+    }
+
+    // 5. Async statement staging hit (when Tier 1 is constrained smaller than a single query's working set).
+    if let Some(staged) = ctx.statement_staging.get(&fk) {
+        dst.copy_from_slice(&staged[in_page_off..in_page_off + amt]);
+        ctx.node.metrics.vfs_xread_copies += 1;
+        ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
+        if pgno == 1 {
+            file.apply_page1_virtual_header(in_page_off, dst);
+        }
+        return ffi::SQLITE_OK;
+    }
+
+    // 6. Tier 3 Origin miss: compute coalesced B-tree prefetch plan (`pgno - 4 .. pgno + 28`).
+    let max_prefetch = ctx.node.cfg.prefetch_max_bytes;
+    let Some(plan) = file
+        .snapshot_pagemap
+        .plan_coalesced_prefetch(pgno, max_prefetch)
+    else {
+        dst.fill(0);
+        return ffi::SQLITE_IOERR_READ;
+    };
+
+    if let Some(sync_store) = ctx.sync_store.clone() {
+        let adapter = SyncAsAsyncStore(&*sync_store);
+        match poll_immediate(ctx.node.hydrate_prefetch(&adapter, &plan)) {
+            Ok(fetched_pages) => {
+                for (fetched_pgno, bytes) in fetched_pages {
+                    if fetched_pgno == pgno {
+                        dst.copy_from_slice(&bytes[in_page_off..in_page_off + amt]);
+                        ctx.node.metrics.vfs_xread_copies += 1;
+                        ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
+                        if pgno == 1 {
+                            file.apply_page1_virtual_header(in_page_off, dst);
+                        }
+                        return ffi::SQLITE_OK;
+                    }
+                }
+                ffi::SQLITE_IOERR_READ
+            }
+            Err(e) => {
+                ctx.last_error = Some(e.to_string());
+                ffi::SQLITE_IOERR_READ
+            }
+        }
+    } else {
+        if !ctx.pending_misses.contains(&plan) {
+            ctx.pending_misses.push(plan);
+        }
+        ffi::SQLITE_IOERR_READ
+    }
+}
+
+unsafe extern "C" fn main_write(
+    p_file: *mut ffi::sqlite3_file,
+    z_buf: *const c_void,
+    i_amt: c_int,
+    i_ofst: ffi::sqlite3_int64,
+) -> c_int {
+    if i_amt <= 0 || i_ofst < 0 {
+        return ffi::SQLITE_OK;
+    }
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    };
+    if file.read_only {
+        return ffi::SQLITE_READONLY;
+    }
+
+    let page_size = file.snapshot_pagemap.page_size();
+    if (i_amt as u32) != page_size || !(i_ofst as u64).is_multiple_of(page_size as u64) {
+        return ffi::SQLITE_IOERR_WRITE;
+    }
+    let pgno = ((i_ofst as u64 / page_size as u64) as u32) + 1;
+    // SAFETY: SQLite passes `i_amt` readable bytes in `z_buf`.
+    let raw_slice = unsafe { std::slice::from_raw_parts(z_buf as *const u8, i_amt as usize) };
+    let clean_page = if pgno == 1 {
+        file.unmask_page1_for_storage(raw_slice)
+    } else {
+        raw_slice.to_vec()
+    };
+
+    let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
+    if ctx.group_commit_mode {
+        let init_pages = file.snapshot_pagemap.db_size_pages();
+        let batch = ctx
+            .group_batches
+            .entry(file.branch.clone())
+            .or_insert_with(|| BatchBuffer::new(page_size, init_pages));
+        batch.write_page(pgno, &clean_page);
+    } else {
+        let init_pages = file.snapshot_pagemap.db_size_pages();
+        let batch = file
+            .local_batch
+            .get_or_insert_with(|| BatchBuffer::new(page_size, init_pages));
+        batch.write_page(pgno, &clean_page);
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_truncate(
+    p_file: *mut ffi::sqlite3_file,
+    size: ffi::sqlite3_int64,
+) -> c_int {
+    if size < 0 {
+        return ffi::SQLITE_IOERR_TRUNCATE;
+    }
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    };
+    if file.read_only {
+        return ffi::SQLITE_READONLY;
+    }
+    let page_size = file.snapshot_pagemap.page_size();
+    let new_pages = ((size as u64) / (page_size as u64)) as u32;
+    let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
+    if ctx.group_commit_mode {
+        let init_pages = file.snapshot_pagemap.db_size_pages();
+        let batch = ctx
+            .group_batches
+            .entry(file.branch.clone())
+            .or_insert_with(|| BatchBuffer::new(page_size, init_pages));
+        batch.truncate_pages(new_pages);
+    } else {
+        let init_pages = file.snapshot_pagemap.db_size_pages();
+        let batch = file
+            .local_batch
+            .get_or_insert_with(|| BatchBuffer::new(page_size, init_pages));
+        batch.truncate_pages(new_pages);
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_sync(p_file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    };
+    let ctx_arc = Arc::clone(&file.ctx);
+    let mut ctx = ctx_arc.lock().expect("SharedVfsContext mutex");
+    if ctx.group_commit_mode {
+        if let Some(batch) = ctx.group_batches.get_mut(&file.branch) {
+            batch.record_tx_committed();
+        }
+        return ffi::SQLITE_OK;
+    }
+
+    let Some(mut batch) = file.local_batch.take() else {
+        return ffi::SQLITE_OK;
+    };
+    batch.record_tx_committed();
+
+    let Some(sync_store) = ctx.sync_store.clone() else {
+        // In async Sans-I/O mode without group_commit_mode, park the batch in group_batches
+        // so the outer async executor flushes it via two-step atomic commit after SQLite returns.
+        ctx.group_batches.insert(file.branch.clone(), batch);
+        return ffi::SQLITE_OK;
+    };
+
+    let now_ms = ctx.now_ms;
+    let adapter = SyncAsAsyncStore(&*sync_store);
+    let cur_state =
+        match poll_immediate(
+            ctx.node
+                .resolve_branch(&adapter, &file.branch, None, now_ms),
+        ) {
+            Ok(st) => st,
+            Err(e) => {
+                ctx.last_error = Some(e.to_string());
+                file.bump_virtual_cookies();
+                return ffi::SQLITE_IOERR_FSYNC;
+            }
+        };
+    match poll_immediate(
+        ctx.node
+            .commit_batch(&adapter, &cur_state, &batch, None, now_ms),
+    ) {
+        Ok(new_state) => {
+            file.snapshot_pagemap = Arc::clone(&new_state.pagemap);
+            refresh_cached_branch_in_ctx(&mut ctx, new_state);
+            ffi::SQLITE_OK
+        }
+        Err(e) => {
+            ctx.last_error = Some(e.to_string());
+            if let Ok(fresh) =
+                poll_immediate(
+                    ctx.node
+                        .resolve_branch(&adapter, &file.branch, None, now_ms),
+                )
+            {
+                file.snapshot_pagemap = Arc::clone(&fresh.pagemap);
+                refresh_cached_branch_in_ctx(&mut ctx, fresh);
+            }
+            file.bump_virtual_cookies();
+            ffi::SQLITE_BUSY
+        }
+    }
+}
+
+unsafe extern "C" fn main_file_size(
+    p_file: *mut ffi::sqlite3_file,
+    p_size: *mut ffi::sqlite3_int64,
+) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle and non-null `p_size`.
+    let file = match &unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_ref(),
+        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    };
+    let ctx = file.ctx.lock().expect("SharedVfsContext mutex");
+    let page_size = file.snapshot_pagemap.page_size() as i64;
+    let pages = if ctx.group_commit_mode {
+        ctx.group_batches
+            .get(&file.branch)
+            .map(|b| b.db_size_pages())
+            .unwrap_or_else(|| file.snapshot_pagemap.db_size_pages())
+    } else if let Some(b) = &file.local_batch {
+        b.db_size_pages()
+    } else {
+        file.snapshot_pagemap.db_size_pages()
+    };
+    drop(ctx);
+    // SAFETY: SQLite passes a valid output pointer `p_size`.
+    unsafe {
+        *p_size = (pages as i64) * page_size;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    };
+    if e_lock > ffi::SQLITE_LOCK_SHARED && file.read_only {
+        return ffi::SQLITE_READONLY;
+    }
+    if file.lock_level == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
+        // Lock-free MVCC snapshot clone (`Arc::clone`) from the active branch head.
+        let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
+        let prev_ptr = Arc::as_ptr(&file.snapshot_pagemap);
+        if file.snapshot_txid.is_none() {
+            if let Some(sync_store) = ctx.sync_store.clone() {
+                if !ctx.group_commit_mode {
+                    let now_ms = ctx.now_ms;
+                    let adapter = SyncAsAsyncStore(&*sync_store);
+                    if let Ok(fresh) = poll_immediate(ctx.node.resolve_branch(
+                        &adapter,
+                        &file.branch,
+                        None,
+                        now_ms,
+                    )) {
+                        refresh_cached_branch_in_ctx(&mut ctx, fresh);
+                    }
+                }
+            }
+        }
+        if let Some(st) = ctx.branches.get(&(file.branch.clone(), file.snapshot_txid)) {
+            file.snapshot_pagemap = Arc::clone(&st.pagemap);
+        }
+        let changed_externally = Arc::as_ptr(&file.snapshot_pagemap) != prev_ptr;
+        drop(ctx);
+        if changed_externally || file.force_cache_bust {
+            file.bump_virtual_cookies();
+            file.force_cache_bust = false;
+        }
+    }
+    file.lock_level = e_lock;
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_unlock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    };
+    if e_lock == ffi::SQLITE_LOCK_NONE {
+        // Discard any uncommitted local dirty pages if SQLite rolled back without xSync.
+        file.local_batch = None;
+    }
+    file.lock_level = e_lock;
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_check_reserved_lock(
+    p_file: *mut ffi::sqlite3_file,
+    p_res_out: *mut c_int,
+) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle and non-null `p_res_out`.
+    let file = match &unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_ref(),
+        FileKind::Temp(_) => return ffi::SQLITE_INTERNAL,
+    };
+    // SAFETY: SQLite passes a valid output pointer.
+    unsafe {
+        *p_res_out = i32::from(file.lock_level >= ffi::SQLITE_LOCK_RESERVED);
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe fn sqlite_mprintf_str(msg: &str) -> *mut c_char {
+    let clean = msg.replace('\0', " ");
+    let Ok(cstr) = CString::new(clean) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: `%s` formats the NUL-terminated `cstr` into a `sqlite3_malloc` buffer
+    // that SQLite frees after handling `SQLITE_FCNTL_PRAGMA`.
+    unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), cstr.as_ptr()) }
+}
+
+unsafe extern "C" fn main_file_control(
+    p_file: *mut ffi::sqlite3_file,
+    op: c_int,
+    p_arg: *mut c_void,
+) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_NOTFOUND,
+    };
+
+    if op == ffi::SQLITE_FCNTL_MMAP_SIZE {
+        // Confirm memory-mapped `xFetch` support to SQLite's pager.
+        if !p_arg.is_null() {
+            // SAFETY: `p_arg` is `*mut sqlite3_int64` for `SQLITE_FCNTL_MMAP_SIZE`.
+            unsafe {
+                let sz = p_arg as *mut ffi::sqlite3_int64;
+                if *sz < 0 {
+                    *sz = 256 * 1024 * 1024;
+                }
+            }
+        }
+        return ffi::SQLITE_OK;
+    }
+
+    if op == ffi::SQLITE_FCNTL_PRAGMA && !p_arg.is_null() {
+        // SAFETY: For `SQLITE_FCNTL_PRAGMA`, `p_arg` is `*mut *mut c_char` (`azArg[0..=2]`).
+        let az_arg = p_arg as *mut *mut c_char;
+        // SAFETY: `azArg[1]` is always the non-null pragma name.
+        let name_ptr = unsafe { *az_arg.add(1) };
+        if name_ptr.is_null() {
+            return ffi::SQLITE_NOTFOUND;
+        }
+        // SAFETY: `name_ptr` is a valid NUL-terminated C string.
+        let pragma_name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+        if pragma_name.eq_ignore_ascii_case("ltx_branch") {
+            // SAFETY: `azArg[2]` is either NULL (query) or NUL-terminated RHS value.
+            let rhs_ptr = unsafe { *az_arg.add(2) };
+            if rhs_ptr.is_null() {
+                // `PRAGMA ltx_branch;` returns the active branch name.
+                // SAFETY: `azArg[0]` is SQLite's result/error slot.
+                unsafe {
+                    *az_arg = sqlite_mprintf_str(&file.branch);
+                }
+                return ffi::SQLITE_OK;
+            }
+            // Transaction guard: reject branch switch if a transaction holds any lock!
+            if file.lock_level > ffi::SQLITE_LOCK_NONE || file.local_batch.is_some() {
+                // SAFETY: `azArg[0]` holds error message on non-OK return.
+                unsafe {
+                    *az_arg = sqlite_mprintf_str(
+                        "cannot switch PRAGMA ltx_branch inside an active transaction",
+                    );
+                }
+                return ffi::SQLITE_BUSY;
+            }
+            // SAFETY: `rhs_ptr` is non-null NUL-terminated string.
+            let raw_target = unsafe { CStr::from_ptr(rhs_ptr) }.to_string_lossy();
+            let target_branch = raw_target.trim().trim_matches('\'').trim_matches('"');
+            if let Err(msg) = validate_branch_name(target_branch) {
+                // SAFETY: `azArg[0]` error slot.
+                unsafe {
+                    *az_arg = sqlite_mprintf_str(&msg);
+                }
+                return ffi::SQLITE_ERROR;
+            }
+
+            let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
+            match ctx.ensure_branch_loaded(target_branch, None) {
+                Ok(st) => {
+                    drop(ctx);
+                    file.branch = target_branch.to_string();
+                    file.snapshot_txid = None;
+                    file.read_only = false;
+                    file.snapshot_pagemap = Arc::clone(&st.pagemap);
+                    file.bump_virtual_cookies();
+                    // SAFETY: Return new branch name to caller.
+                    unsafe {
+                        *az_arg = sqlite_mprintf_str(&file.branch);
+                    }
+                    return ffi::SQLITE_OK;
+                }
+                Err(code) => {
+                    let err_msg = ctx
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| format!("branch '{target_branch}' unavailable"));
+                    drop(ctx);
+                    if code != ffi::SQLITE_IOERR {
+                        // SAFETY: `azArg[0]` error slot.
+                        unsafe {
+                            *az_arg = sqlite_mprintf_str(&err_msg);
+                        }
+                    }
+                    return code;
+                }
+            }
+        }
+        if pragma_name.eq_ignore_ascii_case("ltx_txid") {
+            let tip = file.snapshot_pagemap.tip_txid().to_string();
+            // SAFETY: `azArg[0]` result slot.
+            unsafe {
+                *az_arg = sqlite_mprintf_str(&tip);
+            }
+            return ffi::SQLITE_OK;
+        }
+    }
+
+    ffi::SQLITE_NOTFOUND
+}
+
+unsafe extern "C" fn main_sector_size(p_file: *mut ffi::sqlite3_file) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle.
+    match &unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.snapshot_pagemap.page_size() as c_int,
+        FileKind::Temp(_) => DEFAULT_PAGE_SIZE as c_int,
+    }
+}
+
+unsafe extern "C" fn main_device_characteristics(_p_file: *mut ffi::sqlite3_file) -> c_int {
+    ffi::SQLITE_IOCAP_ATOMIC4K
+        | ffi::SQLITE_IOCAP_SAFE_APPEND
+        | ffi::SQLITE_IOCAP_SEQUENTIAL
+        | ffi::SQLITE_IOCAP_POWERSAFE_OVERWRITE
+}
+
+unsafe extern "C" fn main_shm_map(
+    _p_file: *mut ffi::sqlite3_file,
+    _i_pg: c_int,
+    _pgsz: c_int,
+    _b_extend: c_int,
+    pp: *mut *mut c_void,
+) -> c_int {
+    if !pp.is_null() {
+        // SAFETY: Output pointer cleared.
+        unsafe { *pp = ptr::null_mut() };
+    }
+    ffi::SQLITE_IOERR_SHMMAP
+}
+
+unsafe extern "C" fn main_shm_lock(
+    _p_file: *mut ffi::sqlite3_file,
+    _offset: c_int,
+    _n: c_int,
+    _flags: c_int,
+) -> c_int {
+    ffi::SQLITE_IOERR_SHMLOCK
+}
+
+unsafe extern "C" fn main_shm_barrier(_p_file: *mut ffi::sqlite3_file) {}
+
+unsafe extern "C" fn main_shm_unmap(_p_file: *mut ffi::sqlite3_file, _delete_flag: c_int) -> c_int {
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_fetch(
+    p_file: *mut ffi::sqlite3_file,
+    i_ofst: ffi::sqlite3_int64,
+    i_amt: c_int,
+    pp: *mut *mut c_void,
+) -> c_int {
+    // SAFETY: `pp` is SQLite's non-null output pointer for `xFetch`.
+    unsafe {
+        *pp = ptr::null_mut();
+    }
+    if i_ofst <= 0 || i_amt <= 0 {
+        // Page 1 (`i_ofst == 0`) always routes through `xRead` so WAL byte masking and
+        // per-connection virtual `schema_cookie` synthesis apply cleanly.
+        return ffi::SQLITE_OK;
+    }
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_OK,
+    };
+
+    let page_size = file.snapshot_pagemap.page_size() as u64;
+    if (i_amt as u64) != page_size || !(i_ofst as u64).is_multiple_of(page_size) {
+        return ffi::SQLITE_OK;
+    }
+    let pgno = ((i_ofst as u64 / page_size) as u32) + 1;
+
+    let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
+    // Skip zero-copy if `pgno` has uncommitted dirty bytes in BatchBuffer.
+    if ctx.group_commit_mode {
+        if ctx
+            .group_batches
+            .get(&file.branch)
+            .and_then(|b| b.read_page(pgno))
+            .is_some()
+        {
+            return ffi::SQLITE_OK;
+        }
+    } else if file
+        .local_batch
+        .as_ref()
+        .and_then(|b| b.read_page(pgno))
+        .is_some()
+    {
+        return ffi::SQLITE_OK;
+    }
+
+    let Some(slice) = file.snapshot_pagemap.lookup(pgno).cloned() else {
+        return ffi::SQLITE_OK;
+    };
+    let fk = FrameKey::new(Arc::clone(&slice.segment_key), pgno);
+
+    // Promote from Tier 2 warm cache into Tier 1 RAM if present in Tier 2!
+    if ctx.node.tier1.get_copy(&fk).is_none() {
+        if let Some(warm) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
+            let owned = warm.to_vec();
+            ctx.node.tier1.insert(fk.clone(), slice.page_kind, &owned);
+            ctx.node.metrics.vfs_reads_t2_warm += 1;
+        }
+    }
+
+    if let Some(ptr) = ctx.node.tier1.fetch_zero_copy(&fk) {
+        ctx.node.metrics.record_t1_hit(slice.page_kind);
+        ctx.node.metrics.vfs_xfetch_hits += 1;
+        ctx.node.metrics.vfs_prefetch_bytes_consumed += page_size;
+        // SAFETY: `ptr` points to a 4 KB-aligned `FrameSlot` whose `borrow_count` is now `>= 1`.
+        unsafe {
+            *pp = ptr as *mut c_void;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn main_unfetch(
+    p_file: *mut ffi::sqlite3_file,
+    _i_ofst: ffi::sqlite3_int64,
+    p: *mut c_void,
+) -> c_int {
+    if p.is_null() {
+        return ffi::SQLITE_OK;
+    }
+    // SAFETY: Valid `LtxCFile` handle.
+    let file = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Main(m) => m.as_mut(),
+        FileKind::Temp(_) => return ffi::SQLITE_OK,
+    };
+    let mut ctx = file.ctx.lock().expect("SharedVfsContext mutex");
+    match ctx.node.tier1.unfetch(p as *const u8) {
+        Ok(()) => ffi::SQLITE_OK,
+        Err(msg) => {
+            ctx.last_error = Some(msg);
+            ffi::SQLITE_IOERR
+        }
+    }
+}
+
+static MAIN_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
+    iVersion: 3,
+    xClose: Some(main_close),
+    xRead: Some(main_read),
+    xWrite: Some(main_write),
+    xTruncate: Some(main_truncate),
+    xSync: Some(main_sync),
+    xFileSize: Some(main_file_size),
+    xLock: Some(main_lock),
+    xUnlock: Some(main_unlock),
+    xCheckReservedLock: Some(main_check_reserved_lock),
+    xFileControl: Some(main_file_control),
+    xSectorSize: Some(main_sector_size),
+    xDeviceCharacteristics: Some(main_device_characteristics),
+    xShmMap: Some(main_shm_map),
+    xShmLock: Some(main_shm_lock),
+    xShmBarrier: Some(main_shm_barrier),
+    xShmUnmap: Some(main_shm_unmap),
+    xFetch: Some(main_fetch),
+    xUnfetch: Some(main_unfetch),
+};
+
+// ---------------------------------------------------------------------------
+// In-memory Temp / Journal `sqlite3_io_methods` (Version 1)
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn temp_read(
+    p_file: *mut ffi::sqlite3_file,
+    z_buf: *mut c_void,
+    i_amt: c_int,
+    i_ofst: ffi::sqlite3_int64,
+) -> c_int {
+    if i_amt <= 0 || i_ofst < 0 {
+        return ffi::SQLITE_OK;
+    }
+    let amt = i_amt as usize;
+    let off = i_ofst as usize;
+    // SAFETY: Writable output buffer provided by SQLite.
+    let dst = unsafe { std::slice::from_raw_parts_mut(z_buf as *mut u8, amt) };
+    // SAFETY: Valid `LtxCFile` handle.
+    let temp = match &unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Temp(t) => t.as_ref(),
+        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    };
+    if off >= temp.buf.len() {
+        dst.fill(0);
+        return ffi::SQLITE_IOERR_SHORT_READ;
+    }
+    let avail = (temp.buf.len() - off).min(amt);
+    dst[..avail].copy_from_slice(&temp.buf[off..off + avail]);
+    if avail < amt {
+        dst[avail..].fill(0);
+        return ffi::SQLITE_IOERR_SHORT_READ;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn temp_write(
+    p_file: *mut ffi::sqlite3_file,
+    z_buf: *const c_void,
+    i_amt: c_int,
+    i_ofst: ffi::sqlite3_int64,
+) -> c_int {
+    if i_amt <= 0 || i_ofst < 0 {
+        return ffi::SQLITE_OK;
+    }
+    let amt = i_amt as usize;
+    let off = i_ofst as usize;
+    // SAFETY: Readable buffer provided by SQLite.
+    let src = unsafe { std::slice::from_raw_parts(z_buf as *const u8, amt) };
+    // SAFETY: Valid `LtxCFile` handle.
+    let temp = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Temp(t) => t.as_mut(),
+        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    };
+    if off + amt > temp.buf.len() {
+        temp.buf.resize(off + amt, 0);
+    }
+    temp.buf[off..off + amt].copy_from_slice(src);
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn temp_truncate(
+    p_file: *mut ffi::sqlite3_file,
+    size: ffi::sqlite3_int64,
+) -> c_int {
+    if size < 0 {
+        return ffi::SQLITE_IOERR_TRUNCATE;
+    }
+    // SAFETY: Valid `LtxCFile` handle.
+    let temp = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Temp(t) => t.as_mut(),
+        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    };
+    temp.buf.truncate(size as usize);
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn temp_sync(_p_file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn temp_file_size(
+    p_file: *mut ffi::sqlite3_file,
+    p_size: *mut ffi::sqlite3_int64,
+) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle.
+    let temp = match &unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Temp(t) => t.as_ref(),
+        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    };
+    // SAFETY: Valid output pointer.
+    unsafe {
+        *p_size = temp.buf.len() as i64;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn temp_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle.
+    let temp = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Temp(t) => t.as_mut(),
+        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    };
+    temp.lock_level = e_lock;
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn temp_unlock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
+    // SAFETY: Valid `LtxCFile` handle.
+    let temp = match &mut unsafe { as_ltx_file(p_file) }.kind {
+        FileKind::Temp(t) => t.as_mut(),
+        FileKind::Main(_) => return ffi::SQLITE_INTERNAL,
+    };
+    temp.lock_level = e_lock;
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn temp_check_reserved_lock(
+    _p_file: *mut ffi::sqlite3_file,
+    p_res_out: *mut c_int,
+) -> c_int {
+    // SAFETY: Valid output pointer.
+    unsafe {
+        *p_res_out = 0;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn temp_file_control(
+    _p_file: *mut ffi::sqlite3_file,
+    _op: c_int,
+    _p_arg: *mut c_void,
+) -> c_int {
+    ffi::SQLITE_NOTFOUND
+}
+
+unsafe extern "C" fn temp_sector_size(_p_file: *mut ffi::sqlite3_file) -> c_int {
+    DEFAULT_PAGE_SIZE as c_int
+}
+
+unsafe extern "C" fn temp_device_characteristics(_p_file: *mut ffi::sqlite3_file) -> c_int {
+    ffi::SQLITE_IOCAP_ATOMIC | ffi::SQLITE_IOCAP_SAFE_APPEND | ffi::SQLITE_IOCAP_SEQUENTIAL
+}
+
+static TEMP_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
+    iVersion: 1,
+    xClose: Some(main_close),
+    xRead: Some(temp_read),
+    xWrite: Some(temp_write),
+    xTruncate: Some(temp_truncate),
+    xSync: Some(temp_sync),
+    xFileSize: Some(temp_file_size),
+    xLock: Some(temp_lock),
+    xUnlock: Some(temp_unlock),
+    xCheckReservedLock: Some(temp_check_reserved_lock),
+    xFileControl: Some(temp_file_control),
+    xSectorSize: Some(temp_sector_size),
+    xDeviceCharacteristics: Some(temp_device_characteristics),
+    xShmMap: None,
+    xShmLock: None,
+    xShmBarrier: None,
+    xShmUnmap: None,
+    xFetch: None,
+    xUnfetch: None,
+};
+
+// ---------------------------------------------------------------------------
+// `sqlite3_vfs` callbacks
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn vfs_open(
+    _p_vfs: *mut ffi::sqlite3_vfs,
+    z_name: *const c_char,
+    p_file: *mut ffi::sqlite3_file,
+    flags: c_int,
+    p_out_flags: *mut c_int,
+) -> c_int {
+    // SAFETY: Zero `pMethods` first so SQLite will not call `xClose` if `xOpen` returns an error.
+    unsafe {
+        (*p_file).pMethods = ptr::null();
+    }
+
+    let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
+    if !is_main {
+        let out = LtxCFile {
+            base: ffi::sqlite3_file {
+                pMethods: &TEMP_IO_METHODS,
+            },
+            kind: FileKind::Temp(Box::default()),
+        };
+        // SAFETY: `szOsFile` was registered as `size_of::<LtxCFile>()`.
+        unsafe {
+            ptr::write(p_file as *mut LtxCFile, out);
+            if !p_out_flags.is_null() {
+                *p_out_flags = flags;
+            }
+        }
+        return ffi::SQLITE_OK;
+    }
+
+    let filename = if z_name.is_null() {
+        "memory.db".to_string()
+    } else {
+        // SAFETY: Non-null NUL-terminated filename string.
+        unsafe { CStr::from_ptr(z_name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    // SAFETY: `z_name` is SQLite's open URI string block.
+    let ctx_param = unsafe { uri_param(z_name, c"ctx") }.and_then(|v| v.parse::<u64>().ok());
+    // SAFETY: URI parameter extraction.
+    let branch = unsafe { uri_param(z_name, c"branch") }.unwrap_or_else(|| "main".to_string());
+    if validate_branch_name(&branch).is_err() {
+        return ffi::SQLITE_CANTOPEN;
+    }
+    // SAFETY: URI parameter extraction.
+    let txid_raw = unsafe { uri_param(z_name, c"txid") };
+    let snapshot_txid = match txid_raw {
+        None => None,
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) if v > 0 => Some(v),
+            _ => return ffi::SQLITE_CANTOPEN,
+        },
+    };
+    // SAFETY: URI parameter extraction.
+    let db_param = unsafe { uri_param(z_name, c"db") };
+    // SAFETY: URI parameter extraction.
+    let bucket_param = unsafe { uri_param(z_name, c"bucket") };
+
+    let ctx = match resolve_or_create_context(&filename, ctx_param, db_param, bucket_param) {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+
+    let branch_state = {
+        let mut guard = ctx.lock().expect("SharedVfsContext mutex");
+        match guard.ensure_branch_loaded(&branch, snapshot_txid) {
+            Ok(st) => st,
+            Err(rc) => return rc,
+        }
+    };
+
+    let read_only = (flags & ffi::SQLITE_OPEN_READONLY) != 0 || snapshot_txid.is_some();
+    let main_file = MainDbFile {
+        ctx,
+        branch,
+        snapshot_txid,
+        read_only,
+        lock_level: ffi::SQLITE_LOCK_NONE,
+        snapshot_pagemap: Arc::clone(&branch_state.pagemap),
+        local_batch: None,
+        virtual_bump: 0,
+        max_observed_cookie: 0,
+        max_observed_change: 0,
+        force_cache_bust: false,
+    };
+
+    let out = LtxCFile {
+        base: ffi::sqlite3_file {
+            pMethods: &MAIN_IO_METHODS,
+        },
+        kind: FileKind::Main(Box::new(main_file)),
+    };
+    // SAFETY: `szOsFile` matches `size_of::<LtxCFile>()`.
+    unsafe {
+        ptr::write(p_file as *mut LtxCFile, out);
+        if !p_out_flags.is_null() {
+            let mut out_f = flags;
+            if read_only {
+                out_f = (out_f & !ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY;
+            }
+            *p_out_flags = out_f;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_delete(
+    _p_vfs: *mut ffi::sqlite3_vfs,
+    _z_name: *const c_char,
+    _sync_dir: c_int,
+) -> c_int {
+    // Journal delete after commit is an immediate in-memory no-op.
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_access(
+    _p_vfs: *mut ffi::sqlite3_vfs,
+    _z_name: *const c_char,
+    _flags: c_int,
+    p_res_out: *mut c_int,
+) -> c_int {
+    // Report journals / WAL sidecars as absent (`0`) so SQLite never attempts hot-journal recovery.
+    if !p_res_out.is_null() {
+        // SAFETY: Valid output pointer.
+        unsafe { *p_res_out = 0 };
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_full_pathname(
+    _p_vfs: *mut ffi::sqlite3_vfs,
+    z_name: *const c_char,
+    n_out: c_int,
+    z_out: *mut c_char,
+) -> c_int {
+    if z_name.is_null() || z_out.is_null() || n_out <= 0 {
+        return ffi::SQLITE_CANTOPEN;
+    }
+    // SAFETY: `z_name` is NUL-terminated and `z_out` has `n_out` writable bytes.
+    let bytes = unsafe { CStr::from_ptr(z_name) }.to_bytes_with_nul();
+    if bytes.len() > n_out as usize {
+        return ffi::SQLITE_CANTOPEN;
+    }
+    // SAFETY: Bounds checked above.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, z_out, bytes.len());
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_randomness(
+    _p_vfs: *mut ffi::sqlite3_vfs,
+    n_byte: c_int,
+    z_out: *mut c_char,
+) -> c_int {
+    if n_byte <= 0 || z_out.is_null() {
+        return 0;
+    }
+    // Deterministic PRNG stream so temporary rowids/salts never touch OS entropy in Wasm DST.
+    static RNG_SEQ: AtomicU64 = AtomicU64::new(0x517c_c1b7_2722_0a95);
+    let mut state = RNG_SEQ.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    // SAFETY: `z_out` has `n_byte` writable bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(z_out as *mut u8, n_byte as usize) };
+    for b in dst.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *b = (state & 0xff) as u8;
+    }
+    n_byte
+}
+
+unsafe extern "C" fn vfs_sleep(_p_vfs: *mut ffi::sqlite3_vfs, microseconds: c_int) -> c_int {
+    microseconds
+}
+
+unsafe extern "C" fn vfs_current_time(
+    _p_vfs: *mut ffi::sqlite3_vfs,
+    p_time_out: *mut f64,
+) -> c_int {
+    // Julian day for 2026-01-01T00:00:00Z (deterministic virtual timestamp).
+    if !p_time_out.is_null() {
+        // SAFETY: Valid output pointer.
+        unsafe { *p_time_out = 2_461_041.5 };
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_current_time_int64(
+    _p_vfs: *mut ffi::sqlite3_vfs,
+    p_time_out: *mut ffi::sqlite3_int64,
+) -> c_int {
+    if !p_time_out.is_null() {
+        // SAFETY: Valid output pointer.
+        unsafe { *p_time_out = 212_633_985_600_000 };
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn vfs_get_last_error(
+    _p_vfs: *mut ffi::sqlite3_vfs,
+    _n_buf: c_int,
+    _z_buf: *mut c_char,
+) -> c_int {
+    0
+}
+
+struct StaticVfsCell(std::cell::UnsafeCell<ffi::sqlite3_vfs>);
+// SAFETY: `LTX_VFS` is mutated only once inside `VFS_INIT_ONCE` before SQLite accesses it.
+unsafe impl Sync for StaticVfsCell {}
+
+static LTX_VFS: StaticVfsCell = StaticVfsCell(std::cell::UnsafeCell::new(ffi::sqlite3_vfs {
+    iVersion: 3,
+    szOsFile: 0,
+    mxPathname: 512,
+    pNext: ptr::null_mut(),
+    zName: LTX_VFS_NAME.as_ptr(),
+    pAppData: ptr::null_mut(),
+    xOpen: Some(vfs_open),
+    xDelete: Some(vfs_delete),
+    xAccess: Some(vfs_access),
+    xFullPathname: Some(vfs_full_pathname),
+    xDlOpen: None,
+    xDlError: None,
+    xDlSym: None,
+    xDlClose: None,
+    xRandomness: Some(vfs_randomness),
+    xSleep: Some(vfs_sleep),
+    xCurrentTime: Some(vfs_current_time),
+    xGetLastError: Some(vfs_get_last_error),
+    xCurrentTimeInt64: Some(vfs_current_time_int64),
+    xSetSystemCall: None,
+    xGetSystemCall: None,
+    xNextSystemCall: None,
+}));
+
+static VFS_REGISTERED: OnceLock<Result<(), c_int>> = OnceLock::new();
+
+/// Registers the `"ltx"` VFS with SQLite (idempotent across repeated calls).
+pub fn register_ltx_vfs(make_default: bool) -> Result<(), c_int> {
+    *VFS_REGISTERED.get_or_init(|| {
+        let vfs_ptr = LTX_VFS.0.get();
+        // SAFETY: Runs at most once inside `OnceLock::get_or_init`.
+        unsafe {
+            (*vfs_ptr).szOsFile = std::mem::size_of::<LtxCFile>() as c_int;
+            let rc = ffi::sqlite3_vfs_register(vfs_ptr, c_int::from(make_default));
+            if rc == ffi::SQLITE_OK {
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+    })
+}
