@@ -317,6 +317,37 @@ fn shadow_copy_of_a_quoted_non_ascii_column() {
     );
 }
 
+#[test]
+fn added_columns_that_alter_table_rejects_are_shadow_copied() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); INSERT INTO t VALUES (1, 3);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, \
+           created TEXT DEFAULT CURRENT_TIMESTAMP, \
+           doubled INTEGER DEFAULT (2 * 2), \
+           tripled INTEGER GENERATED ALWAYS AS (a * 3) STORED);",
+    );
+    eng.deploy("feat").expect("deploy");
+    assert_eq!(
+        eng.ok(
+            "main",
+            "SELECT id, a, created IS NOT NULL, doubled, tripled FROM t"
+        ),
+        [[
+            SqlValue::Integer(1),
+            SqlValue::Integer(3),
+            SqlValue::Integer(1),
+            SqlValue::Integer(4),
+            SqlValue::Integer(9)
+        ]]
+    );
+}
+
 fn cut_off_deploy_fixture() -> (Engine, Arc<CutoffStore>) {
     let cutoff = Arc::new(CutoffStore {
         inner: Arc::new(MemObjectStore::new()),

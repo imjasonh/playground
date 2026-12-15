@@ -194,6 +194,7 @@ struct ParsedColumn {
     unique: bool,
     has_check: bool,
     has_fk: bool,
+    generated: bool,
     raw_def: String,
 }
 
@@ -423,9 +424,6 @@ fn extract_default_expr(rest: &str) -> Option<(String, bool)> {
                 let is_const = tok_up == "NULL"
                     || tok_up == "TRUE"
                     || tok_up == "FALSE"
-                    || tok_up == "CURRENT_TIME"
-                    || tok_up == "CURRENT_DATE"
-                    || tok_up == "CURRENT_TIMESTAMP"
                     || tok.parse::<f64>().is_ok();
                 return Some((tok, is_const));
             }
@@ -492,6 +490,7 @@ fn parse_column_def(item: &str) -> Option<ParsedColumn> {
     let unique = up_constraints.contains("UNIQUE");
     let has_check = up_constraints.contains("CHECK(") || up_constraints.contains("CHECK (");
     let has_fk = up_constraints.contains("REFERENCES ");
+    let generated = up_constraints.starts_with("AS(") || up_constraints.contains(" AS(");
     let (default_expr, constant_default) = match extract_default_expr(constraints_part) {
         Some((e, c)) => (Some(e), c),
         None => (None, false),
@@ -509,6 +508,7 @@ fn parse_column_def(item: &str) -> Option<ParsedColumn> {
         unique,
         has_check,
         has_fk,
+        generated,
         raw_def: item.trim().to_string(),
     })
 }
@@ -667,7 +667,13 @@ fn classify_table_alter(
                     && !c.unique
                     && !c.has_check
                     && !c.has_fk
-                    && (!c.not_null || c.constant_default)
+                    && !c.generated
+                    && match &c.default_expr {
+                        None => !c.not_null,
+                        Some(d) => {
+                            c.constant_default && !(c.not_null && d.eq_ignore_ascii_case("NULL"))
+                        }
+                    }
             });
             if all_direct_addable {
                 let stmts = appended
