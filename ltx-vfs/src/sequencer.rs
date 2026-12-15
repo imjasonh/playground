@@ -740,15 +740,6 @@ impl NodeEngine {
         let epoch = self
             .ensure_lease(store, branch, state.manifest.epoch, now_ms)
             .await?;
-        if state.manifest.epoch > epoch {
-            self.metrics.add(Counter::FencedDemotions, Labels::NONE, 1);
-            self.leases.remove(branch);
-            return Err(SequencerError::Fenced {
-                branch: branch.clone(),
-                local_epoch: epoch,
-                remote_epoch: state.manifest.epoch,
-            });
-        }
 
         let tx_span = batch.tx_count().max(1);
         let min_txid = state.manifest.tip_txid + 1;
@@ -853,10 +844,6 @@ impl NodeEngine {
             .await?
         {
             CasWriteOutcome::Committed(meta) => {
-                // Cache the segment's pages only now. A commit that fails after its
-                // upload leaves the segment unreferenced, and this node's next commit
-                // has the same transaction IDs and epoch, so it writes other pages
-                // to the same key. The caches hold one page for a key.
                 if let Some((seg_key, index)) = uploaded {
                     for entry in &index {
                         if let Some(page_bytes) = batch.dirty_pages().get(&entry.pgno) {
