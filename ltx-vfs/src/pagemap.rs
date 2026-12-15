@@ -97,6 +97,10 @@ pub struct LeaseDoc {
     pub leader_id: String,
     pub epoch: u64,
     pub expires_at_ms: i64,
+    /// Base URL where the leader accepts forwarded queries, when it serves the
+    /// protocol in `crate::protocol`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_url: Option<String>,
 }
 
 /// Reference to one immutable `.ltx` segment inside a [`Manifest`].
@@ -649,12 +653,17 @@ mod tests {
             leader_id: "node-a".to_string(),
             epoch: 7,
             expires_at_ms: 1_700_000_030_000,
+            leader_url: None,
         };
         let encoded = encode_metadata(&doc);
         assert_eq!(decode_metadata::<LeaseDoc>(&encoded), Ok(doc.clone()));
         let as_json: serde_json::Value =
             serde_json::from_slice(&encoded).expect("the envelope is a JSON document");
         assert_eq!(as_json["doc"]["leader_id"], "node-a");
+        assert!(
+            as_json["doc"].get("leader_url").is_none(),
+            "a lease without a URL keeps the old format"
+        );
 
         for bit in 0..encoded.len() * 8 {
             let mut damaged = encoded.clone();

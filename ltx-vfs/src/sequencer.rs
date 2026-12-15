@@ -227,6 +227,9 @@ pub struct NodeConfig {
     pub l0_compact_threshold: usize,
     pub gc_grace_ms: i64,
     pub prefetch_max_bytes: u32,
+    /// Base URL that this node writes into the leases it holds, so other nodes
+    /// can forward writes to it.
+    pub advertise_url: Option<String>,
 }
 
 impl Default for NodeConfig {
@@ -241,6 +244,7 @@ impl Default for NodeConfig {
             l0_compact_threshold: DEFAULT_L0_COMPACT_THRESHOLD,
             gc_grace_ms: DEFAULT_GC_GRACE_MS,
             prefetch_max_bytes: crate::pagemap::DEFAULT_PREFETCH_MAX_BYTES,
+            advertise_url: None,
         }
     }
 }
@@ -503,6 +507,19 @@ impl NodeEngine {
         Ok(out)
     }
 
+    /// Reads the writer lease of `branch` from the store. A lease past its
+    /// `expires_at_ms` is still returned.
+    pub async fn read_lease<S: AsyncObjectStore + ?Sized>(
+        &self,
+        store: &S,
+        branch: &str,
+    ) -> Result<Option<LeaseDoc>, SequencerError> {
+        let lease_full = self.keys.full_key(&self.keys.lease_rel(branch));
+        Ok(read_metadata::<LeaseDoc, S>(store, &lease_full)
+            .await?
+            .map(|(doc, _)| doc))
+    }
+
     /// Acquires or renews the branch writer lease via ETag CAS (`If-None-Match` / `If-Match`),
     /// returning the fenced monotonic `epoch`.
     pub async fn ensure_lease<S: AsyncObjectStore + ?Sized>(
@@ -530,6 +547,7 @@ impl NodeEngine {
                     leader_id: self.cfg.node_id.clone(),
                     epoch: min_epoch_floor + 1,
                     expires_at_ms: now_ms + self.cfg.lease_ttl_ms,
+                    leader_url: self.cfg.advertise_url.clone(),
                 },
                 PutCondition::IfNoneMatchStar,
             ),
@@ -556,6 +574,7 @@ impl NodeEngine {
                         leader_id: self.cfg.node_id.clone(),
                         epoch: next_epoch,
                         expires_at_ms: now_ms + self.cfg.lease_ttl_ms,
+                        leader_url: self.cfg.advertise_url.clone(),
                     },
                     PutCondition::IfMatch(meta.etag),
                 )
