@@ -20,22 +20,26 @@ import (
 	"github.com/sethvargo/go-envconfig"
 )
 
-var env = envconfig.MustProcess(context.Background(), &struct {
+type config struct {
 	Port      string `env:"PORT, default=8080"`
 	Bucket    string `env:"LTX_BUCKET, required"`
 	DB        string `env:"LTX_DB, default=app"`
 	ServerBin string `env:"LTX_SERVER_BIN, default=/usr/local/bin/ltx-vfs-server"`
-}{})
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	if err := run(ctx); err != nil {
+	var env config
+	if err := envconfig.Process(ctx, &env); err != nil {
+		clog.Fatal("config", "err", err)
+	}
+	if err := run(ctx, env); err != nil {
 		clog.Fatal("run", "err", err)
 	}
 }
 
-func run(ctx context.Context) error {
+func run(ctx context.Context, env config) error {
 	srv, err := ltxsql.StartServer(ctx, ltxsql.ServerConfig{
 		Binary: env.ServerBin,
 		Bucket: env.Bucket,
