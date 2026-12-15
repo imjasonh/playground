@@ -1,0 +1,31 @@
+[package]
+name = "ltx-vfs-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# cargo-fuzz builds with a nightly toolchain and sanitizer flags, so this crate
+# has its own workspace and lockfile.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ltx-vfs = { path = "..", default-features = false }
+serde = "1"
+
+[[bin]]
+name = "ltx_segment"
+path = "fuzz_targets/ltx_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metadata"
+path = "fuzz_targets/metadata.rs"
+test = false
+doc = false
+bench = false
