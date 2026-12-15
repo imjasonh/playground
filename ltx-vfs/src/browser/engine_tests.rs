@@ -5,7 +5,6 @@ use crate::browser::api::error_response;
 use crate::browser::api::BrowserConfig;
 use crate::browser::http::FetchStore;
 use crate::browser::http::PathStyleUrls;
-use crate::browser::http::Unsigned;
 use crate::browser::mock_s3::MockS3;
 use crate::browser::tier2::MemRangeCache;
 use crate::browser::tier2::Tier2Store;
@@ -17,13 +16,13 @@ use crate::store::AsyncObjectStore;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-type Store = FetchStore<MockS3, PathStyleUrls, Unsigned>;
+type Store = FetchStore<MockS3>;
 
 fn fetch_store(s3: &MockS3) -> Store {
     FetchStore::new(
         s3.clone(),
         PathStyleUrls::new("http://s3.test", "bucket", "tenant"),
-        Unsigned,
+        None,
     )
 }
 

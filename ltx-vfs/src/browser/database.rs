@@ -7,6 +7,7 @@ use crate::browser::fetch::FetchTransport;
 use crate::browser::fetch::JsSigner;
 use crate::browser::http::FetchStore;
 use crate::browser::http::PathStyleUrls;
+use crate::browser::http::RequestSigner;
 use crate::browser::opfs::OpfsRangeCache;
 use crate::browser::tier2::Tier2Stats;
 use crate::browser::tier2::Tier2Store;
@@ -35,7 +36,7 @@ use wasm_bindgen_futures::future_to_promise;
 const DEFAULT_BRANCH: &str = "main";
 const WRITER_ID_KEY: &str = "ltx-vfs:writer-id";
 
-type Fetch = FetchStore<FetchTransport, PathStyleUrls, Option<JsSigner>>;
+type Fetch = FetchStore<FetchTransport>;
 
 enum Store {
     Direct(Fetch),
@@ -96,7 +97,8 @@ impl Database {
             Some(fetch) => FetchTransport::with_function(fetch),
             None => FetchTransport::global(),
         };
-        let signer = function_member(&config, "sign")?.map(JsSigner::new);
+        let signer = function_member(&config, "sign")?
+            .map(|sign| Box::new(JsSigner::new(sign)) as Box<dyn RequestSigner>);
         let urls = PathStyleUrls::new(&cfg.endpoint, &cfg.bucket, &cfg.prefix);
         let fetch = FetchStore::new(transport, urls, signer);
         let store = if cfg.opfs_bytes == 0 {
