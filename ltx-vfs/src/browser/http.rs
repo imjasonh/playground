@@ -605,11 +605,10 @@ pub fn parse_iso8601_ms(s: &str) -> Option<i64> {
     let day: u32 = d.next()?.parse().ok()?;
     let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
     let (h, m, sec) = parse_hms(hms)?;
-    let millis = if frac.is_empty() {
-        0
-    } else {
-        format!("{frac:0<3}")[..3].parse().ok()?
-    };
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis = format!("{frac:0<3}")[..3].parse().ok()?;
     unix_ms(year, month, day, h, m, sec, millis)
 }
 
@@ -622,7 +621,13 @@ fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn unix_ms(year: i64, month: u32, day: u32, h: u32, m: u32, sec: u32, millis: i64) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 {
+    if !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || h > 23
+        || m > 59
+        || sec > 60
+    {
         return None;
     }
     // Howard Hinnant's days_from_civil.
@@ -814,11 +819,21 @@ mod tests {
             Some(1_709_251_199_500)
         );
         assert_eq!(parse_iso8601_ms("2024-02-29 23:59:59Z"), None);
+        assert_eq!(parse_iso8601_ms("2024-02-29T23:59:59.ééZ"), None);
+        assert_eq!(parse_iso8601_ms("2024-02-29T23:59:59.-5Z"), None);
+        assert_eq!(
+            parse_iso8601_ms("-9223372036854775808-01-01T00:00:00Z"),
+            None
+        );
         assert_eq!(
             parse_http_date_ms("Thu, 01 Jan 1970 00:00:01 GMT"),
             Some(1_000)
         );
         assert_eq!(parse_http_date_ms("Thu, 01 Foo 1970 00:00:01 GMT"), None);
+        assert_eq!(
+            parse_http_date_ms("Thu, 01 Jan 9223372036854775807 00:00:01 GMT"),
+            None
+        );
     }
 
     #[test]
