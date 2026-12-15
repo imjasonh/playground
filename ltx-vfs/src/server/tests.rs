@@ -24,6 +24,7 @@ use axum::routing::post;
 use axum::Json;
 use axum::Router;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -46,6 +47,7 @@ async fn open_service(
     node_id: &str,
     advertise_url: Option<String>,
     store: Arc<dyn SyncObjectStore>,
+    attach: AttachAllowlist,
     query_timeout: Duration,
 ) -> LtxService {
     let cfg = NodeConfig {
@@ -56,7 +58,7 @@ async fn open_service(
         ..NodeConfig::default()
     };
     tokio::task::spawn_blocking(move || {
-        LtxService::open_with_query_timeout(cfg, store, query_timeout)
+        LtxService::open_with_query_timeout(cfg, store, attach, query_timeout)
     })
     .await
     .unwrap()
@@ -78,7 +80,14 @@ async fn start_node_on(
     advertise_url: Option<String>,
     store: Arc<dyn SyncObjectStore>,
 ) -> Node {
-    let service = open_service(node_id, advertise_url, store, Duration::from_secs(25)).await;
+    let service = open_service(
+        node_id,
+        advertise_url,
+        store,
+        AttachAllowlist::default(),
+        Duration::from_secs(25),
+    )
+    .await;
     serve_node(listener, url, service)
 }
 
@@ -423,7 +432,14 @@ const RUNAWAY_SQL: &str =
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_runaway_query_stops_at_the_time_limit() {
     let store = Arc::new(MemObjectStore::new());
-    let service = open_service("node-a", None, store, Duration::from_millis(200)).await;
+    let service = open_service(
+        "node-a",
+        None,
+        store,
+        AttachAllowlist::default(),
+        Duration::from_millis(200),
+    )
+    .await;
     let (listener, url) = listen().await;
     let node = serve_node(listener, url, service);
     let created = sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
@@ -452,7 +468,14 @@ async fn a_runaway_query_stops_at_the_time_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_query_whose_caller_gave_up_does_not_run() {
     let store = Arc::new(MemObjectStore::new());
-    let service = open_service("node-a", None, store, Duration::from_millis(300)).await;
+    let service = open_service(
+        "node-a",
+        None,
+        store,
+        AttachAllowlist::default(),
+        Duration::from_millis(300),
+    )
+    .await;
     let query = |sql: &str| QueryRequest {
         sql: sql.to_string(),
         branch: None,
@@ -581,4 +604,200 @@ async fn grpc_bad_min_txid_carries_the_error_code_and_txid() {
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert_eq!(status_error_code(&status), Some(ErrorCode::BadRequest));
     assert_eq!(metadata_txid(status.metadata()), Some(created.txid));
+}
+
+/// A node whose database lives in `main` and that may also attach the
+/// `reports` database in `allowed`.
+async fn start_attach_node(main: &Path, allowed: &Path) -> Node {
+    let store: Arc<dyn SyncObjectStore> = Arc::new(FsObjectStore::new(main).unwrap());
+    let attach = AttachAllowlist::default()
+        .allow(bucket(main), "app")
+        .allow(bucket(allowed), "reports");
+    let service = open_service("node-a", None, store, attach, Duration::from_secs(25)).await;
+    let (listener, url) = listen().await;
+    serve_node(listener, url, service)
+}
+
+fn bucket(dir: &Path) -> String {
+    dir.to_str().unwrap().to_string()
+}
+
+/// `ATTACH` statements that the node in [`start_attach_node`] refuses: another
+/// bucket, another database, and a local file.
+fn refused_attaches(allowed: &Path, other: &Path, local: &Path) -> Vec<String> {
+    let (allowed, other, local) = (bucket(allowed), bucket(other), bucket(local));
+    vec![
+        format!("ATTACH 'file:reports.db?bucket={other}&db=reports' AS r"),
+        format!("ATTACH 'file:secret.db?bucket={allowed}&db=secret' AS r"),
+        format!("ATTACH 'file:{local}/local.db?vfs=unix' AS r"),
+    ]
+}
+
+fn assert_refused(reply: &Reply) {
+    assert_eq!(reply.status, 400, "body: {}", reply.body);
+    let error = reply.error();
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert!(error.message.contains("ATTACH"), "{}", error.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_opens_only_allowed_databases() {
+    let (main, allowed, other, local) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let node = start_attach_node(main.path(), allowed.path()).await;
+    sql(
+        &node.url,
+        "CREATE TABLE t(v); INSERT INTO t VALUES (1)",
+        &[],
+    )
+    .await
+    .ok();
+
+    for statement in refused_attaches(allowed.path(), other.path(), local.path()) {
+        let reply = sql(&node.url, &format!("{statement}; SELECT 1"), &[]).await;
+        assert_refused(&reply);
+    }
+    let message = sql(
+        &node.url,
+        &refused_attaches(allowed.path(), other.path(), local.path())[1],
+        &[],
+    )
+    .await
+    .error()
+    .message;
+    assert!(message.contains("LTX_ATTACH_ALLOW"), "{message}");
+
+    let reports = sql(
+        &node.url,
+        &format!(
+            "ATTACH 'file:reports.db?bucket={}&db=reports' AS r; \
+             CREATE TABLE r.totals(n); INSERT INTO r.totals VALUES (7); \
+             SELECT n FROM r.totals",
+            bucket(allowed.path())
+        ),
+        &[],
+    )
+    .await
+    .ok();
+    assert_eq!(values(&reports), vec![vec![SqlValue::Integer(7)]]);
+
+    let itself = sql(
+        &node.url,
+        &format!(
+            "ATTACH 'file:app.db?bucket={}' AS itself; SELECT v FROM itself.t",
+            bucket(main.path())
+        ),
+        &[],
+    )
+    .await
+    .ok();
+    assert_eq!(values(&itself), vec![vec![SqlValue::Integer(1)]]);
+    let scratch = sql(
+        &node.url,
+        "ATTACH '' AS scratch; CREATE TABLE scratch.s(x); SELECT count(*) FROM scratch.s",
+        &[],
+    )
+    .await
+    .ok();
+    assert_eq!(values(&scratch), vec![vec![SqlValue::Integer(0)]]);
+    let own = sql(
+        &node.url,
+        "INSERT INTO t VALUES (2); SELECT count(*) FROM t",
+        &[],
+    )
+    .await
+    .ok();
+    assert_eq!(values(&own), vec![vec![SqlValue::Integer(2)]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_restrictions_have_no_way_around() {
+    let (main, allowed, local) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let node = start_attach_node(main.path(), allowed.path()).await;
+    sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
+    let local_file = local.path().join("local.db");
+    let file = bucket(&local_file);
+    let allowed = bucket(allowed.path());
+
+    for statement in [
+        // An encoded or repeated vfs= parameter, or a repeated bucket=.
+        format!("ATTACH 'file:{file}?vfs=%75nix' AS l"),
+        format!("ATTACH 'file:reports.db?bucket={allowed}&db=reports&vfs=ltx&vfs=unix' AS l"),
+        format!("ATTACH 'file:reports.db?bucket={allowed}&bucket=/tmp&db=reports' AS l"),
+        // A temporary database on the local file system.
+        "ATTACH 'file:?vfs=unix' AS l".to_string(),
+        // A file name that isn't a string literal.
+        format!("ATTACH 'file:' || '{file}?vfs=unix' AS l"),
+        // VACUUM INTO attaches its target.
+        format!("VACUUM INTO 'file:{file}?vfs=unix'"),
+        // Pragmas don't turn the check off.
+        format!("PRAGMA trusted_schema = 1; PRAGMA temp_store = FILE; ATTACH 'file:{file}?vfs=unix' AS l"),
+    ] {
+        let reply = sql(&node.url, &statement, &[]).await;
+        assert_refused(&reply);
+    }
+    for statement in [
+        // ATTACH isn't a statement that a trigger, temporary or not, can run.
+        format!("CREATE TEMP TRIGGER a AFTER INSERT ON t BEGIN ATTACH '{file}' AS l; END"),
+        format!("CREATE TRIGGER a AFTER INSERT ON t BEGIN ATTACH '{file}' AS l; END"),
+        // The function that ATTACH runs is internal.
+        format!("SELECT sqlite_attach('file:{file}?vfs=unix', 'l', NULL)"),
+    ] {
+        let reply = sql(&node.url, &statement, &[]).await;
+        assert_eq!(reply.status, 400, "{statement}: {}", reply.body);
+    }
+    assert!(!local_file.exists());
+    assert_eq!(std::fs::read_dir(local.path()).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_attach_opens_only_allowed_databases() {
+    let (main, allowed, other, local) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let node = start_attach_node(main.path(), allowed.path()).await;
+    let mut client = QueryClient::connect(node.url.clone()).await.unwrap();
+    client
+        .query(grpc_request("CREATE TABLE t(v)", None))
+        .await
+        .unwrap();
+
+    for statement in refused_attaches(allowed.path(), other.path(), local.path()) {
+        let status = client
+            .query(grpc_request(&statement, None))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{statement}");
+        assert_eq!(status_error_code(&status), Some(ErrorCode::BadRequest));
+        assert!(status.message().contains("ATTACH"), "{}", status.message());
+    }
+
+    let reports = client
+        .query(grpc_request(
+            &format!(
+                "ATTACH 'file:reports.db?bucket={}&db=reports' AS r; SELECT count(*) FROM r.sqlite_schema",
+                bucket(allowed.path())
+            ),
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reports.rows.len(), 1);
+    client
+        .query(grpc_request("INSERT INTO t VALUES (1)", None))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_dir(local.path()).unwrap().count(), 0);
 }

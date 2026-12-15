@@ -533,15 +533,57 @@ unsafe extern "C" fn interrupt_after_deadline(arg: *mut c_void) -> c_int {
     c_int::from(deadline.get().is_some_and(|d| Instant::now() >= d))
 }
 
-fn install_deadline(conn: &RawSqliteConn, deadline: &Cell<Option<Instant>>) {
-    // SAFETY: `conn.db` is open, and `deadline` lives in a box that the
-    // `LtxDatabase` drops after closing the connection.
+/// Decides whether a connection may `ATTACH` a database: gets the file name,
+/// or `None` when it isn't a string literal, and returns whether to allow it.
+pub type AttachFilter = Box<dyn Fn(Option<&str>) -> bool + Send>;
+
+/// SQLite authorizer that asks the [`AttachFilter`] in `arg` about each `ATTACH`.
+unsafe extern "C" fn authorize_attach(
+    arg: *mut c_void,
+    action: c_int,
+    file: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+) -> c_int {
+    if action != ffi::SQLITE_ATTACH {
+        return ffi::SQLITE_OK;
+    }
+    // SAFETY: `arg` is the `LtxDatabase::attach_filter` box, which outlives the
+    // connection the authorizer is installed on.
+    let Some(filter) = (unsafe { &*arg.cast::<Option<AttachFilter>>() }) else {
+        return ffi::SQLITE_OK;
+    };
+    // SAFETY: SQLite passes a NUL-terminated file name, or null when the name
+    // isn't a string literal.
+    let file = (!file.is_null())
+        .then(|| unsafe { CStr::from_ptr(file) }.to_str().ok())
+        .flatten();
+    if filter(file) {
+        ffi::SQLITE_OK
+    } else {
+        ffi::SQLITE_DENY
+    }
+}
+
+fn install_request_hooks(
+    conn: &RawSqliteConn,
+    deadline: &Cell<Option<Instant>>,
+    attach_filter: &Option<AttachFilter>,
+) {
+    // SAFETY: `conn.db` is open, and `deadline` and `attach_filter` live in
+    // boxes that the `LtxDatabase` drops after closing the connection.
     unsafe {
         ffi::sqlite3_progress_handler(
             conn.db,
             1_000,
             Some(interrupt_after_deadline),
             ptr::from_ref(deadline).cast_mut().cast(),
+        );
+        ffi::sqlite3_set_authorizer(
+            conn.db,
+            Some(authorize_attach),
+            ptr::from_ref(attach_filter).cast_mut().cast(),
         );
     }
 }
@@ -615,6 +657,8 @@ pub struct LtxDatabase {
     /// handler can hold its address.
     deadline: Box<Cell<Option<Instant>>>,
     query_time_limit: Option<Duration>,
+    /// Boxed so that `conn`'s authorizer can hold its address.
+    attach_filter: Box<Option<AttachFilter>>,
 }
 
 impl Drop for LtxDatabase {
@@ -640,6 +684,7 @@ impl LtxDatabase {
             synced_manifest: None,
             deadline: Box::default(),
             query_time_limit: None,
+            attach_filter: Box::default(),
         }
     }
 
@@ -659,7 +704,8 @@ impl LtxDatabase {
         let (ctx_id, ctx) = register_context(name.clone(), node, Some(store), now_ms);
         let conn = open_raw_connection(&name, ctx_id, initial_branch, None, page_size, false)?;
         let deadline = Box::default();
-        install_deadline(&conn, &deadline);
+        let attach_filter = Box::default();
+        install_request_hooks(&conn, &deadline, &attach_filter);
         Ok(Self {
             ctx_id,
             db_filename: name,
@@ -668,6 +714,7 @@ impl LtxDatabase {
             synced_manifest: None,
             deadline,
             query_time_limit: None,
+            attach_filter,
         })
     }
 
@@ -676,6 +723,13 @@ impl LtxDatabase {
     /// Needs a clock, so `wasm32-unknown-unknown` callers must leave it unset.
     pub fn set_query_time_limit(&mut self, limit: Option<Duration>) {
         self.query_time_limit = limit;
+    }
+
+    /// Makes `filter` decide each `ATTACH`, including the one inside
+    /// `VACUUM`. A refused `ATTACH` fails with `SQLITE_AUTH`. `None`, the
+    /// default, allows every `ATTACH`.
+    pub fn set_attach_filter(&mut self, filter: Option<AttachFilter>) {
+        *self.attach_filter = filter;
     }
 
     pub fn ctx_id(&self) -> u64 {
@@ -749,7 +803,7 @@ impl LtxDatabase {
                 page_size,
                 false,
             )?;
-            install_deadline(&c, &self.deadline);
+            install_request_hooks(&c, &self.deadline, &self.attach_filter);
             self.conn = Some(c);
         }
         Ok(self.conn.as_ref().expect("opened").db)
