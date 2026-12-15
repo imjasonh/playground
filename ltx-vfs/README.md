@@ -207,6 +207,8 @@ ATTACH DATABASE 'file:app.db?vfs=ltx&bucket=gs://my-bucket/prefix&branch=main' A
 
 `bucket=` takes the same URIs as `--bucket`: `gs://`, `s3://`, `memory://`, `file://<path>`, or a directory path. The database's ID in the bucket is the `db=` parameter, or the file name without its extension (`app` here). Connections that name the same file, bucket, and database share one node. A store that can't be opened fails the open with `SQLITE_CANTOPEN`. Without the `cloud` feature, only `memory://` and directories work.
 
+`ltx-vfs-server` restricts `ATTACH`: a query may attach only the served database, temporary databases (`''` and `':memory:'`), and the databases listed in `LTX_ATTACH_ALLOW`. See [Restrict ATTACH](#restrict-attach).
+
 ### Run the server
 
 The `server` feature builds `ltx-vfs-server`, which serves one database on one port:
@@ -229,8 +231,31 @@ cargo run --release --no-default-features --features server --bin ltx-vfs-server
 | `--port` | `PORT` | `8080` | The port to listen on, on every interface. |
 | `--tier2-bytes` | `LTX_TIER2_BYTES` | 64 MiB | The size of the Tier 2 page cache. |
 | `--tier2-slab` | `LTX_TIER2_SLAB` | none | A file to hold Tier 2 as a memory-mapped ring slab. |
+| `--attach-allow` | `LTX_ATTACH_ALLOW` | none | Other databases that queries may `ATTACH`, as comma-separated `bucket/db` pairs. See [Restrict ATTACH](#restrict-attach). |
 
 A dedicated thread owns the database and runs its queries one at a time, so the object store's blocking calls never run on an async worker. When a write fails because another live node holds the branch's lease, the node forwards the query to that lease's `leader_url`, adds its ID to `x-ltx-forwarded-by`, and sends a child of the incoming `traceparent`. If the lease has no `leader_url`, or that node is unreachable, the query fails with `not_leader`.
+
+The server has no authentication of its own: anyone who can reach its port can run any SQL on the database, including writes and branch changes. Put it behind something that authenticates callers, such as Cloud Run IAM, or on a network that only trusted clients reach.
+
+### Restrict ATTACH
+
+The server's connection opens URI file names, so without a limit a query could `ATTACH` another database in the bucket, another bucket with the server's credentials, or a local file with `vfs=unix`. The server refuses those. A query may attach:
+
+- The served database, for example to read another branch: `ATTACH 'file:app.db?bucket=gs://my-bucket/prefix&branch=feature' AS feature`, where `bucket=` is the `--bucket` value and `db=`, or the file name without its extension, is the `--db` value.
+- Temporary databases: `ATTACH '' AS scratch` or `ATTACH ':memory:' AS scratch`.
+- The databases in `LTX_ATTACH_ALLOW`, a comma-separated list of `bucket/db` pairs. The database ID is the part after the last `/`. The bucket must match the `ATTACH`'s `bucket=` parameter exactly, or `LTX_BUCKET` when the file name has no `bucket=`:
+
+    ```bash
+    LTX_ATTACH_ALLOW=gs://my-bucket/prefix/reports,s3://archive/app
+    ```
+
+    ```sql
+    ATTACH 'file:reports.db?bucket=gs://my-bucket/prefix' AS reports;
+    ```
+
+Any other `ATTACH` fails with `bad_request` and a message that says why. That includes an `ATTACH` whose file name isn't a string literal, a `vfs=` other than `ltx`, a repeated `bucket=` or `db=`, and `VACUUM INTO`, which attaches its target. SQLite's authorizer runs the check, so it applies to every statement that a request prepares. Attachments last for one request.
+
+An attached database opens its own node with its own writer ID, so a write through an attached copy of the served database competes with the server's node for the branch's lease. It fails with `conflict` while the server's node holds the lease, and when it gets the lease, the server's writes fail until the lease expires. Attach the served database only to read it.
 
 ### Keep Tier 2 across restarts
 
@@ -272,7 +297,7 @@ Cloud Run can't address one instance, so run two services: a writer with one ins
       --vpc-egress all-traffic --set-env-vars LTX_BUCKET=gs://my-bucket/prefix,LTX_DB=app
     ```
 
-Forwarded queries carry no identity token, which is why the writer allows unauthenticated requests and relies on internal ingress. During a writer rollout, the new instance forwards writes to the old one until the old one's lease expires. A forwarded write that the service URL routes back to the new instance fails with `loop_detected`, so clients should retry writes for a few seconds after a rollout.
+Forwarded queries carry no identity token, which is why the writer allows unauthenticated requests and relies on internal ingress. The server has no authentication of its own, so anything that can reach the writer from inside the VPC can run any SQL on the database. Keep the network to trusted workloads, and deploy the readers with `--no-allow-unauthenticated` so that callers authenticate with Cloud Run IAM. During a writer rollout, the new instance forwards writes to the old one until the old one's lease expires. A forwarded write that the service URL routes back to the new instance fails with `loop_detected`, so clients should retry writes for a few seconds after a rollout.
 
 Cloud Run has no local disk. A `--tier2-slab` file lives in memory, counts against the instance's memory limit, and goes away with the instance, so use a slab on hosts with local SSDs.
 
