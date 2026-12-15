@@ -191,9 +191,8 @@ const PAYLOAD_SQL: &str = "printf('%0900d', x)";
 const CREATE_KV: &str = "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT NOT NULL)";
 const REMOTE_ROWS: usize = 1_000;
 
-/// Sleeps before each request for the profile's first-byte time plus the
-/// transfer time, jittered by ±25%, with one request in 100 taking 5 times
-/// as long.
+/// Delays each request by the profile's first-byte time plus the transfer
+/// time, jittered by ±25%, with one request in 100 taking 5 times as long.
 struct LatencyStore {
     inner: Arc<dyn SyncObjectStore>,
     profile: Option<LatencyProfile>,
@@ -406,7 +405,6 @@ fn first_integer(r: &QueryResult) -> Option<i64> {
     }
 }
 
-/// Times each of `n` calls to `f`.
 fn time_each(
     n: usize,
     mut f: impl FnMut(usize) -> Result<(), BoxError>,
