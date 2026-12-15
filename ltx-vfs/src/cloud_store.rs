@@ -1083,9 +1083,10 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
         let size = extract_xml_tag(block, "Size")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
+        // An unknown time counts as new, so garbage collection keeps the object.
         let last_modified_ms = extract_xml_tag(block, "LastModified")
             .and_then(parse_rfc3339_ms)
-            .unwrap_or(0);
+            .unwrap_or_else(now_unix_ms);
         items.push(ObjectMeta {
             key: xml_unescape(key),
             etag,
@@ -1326,5 +1327,14 @@ mod tests {
         assert_eq!(items[0].size, 3);
         assert_eq!(items[0].last_modified_ms, 86_400_000);
         assert_eq!(next.as_deref(), Some("t&2"));
+    }
+
+    #[test]
+    fn s3_listed_object_with_unreadable_time_is_not_old() {
+        let before = now_unix_ms();
+        let xml = "<ListBucketResult><Contents><Key>seg.ltx</Key>\
+                   <LastModified>yesterday</LastModified></Contents></ListBucketResult>";
+        let (items, _) = parse_s3_list_v2_xml(xml);
+        assert!(items[0].last_modified_ms >= before);
     }
 }
