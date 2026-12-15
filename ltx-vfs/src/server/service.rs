@@ -1,7 +1,6 @@
 //! The database task and the forwarding logic that the HTTP and gRPC front
 //! ends share.
 
-use super::attach::AttachAllowlist;
 use crate::engine::EngineError;
 use crate::engine::LtxDatabase;
 use crate::pagemap::LeaseDoc;
@@ -111,7 +110,6 @@ fn last_txid(txids: &Txids, branch: &str) -> u64 {
 fn run_database(
     cfg: NodeConfig,
     store: Arc<dyn SyncObjectStore>,
-    attach: AttachAllowlist,
     query_timeout: Duration,
     mut jobs: mpsc::Receiver<Job>,
     txids: Arc<Txids>,
@@ -134,21 +132,12 @@ fn run_database(
     };
     let _ = opened.send(Ok(()));
     db.set_query_time_limit(Some(query_timeout));
-    let refusal = Arc::new(Mutex::new(None));
-    let filter_refusal = Arc::clone(&refusal);
-    db.set_attach_filter(Some(Box::new(move |file| match attach.check(file) {
-        Ok(()) => true,
-        Err(why) => {
-            *filter_refusal.lock().expect("attach refusal mutex") = Some(why);
-            false
-        }
-    })));
+    db.set_disallow_attach(true);
     let adapter = SyncAsAsyncStore(&*store);
     while let Some(job) = jobs.blocking_recv() {
         if job.reply.is_closed() {
             continue;
         }
-        refusal.lock().expect("attach refusal mutex").take();
         let branch = job.request.branch();
         let now = now_ms();
         let min_txid = (job.min_txid > 0).then_some(job.min_txid);
@@ -185,11 +174,9 @@ fn run_database(
                     EngineError::Sqlite { code, .. } if code & 0xff == ffi::SQLITE_INTERRUPT => {
                         format!("the query ran longer than {query_timeout:?}")
                     }
-                    EngineError::Sqlite { code, .. } if code & 0xff == ffi::SQLITE_AUTH => refusal
-                        .lock()
-                        .expect("attach refusal mutex")
-                        .take()
-                        .unwrap_or_else(|| err.to_string()),
+                    EngineError::Sqlite { code, .. } if code & 0xff == ffi::SQLITE_AUTH => {
+                        "ATTACH is disabled in server mode".to_string()
+                    }
                     err => err.to_string(),
                 };
                 Err(DbFailure {
@@ -260,20 +247,14 @@ pub struct LtxService {
 impl LtxService {
     /// Opens the database and starts its thread. `cfg.node_id` must be unique
     /// among the nodes that share the bucket, and `cfg.advertise_url` is the
-    /// base URL where other nodes reach this one. Queries may `ATTACH` only the
-    /// databases in `attach`, and temporary ones.
-    pub fn open(
-        cfg: NodeConfig,
-        store: Arc<dyn SyncObjectStore>,
-        attach: AttachAllowlist,
-    ) -> io::Result<Self> {
-        Self::open_with_query_timeout(cfg, store, attach, QUERY_TIMEOUT)
+    /// base URL where other nodes reach this one.
+    pub fn open(cfg: NodeConfig, store: Arc<dyn SyncObjectStore>) -> io::Result<Self> {
+        Self::open_with_query_timeout(cfg, store, QUERY_TIMEOUT)
     }
 
     pub(super) fn open_with_query_timeout(
         cfg: NodeConfig,
         store: Arc<dyn SyncObjectStore>,
-        attach: AttachAllowlist,
         query_timeout: Duration,
     ) -> io::Result<Self> {
         let node_id = Arc::from(cfg.node_id.as_str());
@@ -283,17 +264,7 @@ impl LtxService {
         let (opened_tx, opened_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name(format!("ltx-db-{}", cfg.db_id))
-            .spawn(move || {
-                run_database(
-                    cfg,
-                    store,
-                    attach,
-                    query_timeout,
-                    rx,
-                    thread_txids,
-                    opened_tx,
-                )
-            })?;
+            .spawn(move || run_database(cfg, store, query_timeout, rx, thread_txids, opened_tx))?;
         opened_rx
             .recv()
             .map_err(|_| io::Error::other("database thread exited before opening"))?

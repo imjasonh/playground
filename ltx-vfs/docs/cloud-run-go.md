@@ -132,11 +132,9 @@ with `--no-allow-unauthenticated` unless it's meant to be public.
 
 `ltx-vfs-server` has no authentication either. The driver starts it on a free
 port that isn't `$PORT`, and Cloud Run routes requests only to `$PORT`, so
-only your app reaches it. The server refuses an
-`ATTACH` of any database other than its own and temporary ones, so SQL that
-your app passes through can't open another bucket or a local file. To let
-queries attach more databases, set `LTX_ATTACH_ALLOW`, as described in
-[Restrict ATTACH](../README.md#restrict-attach).
+only your app reaches it. The server disables `ATTACH` (other than temporary
+`''` and `':memory:'` databases), so SQL that your app passes through can't
+open another bucket or a local file.
 
 ## Instances and writers
 

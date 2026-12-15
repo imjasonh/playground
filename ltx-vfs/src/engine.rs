@@ -533,11 +533,9 @@ unsafe extern "C" fn interrupt_after_deadline(arg: *mut c_void) -> c_int {
     c_int::from(deadline.get().is_some_and(|d| Instant::now() >= d))
 }
 
-/// Decides whether a connection may `ATTACH` a database: gets the file name,
-/// or `None` when it isn't a string literal, and returns whether to allow it.
-pub type AttachFilter = Box<dyn Fn(Option<&str>) -> bool + Send>;
-
-/// SQLite authorizer that asks the [`AttachFilter`] in `arg` about each `ATTACH`.
+/// SQLite authorizer that blocks `ATTACH` of any non-temporary database when
+/// `arg` holds `true`. Plain `VACUUM` attaches `""`, so `""` and `":memory:"`
+/// stay allowed.
 unsafe extern "C" fn authorize_attach(
     arg: *mut c_void,
     action: c_int,
@@ -549,17 +547,17 @@ unsafe extern "C" fn authorize_attach(
     if action != ffi::SQLITE_ATTACH {
         return ffi::SQLITE_OK;
     }
-    // SAFETY: `arg` is the `LtxDatabase::attach_filter` box, which outlives the
-    // connection the authorizer is installed on.
-    let Some(filter) = (unsafe { &*arg.cast::<Option<AttachFilter>>() }) else {
+    // SAFETY: `arg` is `LtxDatabase::disallow_attach`, boxed on the struct and
+    // dropped after `conn`.
+    if !unsafe { &*arg.cast::<Cell<bool>>() }.get() {
         return ffi::SQLITE_OK;
-    };
+    }
     // SAFETY: SQLite passes a NUL-terminated file name, or null when the name
     // isn't a string literal.
     let file = (!file.is_null())
         .then(|| unsafe { CStr::from_ptr(file) }.to_str().ok())
         .flatten();
-    if filter(file) {
+    if matches!(file, Some("" | ":memory:")) {
         ffi::SQLITE_OK
     } else {
         ffi::SQLITE_DENY
@@ -569,9 +567,9 @@ unsafe extern "C" fn authorize_attach(
 fn install_request_hooks(
     conn: &RawSqliteConn,
     deadline: &Cell<Option<Instant>>,
-    attach_filter: &Option<AttachFilter>,
+    disallow_attach: &Cell<bool>,
 ) {
-    // SAFETY: `conn.db` is open, and `deadline` and `attach_filter` live in
+    // SAFETY: `conn.db` is open, and `deadline` and `disallow_attach` live in
     // boxes that the `LtxDatabase` drops after closing the connection.
     unsafe {
         ffi::sqlite3_progress_handler(
@@ -583,7 +581,7 @@ fn install_request_hooks(
         ffi::sqlite3_set_authorizer(
             conn.db,
             Some(authorize_attach),
-            ptr::from_ref(attach_filter).cast_mut().cast(),
+            ptr::from_ref(disallow_attach).cast_mut().cast(),
         );
     }
 }
@@ -658,7 +656,7 @@ pub struct LtxDatabase {
     deadline: Box<Cell<Option<Instant>>>,
     query_time_limit: Option<Duration>,
     /// Boxed so that `conn`'s authorizer can hold its address.
-    attach_filter: Box<Option<AttachFilter>>,
+    disallow_attach: Box<Cell<bool>>,
 }
 
 impl Drop for LtxDatabase {
@@ -684,7 +682,7 @@ impl LtxDatabase {
             synced_manifest: None,
             deadline: Box::default(),
             query_time_limit: None,
-            attach_filter: Box::default(),
+            disallow_attach: Box::default(),
         }
     }
 
@@ -704,8 +702,8 @@ impl LtxDatabase {
         let (ctx_id, ctx) = register_context(name.clone(), node, Some(store), now_ms);
         let conn = open_raw_connection(&name, ctx_id, initial_branch, None, page_size, false)?;
         let deadline = Box::default();
-        let attach_filter = Box::default();
-        install_request_hooks(&conn, &deadline, &attach_filter);
+        let disallow_attach = Box::default();
+        install_request_hooks(&conn, &deadline, &disallow_attach);
         Ok(Self {
             ctx_id,
             db_filename: name,
@@ -714,7 +712,7 @@ impl LtxDatabase {
             synced_manifest: None,
             deadline,
             query_time_limit: None,
-            attach_filter,
+            disallow_attach,
         })
     }
 
@@ -725,11 +723,11 @@ impl LtxDatabase {
         self.query_time_limit = limit;
     }
 
-    /// Makes `filter` decide each `ATTACH`, including the one inside
-    /// `VACUUM`. A refused `ATTACH` fails with `SQLITE_AUTH`. `None`, the
-    /// default, allows every `ATTACH`.
-    pub fn set_attach_filter(&mut self, filter: Option<AttachFilter>) {
-        *self.attach_filter = filter;
+    /// Refuses `ATTACH` of any database other than `""` and `":memory:"`
+    /// (including `VACUUM INTO`), failing with `SQLITE_AUTH`. Defaults to
+    /// `false`.
+    pub fn set_disallow_attach(&mut self, disallow: bool) {
+        self.disallow_attach.set(disallow);
     }
 
     pub fn ctx_id(&self) -> u64 {
@@ -803,7 +801,7 @@ impl LtxDatabase {
                 page_size,
                 false,
             )?;
-            install_request_hooks(&c, &self.deadline, &self.attach_filter);
+            install_request_hooks(&c, &self.deadline, &self.disallow_attach);
             self.conn = Some(c);
         }
         Ok(self.conn.as_ref().expect("opened").db)

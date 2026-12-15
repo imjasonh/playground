@@ -7,7 +7,6 @@ use ltx_vfs::cloud_store::open_store_from_uri;
 use ltx_vfs::ltx::DEFAULT_PAGE_SIZE;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::server;
-use ltx_vfs::server::AttachAllowlist;
 use ltx_vfs::server::LtxService;
 use ltx_vfs::tier2_slab::Tier2RingSlab;
 use ring::rand::SecureRandom;
@@ -55,12 +54,6 @@ struct Args {
     /// unset, Tier 2 lives on the heap.
     #[arg(long, env = "LTX_TIER2_SLAB")]
     tier2_slab: Option<String>,
-
-    /// Other databases that queries may `ATTACH`, as comma-separated
-    /// `bucket/db` pairs, such as `gs://other-bucket/reports`. Queries may
-    /// always attach the served database.
-    #[arg(long, env = "LTX_ATTACH_ALLOW", default_value = "")]
-    attach_allow: AttachAllowlist,
 }
 
 fn random_node_id() -> String {
@@ -128,9 +121,7 @@ async fn run(args: Args) -> Result<(), String> {
     };
     let node_id = cfg.node_id.clone();
     let advertise_url = cfg.advertise_url.clone();
-    let attach = args.attach_allow.allow(args.bucket, cfg.db_id.clone());
-    let service =
-        LtxService::open(cfg, store, attach).map_err(|err| format!("open database: {err}"))?;
+    let service = LtxService::open(cfg, store).map_err(|err| format!("open database: {err}"))?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, args.port))
         .await
         .map_err(|err| format!("listen on port {}: {err}", args.port))?;

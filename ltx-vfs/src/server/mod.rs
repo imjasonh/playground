@@ -6,14 +6,12 @@
 //! write while another live node holds the branch's lease forwards the query
 //! to that node's advertised URL.
 
-mod attach;
 pub mod grpc;
 mod http;
 mod service;
 #[cfg(test)]
 mod tests;
 
-pub use attach::AttachAllowlist;
 pub use service::LtxService;
 
 use crate::protocol::QUERY_PATH;
