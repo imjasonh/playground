@@ -1,6 +1,12 @@
-//! Upstream C SQLite VFS (`sqlite3_vfs` + `sqlite3_io_methods` v3) supporting
-//! zero-copy `xFetch`/`xUnfetch`, WAL header masking, `ATTACH` URI branch/txid
-//! routing, and dynamic `PRAGMA ltx_branch` switching with virtual cookie synthesis.
+//! The SQLite VFS (`sqlite3_vfs` and version 3 `sqlite3_io_methods`) that
+//! reads and writes a branch through [`NodeEngine`].
+//!
+//! The main database file reads pages from the caches and object storage and
+//! hands Tier 1 frames to SQLite through `xFetch`. Page 1 always goes through
+//! `xRead`, which clears the WAL version bytes and adds a per-connection bump
+//! to the change counter and schema cookie, so switching branches with
+//! `PRAGMA ltx_branch` makes SQLite drop its page cache. An `ATTACH` URI can
+//! name a branch and a transaction ID. Temporary files live in memory.
 
 use crate::cache::FrameKey;
 use crate::ltx::DEFAULT_PAGE_SIZE;
@@ -345,8 +351,9 @@ struct MainDbFile {
     /// writes commits only while the branch's head is still this manifest.
     snapshot_head: Option<String>,
     local_batch: Option<BatchBuffer>,
-    /// Monotonic offset added to Page 1 `change_counter` and `schema_cookie` on reads
-    /// and subtracted on writes so `PRAGMA ltx_branch` invalidates SQLite's pager cleanly.
+    /// Added to page 1's change counter and schema cookie on reads and
+    /// subtracted on writes. It only grows, so after `PRAGMA ltx_branch` SQLite
+    /// sees new values and drops its page cache.
     virtual_bump: u32,
     max_observed_cookie: u32,
     max_observed_change: u32,
@@ -1064,8 +1071,7 @@ unsafe extern "C" fn main_fetch(
         *pp = ptr::null_mut();
     }
     if i_ofst <= 0 || i_amt <= 0 {
-        // Page 1 (`i_ofst == 0`) always routes through `xRead` so WAL byte masking and
-        // per-connection virtual `schema_cookie` synthesis apply cleanly.
+        // Page 1 goes through `xRead`, which rewrites parts of its header.
         return ffi::SQLITE_OK;
     }
     // SAFETY: SQLite passes a file that `vfs_open` initialized.

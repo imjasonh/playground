@@ -1,5 +1,8 @@
-//! Sans-I/O write sequencer, ETag CAS lease/epoch fencer, cold range hydrator,
-//! non-destructive leveled compactor, and reference-pinned mark-and-sweep GC.
+//! [`NodeEngine`], the storage logic that one node runs against an
+//! [`AsyncObjectStore`]: it resolves branches to page maps, takes and renews
+//! the writer lease, commits batches as LTX segments behind a ref
+//! compare-and-swap, compacts segments, and garbage-collects objects
+//! that no ref or manifest still names.
 
 use crate::cache::FrameKey;
 use crate::cache::Tier1Arena;
