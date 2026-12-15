@@ -887,6 +887,19 @@ fn run_remote(
     remote.query(&format!(
         "CREATE TABLE IF NOT EXISTS {table} (k INTEGER PRIMARY KEY, v TEXT NOT NULL)"
     ))?;
+    if cli.scenarios.contains(&Scenario::Cold) || cli.scenarios.contains(&Scenario::Fanout) {
+        remote.query(&format!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < \
+             {REMOTE_ROWS}) INSERT OR REPLACE INTO {table} SELECT x, {PAYLOAD_SQL} FROM c"
+        ))?;
+    }
+    let lookup = |key: usize| -> Result<(), BoxError> {
+        let r = remote.query(&format!("SELECT length(v) FROM {table} WHERE k = {key}"))?;
+        if r.rows.len() != 1 {
+            return Err(format!("lookup of key {key} returned {} rows", r.rows.len()).into());
+        }
+        Ok(())
+    };
     let mut skipped = Vec::new();
     for scenario in &cli.scenarios {
         let (key, value) = match scenario {
@@ -901,21 +914,9 @@ fn run_remote(
                 ("remote_write", json(&writes))
             }
             Scenario::Cold => {
-                remote.query(&format!(
-                    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < \
-                     {REMOTE_ROWS}) INSERT OR REPLACE INTO {table} SELECT x, {PAYLOAD_SQL} FROM c"
-                ))?;
                 let mut ids = SpanIds::new(SEED);
                 let lookups = Timed::measure(cli.cold_samples, |_| {
-                    let key = random_key(&mut ids, REMOTE_ROWS as u64);
-                    let r =
-                        remote.query(&format!("SELECT length(v) FROM {table} WHERE k = {key}"))?;
-                    if r.rows.len() != 1 {
-                        return Err(
-                            format!("lookup of key {key} returned {} rows", r.rows.len()).into(),
-                        );
-                    }
-                    Ok(())
+                    lookup(random_key(&mut ids, REMOTE_ROWS as u64) as usize)
                 })?;
                 ("remote_lookup", json(&lookups))
             }
@@ -923,9 +924,7 @@ fn run_remote(
                 let readers = (0..cli.readers).collect();
                 let (times, seconds) = in_parallel(readers, |r, _| {
                     time_each(cli.reads_per_reader, |i| {
-                        let key = (r * 7919 + i) % REMOTE_ROWS + 1;
-                        remote.query(&format!("SELECT length(v) FROM {table} WHERE k = {key}"))?;
-                        Ok(())
+                        lookup((r * 7919 + i) % REMOTE_ROWS + 1)
                     })
                 })?;
                 ("remote_fanout", json(&Timed::new(&times, seconds)))
@@ -1388,12 +1387,30 @@ mod tests {
             out.to_str().unwrap(),
         ]);
         let result = run(&c, &mut std::io::sink());
+        let fanout_out = dir.path().join("fanout.json");
+        let fanout_only = cli(&[
+            "--endpoint",
+            &endpoint,
+            "--scenarios",
+            "fanout",
+            "--readers",
+            "1",
+            "--reads-per-reader",
+            "2",
+            "--run-id",
+            "r-2",
+            "--out",
+            fanout_out.to_str().unwrap(),
+        ]);
+        let fanout_result = run(&fanout_only, &mut std::io::sink());
         std::net::TcpStream::connect(addr)
             .unwrap()
             .write_all(b"QUIT\r\n")
             .unwrap();
         server.join().unwrap();
         assert!(result.unwrap());
+        assert!(fanout_result.unwrap());
+        assert_eq!(read_report(&fanout_out)["remote_fanout"]["count"], 2);
 
         let report = read_report(&out);
         assert_eq!(report["remote_write"]["count"], 5);
@@ -1405,11 +1422,15 @@ mod tests {
         );
 
         let headers = headers.lock().unwrap();
-        assert_eq!(headers.len(), 1 + 5 + 1 + 5 + 6);
+        let first_run = 1 + 1 + 5 + 5 + 6;
+        assert_eq!(headers.len(), first_run + 1 + 1 + 2);
         assert!(headers
             .iter()
             .all(|(t, _)| ltx_vfs::protocol::TraceContext::parse(t).is_some()));
-        let min_txids: Vec<u64> = headers.iter().map(|(_, m)| m.parse().unwrap()).collect();
+        let min_txids: Vec<u64> = headers[..first_run]
+            .iter()
+            .map(|(_, m)| m.parse().unwrap())
+            .collect();
         assert_eq!(min_txids[0], 0);
         assert!(min_txids.windows(2).all(|w| w[0] <= w[1]));
         assert!(*min_txids.last().unwrap() > 0);
