@@ -14,5 +14,7 @@ pub mod schema_diff;
 pub mod sequencer;
 pub mod sql_ext;
 pub mod store;
+#[cfg(all(test, feature = "cloud"))]
+mod test_http;
 pub mod vfs;
 mod wasm_libc;

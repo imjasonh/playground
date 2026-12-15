@@ -39,7 +39,7 @@ use std::time::Duration;
 use url::Url;
 
 /// HTTP method used by [`SignableRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
     Get,
     Head,
@@ -144,6 +144,15 @@ pub trait AuthProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
     fn authorize(&self, req: &mut SignableRequest, now_secs: u64) -> Result<(), AuthError>;
+
+    /// Reports whether [`AuthProvider::authorize`] at `now_secs` might block
+    /// the thread, for example to fetch a token over HTTP or read a file.
+    ///
+    /// Async transports call `authorize` on a blocking thread when this
+    /// returns `true`. The default is `true`, which is always safe.
+    fn may_block(&self, _now_secs: u64) -> bool {
+        true
+    }
 }
 
 /// No-op [`AuthProvider`] for public buckets and unauthenticated local emulators.
@@ -153,6 +162,10 @@ pub struct NoAuth;
 impl AuthProvider for NoAuth {
     fn name(&self) -> &'static str {
         "none"
+    }
+
+    fn may_block(&self, _now_secs: u64) -> bool {
+        false
     }
 
     fn authorize(&self, _req: &mut SignableRequest, _now_secs: u64) -> Result<(), AuthError> {
@@ -182,6 +195,12 @@ pub trait TokenProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
     fn access_token(&self, now_secs: u64) -> Result<AccessToken, AuthError>;
+
+    /// Reports whether [`TokenProvider::access_token`] at `now_secs` might
+    /// block the thread. See [`AuthProvider::may_block`].
+    fn may_block(&self, _now_secs: u64) -> bool {
+        true
+    }
 }
 
 /// [`TokenProvider`] returning a fixed bearer token.
@@ -201,6 +220,10 @@ impl StaticTokenProvider {
 impl TokenProvider for StaticTokenProvider {
     fn name(&self) -> &'static str {
         "static-token"
+    }
+
+    fn may_block(&self, _now_secs: u64) -> bool {
+        false
     }
 
     fn access_token(&self, _now_secs: u64) -> Result<AccessToken, AuthError> {
@@ -249,6 +272,14 @@ impl TokenProvider for CachedTokenProvider {
         *guard = Some(fresh.clone());
         Ok(fresh)
     }
+
+    fn may_block(&self, now_secs: u64) -> bool {
+        let guard = self.cached.lock().expect("CachedTokenProvider mutex");
+        match guard.as_ref() {
+            Some(tok) if tok.is_fresh(now_secs, self.refresh_margin_secs) => false,
+            _ => self.inner.may_block(now_secs),
+        }
+    }
 }
 
 /// Tries a sequence of [`TokenProvider`] implementations until one succeeds.
@@ -277,6 +308,10 @@ impl TokenProvider for ChainTokenProvider {
         }
         Err(AuthError::MissingCredentials(errors.join("; ")))
     }
+
+    fn may_block(&self, now_secs: u64) -> bool {
+        self.providers.iter().any(|p| p.may_block(now_secs))
+    }
 }
 
 /// [`AuthProvider`] that attaches `Authorization: Bearer <token>` from any [`TokenProvider`].
@@ -300,6 +335,10 @@ impl AuthProvider for BearerTokenAuth {
         req.set_header("Authorization", format!("Bearer {}", tok.token));
         Ok(())
     }
+
+    fn may_block(&self, now_secs: u64) -> bool {
+        self.provider.may_block(now_secs)
+    }
 }
 
 /// AWS / S3-compatible static or temporary credentials.
@@ -308,13 +347,121 @@ pub struct S3Credentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
+    /// Expiry of temporary credentials (Unix seconds). `None` never expires.
+    pub expires_at_secs: Option<u64>,
+}
+
+impl S3Credentials {
+    pub fn is_fresh(&self, now_secs: u64, refresh_margin_secs: u64) -> bool {
+        match self.expires_at_secs {
+            None => true,
+            Some(exp) => now_secs.saturating_add(refresh_margin_secs) < exp,
+        }
+    }
 }
 
 /// Trait for sources that provide S3 credentials (env vars, static, STS, IMDS).
 pub trait S3CredentialProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
-    fn credentials(&self) -> Result<S3Credentials, AuthError>;
+    fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError>;
+
+    /// Reports whether [`S3CredentialProvider::credentials`] at `now_secs`
+    /// might block the thread. See [`AuthProvider::may_block`].
+    fn may_block(&self, _now_secs: u64) -> bool {
+        true
+    }
+}
+
+/// Caching wrapper around any [`S3CredentialProvider`] that refreshes
+/// temporary credentials `refresh_margin_secs` before they expire.
+pub struct CachedS3CredentialProvider {
+    inner: Arc<dyn S3CredentialProvider>,
+    refresh_margin_secs: u64,
+    cached: Mutex<Option<S3Credentials>>,
+}
+
+impl CachedS3CredentialProvider {
+    pub fn new(inner: Arc<dyn S3CredentialProvider>, refresh_margin_secs: u64) -> Self {
+        Self {
+            inner,
+            refresh_margin_secs,
+            cached: Mutex::new(None),
+        }
+    }
+}
+
+impl S3CredentialProvider for CachedS3CredentialProvider {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError> {
+        let mut guard = self
+            .cached
+            .lock()
+            .expect("CachedS3CredentialProvider mutex");
+        if let Some(c) = guard.as_ref() {
+            if c.is_fresh(now_secs, self.refresh_margin_secs) {
+                return Ok(c.clone());
+            }
+        }
+        let fresh = self.inner.credentials(now_secs)?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    fn may_block(&self, now_secs: u64) -> bool {
+        let guard = self
+            .cached
+            .lock()
+            .expect("CachedS3CredentialProvider mutex");
+        match guard.as_ref() {
+            Some(c) if c.is_fresh(now_secs, self.refresh_margin_secs) => false,
+            _ => self.inner.may_block(now_secs),
+        }
+    }
+}
+
+/// Tries a sequence of [`S3CredentialProvider`] implementations until one
+/// succeeds.
+pub struct ChainS3CredentialProvider {
+    providers: Vec<Arc<dyn S3CredentialProvider>>,
+}
+
+impl ChainS3CredentialProvider {
+    pub fn new(providers: Vec<Arc<dyn S3CredentialProvider>>) -> Self {
+        Self { providers }
+    }
+}
+
+impl S3CredentialProvider for ChainS3CredentialProvider {
+    fn name(&self) -> &'static str {
+        "s3-chain"
+    }
+
+    fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError> {
+        let mut errors = Vec::new();
+        for provider in &self.providers {
+            match provider.credentials(now_secs) {
+                Ok(c) => return Ok(c),
+                // A configured source that fails stops the chain, as in the
+                // AWS SDKs, so a broken profile doesn't fall through to IMDS.
+                Err(e @ (AuthError::InvalidCredentials(_) | AuthError::TokenExchange(_))) => {
+                    return Err(AuthError::TokenExchange(format!(
+                        "{}: {e}",
+                        provider.name()
+                    )))
+                }
+                Err(e) => errors.push(format!("{}: {e}", provider.name())),
+            }
+        }
+        Err(AuthError::MissingCredentials(errors.join("; ")))
+    }
+
+    fn may_block(&self, now_secs: u64) -> bool {
+        self.providers.iter().any(|p| p.may_block(now_secs))
+    }
 }
 
 /// [`S3CredentialProvider`] backed by fixed credentials.
@@ -334,7 +481,11 @@ impl S3CredentialProvider for StaticS3CredentialProvider {
         "s3-static"
     }
 
-    fn credentials(&self) -> Result<S3Credentials, AuthError> {
+    fn may_block(&self, _now_secs: u64) -> bool {
+        false
+    }
+
+    fn credentials(&self, _now_secs: u64) -> Result<S3Credentials, AuthError> {
         if self.creds.access_key_id.is_empty() || self.creds.secret_access_key.is_empty() {
             return Err(AuthError::InvalidCredentials(
                 "AWS access key ID and secret access key must be non-empty".to_string(),
@@ -354,28 +505,33 @@ impl S3CredentialProvider for EnvS3CredentialProvider {
         "s3-env"
     }
 
-    fn credentials(&self) -> Result<S3Credentials, AuthError> {
-        let access_key_id = std::env::var("AWS_ACCESS_KEY_ID")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                AuthError::MissingCredentials("AWS_ACCESS_KEY_ID is not set".to_string())
-            })?;
-        let secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                AuthError::MissingCredentials("AWS_SECRET_ACCESS_KEY is not set".to_string())
-            })?;
-        let session_token = std::env::var("AWS_SESSION_TOKEN")
-            .ok()
-            .filter(|v| !v.is_empty());
-        Ok(S3Credentials {
-            access_key_id,
-            secret_access_key,
-            session_token,
-        })
+    fn may_block(&self, _now_secs: u64) -> bool {
+        false
     }
+
+    fn credentials(&self, _now_secs: u64) -> Result<S3Credentials, AuthError> {
+        env_s3_credentials(&|name| std::env::var(name).ok())
+    }
+}
+
+pub(crate) fn env_s3_credentials(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<S3Credentials, AuthError> {
+    let access_key_id = env("AWS_ACCESS_KEY_ID")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| AuthError::MissingCredentials("AWS_ACCESS_KEY_ID is not set".to_string()))?;
+    let secret_access_key = env("AWS_SECRET_ACCESS_KEY")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            AuthError::MissingCredentials("AWS_SECRET_ACCESS_KEY is not set".to_string())
+        })?;
+    let session_token = env("AWS_SESSION_TOKEN").filter(|v| !v.is_empty());
+    Ok(S3Credentials {
+        access_key_id,
+        secret_access_key,
+        session_token,
+        expires_at_secs: None,
+    })
 }
 
 // ============================================================================
@@ -774,6 +930,10 @@ mod cloud_auth {
         fn authorize(&self, req: &mut SignableRequest, now_secs: u64) -> Result<(), AuthError> {
             self.inner.authorize(req, now_secs)
         }
+
+        fn may_block(&self, now_secs: u64) -> bool {
+            self.inner.may_block(now_secs)
+        }
     }
 
     /// AWS Signature Version 4 [`AuthProvider`] for S3, Cloudflare R2, and
@@ -812,8 +972,12 @@ mod cloud_auth {
             "s3-sigv4"
         }
 
+        fn may_block(&self, now_secs: u64) -> bool {
+            self.creds.may_block(now_secs)
+        }
+
         fn authorize(&self, req: &mut SignableRequest, now_secs: u64) -> Result<(), AuthError> {
-            let creds = self.creds.credentials()?;
+            let creds = self.creds.credentials(now_secs)?;
             let parsed = Url::parse(&req.url)
                 .map_err(|e| AuthError::Signing(format!("invalid request URL {}: {e}", req.url)))?;
             let host = match (parsed.host_str(), parsed.port()) {
@@ -1081,6 +1245,7 @@ mod tests {
             access_key_id: doc_example_key_id.to_string(),
             secret_access_key: concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY").to_string(),
             session_token: None,
+            expires_at_secs: None,
         };
         let auth = S3SigV4Auth::new(
             "us-east-1",
