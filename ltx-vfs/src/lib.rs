@@ -15,5 +15,6 @@ pub mod schema_diff;
 pub mod sequencer;
 pub mod sql_ext;
 pub mod store;
+pub mod trace;
 pub mod vfs;
 mod wasm_libc;
