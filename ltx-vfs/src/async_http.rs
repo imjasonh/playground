@@ -18,6 +18,7 @@ use crate::auth::SignableRequest;
 use crate::cloud_store::map_auth_err;
 use crate::cloud_store::now_unix_secs;
 use crate::cloud_store::open_remote_uri;
+use crate::cloud_store::redact_url;
 use crate::cloud_store::GcsStore;
 use crate::cloud_store::HttpResponse;
 use crate::cloud_store::HttpTransport;
@@ -66,7 +67,7 @@ impl HttpTransport for ReqwestTransport {
     ) -> BoxFuture<'a, Result<HttpResponse, StoreError>> {
         Box::pin(async move {
             let req = authorize(auth, req).await?;
-            let label = format!("{} {}", req.method.as_str(), req.url);
+            let label = format!("{} {}", req.method.as_str(), redact_url(&req.url));
             let method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
                 .map_err(|e| StoreError::Permanent(format!("{label}: {e}")))?;
             let mut builder = self.client.request(method, &req.url);
@@ -83,7 +84,7 @@ impl HttpTransport for ReqwestTransport {
             let resp = builder
                 .send()
                 .await
-                .map_err(|e| StoreError::Transient(format!("{label} transport error: {e}")))?;
+                .map_err(|e| transport_error(&label, e))?;
             let status = resp.status().as_u16();
             let headers = resp
                 .headers()
@@ -95,7 +96,7 @@ impl HttpTransport for ReqwestTransport {
             } else {
                 resp.bytes()
                     .await
-                    .map_err(|e| StoreError::Transient(format!("{label} body read error: {e}")))?
+                    .map_err(|e| transport_error(&label, e))?
                     .to_vec()
             };
             Ok(HttpResponse {
@@ -105,6 +106,19 @@ impl HttpTransport for ReqwestTransport {
             })
         })
     }
+}
+
+/// Formats a reqwest error with its causes but without its URL, whose query
+/// can hold a presigned signature.
+fn transport_error(label: &str, e: reqwest::Error) -> StoreError {
+    let e = e.without_url();
+    let mut msg = format!("{label}: {e}");
+    let mut cause = std::error::Error::source(&e);
+    while let Some(c) = cause {
+        msg.push_str(&format!(": {c}"));
+        cause = c.source();
+    }
+    StoreError::Transient(msg)
 }
 
 /// Signs `req`, on Tokio's blocking pool when `auth` may block.
@@ -287,6 +301,28 @@ mod tests {
         let req = SignableRequest::new(HttpMethod::Get, "http://127.0.0.1:1/x");
         let signed = poll_immediate(authorize(&fresh, req)).expect("signs in place");
         assert_eq!(signed.header("authorization"), Some("Bearer static"));
+    }
+
+    #[test]
+    fn transport_errors_leave_out_the_url_query() {
+        let auth: Arc<dyn AuthProvider> = Arc::new(BearerTokenAuth::new(Arc::new(
+            StaticTokenProvider::new("t"),
+        )));
+        let req = SignableRequest::new(
+            HttpMethod::Get,
+            format!(
+                "http://127.0.0.1:{}/obj?X-Amz-Signature=sekrit",
+                test_http::closed_port()
+            ),
+        );
+        let err = runtime()
+            .block_on(ReqwestTransport::new().send(&auth, req))
+            .expect_err("nothing listens");
+        let StoreError::Transient(msg) = err else {
+            panic!("{err:?}");
+        };
+        assert!(msg.starts_with("GET http://127.0.0.1:"), "{msg}");
+        assert!(!msg.contains("sekrit"), "{msg}");
     }
 
     #[test]

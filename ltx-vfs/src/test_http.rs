@@ -98,6 +98,14 @@ impl Drop for MockServer {
     }
 }
 
+/// Returns a local port that nothing listens on.
+pub fn closed_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("bind ephemeral port")
+        .port()
+}
+
 /// Serves each connection with `handler`, one request per connection.
 pub fn spawn<F>(handler: F) -> MockServer
 where

@@ -544,6 +544,7 @@ pub(crate) fn env_s3_credentials(
 mod cloud_auth {
     use super::digest;
     use super::hmac;
+    use super::http;
     use super::AccessToken;
     use super::AuthError;
     use super::AuthProvider;
@@ -552,6 +553,7 @@ mod cloud_auth {
     use super::ChainTokenProvider;
     use super::Deserialize;
     use super::Duration;
+    use super::HttpMethod;
     use super::PathBuf;
     use super::RsaKeyPair;
     use super::S3CredentialProvider;
@@ -568,13 +570,6 @@ mod cloud_auth {
     const GCS_STORAGE_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
     const DEFAULT_GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
     const DEFAULT_TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
-
-    #[derive(Debug, Deserialize)]
-    struct OAuthTokenResponse {
-        access_token: String,
-        #[serde(default)]
-        expires_in: Option<u64>,
-    }
 
     #[derive(Debug, Deserialize)]
     #[serde(tag = "type")]
@@ -783,25 +778,10 @@ mod cloud_auth {
                 "{}/computeMetadata/v1/instance/service-accounts/default/token",
                 base.trim_end_matches('/')
             );
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(2))
-                .build();
-            let resp = agent
-                .get(&url)
-                .set("Metadata-Flavor", "Google")
-                .call()
-                .map_err(|e| {
-                    AuthError::TokenExchange(format!("metadata server request failed: {e}"))
-                })?;
-            let body = resp
-                .into_string()
-                .map_err(|e| AuthError::TokenExchange(format!("metadata response read: {e}")))?;
-            let parsed: OAuthTokenResponse = serde_json::from_str(&body)
-                .map_err(|e| AuthError::TokenExchange(format!("metadata JSON parse: {e}")))?;
-            Ok(AccessToken {
-                token: parsed.access_token,
-                expires_at_secs: parsed.expires_in.map(|ttl| now_secs.saturating_add(ttl)),
-            })
+            let headers = [("Metadata-Flavor".to_string(), "Google".to_string())];
+            let resp = http::call(HttpMethod::Get, &url, &headers, &[], Duration::from_secs(2))
+                .map_err(|e| AuthError::TokenExchange(e.into_message()))?;
+            http::oauth_token("metadata server", &resp, now_secs)
         }
     }
 
@@ -810,22 +790,22 @@ mod cloud_auth {
         form: &[(&str, &str)],
         now_secs: u64,
     ) -> Result<AccessToken, AuthError> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(10))
-            .build();
-        let resp = agent
-            .post(token_uri)
-            .send_form(form)
-            .map_err(|e| AuthError::TokenExchange(format!("POST {token_uri}: {e}")))?;
-        let body = resp
-            .into_string()
-            .map_err(|e| AuthError::TokenExchange(format!("token response read: {e}")))?;
-        let parsed: OAuthTokenResponse = serde_json::from_str(&body)
-            .map_err(|e| AuthError::TokenExchange(format!("token JSON parse: {e}")))?;
-        Ok(AccessToken {
-            token: parsed.access_token,
-            expires_at_secs: parsed.expires_in.map(|ttl| now_secs.saturating_add(ttl)),
-        })
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        let headers = [(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )];
+        let resp = http::call(
+            HttpMethod::Post,
+            token_uri,
+            &headers,
+            body.as_bytes(),
+            Duration::from_secs(10),
+        )
+        .map_err(|e| AuthError::TokenExchange(e.into_message()))?;
+        http::oauth_token("token endpoint", &resp, now_secs)
     }
 
     fn decode_pem_private_key(pem: &str) -> Result<Vec<u8>, AuthError> {

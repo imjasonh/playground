@@ -84,6 +84,104 @@ impl HttpResponse {
     pub(crate) fn etag(&self) -> Option<String> {
         self.header("etag").map(|s| s.trim_matches('"').to_string())
     }
+
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
+}
+
+/// Returns the start of a response body, for an error message.
+pub(crate) fn body_snippet(body: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(&body[..body.len().min(256)])
+}
+
+/// Returns `url` without its query and fragment, which can hold a signature
+/// or token.
+pub(crate) fn redact_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// Error from [`blocking_send`]. Messages name the URL without its query.
+pub(crate) enum SendError {
+    /// The host didn't answer: its name didn't resolve, or the connection
+    /// was refused or timed out.
+    Unreachable(String),
+    Other(String),
+}
+
+impl SendError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Unreachable(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+/// Sends one request on `agent` and returns the response for every status,
+/// including errors. `timeout` overrides the agent's timeout.
+pub(crate) fn blocking_send(
+    agent: &ureq::Agent,
+    method: HttpMethod,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Option<Duration>,
+) -> Result<HttpResponse, SendError> {
+    let mut req = agent.request(method.as_str(), url);
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
+    for (k, v) in headers {
+        // `ureq` sets `Host` from the URL; a second Host header is invalid.
+        if !k.eq_ignore_ascii_case("host") {
+            req = req.set(k, v);
+        }
+    }
+    let result = if body.is_empty() && !matches!(method, HttpMethod::Put | HttpMethod::Post) {
+        req.call()
+    } else {
+        req.send_bytes(body)
+    };
+    let label = format!("{} {}", method.as_str(), redact_url(url));
+    let resp = match result {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        // The transport error's own message starts with the full URL.
+        Err(ureq::Error::Transport(t)) => {
+            let mut msg = format!("{label}: {}", t.kind());
+            if let Some(m) = t.message() {
+                msg = format!("{msg}: {m}");
+            }
+            if let Some(source) = std::error::Error::source(&t) {
+                msg = format!("{msg}: {source}");
+            }
+            return Err(match t.kind() {
+                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io => {
+                    SendError::Unreachable(msg)
+                }
+                _ => SendError::Other(msg),
+            });
+        }
+    };
+    let status = resp.status();
+    let headers = resp
+        .headers_names()
+        .into_iter()
+        .filter_map(|name| {
+            let value = resp.header(&name)?.to_string();
+            Some((name, value))
+        })
+        .collect();
+    let mut body = Vec::new();
+    if method != HttpMethod::Head {
+        resp.into_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| SendError::Other(format!("{label}: read body: {e}")))?;
+    }
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// Sends HTTP requests for the object stores in this module.
@@ -126,53 +224,15 @@ impl UreqTransport {
     ) -> Result<HttpResponse, StoreError> {
         auth.authorize(&mut req, now_unix_secs())
             .map_err(map_auth_err)?;
-
-        let mut ureq_req = self.agent.request(req.method.as_str(), &req.url);
-        for (k, v) in &req.headers {
-            // `ureq` sets `Host` from the URL; a second Host header is invalid.
-            if k.eq_ignore_ascii_case("host") {
-                continue;
-            }
-            ureq_req = ureq_req.set(k, v);
-        }
-
-        let result =
-            if req.body.is_empty() && !matches!(req.method, HttpMethod::Put | HttpMethod::Post) {
-                ureq_req.call()
-            } else {
-                ureq_req.send_bytes(&req.body)
-            };
-
-        let resp = match result {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
-            Err(ureq::Error::Transport(t)) => {
-                return Err(StoreError::Transient(format!(
-                    "{} {} transport error: {t}",
-                    req.method.as_str(),
-                    req.url
-                )));
-            }
-        };
-
-        let status = resp.status();
-        let mut headers = Vec::new();
-        for name in resp.headers_names() {
-            if let Some(val) = resp.header(&name) {
-                headers.push((name, val.to_string()));
-            }
-        }
-        let mut body = Vec::new();
-        if req.method != HttpMethod::Head {
-            resp.into_reader()
-                .read_to_end(&mut body)
-                .map_err(|e| StoreError::Transient(format!("HTTP body read error: {e}")))?;
-        }
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        blocking_send(
+            &self.agent,
+            req.method,
+            &req.url,
+            &req.headers,
+            &req.body,
+            None,
+        )
+        .map_err(|e| StoreError::Transient(e.into_message()))
     }
 }
 
@@ -314,8 +374,7 @@ pub(crate) use http_object_store_impls;
 // ============================================================================
 
 pub(crate) fn classify_http_error(op: &str, status: u16, body: &[u8]) -> StoreError {
-    let snippet = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
-    let msg = format!("{op} failed with HTTP {status}: {snippet}");
+    let msg = format!("{op} failed with HTTP {status}: {}", body_snippet(body));
     if status == 429 || status >= 500 || status == 408 {
         StoreError::Transient(msg)
     } else {
@@ -1153,9 +1212,32 @@ pub(crate) fn split_bucket_and_prefix<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::BearerTokenAuth;
     use crate::auth::S3Credentials;
     use crate::auth::StaticS3CredentialProvider;
+    use crate::auth::StaticTokenProvider;
+    use crate::store::poll_immediate;
     use crate::test_http;
+
+    #[test]
+    fn transport_errors_leave_out_the_url_query() {
+        let auth: Arc<dyn AuthProvider> = Arc::new(BearerTokenAuth::new(Arc::new(
+            StaticTokenProvider::new("t"),
+        )));
+        let req = SignableRequest::new(
+            HttpMethod::Get,
+            format!(
+                "http://127.0.0.1:{}/obj?X-Amz-Signature=sekrit",
+                test_http::closed_port()
+            ),
+        );
+        let err = poll_immediate(UreqTransport::new().send(&auth, req)).expect_err("refused");
+        let StoreError::Transient(msg) = err else {
+            panic!("{err:?}");
+        };
+        assert!(msg.starts_with("GET http://127.0.0.1:"), "{msg}");
+        assert!(!msg.contains("sekrit"), "{msg}");
+    }
 
     #[test]
     fn gcs_object_store_with_adc_authorized_user_runs_full_sqlite_roundtrip() {

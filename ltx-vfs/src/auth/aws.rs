@@ -5,9 +5,7 @@
 
 use super::env_s3_credentials;
 use super::http;
-use super::http::snippet;
-use super::http::CallError;
-use super::http::Reply;
+use super::http::status_error;
 use super::AuthError;
 use super::AuthProvider as _;
 use super::CachedS3CredentialProvider;
@@ -21,6 +19,8 @@ use super::StaticS3CredentialProvider;
 use crate::cloud_store::extract_xml_tag;
 use crate::cloud_store::parse_rfc3339_ms;
 use crate::cloud_store::xml_unescape;
+use crate::cloud_store::HttpResponse;
+use crate::cloud_store::SendError;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -118,7 +118,7 @@ impl S3CredentialProvider for EnvProvider {
 // HTTP and parsing helpers
 // ============================================================================
 
-fn call_err(e: CallError) -> AuthError {
+fn call_err(e: SendError) -> AuthError {
     AuthError::TokenExchange(e.into_message())
 }
 
@@ -141,8 +141,8 @@ struct JsonCredentials {
 }
 
 impl JsonCredentials {
-    fn parse(body: &str, source: &str) -> Result<S3Credentials, AuthError> {
-        let c: JsonCredentials = serde_json::from_str(body)
+    fn parse(body: &[u8], source: &str) -> Result<S3Credentials, AuthError> {
+        let c: JsonCredentials = serde_json::from_slice(body)
             .map_err(|e| AuthError::TokenExchange(format!("{source} credentials JSON: {e}")))?;
         if let Some(code) = c.code.as_deref() {
             if code != "Success" {
@@ -199,21 +199,18 @@ fn sts_call(
         signer.authorize(&mut req, now_secs)?;
     }
     let reply = http::call(
-        "POST",
+        HttpMethod::Post,
         &req.url,
         &req.headers,
-        Some(&req.body),
+        &req.body,
         Duration::from_secs(10),
     )
     .map_err(call_err)?;
     if reply.status != 200 {
-        return Err(AuthError::TokenExchange(format!(
-            "STS {action} returned HTTP {}: {}",
-            reply.status,
-            snippet(&reply.body)
-        )));
+        return Err(status_error(&format!("STS {action}"), &reply));
     }
-    let creds = extract_xml_tag(&reply.body, "Credentials").ok_or_else(|| {
+    let text = reply.text();
+    let creds = extract_xml_tag(&text, "Credentials").ok_or_else(|| {
         AuthError::TokenExchange(format!("STS {action} response has no Credentials"))
     })?;
     let field = |tag: &str| {
@@ -749,14 +746,10 @@ impl S3CredentialProvider for EcsS3CredentialProvider {
         if let Some(t) = token {
             headers.push(("Authorization".to_string(), t));
         }
-        let reply =
-            http::call("GET", &url, &headers, None, Duration::from_secs(5)).map_err(call_err)?;
+        let reply = http::call(HttpMethod::Get, &url, &headers, &[], Duration::from_secs(5))
+            .map_err(call_err)?;
         if reply.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "container credentials endpoint returned HTTP {}: {}",
-                reply.status,
-                snippet(&reply.body)
-            )));
+            return Err(status_error("container credentials endpoint", &reply));
         }
         JsonCredentials::parse(&reply.body, "container")
     }
@@ -822,47 +815,39 @@ impl ImdsS3CredentialProvider {
             IMDS_TOKEN_TTL_SECS.to_string(),
         )];
         let url = format!("{base}/latest/api/token");
-        let reply =
-            http::call("PUT", &url, &headers, Some(&[]), Duration::from_secs(1)).map_err(|e| {
-                match e {
-                    CallError::Unreachable(m) => {
-                        AuthError::MissingCredentials(format!("instance metadata unreachable: {m}"))
-                    }
-                    CallError::Other(m) => AuthError::TokenExchange(m),
+        let reply = http::call(HttpMethod::Put, &url, &headers, &[], Duration::from_secs(1))
+            .map_err(|e| match e {
+                SendError::Unreachable(m) => {
+                    AuthError::MissingCredentials(format!("instance metadata unreachable: {m}"))
                 }
+                SendError::Other(m) => AuthError::TokenExchange(m),
             })?;
         if reply.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "IMDS token request returned HTTP {}",
-                reply.status
-            )));
+            return Err(status_error("IMDS token request", &reply));
         }
-        let tok = reply.body.trim().to_string();
+        let tok = reply.text().trim().to_string();
         *guard = Some((tok.clone(), now_secs.saturating_add(IMDS_TOKEN_TTL_SECS)));
         Ok(tok)
     }
 
     /// GETs `path` with the session token, refreshing the token once if IMDS
     /// rejects it.
-    fn get(&self, base: &str, path: &str, now_secs: u64) -> Result<Reply, AuthError> {
-        for attempt in 0..2 {
-            let tok = self.session_token(base, now_secs)?;
-            let headers = [("x-aws-ec2-metadata-token".to_string(), tok)];
-            let reply = http::call(
-                "GET",
-                &format!("{base}{path}"),
-                &headers,
-                None,
-                Duration::from_secs(2),
-            )
-            .map_err(call_err)?;
-            if reply.status == 401 && attempt == 0 {
-                *self.session.lock().expect("IMDS session mutex") = None;
-                continue;
-            }
+    fn get(&self, base: &str, path: &str, now_secs: u64) -> Result<HttpResponse, AuthError> {
+        let send = || {
+            let headers = [(
+                "x-aws-ec2-metadata-token".to_string(),
+                self.session_token(base, now_secs)?,
+            )];
+            let url = format!("{base}{path}");
+            http::call(HttpMethod::Get, &url, &headers, &[], Duration::from_secs(2))
+                .map_err(call_err)
+        };
+        let reply = send()?;
+        if reply.status != 401 {
             return Ok(reply);
         }
-        unreachable!("the second attempt always returns")
+        *self.session.lock().expect("IMDS session mutex") = None;
+        send()
     }
 }
 
@@ -888,13 +873,10 @@ impl S3CredentialProvider for ImdsS3CredentialProvider {
             ));
         }
         if roles.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "IMDS role list returned HTTP {}",
-                roles.status
-            )));
+            return Err(status_error("IMDS role list", &roles));
         }
         let role = roles
-            .body
+            .text()
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
@@ -902,10 +884,10 @@ impl S3CredentialProvider for ImdsS3CredentialProvider {
             .to_string();
         let creds = self.get(&base, &format!("{ROLE_PATH}{role}"), now_secs)?;
         if creds.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "IMDS credentials for role {role} returned HTTP {}",
-                creds.status
-            )));
+            return Err(status_error(
+                &format!("IMDS credentials for role {role}"),
+                &creds,
+            ));
         }
         JsonCredentials::parse(&creds.body, "instance metadata")
     }

@@ -7,9 +7,10 @@
 //! service account's access token.
 
 use super::http;
-use super::http::snippet;
+use super::http::status_error;
 use super::AccessToken;
 use super::AuthError;
+use super::HttpMethod;
 use crate::cloud_store::parse_rfc3339_ms;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -68,13 +69,6 @@ struct SourceFormat {
 }
 
 #[derive(Deserialize)]
-struct StsResponse {
-    access_token: String,
-    #[serde(default)]
-    expires_in: Option<u64>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImpersonationResponse {
     access_token: String,
@@ -130,16 +124,12 @@ impl ExternalAccount {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let reply = http::call("GET", url, &headers, None, Duration::from_secs(10))
+            let reply = http::call(HttpMethod::Get, url, &headers, &[], Duration::from_secs(10))
                 .map_err(|e| AuthError::TokenExchange(e.into_message()))?;
             if reply.status != 200 {
-                return Err(AuthError::TokenExchange(format!(
-                    "subject token URL returned HTTP {}: {}",
-                    reply.status,
-                    snippet(&reply.body)
-                )));
+                return Err(status_error("subject token URL", &reply));
             }
-            reply.body
+            reply.text().into_owned()
         } else {
             return Err(AuthError::InvalidCredentials(
                 "external_account credential_source has no file or url".to_string(),
@@ -212,26 +202,14 @@ impl ExternalAccount {
             "application/x-www-form-urlencoded".to_string(),
         )];
         let reply = http::call(
-            "POST",
+            HttpMethod::Post,
             url,
             &headers,
-            Some(body.as_bytes()),
+            body.as_bytes(),
             Duration::from_secs(10),
         )
         .map_err(|e| AuthError::TokenExchange(e.into_message()))?;
-        if reply.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "STS token exchange returned HTTP {}: {}",
-                reply.status,
-                snippet(&reply.body)
-            )));
-        }
-        let parsed: StsResponse = serde_json::from_str(&reply.body)
-            .map_err(|e| AuthError::TokenExchange(format!("STS response JSON: {e}")))?;
-        Ok(AccessToken {
-            token: parsed.access_token,
-            expires_at_secs: parsed.expires_in.map(|ttl| now_secs.saturating_add(ttl)),
-        })
+        http::oauth_token("STS token exchange", &reply, now_secs)
     }
 
     fn impersonate(
@@ -255,21 +233,17 @@ impl ExternalAccount {
             ("Content-Type".to_string(), "application/json".to_string()),
         ];
         let reply = http::call(
-            "POST",
+            HttpMethod::Post,
             url,
             &headers,
-            Some(body.as_bytes()),
+            body.as_bytes(),
             Duration::from_secs(10),
         )
         .map_err(|e| AuthError::TokenExchange(e.into_message()))?;
         if reply.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "service account impersonation returned HTTP {}: {}",
-                reply.status,
-                snippet(&reply.body)
-            )));
+            return Err(status_error("service account impersonation", &reply));
         }
-        let parsed: ImpersonationResponse = serde_json::from_str(&reply.body)
+        let parsed: ImpersonationResponse = serde_json::from_slice(&reply.body)
             .map_err(|e| AuthError::TokenExchange(format!("impersonation response JSON: {e}")))?;
         let expires = parse_rfc3339_ms(&parsed.expire_time).ok_or_else(|| {
             AuthError::TokenExchange(format!("impersonation expireTime {}", parsed.expire_time))
