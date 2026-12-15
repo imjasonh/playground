@@ -195,6 +195,21 @@ fn sqlite_errmsg(db: *mut ffi::sqlite3) -> String {
 }
 
 fn exec_raw_step_multi(db: *mut ffi::sqlite3, sql: &str) -> Result<QueryResult, (i32, String)> {
+    exec_raw_step_multi_outcome(db, sql).map(|outcome| outcome.result)
+}
+
+/// The result of running SQL, and whether every statement in it was read-only.
+struct ExecOutcome {
+    result: QueryResult,
+    /// True when SQLite reports that no statement writes the database file, so
+    /// running the SQL again changes nothing.
+    read_only: bool,
+}
+
+fn exec_raw_step_multi_outcome(
+    db: *mut ffi::sqlite3,
+    sql: &str,
+) -> Result<ExecOutcome, (i32, String)> {
     let c_sql = CString::new(sql).map_err(|_| {
         (
             ffi::SQLITE_MISUSE,
@@ -204,6 +219,7 @@ fn exec_raw_step_multi(db: *mut ffi::sqlite3, sql: &str) -> Result<QueryResult, 
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut total_changes = 0u64;
+    let mut read_only = true;
 
     let mut z_sql = c_sql.as_ptr();
     loop {
@@ -233,6 +249,8 @@ fn exec_raw_step_multi(db: *mut ffi::sqlite3, sql: &str) -> Result<QueryResult, 
             continue;
         }
 
+        // SAFETY: `stmt` is non-null until finalized below.
+        read_only &= unsafe { ffi::sqlite3_stmt_readonly(stmt) } != 0;
         // SAFETY: `stmt` is non-null until finalized below.
         let col_count = unsafe { ffi::sqlite3_column_count(stmt) } as usize;
         let mut stmt_cols = Vec::with_capacity(col_count);
@@ -324,12 +342,15 @@ fn exec_raw_step_multi(db: *mut ffi::sqlite3, sql: &str) -> Result<QueryResult, 
         z_sql = z_tail;
     }
 
-    Ok(QueryResult {
-        columns,
-        rows,
-        changes: total_changes,
-        tip_txid: 0,
-        active_branch: String::new(),
+    Ok(ExecOutcome {
+        result: QueryResult {
+            columns,
+            rows,
+            changes: total_changes,
+            tip_txid: 0,
+            active_branch: String::new(),
+        },
+        read_only,
     })
 }
 
@@ -638,8 +659,30 @@ impl LtxDatabase {
                 let _ = exec_raw_step_multi(db, "SAVEPOINT _ltx_hydrate;");
             }
 
-            match exec_raw_step_multi(db, sql) {
-                Ok(res) => {
+            match exec_raw_step_multi_outcome(db, sql) {
+                Ok(outcome) => {
+                    // SQLite doesn't fail every statement whose page read failed.
+                    // `PRAGMA integrity_check` reports the read error in its rows. A
+                    // statement that queued a cold miss ran without those pages, so
+                    // hydrate them and run it again when that can't apply a write twice.
+                    let (missed, wrote) = {
+                        let g = self.ctx.lock().expect("SharedVfsContext mutex");
+                        (!g.pending_misses.is_empty(), !g.group_batches.is_empty())
+                    };
+                    let can_rerun = use_savepoint
+                        || (outcome.read_only
+                            && !wrote
+                            && sqlite_in_autocommit(db) == started_in_autocommit);
+                    if missed && can_rerun && round <= max_hydration_rounds {
+                        if use_savepoint {
+                            let _ = exec_raw_step_multi(
+                                db,
+                                "ROLLBACK TO _ltx_hydrate; RELEASE _ltx_hydrate;",
+                            );
+                        }
+                        self.hydrate_pending_async(store, now_ms).await?;
+                        continue;
+                    }
                     if use_savepoint {
                         if let Err((code, message)) =
                             exec_raw_step_multi(db, "RELEASE _ltx_hydrate;")
@@ -651,48 +694,23 @@ impl LtxDatabase {
                             return Err(EngineError::Sqlite { code, message });
                         }
                     }
-                    break res;
+                    break outcome.result;
                 }
                 Err((code, message)) => {
                     if use_savepoint || (!sqlite_in_autocommit(db) && started_in_autocommit) {
                         let _ = exec_raw_step_multi(db, "ROLLBACK;");
                     }
 
-                    let (misses, branch_reqs, last_err) = {
+                    let (retryable, last_err) = {
                         let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
                         (
-                            std::mem::take(&mut g.pending_misses),
-                            std::mem::take(&mut g.pending_branches),
+                            !g.pending_misses.is_empty() || !g.pending_branches.is_empty(),
                             g.last_error.take(),
                         )
                     };
 
-                    if (!misses.is_empty() || !branch_reqs.is_empty())
-                        && round <= max_hydration_rounds
-                    {
-                        for breq in branch_reqs {
-                            self.refresh_branch_async(
-                                store,
-                                &breq.branch,
-                                breq.snapshot_txid,
-                                now_ms,
-                            )
-                            .await?;
-                        }
-                        for plan in misses {
-                            let pages = {
-                                let g = self.ctx.lock().expect("SharedVfsContext mutex");
-                                drop(g);
-                                self.hydrate_plan_async(store, &plan).await?
-                            };
-                            let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
-                            for (pgno, bytes) in pages {
-                                g.statement_staging.insert(
-                                    FrameKey::new(Arc::clone(&plan.segment_key), pgno),
-                                    bytes,
-                                );
-                            }
-                        }
+                    if retryable && round <= max_hydration_rounds {
+                        self.hydrate_pending_async(store, now_ms).await?;
                         continue;
                     }
 
@@ -954,14 +972,11 @@ impl LtxDatabase {
                     if started_in_autocommit && !sqlite_in_autocommit(db) {
                         let _ = exec_raw_step_multi(db, "ROLLBACK;");
                     }
-                    let (misses, breqs) = {
-                        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
-                        (
-                            std::mem::take(&mut g.pending_misses),
-                            std::mem::take(&mut g.pending_branches),
-                        )
+                    let retryable = {
+                        let g = self.ctx.lock().expect("SharedVfsContext mutex");
+                        !g.pending_misses.is_empty() || !g.pending_branches.is_empty()
                     };
-                    if misses.is_empty() && breqs.is_empty() {
+                    if !retryable {
                         self.ctx
                             .lock()
                             .expect("SharedVfsContext mutex")
@@ -969,18 +984,7 @@ impl LtxDatabase {
                             .clear();
                         return Err(EngineError::Sqlite { code, message });
                     }
-                    for br in breqs {
-                        self.refresh_branch_async(store, &br.branch, br.snapshot_txid, now_ms)
-                            .await?;
-                    }
-                    for plan in misses {
-                        let pages = self.hydrate_plan_async(store, &plan).await?;
-                        let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
-                        for (pgno, bytes) in pages {
-                            g.statement_staging
-                                .insert(FrameKey::new(Arc::clone(&plan.segment_key), pgno), bytes);
-                        }
-                    }
+                    self.hydrate_pending_async(store, now_ms).await?;
                 }
             }
         }
@@ -988,6 +992,35 @@ impl LtxDatabase {
             code: ffi::SQLITE_IOERR_READ,
             message: "exceeded maximum cold hydration rounds".to_string(),
         })
+    }
+
+    /// Loads the branches and fetches the cold pages that the last statement
+    /// asked the VFS for, and stages the pages for the statement's next run.
+    async fn hydrate_pending_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        now_ms: i64,
+    ) -> Result<(), EngineError> {
+        let (misses, branch_reqs) = {
+            let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+            (
+                std::mem::take(&mut g.pending_misses),
+                std::mem::take(&mut g.pending_branches),
+            )
+        };
+        for breq in branch_reqs {
+            self.refresh_branch_async(store, &breq.branch, breq.snapshot_txid, now_ms)
+                .await?;
+        }
+        for plan in misses {
+            let pages = self.hydrate_plan_async(store, &plan).await?;
+            let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
+            for (pgno, bytes) in pages {
+                g.statement_staging
+                    .insert(FrameKey::new(Arc::clone(&plan.segment_key), pgno), bytes);
+            }
+        }
+        Ok(())
     }
 
     async fn reset_connection_after_failed_commit<S: AsyncObjectStore + ?Sized>(
