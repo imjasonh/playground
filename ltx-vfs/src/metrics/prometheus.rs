@@ -20,8 +20,8 @@ pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 /// Label names that the exporter sets itself.
 const RESERVED_LABELS: [&str; 4] = ["tier", "page_kind", "op", "le"];
 
-/// A constant label name that Prometheus would reject or that the exporter
-/// already uses.
+/// A constant label name that Prometheus would reject, that the exporter
+/// already uses, or that appears twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidLabelName(pub String);
 
@@ -43,8 +43,9 @@ pub struct PrometheusExporter {
 impl PrometheusExporter {
     pub fn new(const_labels: &[(&str, &str)]) -> Result<Self, InvalidLabelName> {
         let mut rendered = String::new();
-        for (name, value) in const_labels {
-            if !valid_label_name(name) || RESERVED_LABELS.contains(name) {
+        for (i, (name, value)) in const_labels.iter().enumerate() {
+            let repeated = const_labels[..i].iter().any(|(earlier, _)| earlier == name);
+            if !valid_label_name(name) || RESERVED_LABELS.contains(name) || repeated {
                 return Err(InvalidLabelName(name.to_string()));
             }
             if !rendered.is_empty() {
@@ -458,6 +459,14 @@ mod tests {
                 InvalidLabelName(name.to_string())
             );
         }
+    }
+
+    #[test]
+    fn repeated_label_names_are_rejected() {
+        assert_eq!(
+            PrometheusExporter::new(&[("node", "a"), ("db", "x"), ("node", "b")]).unwrap_err(),
+            InvalidLabelName("node".to_string())
+        );
     }
 
     #[test]
