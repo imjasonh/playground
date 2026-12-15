@@ -444,14 +444,6 @@ pub struct EngineMetrics {
 }
 
 impl EngineMetrics {
-    pub fn record_t1_hit(&mut self, kind: PageKind) {
-        match kind {
-            PageKind::Header => self.vfs_reads_t1_header += 1,
-            PageKind::Interior => self.vfs_reads_t1_interior += 1,
-            PageKind::Leaf => self.vfs_reads_t1_leaf += 1,
-        }
-    }
-
     pub fn xfetch_zero_copy_ratio(&self) -> f64 {
         let total = self.vfs_xfetch_hits + self.vfs_xread_copies;
         if total == 0 {

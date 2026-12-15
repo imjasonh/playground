@@ -23,6 +23,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+#[cfg(feature = "prometheus")]
+pub mod prometheus;
+
 /// Where a page read was served from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CacheTier {
@@ -486,13 +489,16 @@ impl EngineMetrics {
 
     pub fn add(&mut self, counter: Counter, labels: Labels, value: u64) {
         let field = match counter {
-            Counter::PageReads => match labels.tier {
-                Some(CacheTier::Tier1) | None => {
-                    self.record_t1_hit(labels.page_kind.unwrap_or(PageKind::Leaf));
-                    return;
+            Counter::PageReads => match (labels.tier, labels.page_kind) {
+                (Some(CacheTier::Tier1) | None, Some(PageKind::Header)) => {
+                    &mut self.vfs_reads_t1_header
                 }
-                Some(CacheTier::Tier2) => &mut self.vfs_reads_t2_warm,
-                Some(CacheTier::Origin) => &mut self.vfs_reads_t3_origin,
+                (Some(CacheTier::Tier1) | None, Some(PageKind::Interior)) => {
+                    &mut self.vfs_reads_t1_interior
+                }
+                (Some(CacheTier::Tier1) | None, _) => &mut self.vfs_reads_t1_leaf,
+                (Some(CacheTier::Tier2), _) => &mut self.vfs_reads_t2_warm,
+                (Some(CacheTier::Origin), _) => &mut self.vfs_reads_t3_origin,
             },
             Counter::XfetchHits => &mut self.vfs_xfetch_hits,
             Counter::XreadCopies => &mut self.vfs_xread_copies,
@@ -806,12 +812,12 @@ mod tests {
                 Counter::StoreRequests => Labels::op(StoreOp::Head),
                 _ => Labels::NONE,
             };
-            m.add(counter, labels, i as u64 + 1);
-            assert_eq!(m.counter(counter, labels), i as u64 + 1, "{counter:?}");
+            m.add(counter, labels, i as u64 + 2);
+            assert_eq!(m.counter(counter, labels), i as u64 + 2, "{counter:?}");
         }
         m.add(Counter::PageReads, Labels::tier(CacheTier::Origin), 3);
         assert_eq!(m.vfs_reads_t3_origin, 3);
-        assert_eq!(m.counter(Counter::PageReads, Labels::NONE), 4);
+        assert_eq!(m.counter(Counter::PageReads, Labels::NONE), 5);
         m.set(Gauge::L0Segments, 9);
         assert_eq!(m.gauge(Gauge::L0Segments), 9);
     }
