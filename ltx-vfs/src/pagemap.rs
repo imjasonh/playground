@@ -255,9 +255,8 @@ fn empty_chunk() -> Arc<LeafChunk> {
 
 /// Immutable, structural-sharing MVCC mapping from 1-based `pgno` to [`SegmentSlice`].
 ///
-/// Cloning an `Arc<PageMap>` on `xLock(SHARED)` is a single atomic reference-count
-/// increment (`< 50 ns`), and applying a new L0 segment copies only the 64-page
-/// leaf chunks touched by that segment.
+/// Cloning an `Arc<PageMap>` on `xLock(SHARED)` is one reference-count
+/// increment, and applying a segment copies only the 64-page chunks it touches.
 #[derive(Debug, Clone)]
 pub struct PageMap {
     page_size: u32,
@@ -335,7 +334,7 @@ impl PageMap {
             }
         }
 
-        // Clear trailing slots in the last chunk if the database shrank via xTruncate.
+        // Clear the slots past the new end when the database shrank.
         if db_size_pages < self.db_size_pages && needed_chunks > 0 {
             let last_chunk_idx = needed_chunks - 1;
             let valid_in_last = ((db_size_pages as usize - 1) % CHUNK_PAGES) + 1;
@@ -391,31 +390,22 @@ impl PageMap {
             .collect();
         ordered.sort_by_key(|s| (s.min_txid, s.max_txid, std::cmp::Reverse(s.level)));
 
-        let mut map = Self::new(manifest.page_size);
-        let mut effective_pages = if max_snapshot_txid.is_none() {
-            manifest.db_size_pages
-        } else {
-            0
+        // A point-in-time snapshot doesn't know the database size at its txid, so it
+        // takes the highest page its segments hold.
+        let size_cap = match max_snapshot_txid {
+            None => manifest.db_size_pages,
+            Some(_) => ordered
+                .iter()
+                .filter_map(|seg| indexes.get(&seg.key)?.last())
+                .map(|entry| entry.pgno)
+                .max()
+                .unwrap_or(0),
         };
-        if max_snapshot_txid.is_some() {
-            for seg in &ordered {
-                if let Some(entries) = indexes.get(&seg.key) {
-                    if let Some(last) = entries.last() {
-                        effective_pages = effective_pages.max(last.pgno);
-                    }
-                }
-            }
-        }
-
+        let mut map = Self::new(manifest.page_size);
         for seg in ordered {
             let entries = indexes
                 .get(&seg.key)
                 .ok_or_else(|| format!("missing decoded index for segment {}", seg.key))?;
-            let size_cap = if max_snapshot_txid.is_none() {
-                manifest.db_size_pages
-            } else {
-                effective_pages
-            };
             map = map.apply_segment(
                 seg.key.as_str(),
                 seg.max_txid,
