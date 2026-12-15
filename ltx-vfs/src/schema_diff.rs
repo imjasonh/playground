@@ -60,6 +60,8 @@ pub struct UniqueIndexCheck {
     pub index_name: String,
     pub table_name: String,
     pub columns: Vec<String>,
+    /// The `WHERE` expression of a partial index.
+    pub predicate: Option<String>,
 }
 
 impl DeployPlan {
@@ -567,11 +569,13 @@ fn parse_unique_index(index_name: &str, tbl_name: &str, sql: &str) -> Option<Uni
         return None;
     }
     let open = sql.find('(')?;
-    let close = sql.rfind(')')?;
-    if close <= open {
-        return None;
-    }
+    let close = matching_paren(sql, open)?;
     let cols_body = &sql[open + 1..close];
+    let tail = sql[close + 1..].trim().trim_end_matches(';');
+    let predicate = tail
+        .get(..5)
+        .filter(|kw| kw.eq_ignore_ascii_case("WHERE"))
+        .map(|_| tail[5..].trim().to_string());
     let mut cols = Vec::new();
     for part in split_top_level_commas(cols_body) {
         if let Some((col_name, _)) = unquote_ident_head(&part) {
@@ -585,7 +589,33 @@ fn parse_unique_index(index_name: &str, tbl_name: &str, sql: &str) -> Option<Uni
         index_name: index_name.to_string(),
         table_name: tbl_name.to_string(),
         columns: cols,
+        predicate,
     })
+}
+
+/// Returns the index of the `)` that closes the `(` at `open`, skipping quoted text.
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"' | b'`' | b'[') => {
+                let close = if q == b'[' { b']' } else { q };
+                i += bytes[i + 1..].iter().position(|&b| b == close)? + 1;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 enum TableAlterStrategy {

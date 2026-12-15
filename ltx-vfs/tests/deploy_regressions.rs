@@ -375,6 +375,26 @@ fn shadow_copy_of_a_table_with_generated_columns() {
     );
 }
 
+#[test]
+fn partial_unique_index_checks_only_the_rows_it_covers() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, live INTEGER); \
+         INSERT INTO t VALUES (1, 5, 0), (2, 5, 0), (3, 5, 1), (4, 6, 1);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok("feat", "CREATE UNIQUE INDEX t_a ON t (a) WHERE live = 1;");
+    eng.deploy("feat").expect("deploy");
+    assert!(eng.names("main").contains(&"t_a".to_string()));
+
+    eng.ok("main", "INSERT INTO t VALUES (5, 6, 0)");
+    eng.fork("feat2", BranchMode::SchemaOnly);
+    eng.ok("feat2", "CREATE UNIQUE INDEX t_a_all ON t (a) WHERE a > 5;");
+    let err = eng.deploy("feat2").expect_err("rows 4 and 5 share a = 6");
+    assert!(err.to_string().contains("duplicates"), "{err}");
+}
+
 fn cut_off_deploy_fixture() -> (Engine, Arc<CutoffStore>) {
     let cutoff = Arc::new(CutoffStore {
         inner: Arc::new(MemObjectStore::new()),

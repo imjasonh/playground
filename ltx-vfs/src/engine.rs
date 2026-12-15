@@ -1881,12 +1881,15 @@ impl LtxDatabase {
                     .map(|c| quote_ident(c))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let non_null_cond = uniq
+                let mut non_null_cond = uniq
                     .columns
                     .iter()
                     .map(|c| format!("{} IS NOT NULL", quote_ident(c)))
                     .collect::<Vec<_>>()
                     .join(" AND ");
+                if let Some(predicate) = &uniq.predicate {
+                    non_null_cond.push_str(&format!(" AND ({predicate})"));
+                }
                 let check_sql = format!(
                     "SELECT 1 FROM {} WHERE {non_null_cond} GROUP BY {cols_csv} HAVING COUNT(*) > 1 LIMIT 1;",
                     quote_ident(&uniq.table_name)
