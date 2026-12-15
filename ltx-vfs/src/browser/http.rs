@@ -390,7 +390,7 @@ fn parse_list_v2(xml: &str) -> Result<ListPage, StoreError> {
     if !xml.contains("<ListBucketResult") {
         return Err(StoreError::Permanent(format!(
             "LIST response isn't a ListBucketResult: {}",
-            &xml[..xml.len().min(128)]
+            xml.chars().take(128).collect::<String>()
         )));
     }
     let mut objects = Vec::new();
@@ -734,6 +734,7 @@ mod tests {
         assert!(last.objects.is_empty());
         assert_eq!(last.next_token, None);
         assert!(parse_list_v2("<Error><Code>AccessDenied</Code></Error>").is_err());
+        assert!(parse_list_v2(&"aé".repeat(50)).is_err());
         assert!(parse_list_v2(
             "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
         )
