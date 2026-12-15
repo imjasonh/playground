@@ -65,6 +65,14 @@ pub struct OpMeta {
     /// applied. Group commit flushes a batch in more than one commit when
     /// its dirty pages pass the batch size.
     pub soak_applied: usize,
+    /// The order in which deploys and reverts were generated, or 0 for other ops.
+    pub deploy_ordinal: u64,
+    /// R2 faults injected before this op started.
+    pub faults_at_spawn: u64,
+    /// The head of the deploy's target before the deploy's first commit.
+    pub deploy_base_head: Option<String>,
+    /// The head that the deploy's latest commit to its target made.
+    pub deploy_last_head: Option<String>,
 }
 
 /// Fault-free read-only view over [`SimR2`] used by the host oracle to run
@@ -209,6 +217,51 @@ pub struct LtxVfsTarget {
     pub quiet_write_discharged: bool,
     /// The soak state, when the target runs at soak scale.
     pub soak: Option<Soak>,
+    /// How many deploys and reverts the target has generated.
+    pub deploys_spawned: u64,
+    /// The deploys and reverts in flight, by ordinal.
+    pub open_deploys: BTreeSet<u64>,
+    /// The deploys and reverts that ran while another one did. Two deploys of one table share
+    /// shadow object names and fail each other, so what they leave behind has no single cause.
+    pub overlapped_deploys: BTreeSet<u64>,
+    /// Every schema object of each committed head, as `(type, name, table)`.
+    pub schema_by_manifest: BTreeMap<String, Vec<SchemaEntry>>,
+    /// Whether most generated ops walk a feature branch through branch, DDL, and deploy, so a
+    /// short run reaches deploys that the general mix rarely does.
+    pub deploy_focus: bool,
+}
+
+/// One row of `sqlite_schema`: `(type, name, tbl_name)`.
+pub type SchemaEntry = (String, String, String);
+
+/// Whether `entry` belongs to a deploy in progress: a shadow table, a sync trigger, or an
+/// index that SQLite made for one.
+fn is_deploy_artifact(entry: &SchemaEntry) -> bool {
+    entry.1.starts_with("_ltx_") || entry.2.starts_with("_ltx_")
+}
+
+/// The schema objects of `entry`s that a deploy leaves in place: everything but
+/// `sqlite_`-internal indexes of tables that stay.
+fn user_objects(entries: &[SchemaEntry]) -> Vec<&SchemaEntry> {
+    entries
+        .iter()
+        .filter(|e| !is_deploy_artifact(e) && !e.1.starts_with("sqlite_"))
+        .collect()
+}
+
+fn is_deploy_like(op: &GuestOp) -> bool {
+    matches!(
+        op,
+        GuestOp::DeployBranch { .. } | GuestOp::RevertDeploy { .. }
+    )
+}
+
+/// Whether a deploy's error comes from its own SQL or plan rather than from the object store,
+/// a fence, or a lease: a rerun would fail the same way.
+fn is_deterministic_deploy_failure(reason: &str) -> bool {
+    reason.contains("constraint failed")
+        || reason.contains("deploy schema conflict")
+        || reason.contains("duplicate column name")
 }
 
 impl Default for LtxVfsTarget {
@@ -240,7 +293,66 @@ impl LtxVfsTarget {
             in_quiet: false,
             quiet_write_discharged: false,
             soak: None,
+            deploys_spawned: 0,
+            open_deploys: BTreeSet::new(),
+            overlapped_deploys: BTreeSet::new(),
+            schema_by_manifest: BTreeMap::new(),
+            deploy_focus: false,
         }
+    }
+
+    /// A target that spends most ops on feature branches, their DDL, and deploys onto `main`.
+    pub fn deploy_focused(faults: R2FaultConfig) -> Self {
+        Self {
+            deploy_focus: true,
+            ..Self::new(faults)
+        }
+    }
+
+    fn deploy_focus_op(&self, choices: &mut Choices) -> Option<GuestOp> {
+        if !self.deploy_focus || !choices.chance(800, 1000) {
+            return None;
+        }
+        let feats: Vec<&String> = self
+            .known_branches
+            .iter()
+            .filter(|b| b.as_str() != "main")
+            .collect();
+        if feats.is_empty() {
+            return Some(GuestOp::CreateBranch {
+                name: "feat-1".to_string(),
+                parent: "main".to_string(),
+                schema_only: false,
+                ttl_ms: None,
+            });
+        }
+        let unprepared: Vec<&&String> = feats
+            .iter()
+            .filter(|b| !self.prepared_branches.contains(b.as_str()))
+            .collect();
+        if !unprepared.is_empty() && choices.chance(450, 1000) {
+            let branch = (*unprepared[choices.gen_range(unprepared.len())]).clone();
+            let unique = choices.chance(400, 1000);
+            return Some(GuestOp::PrepareBranchDdl {
+                branch,
+                category_b_shadow: !unique && choices.chance(600, 1000),
+                unique,
+            });
+        }
+        if self.main_has_pre_deploy && choices.chance(150, 1000) {
+            return Some(GuestOp::RevertDeploy {
+                target: "main".to_string(),
+            });
+        }
+        if !self.open_deploys.is_empty() && !choices.chance(100, 1000) {
+            return None;
+        }
+        let source = self.pick_prepared_branch(choices)?;
+        Some(GuestOp::DeployBranch {
+            source,
+            target: "main".to_string(),
+            chunk_rows: 15,
+        })
     }
 
     /// Draws `count` row operations on distinct ids in `1..=id_range`, or
@@ -379,6 +491,87 @@ impl LtxVfsTarget {
             }
         }
         statements.join(" ")
+    }
+
+    /// Whether `meta`'s deploy was the only one that ran during its life and no R2 fault hit.
+    /// Only then do its leftovers have one cause: the deploy's own cleanup.
+    fn deploy_ran_alone(&self, meta: &OpMeta) -> bool {
+        !self.overlapped_deploys.contains(&meta.deploy_ordinal)
+            && self.fault_count() == meta.faults_at_spawn
+    }
+
+    /// A deploy that its own SQL or plan refused rolls back to the schema it started from.
+    fn check_failed_deploy(
+        &mut self,
+        meta: &OpMeta,
+        reason: &str,
+        step: u64,
+        ledger: &mut PropertyLedger,
+    ) {
+        if !is_deterministic_deploy_failure(reason) || !self.deploy_ran_alone(meta) {
+            return;
+        }
+        let (Some(base), Some(last)) = (
+            meta.deploy_base_head.as_ref(),
+            meta.deploy_last_head.as_ref(),
+        ) else {
+            return;
+        };
+        let (Some(before), Some(after)) = (
+            self.schema_by_manifest.get(base),
+            self.schema_by_manifest.get(last),
+        ) else {
+            return;
+        };
+        // A writer on another isolate can take the target's lease while the deploy runs. The
+        // deploy then can't commit its cleanup, and the next deploy removes what it left.
+        let GuestOp::DeployBranch { target, .. } = &meta.op else {
+            return;
+        };
+        let head_now = self
+            .r2
+            .objects
+            .get(&format!("dst/refs/{target}.json"))
+            .and_then(|b| decode_metadata::<BranchRef>(b).ok())
+            .map(|r| r.head_manifest);
+        if head_now.as_ref() != Some(last) {
+            ledger.sometimes("failed_deploy_cleanup_lost_lease_to_writer", true);
+            return;
+        }
+        ledger.sometimes("failed_deploy_cleanup_checked", true);
+        let left: Vec<&str> = after
+            .iter()
+            .filter(|e| is_deploy_artifact(e))
+            .map(|e| e.1.as_str())
+            .collect();
+        ledger.always("failed_deploy_leaves_no_shadow_objects", left.is_empty(), step, || {
+            format!("deploy refused with `{reason}` but its last commit {last} still holds {left:?}")
+        });
+        let (before, after) = (user_objects(before), user_objects(after));
+        ledger.always(
+            "failed_deploy_restores_schema",
+            before == after,
+            step,
+            || {
+                format!(
+                "deploy refused with `{reason}` but the schema went from {before:?} to {after:?}"
+            )
+            },
+        );
+    }
+
+    fn pick_prepared_branch(&self, choices: &mut Choices) -> Option<String> {
+        let list: Vec<&String> = self.prepared_branches.iter().collect();
+        if list.is_empty() {
+            None
+        } else {
+            Some(list[choices.gen_range(list.len())].clone())
+        }
+    }
+
+    fn fault_count(&self) -> u64 {
+        let s = &self.r2.stats;
+        s.transient_injected + s.permanent_injected + s.brownout_faults + s.bitflips_injected
     }
 
     fn pick_existing_branch(&self, choices: &mut Choices) -> String {
@@ -576,6 +769,57 @@ impl LtxVfsTarget {
             }
         }
 
+        let mut objects: Vec<SchemaEntry> = Vec::new();
+        if manifest.db_size_pages > 0 {
+            if let Ok(qr) = verifier.execute_sync(
+                "SELECT type, name, tbl_name FROM sqlite_schema ORDER BY type, name;",
+                verify_now_ms,
+            ) {
+                for r in qr.rows {
+                    if let [SqlValue::Text(kind), SqlValue::Text(name), SqlValue::Text(table)] =
+                        r.as_slice()
+                    {
+                        objects.push((kind.clone(), name.clone(), table.clone()));
+                    }
+                }
+            }
+        }
+
+        // A deploy commits only after the previous head, so each commit it makes must leave the
+        // rows that head had: the shadow copy, the sync triggers, and the cutover move rows
+        // and never change them.
+        if let GuestOp::DeployBranch { target, .. } = &meta.op {
+            if &bref.branch == target {
+                let prev_head = prev_ref
+                    .and_then(|b| decode_metadata::<BranchRef>(b).ok())
+                    .map(|r| r.head_manifest);
+                if meta.deploy_base_head.is_none() {
+                    meta.deploy_base_head = prev_head.clone();
+                }
+                if let Some(prev_rows) = prev_head
+                    .as_ref()
+                    .and_then(|h| self.rows_by_manifest.get(h))
+                {
+                    ledger.always(
+                        "deploy_commit_preserves_rows",
+                        *prev_rows == rows,
+                        step,
+                        || {
+                            format!(
+                            "a deploy commit to '{target}' at {} changed its rows from {} to {}",
+                            bref.head_manifest,
+                            row_summary(prev_rows),
+                            row_summary(&rows)
+                        )
+                        },
+                    );
+                }
+                meta.deploy_last_head = Some(bref.head_manifest.clone());
+            }
+        }
+        self.schema_by_manifest
+            .insert(bref.head_manifest.clone(), objects);
+
         if bref.branch == "main" && manifest.tip_txid > 0 {
             self.main_bootstrapped = true;
             self.main_has_pre_deploy = manifest.pre_deploy_manifest.is_some();
@@ -600,6 +844,11 @@ impl LtxVfsTarget {
             entry.push(rows);
         }
     }
+}
+
+/// Shows the size and the first rows of `rows` for a violation message.
+fn row_summary(rows: &[(i64, i64)]) -> String {
+    format!("{} rows {:?}", rows.len(), &rows[..rows.len().min(6)])
 }
 
 /// How many rows of a failed `PRAGMA integrity_check` a violation reports.
@@ -646,6 +895,8 @@ impl Target for LtxVfsTarget {
                 branch: "main".to_string(),
                 ops,
             }
+        } else if let Some(op) = self.deploy_focus_op(choices) {
+            op
         } else if choices.chance(200, 1000) {
             self.request_op(choices)
         } else {
@@ -709,10 +960,12 @@ impl Target for LtxVfsTarget {
                     .get(choices.gen_range(feat_candidates.len().max(1)))
                     .cloned()
                 {
-                    let category_b_shadow = choices.chance(600, 1000);
+                    let unique = choices.chance(350, 1000);
+                    let category_b_shadow = !unique && choices.chance(600, 1000);
                     GuestOp::PrepareBranchDdl {
                         branch: b,
                         category_b_shadow,
+                        unique,
                     }
                 } else {
                     GuestOp::CreateBranch {
@@ -728,7 +981,7 @@ impl Target for LtxVfsTarget {
                     GuestOp::RevertDeploy {
                         target: "main".to_string(),
                     }
-                } else if let Some(src) = self.prepared_branches.iter().next().cloned() {
+                } else if let Some(src) = self.pick_prepared_branch(choices) {
                     GuestOp::DeployBranch {
                         source: src,
                         target: "main".to_string(),
@@ -753,6 +1006,20 @@ impl Target for LtxVfsTarget {
 
         let label = op_label(&op);
         let pre_main_rows = self.latest_rows_by_branch.get("main").cloned();
+        let faults_at_spawn = self.fault_count();
+        let deploy_ordinal = if is_deploy_like(&op) {
+            self.deploys_spawned += 1;
+            let ordinal = self.deploys_spawned;
+            if !self.open_deploys.is_empty() {
+                self.overlapped_deploys
+                    .extend(self.open_deploys.iter().copied());
+                self.overlapped_deploys.insert(ordinal);
+            }
+            self.open_deploys.insert(ordinal);
+            ordinal
+        } else {
+            0
+        };
         let bytes = serde_json::to_vec(&op).expect("serialize GuestOp");
         (
             bytes,
@@ -760,6 +1027,10 @@ impl Target for LtxVfsTarget {
                 op,
                 pre_main_rows,
                 soak_applied: 0,
+                deploy_ordinal,
+                faults_at_spawn,
+                deploy_base_head: None,
+                deploy_last_head: None,
             },
             label,
         )
@@ -778,6 +1049,11 @@ impl Target for LtxVfsTarget {
         if active_metas.len() >= 2 {
             ledger.sometimes("concurrent_multi_isolate_ops", true);
         }
+        self.open_deploys = active_metas
+            .iter()
+            .filter(|m| is_deploy_like(&m.op))
+            .map(|m| m.deploy_ordinal)
+            .collect();
         self.soak_on_spawn(active_metas, ledger);
     }
 
@@ -859,7 +1135,7 @@ impl Target for LtxVfsTarget {
                 };
                 let prev_etag = self.r2.etags.get(&key).cloned();
                 let is_ref = key.starts_with("dst/refs/") && key.ends_with(".json");
-                let prev_ref = if is_ref && self.soak.is_some() {
+                let prev_ref = if is_ref && (self.soak.is_some() || is_deploy_like(&meta.op)) {
                     self.r2.objects.get(&key).cloned()
                 } else {
                     None
@@ -949,6 +1225,7 @@ impl Target for LtxVfsTarget {
         let res: GuestResult =
             serde_json::from_slice(result_bytes).expect("valid GuestResult JSON");
         self.soak_on_complete(&meta.op, matches!(res, GuestResult::Rejected { .. }));
+        self.open_deploys.remove(&meta.deploy_ordinal);
         match res {
             GuestResult::WriteCommitted {
                 branch,
@@ -1069,7 +1346,8 @@ impl Target for LtxVfsTarget {
                         },
                     );
                 }
-                if error.is_none() && changes > 0 {
+                // The tip comes from the read after the request, which a fault can fail.
+                if error.is_none() && changes > 0 && rows.is_some() {
                     let durable_tip = self.tip_by_branch.get(&branch).copied().unwrap_or(0);
                     ledger.always(
                         "acked_request_durable_in_r2",
@@ -1188,12 +1466,26 @@ impl Target for LtxVfsTarget {
                 if shadow_tables_copied > 0 {
                     ledger.sometimes("online_shadow_deploy_completed", true);
                 }
-                // If no other writes raced `target` during a solo deploy, verify row preservation!
-                if let Some(pre_rows) = &meta.pre_main_rows {
-                    if let Some(post_rows) = self.latest_rows_by_branch.get(&target) {
-                        // Every pre-deploy positive-amount row that wasn't deleted by a concurrent
-                        // GroupWrite remains intact; at minimum verify post-deploy DB is valid.
-                        let _ = (pre_rows, post_rows);
+                if self.deploy_ran_alone(meta) {
+                    if let Some(last) = meta.deploy_last_head.as_ref() {
+                        if let Some(objects) = self.schema_by_manifest.get(last) {
+                            let left: Vec<&str> = objects
+                                .iter()
+                                .filter(|e| is_deploy_artifact(e))
+                                .map(|e| e.1.as_str())
+                                .collect();
+                            ledger.sometimes("deploy_shadow_objects_checked", true);
+                            ledger.always(
+                                "deploy_leaves_no_shadow_objects",
+                                left.is_empty(),
+                                ctx.step,
+                                || {
+                                    format!(
+                                        "deploy {source}->{target} succeeded but its last commit {last} still holds {left:?}"
+                                    )
+                                },
+                            );
+                        }
                     }
                 }
                 format!(
@@ -1252,6 +1544,12 @@ impl Target for LtxVfsTarget {
                     ctx.step,
                     || format!("leaked {active_borrows} xFetch borrows on error path: {reason}"),
                 );
+                if matches!(meta.op, GuestOp::DeployBranch { .. }) {
+                    if reason.contains("UNIQUE") {
+                        ledger.sometimes("deploy_refused_by_unique_constraint", true);
+                    }
+                    self.check_failed_deploy(meta, &reason, ctx.step, ledger);
+                }
                 if fenced {
                     ledger.sometimes("leader_fenced_or_cas_conflict", true);
                 }
@@ -1362,7 +1660,8 @@ fn op_label(op: &GuestOp) -> String {
         GuestOp::PrepareBranchDdl {
             branch,
             category_b_shadow,
-        } => format!("prep_ddl({branch}, cat_b={category_b_shadow})"),
+            unique,
+        } => format!("prep_ddl({branch}, cat_b={category_b_shadow}, unique={unique})"),
         GuestOp::DeployBranch { source, target, .. } => format!("deploy({source}->{target})"),
         GuestOp::RevertDeploy { target } => format!("revert({target})"),
         GuestOp::Request { branch, sql } => format!("request({branch}, {} bytes)", sql.len()),

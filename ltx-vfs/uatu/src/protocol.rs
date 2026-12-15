@@ -37,6 +37,10 @@ pub enum GuestOp {
     PrepareBranchDdl {
         branch: String,
         category_b_shadow: bool,
+        /// Rebuild `orders` with a `UNIQUE` column that a deploy's shadow copy fills with its
+        /// default, so the copy breaks the constraint on any `main` with two rows.
+        #[serde(default)]
+        unique: bool,
     },
     /// Execute a 4-phase online Deploy Request from `source` onto `target`,
     /// copying shadow tables `chunk_rows` rows at a time.

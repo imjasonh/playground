@@ -638,6 +638,7 @@ async fn run_op(op: GuestOp) -> GuestResult {
         GuestOp::PrepareBranchDdl {
             branch,
             category_b_shadow,
+            unique,
         } => {
             let step = async {
                 let (exists, _, has_tag) =
@@ -647,7 +648,17 @@ async fn run_op(op: GuestOp) -> GuestResult {
                         "orders table missing on branch '{branch}'"
                     )));
                 }
-                let ddl = if category_b_shadow {
+                let ddl = if unique {
+                    // A `UNIQUE` column that rows copied from `main` can't fill: the shadow
+                    // table gives each of them the default.
+                    "BEGIN IMMEDIATE; \
+                     CREATE TABLE orders_v2 (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL, grp INTEGER NOT NULL DEFAULT 0, UNIQUE (grp)); \
+                     INSERT INTO orders_v2(id, amount, grp) SELECT id, amount, id FROM orders; \
+                     DROP TABLE orders; \
+                     ALTER TABLE orders_v2 RENAME TO orders; \
+                     CREATE INDEX idx_orders_amount ON orders(amount); \
+                     COMMIT;"
+                } else if category_b_shadow {
                     // Category B rewrite: drop `note` column and enforce `CHECK (amount >= 0)`!
                     "BEGIN IMMEDIATE; \
                      CREATE TABLE orders_v2 (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount >= 0)); \

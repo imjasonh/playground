@@ -313,6 +313,7 @@ impl LtxVfsTarget {
                 Stage::Prepare(branch) => GuestOp::PrepareBranchDdl {
                     branch: branch.clone(),
                     category_b_shadow: true,
+                    unique: false,
                 },
                 Stage::Deploy(branch) => GuestOp::DeployBranch {
                     source: branch.clone(),

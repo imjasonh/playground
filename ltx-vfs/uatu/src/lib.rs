@@ -27,6 +27,8 @@ mod tests {
     use uatu::sim::SimConfig;
     use uatu::sim::Universe;
     use uatu::sim::OP_COMPLETES;
+    use uatu::target::VmFaultConfig;
+    use uatu_cf::R2FaultConfig;
 
     #[test]
     fn deterministic_same_seed_produces_identical_trace_and_state() {
@@ -165,6 +167,53 @@ mod tests {
         let ops = &report.ledger.eventually[OP_COMPLETES];
         assert!(ops.discharged > 0);
         assert_eq!(ops.inconclusive, 0);
+    }
+
+    /// Walks feature branches through DDL and deploys onto `main`, some of which a `UNIQUE`
+    /// column refuses, and checks what each deploy leaves behind.
+    #[test]
+    fn deploys_keep_rows_and_leave_no_shadow_objects() {
+        let engine = load_engine().expect("build/load ltx-vfs guest wasm");
+        let cfg = ExploreConfig {
+            root_seed: 11,
+            branches: 16,
+            steps_per_branch: 150,
+            max_corpus: 16,
+            sim: SimConfig::request_scoped(3).with_faults(VmFaultConfig::none()),
+            quiet_ticks: 18,
+            max_drain_ticks: 2_000,
+            stop_on_first_violation: false,
+        };
+        let target = LtxVfsTarget::deploy_focused(R2FaultConfig::none());
+        let report = explore(&engine, &target, &cfg).expect("explore");
+
+        assert!(
+            report.findings.is_empty(),
+            "expected zero invariant violations, got {:?}",
+            report.findings
+        );
+        for property in [
+            "deploy_commit_preserves_rows",
+            "deploy_leaves_no_shadow_objects",
+            "failed_deploy_leaves_no_shadow_objects",
+            "failed_deploy_restores_schema",
+        ] {
+            assert!(
+                report.ledger.always.get(property).is_some_and(|c| c.0 > 0),
+                "expected deploys to check {property}"
+            );
+        }
+        for point in [
+            "deploy_completed",
+            "deploy_shadow_objects_checked",
+            "deploy_refused_by_unique_constraint",
+            "failed_deploy_cleanup_checked",
+        ] {
+            assert!(
+                *report.ledger.sometimes.get(point).unwrap_or(&0) > 0,
+                "expected deploys to reach {point}"
+            );
+        }
     }
 
     /// Runs the soak target at a small scale, with its faults, until a
