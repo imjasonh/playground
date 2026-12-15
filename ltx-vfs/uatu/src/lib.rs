@@ -105,9 +105,9 @@ mod tests {
         let engine = load_engine().expect("build/load ltx-vfs guest wasm");
         let cfg = ExploreConfig {
             root_seed: 7,
-            branches: 12,
-            steps_per_branch: 90,
-            max_corpus: 16,
+            branches: 24,
+            steps_per_branch: 150,
+            max_corpus: 24,
             sim: SimConfig::request_scoped(3),
             quiet_ticks: 18,
             max_drain_ticks: 2_000,
@@ -177,9 +177,9 @@ mod tests {
         let engine = load_engine().expect("build/load ltx-vfs guest wasm");
         let cfg = ExploreConfig {
             root_seed: 11,
-            branches: 16,
-            steps_per_branch: 150,
-            max_corpus: 16,
+            branches: 32,
+            steps_per_branch: 200,
+            max_corpus: 24,
             sim: SimConfig::request_scoped(3).with_faults(VmFaultConfig::none()),
             quiet_ticks: 18,
             max_drain_ticks: 2_000,
