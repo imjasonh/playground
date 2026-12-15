@@ -17,20 +17,41 @@ name = "ltx-vfs"
 path = "src/bin/ltx-vfs.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "ltx-vfs-server"
+path = "src/bin/ltx-vfs-server.rs"
+required-features = ["server"]
+
 [features]
 default = ["cli", "cloud"]
 cli = ["dep:clap", "dep:whbiab", "cloud"]
 cloud = ["dep:base64", "dep:ring", "dep:ureq", "dep:url"]
 memmap2 = ["dep:memmap2"]
+server = [
+    "cloud",
+    "memmap2",
+    "dep:axum",
+    "dep:clap",
+    "clap/env",
+    "dep:prost",
+    "dep:tokio",
+    "dep:tonic",
+    "dep:tonic-prost",
+]
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"], optional = true }
 base64 = { version = "0.22", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 memmap2 = { version = "0.9", optional = true }
+prost = { version = "0.14", optional = true }
 ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+tonic = { version = "0.14", default-features = false, features = ["channel"], optional = true }
+tonic-prost = { version = "0.14", optional = true }
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 url = { version = "2", optional = true }
 whbiab = { path = "../wehadababyitsaboy/rust", optional = true }
