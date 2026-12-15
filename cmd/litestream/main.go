@@ -130,8 +130,8 @@ func (m *Main) Run(ctx context.Context, args []string) (err error) {
 		return runWindowsService(ctx)
 	}
 
-	// Copy "LITESTEAM" environment credentials.
-	applyLitestreamEnv()
+	// Copy "LITESTREAM" environment credentials.
+	copiedLegacyEnv := applyLitestreamEnv()
 
 	// Extract command name.
 	var cmd string
@@ -145,6 +145,8 @@ func (m *Main) Run(ctx context.Context, args []string) (err error) {
 		return flag.ErrHelp
 	case cmd == "databases":
 		return (&DatabasesCommand{}).Run(ctx, args)
+	case cmd == "doctor":
+		return (&DoctorCommand{copiedLegacyEnv: copiedLegacyEnv}).Run(ctx, args)
 	case cmd == "replicate":
 		return m.runReplicate(ctx, args)
 
@@ -224,6 +226,7 @@ Usage:
 The commands are:
 
 	databases    list databases specified in config file
+	doctor       diagnose and optionally fix S3 region configuration
 	info         show daemon information
 	list         list all managed databases
 	ltx          list available LTX files for a database
@@ -685,6 +688,30 @@ func ParseConfigNoLog(r io.Reader, expandEnv bool) (Config, error) {
 	return parseConfig(r, expandEnv, false)
 }
 
+func expandConfigEnv(s string) string {
+	return expandConfigEnvWithLookup(s, os.Getenv)
+}
+
+func expandConfigEnvWithLookup(s string, getenv func(string) string) string {
+	return os.Expand(s, func(key string) string {
+		// ${VAR:-default} takes the default when VAR is unset or empty,
+		// as in a POSIX shell. os.Expand passes the whole "VAR:-default"
+		// as the key, so it has to be split here.
+		name, def, hasDefault := strings.Cut(key, ":-")
+		if name == "" {
+			return getenv(key)
+		}
+		if name == "PID" {
+			return strconv.Itoa(os.Getpid())
+		}
+		value := getenv(name)
+		if hasDefault && value == "" {
+			return def
+		}
+		return value
+	})
+}
+
 func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error) {
 	config := DefaultConfig()
 
@@ -696,23 +723,7 @@ func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error)
 
 	// Expand environment variables, if enabled.
 	if expandEnv {
-		buf = []byte(os.Expand(string(buf), func(key string) string {
-			// ${VAR:-default} takes the default when VAR is unset or empty,
-			// as in a POSIX shell. os.Expand passes the whole "VAR:-default"
-			// as the key, so it has to be split here.
-			name, def, hasDefault := strings.Cut(key, ":-")
-			if name == "" {
-				return os.Getenv(key)
-			}
-			if name == "PID" {
-				return strconv.Itoa(os.Getpid())
-			}
-			value := os.Getenv(name)
-			if hasDefault && value == "" {
-				return def
-			}
-			return value
-		}))
+		buf = []byte(expandConfigEnv(string(buf)))
 	}
 
 	var raw struct {
@@ -2085,6 +2096,9 @@ func newWebDAVReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (
 	client.Username = username
 	client.Password = password
 	client.Path = path
+	if c.Timeout != nil {
+		client.Timeout = *c.Timeout
+	}
 
 	return client, nil
 }
@@ -2230,18 +2244,22 @@ func newOSSReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *
 
 // applyLitestreamEnv copies "LITESTREAM" prefixed environment variables to
 // their AWS counterparts as the "AWS" prefix can be confusing when using a
-// non-AWS S3-compatible service.
-func applyLitestreamEnv() {
+// non-AWS S3-compatible service. It returns which AWS variables were copied.
+func applyLitestreamEnv() copiedLitestreamEnv {
+	var copied copiedLitestreamEnv
 	if v, ok := os.LookupEnv("LITESTREAM_ACCESS_KEY_ID"); ok {
 		if _, ok := os.LookupEnv("AWS_ACCESS_KEY_ID"); !ok {
 			os.Setenv("AWS_ACCESS_KEY_ID", v)
+			copied.accessKeyID = true
 		}
 	}
 	if v, ok := os.LookupEnv("LITESTREAM_SECRET_ACCESS_KEY"); ok {
 		if _, ok := os.LookupEnv("AWS_SECRET_ACCESS_KEY"); !ok {
 			os.Setenv("AWS_SECRET_ACCESS_KEY", v)
+			copied.secretAccessKey = true
 		}
 	}
+	return copied
 }
 
 type boolSetting struct {
