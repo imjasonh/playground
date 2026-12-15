@@ -13,10 +13,16 @@ use ltx_vfs::ltx::encode_ltx_segment;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::sequencer::SequencerError;
 use ltx_vfs::store::poll_immediate;
+use ltx_vfs::store::CasWriteOutcome;
 use ltx_vfs::store::MemObjectStore;
+use ltx_vfs::store::ObjectMeta;
 use ltx_vfs::store::PutCondition;
+use ltx_vfs::store::StoreError;
+use ltx_vfs::store::StoredObjectOpt;
 use ltx_vfs::store::SyncAsAsyncStore;
 use ltx_vfs::store::SyncObjectStore;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 fn make_cfg(node_id: &str, db_id: &str, tier1_frames: usize) -> NodeConfig {
@@ -29,6 +35,48 @@ fn make_cfg(node_id: &str, db_id: &str, tier1_frames: usize) -> NodeConfig {
         l0_compact_threshold: 3,
         gc_grace_ms: 600_000,
         ..NodeConfig::default()
+    }
+}
+
+/// A store that fails every manifest upload while `fail_manifest_puts` is set.
+#[derive(Default)]
+struct ManifestFaultStore {
+    inner: MemObjectStore,
+    fail_manifest_puts: AtomicBool,
+}
+
+impl SyncObjectStore for ManifestFaultStore {
+    fn get_with_meta(&self, key: &str) -> Result<StoredObjectOpt, StoreError> {
+        self.inner.get_with_meta(key)
+    }
+
+    fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_range(key, offset, len)
+    }
+
+    fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        self.inner.head(key)
+    }
+
+    fn put_conditional(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        condition: PutCondition,
+        now_ms: i64,
+    ) -> Result<CasWriteOutcome, StoreError> {
+        if key.contains("/manifests/") && self.fail_manifest_puts.load(Ordering::SeqCst) {
+            return Err(StoreError::Transient("manifest upload failed".to_string()));
+        }
+        self.inner.put_conditional(key, data, condition, now_ms)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.inner.list_prefix(prefix)
     }
 }
 
@@ -710,4 +758,46 @@ fn commit_fails_when_the_branch_moved_after_the_transaction_read_it() {
     )
     .unwrap();
     assert_eq!(balance(20_000), SqlValue::Integer(111));
+}
+
+#[test]
+fn pages_of_a_failed_commit_are_not_read_after_the_retry_reuses_its_segment_key() {
+    let store = ManifestFaultStore::default();
+    let adapter = SyncAsAsyncStore(&store);
+    let run = |db: &mut LtxDatabase, branch: &str, sql: &str| {
+        poll_immediate(db.execute_async(&adapter, Some(branch), None, sql, 1_000))
+    };
+
+    let mut db = LtxDatabase::new_sans_io("app.db", make_cfg("node-a", "tenant1", 64), 1_000);
+    run(
+        &mut db,
+        "main",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+         INSERT INTO notes VALUES (1, 'first');",
+    )
+    .unwrap();
+    poll_immediate(db.create_branch_async(&adapter, "other", "main", BranchMode::Cow, None, 1_000))
+        .unwrap();
+
+    // The segment of this commit is uploaded, and then the manifest upload fails.
+    store.fail_manifest_puts.store(true, Ordering::SeqCst);
+    let failed = run(&mut db, "main", "INSERT INTO notes VALUES (2, 'lost');");
+    assert!(failed.is_err(), "the commit didn't fail: {failed:?}");
+    store.fail_manifest_puts.store(false, Ordering::SeqCst);
+
+    // The next commit has the same transaction ID and epoch, so the same segment key.
+    run(&mut db, "main", "INSERT INTO notes VALUES (3, 'kept');").unwrap();
+
+    // Switching branches makes SQLite read its pages from the VFS again.
+    run(&mut db, "other", "SELECT count(*) FROM notes;").unwrap();
+    let rows = run(&mut db, "main", "SELECT id, body FROM notes ORDER BY id;")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![SqlValue::Integer(1), SqlValue::Text("first".to_string())],
+            vec![SqlValue::Integer(3), SqlValue::Text("kept".to_string())],
+        ]
+    );
 }

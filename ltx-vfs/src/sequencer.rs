@@ -562,6 +562,7 @@ impl NodeEngine {
 
         let mut new_segments = state.manifest.segments.clone();
         let mut new_pagemap = (*state.pagemap).clone();
+        let mut uploaded: Option<(Arc<str>, Vec<LtxIndexEntry>)> = None;
 
         if batch.unique_dirty_pages() > 0 {
             let encoded = batch.encode_l0(min_txid, max_txid, epoch)?;
@@ -577,18 +578,8 @@ impl NodeEngine {
                 .await?;
 
             let seg_key_arc: Arc<str> = Arc::from(seg_rel.as_str());
-            for entry in &encoded.index {
-                if let Some(page_bytes) = batch.dirty_pages().get(&entry.pgno) {
-                    let fk = FrameKey::new(Arc::clone(&seg_key_arc), entry.pgno);
-                    self.tier2
-                        .put(fk.clone(), page_bytes.clone(), entry.frame_crc64);
-                    self.tier1.insert(fk, entry.page_kind, page_bytes);
-                }
-            }
-            self.index_cache
-                .insert(seg_rel.clone(), encoded.index.clone());
             new_pagemap = new_pagemap.apply_segment(
-                seg_key_arc,
+                Arc::clone(&seg_key_arc),
                 max_txid,
                 epoch,
                 batch.db_size_pages(),
@@ -602,6 +593,7 @@ impl NodeEngine {
                 bytes: encoded.bytes.len() as u64,
                 index_offset: encoded.header.index_offset,
             });
+            uploaded = Some((seg_key_arc, encoded.index));
         } else {
             new_pagemap =
                 new_pagemap.apply_segment("", max_txid, epoch, batch.db_size_pages(), &[]);
@@ -666,6 +658,21 @@ impl NodeEngine {
             .await?
         {
             CasWriteOutcome::Committed(meta) => {
+                // Cache the segment's pages only now. A commit that fails after its
+                // upload leaves the segment unreferenced, and this node's next commit
+                // has the same transaction IDs and epoch, so it writes other pages
+                // to the same key. The caches hold one page for a key.
+                if let Some((seg_key, index)) = uploaded {
+                    for entry in &index {
+                        if let Some(page_bytes) = batch.dirty_pages().get(&entry.pgno) {
+                            let fk = FrameKey::new(Arc::clone(&seg_key), entry.pgno);
+                            self.tier2
+                                .put(fk.clone(), page_bytes.clone(), entry.frame_crc64);
+                            self.tier1.insert(fk, entry.page_kind, page_bytes);
+                        }
+                    }
+                    self.index_cache.insert(seg_key.to_string(), index);
+                }
                 self.manifest_cache
                     .insert(manifest_rel.clone(), new_manifest.clone());
                 let arc_pm = Arc::new(new_pagemap);
