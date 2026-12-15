@@ -1,24 +1,51 @@
 # Use a database in GCS or S3 from your machine
 
-This guide opens an ltx-vfs database in a Cloud Storage or S3 bucket from a
+This guide opens an `ltx-vfs` database in a Cloud Storage or S3 bucket from a
 local shell, with the credentials you already have on the machine.
 
-The `ltx-vfs` command and `ltx-vfs-server` link their own copy of SQLite and
-read the bucket themselves. Stock `sqlite3` can't load the VFS as an
-extension, so run your SQL through one of them.
+You can query the bucket in three ways: by loading `libltx_vfs` as an extension
+into stock `sqlite3` (or Python, Ruby, and other SQLite drivers), with the
+`ltx-vfs` CLI, or through `ltx-vfs-server`.
 
 ## Install
+
+Build the loadable SQLite extension (`ltx-vfs/target/release/libltx_vfs.so` on
+Linux, `.dylib` on macOS):
+
+```bash
+cargo build --manifest-path ltx-vfs/Cargo.toml --release --lib
+```
+
+Or install the standalone `ltx-vfs` CLI (default features include the Cloud
+Storage and S3 clients):
 
 ```bash
 cargo install --path ltx-vfs --locked
 ```
 
-The default features include the `ltx-vfs` command and the Cloud Storage and
-S3 clients. The server needs a feature flag:
+The server needs the `server` feature:
 
 ```bash
 cargo install --path ltx-vfs --locked --no-default-features --features server --bin ltx-vfs-server
 ```
+
+## Use with stock `sqlite3`
+
+With your GCS or S3 credentials configured (see the following sections), load
+`libltx_vfs` into stock `sqlite3` (3.31.0 or later) and open a URI with
+`vfs=ltx`:
+
+```bash
+sqlite3 :memory: \
+  -cmd ".load ltx-vfs/target/release/libltx_vfs" \
+  -cmd ".open 'file:app.db?vfs=ltx&bucket=gs://my-bucket/prefix'" \
+  "SELECT * FROM notes;"
+```
+
+Or set `LTX_BUCKET=gs://my-bucket/prefix` in the environment and open
+`file:app.db?vfs=ltx`. The `ltx_*` branching and deploy SQL functions register
+automatically on every `vfs=ltx` connection. When `sqlite3` closes the database,
+it releases its writer lease so the next invocation can write immediately.
 
 ## Google Cloud Storage
 

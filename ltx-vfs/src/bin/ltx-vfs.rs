@@ -7,12 +7,9 @@ use ltx_vfs::cloud_store::open_store_from_uri;
 use ltx_vfs::engine::BranchMode;
 use ltx_vfs::engine::LtxDatabase;
 use ltx_vfs::engine::DEFAULT_SHADOW_BACKFILL_CHUNK;
-use ltx_vfs::pagemap::encode_metadata;
-use ltx_vfs::pagemap::LeaseDoc;
-use ltx_vfs::sequencer::read_metadata;
 use ltx_vfs::sequencer::NodeConfig;
+use ltx_vfs::sequencer::NodeEngine;
 use ltx_vfs::store::poll_immediate;
-use ltx_vfs::store::PutCondition;
 use ltx_vfs::store::SyncAsAsyncStore;
 use ltx_vfs::store::SyncObjectStore;
 use serde::Serialize;
@@ -107,35 +104,18 @@ fn print_json(out: &mut dyn Write, value: &impl Serialize) -> Result<(), Box<dyn
     Ok(())
 }
 
-/// Expires the writer leases that `node_id` holds in database `db`. Each
-/// command runs as a new node, so without this the next command can't write
-/// until the lease's TTL passes.
 fn release_leases(
     store: &dyn SyncObjectStore,
     db: &str,
     node_id: &str,
     now_ms: i64,
 ) -> Result<(), Box<dyn Error>> {
-    let adapter = SyncAsAsyncStore(store);
-    for object in store.list_prefix(&format!("{db}/leases/"))? {
-        let Some((mut lease, meta)) =
-            poll_immediate(read_metadata::<LeaseDoc, _>(&adapter, &object.key))?
-        else {
-            continue;
-        };
-        if lease.leader_id != node_id {
-            continue;
-        }
-        lease.expires_at_ms = 0;
-        // A failed precondition means another node took the lease, so it is
-        // no longer ours to release.
-        store.put_conditional(
-            &object.key,
-            encode_metadata(&lease),
-            PutCondition::IfMatch(meta.etag),
-            now_ms,
-        )?;
-    }
+    let mut node = NodeEngine::new(NodeConfig {
+        node_id: node_id.to_string(),
+        db_id: db.to_string(),
+        ..NodeConfig::default()
+    });
+    poll_immediate(node.release_leases(&SyncAsAsyncStore(store), now_ms))?;
     Ok(())
 }
 

@@ -84,15 +84,3 @@ metadata inputs) with no crashes. These states aren't reached yet:
 
 Each soak job prints its `sometimes` counts only when it finishes, so a stopped
 run loses them. Print them periodically.
-
-## Loadable extension
-
-- `libltx_vfs` can't load into a stock `sqlite3`. The library carries its own
-  copy of SQLite (`libsqlite3-sys` with `bundled`) and exports only
-  `sqlite3_ltxvfs_init`, so the init function ignores the host's
-  `sqlite3_api_routines` and registers the `ltx` VFS and the `ltx_*` functions
-  in the private copy. Loading it in Ubuntu's `sqlite3` 3.45.1 with `.load`
-  ends in `SIGFPE`. Making it a real extension means building the VFS against
-  `sqlite3ext.h`, or `libsqlite3-sys`'s `loadable_extension` feature, which
-  routes every SQLite call through the host's function table. Until then, use
-  the `ltx-vfs` CLI or `ltx-vfs-server`.

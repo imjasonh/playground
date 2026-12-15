@@ -634,6 +634,38 @@ impl NodeEngine {
             .map(|(doc, _)| doc))
     }
 
+    /// Expires every writer lease held by this node across all branches, using
+    /// conditional `If-Match` puts so a lease already taken by another node is
+    /// left alone.
+    pub async fn release_leases<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        now_ms: i64,
+    ) -> Result<(), SequencerError> {
+        let prefix = self.keys.full_key("leases/");
+        for object in store.list_prefix(&prefix).await? {
+            let Some((mut lease, meta)) = read_metadata::<LeaseDoc, S>(store, &object.key).await?
+            else {
+                continue;
+            };
+            if lease.leader_id != self.cfg.node_id || lease.expires_at_ms == 0 {
+                continue;
+            }
+            lease.expires_at_ms = 0;
+            // A failed precondition means another node took the lease.
+            let _ = store
+                .put_conditional(
+                    &object.key,
+                    encode_metadata(&lease),
+                    PutCondition::IfMatch(meta.etag),
+                    now_ms,
+                )
+                .await?;
+        }
+        self.leases.clear();
+        Ok(())
+    }
+
     /// Acquires or renews the branch writer lease via ETag CAS (`If-None-Match` / `If-Match`),
     /// returning the fenced monotonic `epoch`.
     pub async fn ensure_lease<S: AsyncObjectStore + ?Sized>(

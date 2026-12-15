@@ -21,6 +21,7 @@ use crate::sequencer::NodeConfig;
 use crate::sequencer::NodeEngine;
 use crate::sequencer::PreDeployPin;
 use crate::sequencer::SequencerError;
+use crate::sqlite_api;
 use crate::store::poll_immediate;
 use crate::store::AsyncObjectStore;
 use crate::store::CasWriteOutcome;
@@ -323,7 +324,7 @@ impl Drop for RawSqliteConn {
         if !self.db.is_null() {
             // SAFETY: Valid `sqlite3*` opened via `sqlite3_open_v2`.
             unsafe {
-                ffi::sqlite3_close(self.db);
+                sqlite_api::close(self.db);
             }
             self.db = ptr::null_mut();
         }
@@ -335,7 +336,7 @@ fn sqlite_errmsg(db: *mut ffi::sqlite3) -> String {
         return "null sqlite3 handle".to_string();
     }
     // SAFETY: `db` is a live `sqlite3*`.
-    let ptr = unsafe { ffi::sqlite3_errmsg(db) };
+    let ptr = unsafe { sqlite_api::errmsg(db) };
     if ptr.is_null() {
         "unknown SQLite error".to_string()
     } else {
@@ -368,15 +369,15 @@ unsafe extern "C" fn deploy_assert(
 ) {
     // SAFETY: SQLite passes the two arguments the function is registered with.
     unsafe {
-        if ffi::sqlite3_value_int64(*argv) != 0 {
-            ffi::sqlite3_result_null(ctx);
+        if sqlite_api::value_int64(*argv) != 0 {
+            sqlite_api::result_null(ctx);
             return;
         }
-        let message = ffi::sqlite3_value_text(*argv.add(1));
+        let message = sqlite_api::value_text(*argv.add(1));
         if message.is_null() {
-            ffi::sqlite3_result_error(ctx, c"deploy cutover check failed".as_ptr(), -1);
+            sqlite_api::result_error(ctx, c"deploy cutover check failed".as_ptr(), -1);
         } else {
-            ffi::sqlite3_result_error(ctx, message as *const c_char, -1);
+            sqlite_api::result_error(ctx, message as *const c_char, -1);
         }
     }
 }
@@ -384,7 +385,7 @@ unsafe extern "C" fn deploy_assert(
 fn register_deploy_assert(db: *mut ffi::sqlite3) -> Result<(), EngineError> {
     // SAFETY: `db` is an open connection, and the function keeps no user data.
     let rc = unsafe {
-        ffi::sqlite3_create_function_v2(
+        sqlite_api::create_function_v2(
             db,
             c"_ltx_deploy_assert".as_ptr(),
             2,
@@ -464,7 +465,7 @@ fn exec_raw_step_multi_outcome(
         let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
         let mut z_tail: *const c_char = ptr::null();
         // SAFETY: Preparing one statement from NUL-terminated `z_sql`.
-        let rc = unsafe { ffi::sqlite3_prepare_v2(db, z_sql, -1, &mut stmt, &mut z_tail) };
+        let rc = unsafe { sqlite_api::prepare_v2(db, z_sql, -1, &mut stmt, &mut z_tail) };
         if rc != ffi::SQLITE_OK {
             return Err((rc, sqlite_errmsg(db)));
         }
@@ -477,13 +478,13 @@ fn exec_raw_step_multi_outcome(
         }
 
         // SAFETY: `stmt` is non-null until finalized below.
-        read_only &= unsafe { ffi::sqlite3_stmt_readonly(stmt) } != 0;
+        read_only &= unsafe { sqlite_api::stmt_readonly(stmt) } != 0;
         // SAFETY: `stmt` is non-null until finalized below.
-        let col_count = unsafe { ffi::sqlite3_column_count(stmt) } as usize;
+        let col_count = unsafe { sqlite_api::column_count(stmt) } as usize;
         let mut stmt_cols = Vec::with_capacity(col_count);
         for c in 0..col_count {
             // SAFETY: `c < col_count`.
-            let cname_ptr = unsafe { ffi::sqlite3_column_name(stmt, c as c_int) };
+            let cname_ptr = unsafe { sqlite_api::column_name(stmt, c as c_int) };
             let cname = if cname_ptr.is_null() {
                 format!("col_{c}")
             } else {
@@ -500,28 +501,28 @@ fn exec_raw_step_multi_outcome(
         }
 
         // SAFETY: Total changes prior to stepping this statement.
-        let before_changes = unsafe { ffi::sqlite3_total_changes64(db) };
+        let before_changes = unsafe { sqlite_api::total_changes64(db) };
         let mut step_err: Option<(i32, String)> = None;
         loop {
             // SAFETY: Stepping valid prepared statement.
-            let step_rc = unsafe { ffi::sqlite3_step(stmt) };
+            let step_rc = unsafe { sqlite_api::step(stmt) };
             if step_rc == ffi::SQLITE_ROW {
                 let mut row = Vec::with_capacity(col_count);
                 for c in 0..col_count {
                     let ci = c as c_int;
                     // SAFETY: Reading column `ci` on a valid `SQLITE_ROW`.
                     let val = unsafe {
-                        match ffi::sqlite3_column_type(stmt, ci) {
+                        match sqlite_api::column_type(stmt, ci) {
                             ffi::SQLITE_NULL => SqlValue::Null,
                             ffi::SQLITE_INTEGER => {
-                                SqlValue::Integer(ffi::sqlite3_column_int64(stmt, ci))
+                                SqlValue::Integer(sqlite_api::column_int64(stmt, ci))
                             }
                             ffi::SQLITE_FLOAT => {
-                                SqlValue::Real(ffi::sqlite3_column_double(stmt, ci))
+                                SqlValue::Real(sqlite_api::column_double(stmt, ci))
                             }
                             ffi::SQLITE_TEXT => {
-                                let p = ffi::sqlite3_column_text(stmt, ci);
-                                let n = ffi::sqlite3_column_bytes(stmt, ci) as usize;
+                                let p = sqlite_api::column_text(stmt, ci);
+                                let n = sqlite_api::column_bytes(stmt, ci) as usize;
                                 if p.is_null() || n == 0 {
                                     SqlValue::Text(String::new())
                                 } else {
@@ -530,8 +531,8 @@ fn exec_raw_step_multi_outcome(
                                 }
                             }
                             _ => {
-                                let p = ffi::sqlite3_column_blob(stmt, ci) as *const u8;
-                                let n = ffi::sqlite3_column_bytes(stmt, ci) as usize;
+                                let p = sqlite_api::column_blob(stmt, ci) as *const u8;
+                                let n = sqlite_api::column_bytes(stmt, ci) as usize;
                                 if p.is_null() || n == 0 {
                                     SqlValue::Blob(Vec::new())
                                 } else {
@@ -552,13 +553,13 @@ fn exec_raw_step_multi_outcome(
         }
         // SAFETY: Always finalize statement to release all `xFetch` pins before inspecting errors.
         unsafe {
-            ffi::sqlite3_finalize(stmt);
+            sqlite_api::finalize(stmt);
         }
         if let Some(err) = step_err {
             return Err(err);
         }
         // SAFETY: Computing delta changes for this statement.
-        let after_changes = unsafe { ffi::sqlite3_total_changes64(db) };
+        let after_changes = unsafe { sqlite_api::total_changes64(db) };
         if after_changes >= before_changes {
             total_changes += (after_changes - before_changes) as u64;
         }
@@ -583,7 +584,7 @@ fn exec_raw_step_multi_outcome(
 
 fn sqlite_in_autocommit(db: *mut ffi::sqlite3) -> bool {
     // SAFETY: `db` is a valid open connection.
-    unsafe { ffi::sqlite3_get_autocommit(db) != 0 }
+    unsafe { sqlite_api::get_autocommit(db) != 0 }
 }
 
 /// SQLite progress handler that interrupts the running statement once the
@@ -634,13 +635,13 @@ fn install_request_hooks(
     // SAFETY: `conn.db` is open, and `deadline` and `disallow_attach` live in
     // boxes that the `LtxDatabase` drops after closing the connection.
     unsafe {
-        ffi::sqlite3_progress_handler(
+        sqlite_api::progress_handler(
             conn.db,
             1_000,
             Some(interrupt_after_deadline),
             ptr::from_ref(deadline).cast_mut().cast(),
         );
-        ffi::sqlite3_set_authorizer(
+        sqlite_api::set_authorizer(
             conn.db,
             Some(authorize_attach),
             ptr::from_ref(disallow_attach).cast_mut().cast(),
@@ -677,13 +678,13 @@ fn open_raw_connection(
 
     let mut raw_db: *mut ffi::sqlite3 = ptr::null_mut();
     // SAFETY: Opening SQLite connection with `"ltx"` VFS and valid URI string.
-    let rc = unsafe { ffi::sqlite3_open_v2(c_uri.as_ptr(), &mut raw_db, flags, ptr::null()) };
+    let rc = unsafe { sqlite_api::open_v2(c_uri.as_ptr(), &mut raw_db, flags, ptr::null()) };
     if rc != ffi::SQLITE_OK {
         let msg = sqlite_errmsg(raw_db);
         if !raw_db.is_null() {
             // SAFETY: Close partially initialized handle on error.
             unsafe {
-                ffi::sqlite3_close(raw_db);
+                sqlite_api::close(raw_db);
             }
         }
         return Err(EngineError::Sqlite {

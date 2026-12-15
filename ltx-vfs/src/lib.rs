@@ -26,6 +26,7 @@ pub mod server;
 #[cfg(feature = "cloud")]
 pub mod snapshot_store;
 pub mod sql_ext;
+pub(crate) mod sqlite_api;
 pub mod store;
 #[cfg(all(test, feature = "cloud"))]
 mod test_http;

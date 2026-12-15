@@ -10,6 +10,7 @@ use crate::engine::DEFAULT_SHADOW_BACKFILL_CHUNK;
 use crate::schema_diff::DeployDiffRow;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sequencer::NodeConfig;
+use crate::sqlite_api;
 use crate::store::poll_immediate;
 use crate::store::SyncAsAsyncStore;
 use crate::store::SyncObjectStore;
@@ -17,6 +18,8 @@ use crate::vfs::lookup_context_by_id;
 use crate::vfs::main_db_ctx_id;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vfs::register_ltx_vfs;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::vfs::system_now_ms;
 use libsqlite3_sys as ffi;
 use std::ffi::c_char;
 use std::ffi::c_int;
@@ -35,11 +38,11 @@ unsafe fn arg_text(argv: *mut *mut ffi::sqlite3_value, idx: usize) -> Option<Str
     // SAFETY: Caller passes valid `idx < argc`.
     unsafe {
         let v = *argv.add(idx);
-        if ffi::sqlite3_value_type(v) == ffi::SQLITE_NULL {
+        if sqlite_api::value_type(v) == ffi::SQLITE_NULL {
             return None;
         }
-        let ptr = ffi::sqlite3_value_text(v);
-        let len = ffi::sqlite3_value_bytes(v) as usize;
+        let ptr = sqlite_api::value_text(v);
+        let len = sqlite_api::value_bytes(v) as usize;
         if ptr.is_null() {
             Some(String::new())
         } else {
@@ -54,7 +57,7 @@ unsafe fn set_result_error(ctx: *mut ffi::sqlite3_context, msg: &str) {
     if let Ok(cstr) = CString::new(clean) {
         // SAFETY: `ctx` is a valid SQLite function context.
         unsafe {
-            ffi::sqlite3_result_error(ctx, cstr.as_ptr(), -1);
+            sqlite_api::result_error(ctx, cstr.as_ptr(), -1);
         }
     }
 }
@@ -62,7 +65,7 @@ unsafe fn set_result_error(ctx: *mut ffi::sqlite3_context, msg: &str) {
 unsafe fn set_result_text(ctx: *mut ffi::sqlite3_context, val: &str) {
     // SAFETY: `SQLITE_TRANSIENT` tells SQLite to copy the UTF-8 byte slice immediately.
     unsafe {
-        ffi::sqlite3_result_text(
+        sqlite_api::result_text(
             ctx,
             val.as_ptr() as *const c_char,
             val.len() as c_int,
@@ -75,7 +78,8 @@ fn open_helper_db(ctx_id: u64) -> Result<(LtxDatabase, Arc<dyn SyncObjectStore>,
     let shared = lookup_context_by_id(ctx_id)
         .ok_or_else(|| format!("VFS context {ctx_id} is no longer registered"))?;
     let (cfg, sync_store, now_ms) = {
-        let g = shared.lock().expect("SharedVfsContext mutex");
+        let mut g = shared.lock().expect("SharedVfsContext mutex");
+        g.refresh_clock();
         let Some(st) = g.sync_store.clone() else {
             return Err(
                 "SQL control functions inside async Wasm guests use LtxDatabase async methods"
@@ -122,9 +126,9 @@ unsafe fn fn_user_data(ctx: *mut ffi::sqlite3_context) -> FnUserData {
     // SAFETY: `ctx` is a live function context whose user data is a
     // `FnUserData`, and its connection is open while the function runs.
     unsafe {
-        let ud = *(ffi::sqlite3_user_data(ctx) as *const FnUserData);
+        let ud = *(sqlite_api::user_data(ctx) as *const FnUserData);
         FnUserData {
-            ctx_id: main_db_ctx_id(ffi::sqlite3_context_db_handle(ctx)).unwrap_or(ud.ctx_id),
+            ctx_id: main_db_ctx_id(sqlite_api::context_db_handle(ctx)).unwrap_or(ud.ctx_id),
         }
     }
 }
@@ -189,7 +193,7 @@ unsafe fn control_fn(
     unsafe {
         match result {
             Ok(Output::Text(text)) => set_result_text(ctx, &text),
-            Ok(Output::Int(n)) => ffi::sqlite3_result_int64(ctx, n),
+            Ok(Output::Int(n)) => sqlite_api::result_int64(ctx, n),
             Err(msg) => set_result_error(ctx, &msg),
         }
     }
@@ -324,7 +328,7 @@ unsafe extern "C" fn vtab_connect(
     _pz_err: *mut *mut c_char,
 ) -> c_int {
     // SAFETY: Declaring eponymous virtual table schema to SQLite.
-    let rc = unsafe { ffi::sqlite3_declare_vtab(db, VTAB_DDL.as_ptr()) };
+    let rc = unsafe { sqlite_api::declare_vtab(db, VTAB_DDL.as_ptr()) };
     if rc != ffi::SQLITE_OK {
         return rc;
     }
@@ -459,8 +463,8 @@ unsafe extern "C" fn vtab_filter(
             if let Ok(cmsg) = CString::new(msg.replace('\0', " ")) {
                 // SAFETY: Setting `zErrMsg` with `sqlite3_mprintf` as required by SQLite vtab API.
                 unsafe {
-                    ffi::sqlite3_free((*cur.base.pVtab).zErrMsg as *mut c_void);
-                    (*cur.base.pVtab).zErrMsg = ffi::sqlite3_mprintf(c"%s".as_ptr(), cmsg.as_ptr());
+                    sqlite_api::free((*cur.base.pVtab).zErrMsg as *mut c_void);
+                    (*cur.base.pVtab).zErrMsg = sqlite_api::mprintf_str(cmsg.as_ptr());
                 }
             }
             ffi::SQLITE_ERROR
@@ -494,21 +498,21 @@ unsafe extern "C" fn vtab_column(
     unsafe {
         let cur = &*(p_cursor as *const DeployDiffCursor);
         let Some(row) = cur.rows.get(cur.idx) else {
-            ffi::sqlite3_result_null(ctx);
+            sqlite_api::result_null(ctx);
             return ffi::SQLITE_OK;
         };
         match col {
-            0 => ffi::sqlite3_result_int64(ctx, row.seq as i64),
+            0 => sqlite_api::result_int64(ctx, row.seq as i64),
             1 => set_result_text(ctx, &row.change_type),
             2 => set_result_text(ctx, &row.object_type),
             3 => set_result_text(ctx, &row.object_name),
             4 => set_result_text(ctx, &row.ddl_sql),
-            5 => ffi::sqlite3_result_int(ctx, c_int::from(row.requires_table_copy)),
+            5 => sqlite_api::result_int(ctx, c_int::from(row.requires_table_copy)),
             6 => match &row.conflict_reason {
                 Some(r) => set_result_text(ctx, r),
-                None => ffi::sqlite3_result_null(ctx),
+                None => sqlite_api::result_null(ctx),
             },
-            _ => ffi::sqlite3_result_null(ctx),
+            _ => sqlite_api::result_null(ctx),
         }
     }
     ffi::SQLITE_OK
@@ -585,7 +589,7 @@ pub unsafe fn register_ltx_sql_functions(
         // changing branches when someone reads it.
         // SAFETY: Registering UTF-8 SQL scalar function with destructor `free_userdata`.
         let rc = unsafe {
-            ffi::sqlite3_create_function_v2(
+            sqlite_api::create_function_v2(
                 db,
                 name.as_ptr(),
                 n_arg,
@@ -608,7 +612,7 @@ pub unsafe fn register_ltx_sql_functions(
     let vtab_ud = Box::into_raw(Box::new(FnUserData { ctx_id: cid })) as *mut c_void;
     // SAFETY: Registering eponymous `ltx_deploy_diff` virtual table module.
     let rc = unsafe {
-        ffi::sqlite3_create_module_v2(
+        sqlite_api::create_module_v2(
             db,
             c"ltx_deploy_diff".as_ptr(),
             &DEPLOY_DIFF_MODULE,
@@ -625,36 +629,95 @@ pub unsafe fn register_ltx_sql_functions(
     Ok(())
 }
 
-/// Standard C-ABI SQLite loadable extension entrypoint (`SELECT load_extension('libltx_vfs')`).
+/// Auto-extension callback installed by [`sqlite3_ltxvfs_init`] so connections
+/// opened later through the `"ltx"` VFS (such as after `.open` in `sqlite3`)
+/// automatically get the `ltx_*` SQL functions and `ltx_deploy_diff`.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn ltx_auto_extension(
+    db: *mut ffi::sqlite3,
+    _pz_err_msg: *mut *mut c_char,
+    _p_api: *const ffi::sqlite3_api_routines,
+) -> c_int {
+    if db.is_null() {
+        return ffi::SQLITE_OK;
+    }
+    // SAFETY: `db` is an open connection supplied by SQLite's auto-extension hook.
+    let Some(ctx_id) = (unsafe { main_db_ctx_id(db) }) else {
+        // Leave connections that do not use the `"ltx"` VFS untouched.
+        return ffi::SQLITE_OK;
+    };
+    // SAFETY: `db` is open.
+    match unsafe { register_ltx_sql_functions(db, Some(ctx_id)) } {
+        Ok(()) => ffi::SQLITE_OK,
+        Err(EngineError::Sqlite { code, .. }) => code,
+        Err(_) => ffi::SQLITE_ERROR,
+    }
+}
+
+/// Standard C-ABI SQLite loadable extension entrypoint (`SELECT load_extension('libltx_vfs')`
+/// or `.load ./libltx_vfs`).
 ///
-/// Registers the `"ltx"` VFS globally and installs all `ltx_*` branching and
-/// schema-promotion SQL functions on `db`.
+/// Registers the `"ltx"` VFS globally, installs an auto-extension hook so
+/// newly opened `"ltx"` connections receive the `ltx_*` SQL functions, and
+/// installs those functions on `db`. When called by a host SQLite with a
+/// non-null `p_api`, all SQLite C-API calls dispatch through `p_api` and the
+/// function returns `SQLITE_OK_LOAD_PERMANENTLY`.
 ///
 /// # Safety
 ///
 /// `db` must be either null or a valid open `sqlite3*` connection provided by SQLite's
-/// extension loader.
+/// extension loader. If non-null, `p_api` must point to SQLite's live
+/// `sqlite3_api_routines` table and `pz_err_msg` must be writable.
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub unsafe extern "C" fn sqlite3_ltxvfs_init(
     db: *mut ffi::sqlite3,
-    _pz_err_msg: *mut *mut c_char,
-    _p_api: *const c_void,
+    pz_err_msg: *mut *mut c_char,
+    p_api: *const c_void,
 ) -> c_int {
+    let loaded_externally = !p_api.is_null();
+    if loaded_externally {
+        // SAFETY: `p_api` is SQLite's live `sqlite3_api_routines` pointer table.
+        unsafe { sqlite_api::install_extension_api(p_api) };
+        // SAFETY: `p_api` is installed.
+        let version = unsafe { sqlite_api::libversion_number() };
+        if version < sqlite_api::MIN_EXTENSION_SQLITE_VERSION {
+            if !pz_err_msg.is_null() {
+                if let Ok(msg) = CString::new(format!(
+                    "ltx-vfs requires SQLite 3.31.0 or later (found version {version})"
+                )) {
+                    // SAFETY: `pz_err_msg` is writable and `mprintf_str` uses SQLite's allocator.
+                    unsafe { *pz_err_msg = sqlite_api::mprintf_str(msg.as_ptr()) };
+                }
+            }
+            return ffi::SQLITE_ERROR;
+        }
+    }
     if let Err(rc) = register_ltx_vfs(false) {
         return rc;
+    }
+    if loaded_externally {
+        // SAFETY: `ltx_auto_extension` has the C ABI SQLite expects.
+        let rc = unsafe { sqlite_api::auto_extension(Some(ltx_auto_extension)) };
+        if rc != ffi::SQLITE_OK {
+            return rc;
+        }
     }
     if !db.is_null() {
         let Ok(store) = extension_store() else {
             return ffi::SQLITE_CANTOPEN;
         };
-        let node = crate::sequencer::NodeEngine::new(NodeConfig::default());
-        let (ctx_id, _) = crate::vfs::register_context(
+        let node = crate::sequencer::NodeEngine::new(NodeConfig {
+            node_id: format!("ext-pid-{}", std::process::id()),
+            ..NodeConfig::default()
+        });
+        let (ctx_id, ctx) = crate::vfs::register_context(
             "extension-default.db".to_string(),
             node,
             Some(store),
-            1_000,
+            system_now_ms(),
         );
+        ctx.lock().expect("SharedVfsContext mutex").wall_clock = true;
         // SAFETY: `db` is non-null and supplied by SQLite's extension loader.
         if let Err(e) = unsafe { register_ltx_sql_functions(db, Some(ctx_id)) } {
             return match e {
@@ -663,7 +726,11 @@ pub unsafe extern "C" fn sqlite3_ltxvfs_init(
             };
         }
     }
-    ffi::SQLITE_OK
+    if loaded_externally {
+        ffi::SQLITE_OK_LOAD_PERMANENTLY
+    } else {
+        ffi::SQLITE_OK
+    }
 }
 
 /// Opens the store that `LTX_BUCKET` names, or an in-memory one.

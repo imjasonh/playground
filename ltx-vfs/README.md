@@ -4,7 +4,60 @@
 
 ## Install and use with SQLite
 
-Install the `ltx-vfs` CLI from this repository:
+### Load into stock `sqlite3` (or Python, Ruby, Node)
+
+Build the loadable SQLite extension (`target/release/libltx_vfs.so` on Linux, `target/release/libltx_vfs.dylib` on macOS):
+
+```bash
+cargo build --manifest-path ltx-vfs/Cargo.toml --release --lib
+```
+
+Load it into stock `sqlite3` (version 3.31.0 or later) and open a database with `vfs=ltx`:
+
+```bash
+sqlite3 :memory: \
+  -cmd ".load ltx-vfs/target/release/libltx_vfs" \
+  -cmd ".open 'file:app.db?vfs=ltx&bucket=.ltx-bucket'" \
+  "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+   INSERT INTO notes (body) VALUES ('hello');
+   SELECT * FROM notes;"
+```
+
+SQLite derives the `sqlite3_ltxvfs_init` entrypoint name from `libltx_vfs`, keeps the extension loaded permanently across `.open` and new connections, and installs the `ltx_*` branching and deploy SQL functions automatically on every `vfs=ltx` connection. When the last connection in a process closes, `ltx-vfs` releases its writer lease so the next process can write immediately.
+
+From Python's standard-library `sqlite3` (or any driver that exposes `load_extension`):
+
+```python
+import sqlite3
+
+boot = sqlite3.connect(":memory:")
+boot.enable_load_extension(True)
+boot.load_extension("./ltx-vfs/target/release/libltx_vfs")
+boot.close()
+
+conn = sqlite3.connect("file:app.db?vfs=ltx&bucket=gs://my-bucket/prefix", uri=True)
+print(conn.execute("SELECT * FROM notes").fetchall())
+```
+
+URI parameters on `file:` filenames:
+
+- `vfs=ltx` selects the `ltx-vfs` VFS.
+- `bucket=` takes a `gs://`, `s3://`, `memory://`, `file://`, or directory path, and overrides the `LTX_BUCKET` environment variable. Without the `cloud` feature, only `memory://` and directories work.
+- `db=` sets the database ID in the bucket. When omitted, the filename without its extension (`app` in `app.db`) is used.
+- `branch=` and `txid=` select a branch or a historical read-only transaction ID.
+- Connections that name the same file, bucket, and database share one node. An unopenable store fails with `SQLITE_CANTOPEN`.
+
+You can also attach a bucket database from an existing connection:
+
+```sql
+ATTACH DATABASE 'file:app.db?vfs=ltx&bucket=gs://my-bucket/prefix&branch=main' AS app;
+```
+
+`ltx-vfs-server` disables `ATTACH` (except temporary `''` and `':memory:'` databases, which `VACUUM` uses) so remote SQL queries can't open other buckets or local files.
+
+### Install the CLI and server
+
+To run queries, branch commands, compaction, and GC without a separate `sqlite3` binary, install the `ltx-vfs` CLI:
 
 ```bash
 cargo install --path ltx-vfs --locked
@@ -16,29 +69,12 @@ To also install the HTTP and gRPC query server (`ltx-vfs-server`), pass the `ser
 cargo install --path ltx-vfs --locked --no-default-features --features server --bin ltx-vfs-server
 ```
 
-Run plain SQLite SQL against a local directory bucket to try it out:
+Run SQL against a local directory bucket:
 
 ```bash
 ltx-vfs --bucket .ltx-bucket --db app sql "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"
 ltx-vfs --bucket .ltx-bucket --db app sql "INSERT INTO notes (body) VALUES ('hello'); SELECT * FROM notes"
 ```
-
-### Use with vanilla SQLite connections
-
-`ltx-vfs` statically links its own bundled `sqlite3.c`, so the stock `sqlite3` shell binary can't load `libltx_vfs` as an external extension. To run SQL from a terminal, use `ltx-vfs` or `ltx-vfs-server`.
-
-From Rust or C code that links `ltx_vfs` (or calls its `sqlite3_ltxvfs_init` C-ABI entrypoint against the bundled SQLite), open databases with standard SQLite URI filenames and `vfs=ltx`:
-
-```sql
-ATTACH DATABASE 'file:app.db?vfs=ltx&bucket=gs://my-bucket/prefix&branch=main' AS app;
-```
-
-- `bucket=` takes a `gs://`, `s3://`, `memory://`, `file://`, or directory path, and overrides the `LTX_BUCKET` environment variable. Without the `cloud` feature, only `memory://` and directories work.
-- `db=` sets the database ID in the bucket. When omitted, the filename without its extension (`app` in `app.db`) is used.
-- `branch=` and `txid=` select a branch or a historical read-only transaction ID.
-- Connections that name the same file, bucket, and database share one node. An unopenable store fails with `SQLITE_CANTOPEN`.
-
-`ltx-vfs-server` disables `ATTACH` (except temporary `''` and `':memory:'` databases, which `VACUUM` uses) so remote SQL queries can't open other buckets or local files.
 
 ## Cloud object stores and authentication
 

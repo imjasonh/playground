@@ -21,6 +21,7 @@ use crate::sequencer::BranchState;
 use crate::sequencer::NodeConfig;
 use crate::sequencer::NodeEngine;
 use crate::sequencer::PreDeployPin;
+use crate::sqlite_api;
 use crate::store::poll_immediate;
 use crate::store::SyncAsAsyncStore;
 use crate::store::SyncObjectStore;
@@ -72,6 +73,26 @@ pub struct SharedVfsContext {
     /// Active group-commit dirty buffer shared across batched transactions on a branch.
     pub group_batches: BTreeMap<String, BatchBuffer>,
     pub last_error: Option<String>,
+    /// When `true`, `now_ms` follows the system wall clock and leases are
+    /// released when the last open file on this context closes. Used by
+    /// connections opened directly through the SQLite VFS (such as the loadable
+    /// extension), while `LtxDatabase` supplies explicit timestamps.
+    pub wall_clock: bool,
+    open_files: usize,
+}
+
+/// Current wall-clock time in Unix milliseconds (or `1_000` on `wasm32`).
+pub(crate) fn system_now_ms() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1_000, |d| d.as_millis() as i64)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        1_000
+    }
 }
 
 impl SharedVfsContext {
@@ -95,6 +116,14 @@ impl SharedVfsContext {
             group_commit_mode: false,
             group_batches: BTreeMap::new(),
             last_error: None,
+            wall_clock: false,
+            open_files: 0,
+        }
+    }
+
+    pub(crate) fn refresh_clock(&mut self) {
+        if self.wall_clock {
+            self.now_ms = system_now_ms();
         }
     }
 
@@ -202,7 +231,7 @@ pub unsafe fn main_db_ctx_id(db: *mut ffi::sqlite3) -> Option<u64> {
     // SAFETY: `db` is open, and `SQLITE_FCNTL_FILE_POINTER` writes a
     // `sqlite3_file` pointer into `p_file`.
     let rc = unsafe {
-        ffi::sqlite3_file_control(
+        sqlite_api::file_control(
             db,
             c"main".as_ptr(),
             ffi::SQLITE_FCNTL_FILE_POINTER,
@@ -300,7 +329,8 @@ fn resolve_or_create_context(
             ..NodeConfig::default()
         };
         let node = NodeEngine::new(cfg);
-        let (_, ctx) = register_context(key, node, Some(store), 1_000);
+        let (_, ctx) = register_context(key, node, Some(store), system_now_ms());
+        ctx.lock().expect("SharedVfsContext mutex").wall_clock = true;
         return Ok(ctx);
     }
 
@@ -322,8 +352,9 @@ fn resolve_or_create_context(
         filename.to_string(),
         NodeEngine::new(cfg),
         Some(store),
-        1_000,
+        system_now_ms(),
     );
+    ctx.lock().expect("SharedVfsContext mutex").wall_clock = true;
     Ok(ctx)
 }
 
@@ -538,7 +569,7 @@ unsafe fn uri_param(z_name: *const c_char, param: &CStr) -> Option<String> {
         return None;
     }
     // SAFETY: `z_name` is SQLite's open URI filename block and `param` is NUL-terminated.
-    let val_ptr = unsafe { ffi::sqlite3_uri_parameter(z_name, param.as_ptr()) };
+    let val_ptr = unsafe { sqlite_api::uri_parameter(z_name, param.as_ptr()) };
     if val_ptr.is_null() {
         None
     } else {
@@ -554,10 +585,24 @@ unsafe fn uri_param(z_name: *const c_char, param: &CStr) -> Option<String> {
 // Main DB `sqlite3_io_methods` (Version 3 with xFetch / xUnfetch)
 
 unsafe extern "C" fn main_close(p_file: *mut ffi::sqlite3_file) -> c_int {
+    let ctx_arc = unsafe { main_file(p_file) }.map(|f| Arc::clone(&f.ctx));
     // SAFETY: Dropping the `FileKind` constructed in `vfs_open` via `ptr::drop_in_place`.
     unsafe {
         let f = p_file as *mut LtxCFile;
         ptr::drop_in_place(&mut (*f).kind);
+    }
+    if let Some(ctx_arc) = ctx_arc {
+        let mut ctx = ctx_arc.lock().expect("SharedVfsContext mutex");
+        ctx.open_files = ctx.open_files.saturating_sub(1);
+        if ctx.wall_clock && ctx.open_files == 0 {
+            ctx.refresh_clock();
+            if let Some(sync_store) = ctx.sync_store.clone() {
+                ctx.refresh_clock();
+                let now_ms = ctx.now_ms;
+                let adapter = SyncAsAsyncStore(&*sync_store);
+                let _ = poll_immediate(ctx.node.release_leases(&adapter, now_ms));
+            }
+        }
     }
     ffi::SQLITE_OK
 }
@@ -762,6 +807,7 @@ unsafe extern "C" fn main_sync(p_file: *mut ffi::sqlite3_file, _flags: c_int) ->
         return ffi::SQLITE_OK;
     };
 
+    ctx.refresh_clock();
     let now_ms = ctx.now_ms;
     let adapter = SyncAsAsyncStore(&*sync_store);
     let cur_state =
@@ -841,6 +887,7 @@ unsafe extern "C" fn main_lock(p_file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         if file.snapshot_txid.is_none() {
             if let Some(sync_store) = ctx.sync_store.clone() {
                 if !ctx.group_commit_mode {
+                    ctx.refresh_clock();
                     let now_ms = ctx.now_ms;
                     let adapter = SyncAsAsyncStore(&*sync_store);
                     if let Ok(fresh) = poll_immediate(ctx.node.resolve_branch(
@@ -906,7 +953,7 @@ unsafe fn sqlite_mprintf_str(msg: &str) -> *mut c_char {
     };
     // SAFETY: `%s` formats the NUL-terminated `cstr` into a `sqlite3_malloc` buffer
     // that SQLite frees after handling `SQLITE_FCNTL_PRAGMA`.
-    unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), cstr.as_ptr()) }
+    unsafe { sqlite_api::mprintf_str(cstr.as_ptr()) }
 }
 
 unsafe extern "C" fn main_file_control(
@@ -1402,8 +1449,12 @@ unsafe extern "C" fn vfs_open(
 
     let branch_state = {
         let mut guard = ctx.lock().expect("SharedVfsContext mutex");
+        guard.refresh_clock();
         match guard.ensure_branch_loaded(&branch, snapshot_txid) {
-            Ok(st) => st,
+            Ok(st) => {
+                guard.open_files += 1;
+                st
+            }
             Err(rc) => return rc,
         }
     };
@@ -1610,7 +1661,7 @@ pub fn register_ltx_vfs(make_default: bool) -> Result<(), c_int> {
         // SAFETY: Runs at most once inside `OnceLock::get_or_init`.
         unsafe {
             (*vfs_ptr).szOsFile = std::mem::size_of::<LtxCFile>() as c_int;
-            let rc = ffi::sqlite3_vfs_register(vfs_ptr, c_int::from(make_default));
+            let rc = sqlite_api::vfs_register(vfs_ptr, c_int::from(make_default));
             if rc == ffi::SQLITE_OK {
                 Ok(())
             } else {
