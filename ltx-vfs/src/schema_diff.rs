@@ -1023,8 +1023,14 @@ pub fn plan_3way_schema_deploy(
         let already_post: BTreeSet<String> =
             direct_post_ddl.iter().map(|s| normalize_sql(s)).collect();
         for so in source_objs {
+            let key = (
+                so.object_type.to_ascii_lowercase(),
+                so.name.to_ascii_lowercase(),
+            );
+            let dropped_on_target = base_map.contains_key(&key) && !target_map.contains_key(&key);
             if matches!(so.object_type.as_str(), "index" | "trigger")
                 && shadowed_table_norms.contains(&so.tbl_name.to_ascii_lowercase())
+                && !dropped_on_target
                 && !already_post.contains(&normalize_sql(&so.sql))
             {
                 direct_post_ddl.push(so.sql.clone());
@@ -1128,6 +1134,26 @@ mod tests {
             .direct_post_ddl
             .iter()
             .any(|s| s.contains("idx_target_amount")));
+    }
+
+    #[test]
+    fn shadow_copy_keeps_an_index_that_target_dropped() {
+        let base = vec![
+            tbl("t", "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)"),
+            idx("t_a", "t", "CREATE INDEX t_a ON t(a)"),
+        ];
+        let target = vec![base[0].clone()];
+        let source = vec![
+            tbl(
+                "t",
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0))",
+            ),
+            base[1].clone(),
+        ];
+        let plan = plan_3way_schema_deploy(&base, &target, &source);
+        assert!(!plan.has_conflicts());
+        assert_eq!(plan.shadow_tables.len(), 1);
+        assert!(!plan.direct_post_ddl.iter().any(|s| s.contains("t_a")));
     }
 
     #[test]
