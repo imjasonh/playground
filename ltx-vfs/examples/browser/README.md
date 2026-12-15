@@ -47,6 +47,6 @@ wasm-bindgen --target web --out-dir examples/browser/pkg \
 
 A bucket on another origin must allow the page's origin in its CORS rules,
 allow the `Content-Type`, `Range`, `If-Match`, and `If-None-Match` request
-headers, and expose the `ETag` and `Last-Modified` response headers. To sign
-requests, pass `Database.open` a `sign` function that returns a presigned URL
-from a server you trust.
+headers and any header your `sign` function adds, and expose the `ETag`
+response header. To sign requests, pass `Database.open` a `sign` function
+that returns a presigned URL from a server you trust.

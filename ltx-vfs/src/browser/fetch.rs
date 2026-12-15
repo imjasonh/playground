@@ -25,7 +25,7 @@ use web_sys::Response;
 /// signature that the page supplies.
 ///
 /// A cross-origin bucket must allow the page's origin in its CORS rules and
-/// expose the `ETag` and `Last-Modified` response headers.
+/// expose the `ETag` response header.
 #[derive(Debug, Clone, Default)]
 pub struct FetchTransport {
     fetch: Option<Function>,
