@@ -132,9 +132,9 @@ pub fn lock_name(db_id: &str, branch: &str) -> String {
 /// Returns the time to commit at: `now_ms`, or one past the last commit time
 /// recorded for this database if the clock hasn't passed it.
 ///
-/// Segment and manifest keys include the writer ID and the commit time, and
-/// tabs share the writer ID, so two tabs must never commit at the same
-/// millisecond.
+/// Segment and manifest keys hold the writer ID, the commit time, and a
+/// counter that each tab starts at zero. Tabs share the writer ID, so two of
+/// them must never commit at the same millisecond.
 pub fn commit_time_ms(now_ms: i64, last_commit_ms: Option<i64>) -> i64 {
     last_commit_ms.map_or(now_ms, |last| now_ms.max(last.saturating_add(1)))
 }
