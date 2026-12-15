@@ -2,7 +2,11 @@
 //! sequencer, zero-copy `xFetch` two-tier cache, CoW branching, and online
 //! shadow-table schema promotion.
 
+#[cfg(feature = "async-http")]
+pub mod async_http;
 pub mod auth;
+#[cfg(feature = "cloud")]
+pub mod azure_store;
 #[cfg(feature = "browser")]
 pub mod browser;
 pub mod cache;
@@ -16,8 +20,12 @@ pub mod schema_diff;
 pub mod sequencer;
 #[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "cloud")]
+pub mod snapshot_store;
 pub mod sql_ext;
 pub mod store;
+#[cfg(all(test, feature = "cloud"))]
+mod test_http;
 #[cfg(feature = "memmap2")]
 pub mod tier2_slab;
 pub mod vfs;

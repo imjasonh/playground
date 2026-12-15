@@ -59,3 +59,5 @@ if [[ "$(wasm-bindgen-test-runner --version 2>/dev/null)" != "wasm-bindgen-test-
 fi
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   cargo test --locked --target wasm32-unknown-unknown --no-default-features --features browser --lib browser::
+cargo clippy --locked --all-targets --features async-http -- -D warnings
+cargo test --locked --features async-http --lib async_http
