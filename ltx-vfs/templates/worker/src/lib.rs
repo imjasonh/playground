@@ -79,7 +79,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response
     serve_query(
         &node,
         &store(&env)?,
-        &WorkerForwarder::new(sequencer),
+        &WorkerForwarder(sequencer),
         Some(&token),
         req,
     )
@@ -112,13 +112,6 @@ impl DurableObject for LtxSequencer {
                 self.node.get_or_init(|| node)
             }
         };
-        serve_query(
-            node,
-            &store(&self.env)?,
-            &WorkerForwarder::new(None),
-            None,
-            req,
-        )
-        .await
+        serve_query(node, &store(&self.env)?, &WorkerForwarder(None), None, req).await
     }
 }

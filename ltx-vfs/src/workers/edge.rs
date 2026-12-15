@@ -116,7 +116,7 @@ pub trait Forwarder {
 }
 
 /// Returns the query endpoint under a node's `leader_url`.
-pub fn query_url(leader_url: &str) -> String {
+fn query_url(leader_url: &str) -> String {
     format!("{}{QUERY_PATH}", leader_url.trim_end_matches('/'))
 }
 
@@ -170,10 +170,6 @@ impl EdgeNode {
         }
     }
 
-    pub fn node_id(&self) -> &str {
-        &self.node_id
-    }
-
     /// Answers one query. `random` seeds the span of a forwarded query; its
     /// first 16 bytes and its last 8 must not be all zero.
     pub async fn handle<S, F>(
@@ -220,26 +216,23 @@ impl EdgeNode {
             Ok(lease) => lease.map(|(doc, _)| doc),
             Err(e) => return engine_error(EngineError::Sequencer(e)),
         };
-        match lease {
-            Some(lease) if lease.leader_id != self.node_id && now_ms < lease.expires_at_ms => {
-                match lease.leader_url {
-                    Some(url) => {
-                        let target = ForwardTarget::Leader(query_url(&url));
-                        self.forward(forwarder, target, &req, random).await
-                    }
-                    None => EdgeResponse::error(
-                        ErrorCode::NotLeader,
-                        format!(
-                            "{} holds the lease on branch '{}' and has no leader_url",
-                            lease.leader_id,
-                            query.branch()
-                        ),
-                        None,
-                    ),
-                }
-            }
-            _ => self.run_locally(store, &query, min_txid, now_ms).await,
-        }
+        let Some(lease) = lease.filter(|l| l.leader_id != self.node_id && now_ms < l.expires_at_ms)
+        else {
+            return self.run_locally(store, &query, min_txid, now_ms).await;
+        };
+        let Some(url) = lease.leader_url else {
+            return EdgeResponse::error(
+                ErrorCode::NotLeader,
+                format!(
+                    "{} holds the lease on branch '{}' and has no leader_url",
+                    lease.leader_id,
+                    query.branch()
+                ),
+                None,
+            );
+        };
+        let target = ForwardTarget::Leader(query_url(&url));
+        self.forward(forwarder, target, &req, random).await
     }
 
     async fn run_locally<S: AsyncObjectStore + ?Sized>(
@@ -293,8 +286,7 @@ impl EdgeNode {
     }
 }
 
-/// Returns the protocol error code for an engine error.
-pub fn error_code(e: &EngineError) -> ErrorCode {
+fn error_code(e: &EngineError) -> ErrorCode {
     // SQLite's primary result codes.
     const SQLITE_BUSY: i32 = 5;
     const SQLITE_LOCKED: i32 = 6;

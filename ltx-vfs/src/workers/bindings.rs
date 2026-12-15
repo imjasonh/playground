@@ -66,18 +66,13 @@ pub fn now_ms() -> i64 {
 /// Returns `N` bytes from `crypto.getRandomValues`.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let buf = Uint8Array::new_with_length(N as u32);
-    let filled = Reflect::get(&js_sys::global(), &"crypto".into()).and_then(|crypto| {
-        let fill: js_sys::Function =
-            Reflect::get(&crypto, &"getRandomValues".into())?.dyn_into()?;
-        fill.call1(&crypto, &buf)
-    });
+    let crypto = Reflect::get(&js_sys::global(), &"crypto".into()).expect("globalThis.crypto");
+    let fill: js_sys::Function = Reflect::get(&crypto, &"getRandomValues".into())
+        .and_then(|f| f.dyn_into())
+        .expect("crypto.getRandomValues");
+    fill.call1(&crypto, &buf).expect("crypto.getRandomValues");
     let mut out = [0; N];
-    match filled {
-        Ok(_) => buf.copy_to(&mut out),
-        Err(_) => out
-            .iter_mut()
-            .for_each(|b| *b = (js_sys::Math::random() * 256.0) as u8),
-    }
+    buf.copy_to(&mut out);
     out
 }
 
@@ -226,19 +221,12 @@ impl RangeCache for CacheApi {
     }
 }
 
-/// A [`Forwarder`] that reaches a leader's URL with `fetch` and the
-/// sequencer through a Durable Object namespace.
-pub struct WorkerForwarder {
-    sequencer: Option<ObjectNamespace>,
-}
+/// A [`Forwarder`] that reaches a leader's URL with `fetch`, and the
+/// sequencer through the namespace of the sequencer Durable Object, if the
+/// Worker has one. `idFromName(db_id)` picks the instance.
+pub struct WorkerForwarder(pub Option<ObjectNamespace>);
 
 impl WorkerForwarder {
-    /// `sequencer` is the namespace of the sequencer Durable Object, if the
-    /// Worker has one. `idFromName(db_id)` picks the instance.
-    pub fn new(sequencer: Option<ObjectNamespace>) -> Self {
-        Self { sequencer }
-    }
-
     async fn send(
         &self,
         target: &ForwardTarget,
@@ -263,7 +251,7 @@ impl WorkerForwarder {
             }
             ForwardTarget::Sequencer(db_id) => {
                 let namespace = self
-                    .sequencer
+                    .0
                     .as_ref()
                     .ok_or_else(|| worker::Error::RustError("no sequencer binding".into()))?;
                 let stub = namespace.id_from_name(db_id)?.get_stub()?;
