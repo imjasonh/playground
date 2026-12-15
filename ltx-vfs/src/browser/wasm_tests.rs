@@ -108,6 +108,19 @@ async fn an_abandoned_lock_request_gives_the_lock_back() {
 }
 
 #[wasm_bindgen_test]
+async fn a_refused_lock_request_fails_instead_of_waiting() {
+    // Web Lock names that start with "-" are reserved.
+    let request = future_to_promise(async {
+        acquire_exclusive("-reserved")
+            .await
+            .map(|_| JsValue::UNDEFINED)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    });
+    let err = within(2_000, request).await.unwrap_err();
+    assert!(err.as_string().unwrap().contains("-reserved"));
+}
+
+#[wasm_bindgen_test]
 async fn opfs_cache_reads_writes_lists_and_removes() {
     let dir = unique("ltx-vfs-test-opfs");
     let cache = OpfsRangeCache::open(&dir).await.unwrap();
