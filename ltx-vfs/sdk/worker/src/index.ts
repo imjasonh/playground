@@ -4,7 +4,10 @@
  * The client remembers the highest transaction ID it has seen on each branch
  * and sends it as `x-ltx-min-txid`, so a query never sees a branch older than
  * an earlier answer did. It retries the errors that the protocol marks
- * retryable, with exponential backoff and full jitter.
+ * retryable, and requests that failed before a response arrived, with
+ * exponential backoff and full jitter. Each query carries an idempotency key
+ * that every retry of it repeats, so a write whose response was lost applies
+ * once and the retry returns the first response.
  */
 
 /** Path of the query endpoint. */
@@ -93,6 +96,12 @@ export interface ClientOptions {
 export interface QueryOptions {
   /** Branch to run on. Defaults to `main`. */
   branch?: string;
+  /**
+   * Key that names this write for 24 hours: up to 128 letters, digits, and
+   * `.`, `_`, `:`, or `-`. Defaults to a random UUID. Pass your own to retry
+   * a write after this process restarts.
+   */
+  idempotencyKey?: string;
   signal?: AbortSignal;
 }
 
@@ -128,9 +137,10 @@ export class LtxClient {
   /** Runs `sql` and returns the rows of its last statement. */
   async query(sql: string, options: QueryOptions = {}): Promise<QueryResult> {
     const branch = options.branch ?? DEFAULT_BRANCH;
+    const key = options.idempotencyKey ?? crypto.randomUUID();
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.attempt(sql, branch, options.signal);
+        return await this.attempt(sql, branch, key, options.signal);
       } catch (e) {
         if (!(e instanceof LtxError) || !e.retryable || attempt >= this.retries) {
           throw e;
@@ -144,6 +154,7 @@ export class LtxClient {
   private async attempt(
     sql: string,
     branch: string,
+    idempotencyKey: string,
     signal: AbortSignal | undefined,
   ): Promise<QueryResult> {
     const headers: Record<string, string> = {
@@ -155,12 +166,24 @@ export class LtxClient {
       headers[MIN_TXID_HEADER] = seen.toString();
     }
     const body = JSON.stringify(
-      branch === DEFAULT_BRANCH ? {sql} : {sql, branch},
+      branch === DEFAULT_BRANCH
+        ? {sql, idempotency_key: idempotencyKey}
+        : {sql, branch, idempotency_key: idempotencyKey},
     );
-    const response = await this.send(
-      new Request(this.endpoint, {method: 'POST', headers, body, signal}),
-    );
-    const text = await response.text();
+    let response: Response;
+    let text: string;
+    try {
+      response = await this.send(
+        new Request(this.endpoint, {method: 'POST', headers, body, signal}),
+      );
+      text = await response.text();
+    } catch (e) {
+      if (signal?.aborted) {
+        throw e;
+      }
+      // The node may have run the query; the idempotency key makes a retry safe.
+      throw new LtxError('unavailable', `request failed: ${String(e)}`, 0);
+    }
     if (!response.ok) {
       throw errorFromResponse(response.status, text);
     }

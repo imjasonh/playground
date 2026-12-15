@@ -12,7 +12,7 @@ import {
 interface Sent {
   url: string;
   headers: Headers;
-  body: {sql: string; branch?: string};
+  body: {sql: string; branch?: string; idempotency_key?: string};
 }
 
 /** Answers each request with the next canned response and records it. */
@@ -82,7 +82,9 @@ describe('LtxClient', () => {
     assert.deepEqual(result.rows, [[1, new Uint8Array([10]), null]]);
     assert.equal(result.txid, 3n);
     assert.equal(node.sent[0].url, 'https://db.test/v1/query');
-    assert.deepEqual(node.sent[0].body, {sql: 'SELECT 1'});
+    const {idempotency_key: key, ...rest} = node.sent[0].body;
+    assert.deepEqual(rest, {sql: 'SELECT 1'});
+    assert.match(key ?? '', /^[0-9a-f-]{36}$/);
     assert.equal(node.sent[0].headers.get('authorization'), 'Bearer t');
     assert.equal(node.sent[0].headers.get('content-type'), 'application/json');
     assert.equal(node.sent[0].headers.get(MIN_TXID_HEADER), null);
@@ -145,6 +147,43 @@ describe('LtxClient', () => {
     [10, 20, 25, 25].forEach((ceiling, i) => {
       assert.ok(waits[i] >= 0 && waits[i] <= ceiling, `wait ${i} was ${waits[i]}`);
     });
+  });
+
+  it('repeats one idempotency key across the retries of a query', async () => {
+    const lost = () => {
+      throw new TypeError('fetch failed');
+    };
+    const node = fakeNode([lost, fail(503, 'unavailable'), ok(7), ok(8)]);
+    const client = new LtxClient({url: 'https://db.test', fetch: node.fetch, sleep: noSleep});
+    assert.equal((await client.query('INSERT INTO t VALUES (1)')).txid, 7n);
+    await client.query('INSERT INTO t VALUES (1)');
+    const keys = node.sent.map((s) => s.body.idempotency_key);
+    assert.equal(keys[0], keys[1]);
+    assert.equal(keys[1], keys[2]);
+    assert.notEqual(keys[2], keys[3], 'a new query gets a new key');
+  });
+
+  it('sends the idempotency key it is given', async () => {
+    const node = fakeNode([ok(3)]);
+    const client = new LtxClient({url: 'https://db.test', fetch: node.fetch});
+    await client.query('INSERT INTO t VALUES (1)', {idempotencyKey: 'order-42'});
+    assert.equal(node.sent[0].body.idempotency_key, 'order-42');
+  });
+
+  it('does not retry a request that the caller aborted', async () => {
+    const controller = new AbortController();
+    const node = fakeNode([
+      () => {
+        controller.abort();
+        throw new DOMException('aborted', 'AbortError');
+      },
+    ]);
+    const client = new LtxClient({url: 'https://db.test', fetch: node.fetch, sleep: noSleep});
+    await assert.rejects(
+      client.query('SELECT 1', {signal: controller.signal}),
+      {name: 'AbortError'},
+    );
+    assert.equal(node.sent.length, 1);
   });
 
   it('gives up after its retries', async () => {
