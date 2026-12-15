@@ -843,8 +843,8 @@ pub fn plan_3way_schema_deploy(
     all_keys.extend(target_map.keys().cloned());
     all_keys.extend(source_map.keys().cloned());
 
-    // Order keys deterministically: drops of triggers/views/indexes first, table changes next,
-    // creations of indexes/views/triggers last.
+    // Drop triggers, views, and indexes first, change tables next, and create indexes, views,
+    // and triggers last.
     let mut sorted_keys: Vec<(String, String)> = all_keys.into_iter().collect();
     sorted_keys.sort_by_key(|(otype, name)| {
         let rank = match otype.as_str() {
@@ -857,8 +857,6 @@ pub fn plan_3way_schema_deploy(
         (rank, name.clone())
     });
 
-    // Track tables dropped in target or undergoing Category B shadow copy so dependent
-    // indexes/triggers/views on shadowed tables are recreated cleanly at cutover.
     let mut target_dropped_tables: BTreeSet<String> = BTreeSet::new();
     for (otype, tname) in base_map.keys() {
         if otype == "table" && !target_map.contains_key(&(otype.clone(), tname.clone())) {
@@ -957,7 +955,7 @@ pub fn plan_3way_schema_deploy(
                 });
             }
             ObjDelta::Dropped(bo) => {
-                // Check if target added a new index/trigger on a table source is dropping!
+                // Target may have added an index or trigger on a table that source drops.
                 if bo.object_type == "table" {
                     let dropped_norm = bo.name.to_ascii_lowercase();
                     let target_added_dep = target_objs.iter().any(|to| {
@@ -1054,8 +1052,8 @@ pub fn plan_3way_schema_deploy(
         }
     }
 
-    // Any index or trigger on a Category B shadow-copied table that was dropped by `DROP TABLE T`
-    // during cutover (even if unchanged in source!) must be recreated in `direct_post_ddl`!
+    // The cutover's `DROP TABLE` removes every index and trigger on a shadowed table, changed
+    // or not, so `direct_post_ddl` re-creates them.
     if !shadowed_table_norms.is_empty() {
         let already_post: BTreeSet<String> =
             direct_post_ddl.iter().map(|s| normalize_sql(s)).collect();
@@ -1073,7 +1071,7 @@ pub fn plan_3way_schema_deploy(
                 direct_post_ddl.push(so.sql.clone());
             }
         }
-        // Also recreate any target-only index/trigger added on `target` since `fork_txid`!
+        // Target may have added its own index or trigger since the fork.
         for to in target_objs {
             let key = (
                 to.object_type.to_ascii_lowercase(),
@@ -1126,7 +1124,6 @@ mod tests {
             "orders",
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER, note TEXT)",
         )];
-        // Target independently added a non-conflicting index on orders!
         let mut target = base.clone();
         target.push(idx(
             "idx_target_amount",
@@ -1155,8 +1152,7 @@ mod tests {
         assert!(!plan_ren.rows[0].requires_table_copy);
         assert!(plan_ren.rows[0].ddl_sql.contains("RENAME COLUMN"));
 
-        // Case 3: Category B DROP COLUMN + CHECK constraint -> requires shadow table copy,
-        // AND preserves target's independent `idx_target_amount` in `direct_post_ddl`!
+        // DROP COLUMN with a new CHECK needs a shadow copy, and target's own index survives it.
         let src_cat_b = vec![tbl(
             "orders",
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount >= 0))",

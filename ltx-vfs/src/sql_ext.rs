@@ -298,9 +298,7 @@ unsafe extern "C" fn sql_deploy_cleanup(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Eponymous Table-Valued Virtual Table: `ltx_deploy_diff(source, target)`
-// ---------------------------------------------------------------------------
+// `ltx_deploy_diff(source, target)`, a table-valued function.
 
 #[repr(C)]
 struct DeployDiffVtab {
@@ -530,7 +528,8 @@ unsafe extern "C" fn vtab_rowid(
 
 static DEPLOY_DIFF_MODULE: ffi::sqlite3_module = ffi::sqlite3_module {
     iVersion: 0,
-    xCreate: None, // Eponymous-only table-valued function!
+    // No xCreate, so the module is eponymous-only: CREATE VIRTUAL TABLE can't use it.
+    xCreate: None,
     xConnect: Some(vtab_connect),
     xBestIndex: Some(vtab_best_index),
     xDisconnect: Some(vtab_disconnect),

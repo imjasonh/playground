@@ -1,6 +1,5 @@
-//! High-level Sans-I/O and synchronous SQLite database driver (`LtxDatabase`),
-//! group-committed write batcher, CoW/`schema_only` branching, and 4-phase
-//! online shadow-table Deploy Request state machine.
+//! The SQLite database driver (`LtxDatabase`) over sync and sans-I/O stores:
+//! group commit, copy-on-write and schema-only branches, and online deploys.
 
 use crate::cache::EngineMetrics;
 use crate::cache::FrameKey;
@@ -112,7 +111,7 @@ async fn claim_branch_ref<S: AsyncObjectStore + ?Sized>(
     }
 }
 
-/// SQL cell value returned by [`LtxDatabase::query_async`] and [`LtxDatabase::query_sync`].
+/// SQL cell value returned by [`LtxDatabase::execute_async`] and [`LtxDatabase::execute_sync`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SqlValue {
     Null,
@@ -903,11 +902,8 @@ impl LtxDatabase {
                 .map_err(|(code, message)| EngineError::Sqlite { code, message })?;
         }
 
-        // If we are outside an active transaction and the branch or its head manifest changed
-        // (for example after `PRAGMA ltx_branch`, `ltx_deploy_branch`, `ltx_revert_deploy`, or
-        // an external writer's commit), step a 1-row `sqlite_schema` probe so `OP_Transaction`
-        // sees the bumped Page 1 virtual schema cookie and reloads `db->aDb[0].pSchema` BEFORE
-        // `sqlite3_prepare_v2` compiles `sql`!
+        // When the branch or its head manifest changed, read `sqlite_schema` so SQLite reloads
+        // the schema before it prepares `sql`.
         let target_manifest_id = (
             desired_branch.clone(),
             refreshed
@@ -932,9 +928,8 @@ impl LtxDatabase {
 
         let is_sync_backed = self.ctx().sync_store.is_some();
 
-        // In pure async Sans-I/O mode, wrap autocommit execution in a temporary savepoint
-        // when needed so a cold-page cache miss (`SQLITE_IOERR_READ`) rolls back cleanly,
-        // hydrates the coalesced byte range asynchronously, and retries deterministically.
+        // Without a sync store, a savepoint lets a cold miss roll the request back, hydrate,
+        // and run it again.
         let started_in_autocommit = sqlite_in_autocommit(db);
         let mut idle_rounds = 0usize;
 
@@ -1020,27 +1015,23 @@ impl LtxDatabase {
             }
         };
 
-        // Release statement staging buffer immediately after SQL execution completes.
         let pending_commits: Vec<(String, crate::pagemap::BatchBuffer)> = {
             let mut g = self.ctx();
             g.statement_staging.clear();
             std::mem::take(&mut g.group_batches).into_iter().collect()
         };
 
-        // Verify Zero-Copy Borrow Invariant (`borrow_count == 0` after statement finalization).
         assert_eq!(
             self.active_xfetch_borrows(),
             0,
             "xFetch borrow leak detected after statement finalization"
         );
 
-        // In pure async Sans-I/O mode, flush any parked `BatchBuffer` commits via two-step CAS.
         for (bname, batch) in pending_commits {
             if let Err(err) = self
                 .commit_batch_async(store, &bname, &batch, PreDeployPin::Keep, now_ms)
                 .await
             {
-                // Reset connection so SQLite drops any uncommitted in-pager cached pages!
                 self.reset_connection_after_failed_commit(store, &bname, now_ms)
                     .await;
                 return Err(err);
@@ -1062,9 +1053,8 @@ impl LtxDatabase {
             && self.synced_manifest.as_ref()
                 != Some(&(active_branch.clone(), post_manifest.clone()))
         {
-            // If `sql` itself switched branches (`PRAGMA ltx_branch`) or ran an inline SQL
-            // promotion (`ltx_deploy_branch` / `ltx_revert_deploy`), update `synced_manifest`
-            // only after the next `execute_async` probes `sqlite_schema` (leave `None` now!).
+            // `sql` moved the branch, for example with `PRAGMA ltx_branch` or
+            // `ltx_deploy_branch`, so the next request reloads the schema.
             self.synced_manifest = None;
         } else {
             self.synced_manifest = Some((active_branch.clone(), post_manifest));
@@ -1323,17 +1313,12 @@ impl LtxDatabase {
         branch: &str,
         now_ms: i64,
     ) {
-        // Reopen the SQLite handle so 100% of uncommitted in-memory `PCache` dirty pages
-        // are discarded while Tier 1 & Tier 2 immutable caches stay completely warm!
+        // Reopening drops SQLite's dirty pages. The VFS page caches stay warm.
         self.conn.take();
         self.synced_manifest = None;
         let _ = self.refresh_branch_async(store, branch, None, now_ms).await;
         let _ = self.ensure_conn_opened(branch);
     }
-
-    // -----------------------------------------------------------------------
-    // Internal async helpers unlocking `SharedVfsContext` cleanly across `.await`
-    // -----------------------------------------------------------------------
 
     pub async fn refresh_branch_async<S: AsyncObjectStore + ?Sized>(
         &self,
@@ -1424,10 +1409,6 @@ impl LtxDatabase {
         let mut g = self.ctx();
         g.node = node;
     }
-
-    // -----------------------------------------------------------------------
-    // PlanetScale-Style Branching, 3-Way Schema Diff, Deploy, and GC
-    // -----------------------------------------------------------------------
 
     /// Creates a new branch (`'cow'` zero-copy pointer or `'schema_only'` DDL-only database)
     /// via `If-None-Match: *` on `refs/<name>.json`.
@@ -1801,7 +1782,7 @@ impl LtxDatabase {
 
         let mut plan = plan_3way_schema_deploy(&base_objs, &target_objs, &source_objs);
 
-        // Pre-flight live-row constraint verification on `target` before touching `target`!
+        // Check the rows already on `target` against the new constraints.
         if !plan.has_conflicts() && target_state.manifest.db_size_pages > 0 {
             let ro_target = open_raw_connection(
                 &self.db_filename,
@@ -1924,9 +1905,11 @@ impl LtxDatabase {
         Ok((plan, target_state, target_objs))
     }
 
-    /// Executes the 4-phase PlanetScale-style online Deploy Request (`ltx_deploy_branch`),
-    /// copying Category B tables in bounded chunks with live DML sync triggers and recording
-    /// `pre_deploy_manifest` for instant rollback.
+    /// Deploys the schema changes of `source` to `target` online (`ltx_deploy_branch`).
+    ///
+    /// Tables that need a rebuild are copied in chunks of `chunk_rows` while
+    /// triggers keep the copy current. The outcome names the manifest that
+    /// `ltx_revert_deploy` restores.
     pub async fn deploy_branch_async<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,
@@ -2027,7 +2010,6 @@ impl LtxDatabase {
         let batch_limit = chunk_rows.max(1);
         let mut total_backfill_batches = 0usize;
 
-        // Phase 3: Online chunked shadow-table copy with live DML sync triggers.
         for st in &plan.shadow_tables {
             let trg_ins = format!("_ltx_trg_ins_{}", st.table_name);
             let trg_upd = format!("_ltx_trg_upd_{}", st.table_name);
