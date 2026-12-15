@@ -175,14 +175,6 @@ pub struct QuerySpan {
     pub attributes: QueryAttributes,
 }
 
-impl QuerySpan {
-    /// Returns the `traceparent` context of this span.
-    pub fn context(&self) -> Option<TraceContext> {
-        let flags = if self.sampled { "01" } else { "00" };
-        TraceContext::parse(&format!("00-{}-{}-{flags}", self.trace_id, self.span_id))
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueryAttributes {
     pub node_id: String,
@@ -230,10 +222,6 @@ impl QueryTracer {
             node_id: cfg.node_id.clone(),
             db_id: cfg.db_id.clone(),
         }
-    }
-
-    pub fn scope(&self) -> &TraceScope {
-        &self.scope
     }
 
     fn now_micros(&self, now_ms: i64) -> u64 {
@@ -543,7 +531,6 @@ mod tests {
         assert_eq!(read.attributes.rows, 2);
         assert_eq!(read.parent_span_id, None);
         assert_ne!(read.trace_id, span.trace_id);
-        assert_eq!(read.context().unwrap().span_id_hex(), read.span_id);
 
         let (result, stale) = poll_immediate(tracer.execute(
             &mut db,
