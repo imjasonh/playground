@@ -550,7 +550,6 @@ mod cloud_auth {
     use super::ChainTokenProvider;
     use super::Deserialize;
     use super::Duration;
-    use super::EnvS3CredentialProvider;
     use super::PathBuf;
     use super::RsaKeyPair;
     use super::S3CredentialProvider;
@@ -957,13 +956,15 @@ mod cloud_auth {
             }
         }
 
+        /// Signs for S3 in the region from `AWS_REGION`, `AWS_DEFAULT_REGION`,
+        /// or the active profile, with credentials from
+        /// [`super::default_s3_credential_provider`].
         pub fn from_env() -> Self {
-            let region = std::env::var("AWS_REGION")
-                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "us-east-1".to_string());
-            Self::new(region, "s3", Arc::new(EnvS3CredentialProvider))
+            Self::new(
+                super::aws::region_from_env(),
+                "s3",
+                super::default_s3_credential_provider(),
+            )
         }
     }
 
@@ -992,7 +993,9 @@ mod cloud_auth {
             let payload_hash = sha256_hex(&req.body);
 
             req.set_header("host", &host);
-            req.set_header("x-amz-content-sha256", &payload_hash);
+            if self.service == "s3" {
+                req.set_header("x-amz-content-sha256", &payload_hash);
+            }
             req.set_header("x-amz-date", &amz_date);
             if let Some(tok) = &creds.session_token {
                 req.set_header("x-amz-security-token", tok);
@@ -1179,6 +1182,21 @@ mod cloud_auth {
 }
 
 #[cfg(feature = "cloud")]
+mod aws;
+
+#[cfg(feature = "cloud")]
+pub use aws::default_s3_credential_provider;
+#[cfg(feature = "cloud")]
+pub(crate) use aws::region_from_env;
+#[cfg(feature = "cloud")]
+pub use aws::EcsS3CredentialProvider;
+#[cfg(feature = "cloud")]
+pub use aws::ImdsS3CredentialProvider;
+#[cfg(feature = "cloud")]
+pub use aws::ProfileS3CredentialProvider;
+#[cfg(feature = "cloud")]
+pub use aws::WebIdentityS3CredentialProvider;
+#[cfg(feature = "cloud")]
 pub use cloud_auth::AdcJsonTokenProvider;
 #[cfg(feature = "cloud")]
 pub use cloud_auth::GceMetadataTokenProvider;
@@ -1271,6 +1289,60 @@ mod tests {
              Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
         );
         assert_eq!(req.header("Authorization"), Some(expected_auth.as_str()));
+    }
+
+    /// Signs with the credentials of the AWS SigV4 test suite at
+    /// 2015-08-30T12:36:00Z, for service `service` in `us-east-1`.
+    #[cfg(feature = "cloud")]
+    fn sigv4_test_suite_sign(req: &mut SignableRequest) {
+        let creds = S3Credentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: concat!("wJalrXUtnFEMI/", "K7MDENG+bPxRfiCYEXAMPLEKEY").to_string(),
+            session_token: None,
+            expires_at_secs: None,
+        };
+        let auth = S3SigV4Auth::new(
+            "us-east-1",
+            "service",
+            Arc::new(StaticS3CredentialProvider::new(creds)),
+        );
+        auth.authorize(req, 1_440_938_160).expect("sigv4 sign");
+        assert_eq!(req.header("x-amz-date"), Some("20150830T123600Z"));
+        assert_eq!(req.header("x-amz-content-sha256"), None);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn sigv4_matches_aws_test_suite_get_vanilla() {
+        let mut req = SignableRequest::new(HttpMethod::Get, "https://example.amazonaws.com/");
+        sigv4_test_suite_sign(&mut req);
+        assert_eq!(
+            req.header("Authorization"),
+            Some(
+                "AWS4-HMAC-SHA256 \
+                 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, \
+                 SignedHeaders=host;x-amz-date, \
+                 Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+            )
+        );
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn sigv4_matches_aws_test_suite_post_x_www_form_urlencoded() {
+        let mut req = SignableRequest::new(HttpMethod::Post, "https://example.amazonaws.com/")
+            .with_body(b"Param1=value1".to_vec());
+        req.set_header("Content-Type", "application/x-www-form-urlencoded");
+        sigv4_test_suite_sign(&mut req);
+        assert_eq!(
+            req.header("Authorization"),
+            Some(
+                "AWS4-HMAC-SHA256 \
+                 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, \
+                 SignedHeaders=content-type;host;x-amz-date, \
+                 Signature=ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
+            )
+        );
     }
 
     #[cfg(feature = "cloud")]

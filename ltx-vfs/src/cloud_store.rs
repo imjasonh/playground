@@ -770,11 +770,7 @@ pub struct S3Config {
 impl S3Config {
     pub fn from_env(bucket: impl Into<String>, prefix: impl Into<String>) -> Self {
         let bucket = bucket.into();
-        let region = std::env::var("AWS_REGION")
-            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "us-east-1".to_string());
+        let region = crate::auth::region_from_env();
         let custom_endpoint = std::env::var("AWS_ENDPOINT_URL")
             .or_else(|_| std::env::var("AWS_ENDPOINT_URL_S3"))
             .ok()
