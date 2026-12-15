@@ -649,7 +649,7 @@ impl LtxDatabase {
         self.ctx_id
     }
 
-    pub fn set_now_ms(&self, now_ms: i64) {
+    fn set_now_ms(&self, now_ms: i64) {
         self.ctx().now_ms = now_ms;
     }
 
@@ -680,19 +680,19 @@ impl LtxDatabase {
         &mut self,
         initial_branch: &str,
     ) -> Result<*mut ffi::sqlite3, EngineError> {
-        if self.conn.is_none() {
-            let page_size = self.ctx().node.cfg.page_size;
-            let c = open_raw_connection(
-                &self.db_filename,
-                self.ctx_id,
-                initial_branch,
-                None,
-                page_size,
-                false,
-            )?;
-            self.conn = Some(c);
+        if let Some(conn) = &self.conn {
+            return Ok(conn.db);
         }
-        Ok(self.conn.as_ref().expect("opened").db)
+        let page_size = self.ctx().node.cfg.page_size;
+        let conn = open_raw_connection(
+            &self.db_filename,
+            self.ctx_id,
+            initial_branch,
+            None,
+            page_size,
+            false,
+        )?;
+        Ok(self.conn.insert(conn).db)
     }
 
     fn current_conn_branch(&mut self) -> Result<String, EngineError> {
@@ -1320,7 +1320,7 @@ impl LtxDatabase {
         let _ = self.ensure_conn_opened(branch);
     }
 
-    pub async fn refresh_branch_async<S: AsyncObjectStore + ?Sized>(
+    async fn refresh_branch_async<S: AsyncObjectStore + ?Sized>(
         &self,
         store: &S,
         branch: &str,
@@ -1604,7 +1604,9 @@ impl LtxDatabase {
                 }
 
                 let final_state = self.refresh_branch_async(store, name, None, now_ms).await?;
-                Ok(final_state.branch_ref.expect("created branch ref"))
+                final_state.branch_ref.ok_or_else(|| {
+                    EngineError::Sequencer(SequencerError::BranchNotFound(name.to_string()))
+                })
             }
         }
     }
@@ -1645,7 +1647,7 @@ impl LtxDatabase {
     }
 
     /// Extracts normalized `sqlite_schema` entries from any immutable manifest snapshot.
-    pub async fn extract_schema_for_manifest_async<S: AsyncObjectStore + ?Sized>(
+    async fn extract_schema_for_manifest_async<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,
         manifest_rel: &str,
