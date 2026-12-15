@@ -11,7 +11,9 @@ use crate::protocol::HostResp;
 use crate::protocol::ObjMetaWire;
 use crate::protocol::PutCondWire;
 use crate::protocol::RowOp;
+use ltx_vfs::engine::EngineError;
 use ltx_vfs::engine::LtxDatabase;
+use ltx_vfs::engine::QueryResult;
 use ltx_vfs::engine::SqlValue;
 use ltx_vfs::ltx::crc64;
 use ltx_vfs::ltx::decode_ltx_segment;
@@ -360,11 +362,12 @@ impl LtxVfsTarget {
         };
 
         if manifest.db_size_pages > 0 {
-            let ic_ok = verifier
-                .execute_sync("PRAGMA integrity_check;", verify_now_ms)
+            let ic = verifier.execute_sync("PRAGMA integrity_check;", verify_now_ms);
+            let ic_ok = ic
+                .as_ref()
                 .ok()
-                .and_then(|qr| qr.rows.first().and_then(|r| r.first()).cloned())
-                == Some(SqlValue::Text("ok".to_string()));
+                .and_then(|qr| qr.rows.first().and_then(|r| r.first()))
+                == Some(&SqlValue::Text("ok".to_string()));
             let fk_ok = verifier
                 .execute_sync("PRAGMA foreign_key_check;", verify_now_ms)
                 .is_ok_and(|qr| qr.rows.is_empty());
@@ -374,8 +377,10 @@ impl LtxVfsTarget {
                 step,
                 || {
                     format!(
-                        "SQLite integrity/FK check failed on branch '{}' at manifest {} (ic={ic_ok}, fk={fk_ok})",
-                        bref.branch, bref.head_manifest
+                        "SQLite integrity/FK check failed on branch '{}' at manifest {} (ic={ic_ok}, fk={fk_ok}): {}",
+                        bref.branch,
+                        bref.head_manifest,
+                        integrity_detail(&ic)
                     )
                 },
             );
@@ -428,6 +433,25 @@ impl LtxVfsTarget {
         if !entry.contains(&rows) {
             entry.push(rows);
         }
+    }
+}
+
+/// How many rows of a failed `PRAGMA integrity_check` a violation reports.
+const INTEGRITY_DETAIL_ROWS: usize = 4;
+
+/// Describes a `PRAGMA integrity_check` result for a violation message: the first
+/// rows that it returned, or the error that stopped it.
+fn integrity_detail(ic: &Result<QueryResult, EngineError>) -> String {
+    match ic {
+        Ok(qr) => qr
+            .rows
+            .iter()
+            .take(INTEGRITY_DETAIL_ROWS)
+            .filter_map(|row| row.first())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; "),
+        Err(e) => e.to_string(),
     }
 }
 
