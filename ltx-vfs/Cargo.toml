@@ -7,6 +7,7 @@ description = "Sans-I/O object-storage-backed SQLite VFS with CoW branching and 
 repository = "https://github.com/imjasonh/playground"
 readme = "README.md"
 publish = false
+default-run = "ltx-vfs"
 
 [lib]
 name = "ltx_vfs"
@@ -15,6 +16,11 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "ltx-vfs"
 path = "src/bin/ltx-vfs.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "ltx-bench"
+path = "src/bin/ltx-bench.rs"
 required-features = ["cli"]
 
 [features]
