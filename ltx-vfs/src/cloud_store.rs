@@ -55,10 +55,6 @@ pub(crate) fn map_auth_err(err: AuthError) -> StoreError {
     }
 }
 
-// ============================================================================
-// Transport
-// ============================================================================
-
 /// Response returned by an [`HttpTransport`].
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -84,6 +80,104 @@ impl HttpResponse {
     pub(crate) fn etag(&self) -> Option<String> {
         self.header("etag").map(|s| s.trim_matches('"').to_string())
     }
+
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
+}
+
+/// Returns the start of a response body, for an error message.
+pub(crate) fn body_snippet(body: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(&body[..body.len().min(256)])
+}
+
+/// Returns `url` without its query and fragment, which can hold a signature
+/// or token.
+pub(crate) fn redact_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// Error from [`blocking_send`]. Messages name the URL without its query.
+pub(crate) enum SendError {
+    /// The host didn't answer: its name didn't resolve, or the connection
+    /// was refused or timed out.
+    Unreachable(String),
+    Other(String),
+}
+
+impl SendError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Unreachable(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+/// Sends one request on `agent` and returns the response for every status,
+/// including errors. `timeout` overrides the agent's timeout.
+pub(crate) fn blocking_send(
+    agent: &ureq::Agent,
+    method: HttpMethod,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Option<Duration>,
+) -> Result<HttpResponse, SendError> {
+    let mut req = agent.request(method.as_str(), url);
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
+    for (k, v) in headers {
+        // `ureq` sets `Host` from the URL; a second Host header is invalid.
+        if !k.eq_ignore_ascii_case("host") {
+            req = req.set(k, v);
+        }
+    }
+    let result = if body.is_empty() && !matches!(method, HttpMethod::Put | HttpMethod::Post) {
+        req.call()
+    } else {
+        req.send_bytes(body)
+    };
+    let label = format!("{} {}", method.as_str(), redact_url(url));
+    let resp = match result {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        // The transport error's own message starts with the full URL.
+        Err(ureq::Error::Transport(t)) => {
+            let mut msg = format!("{label}: {}", t.kind());
+            if let Some(m) = t.message() {
+                msg = format!("{msg}: {m}");
+            }
+            if let Some(source) = std::error::Error::source(&t) {
+                msg = format!("{msg}: {source}");
+            }
+            return Err(match t.kind() {
+                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io => {
+                    SendError::Unreachable(msg)
+                }
+                _ => SendError::Other(msg),
+            });
+        }
+    };
+    let status = resp.status();
+    let headers = resp
+        .headers_names()
+        .into_iter()
+        .filter_map(|name| {
+            let value = resp.header(&name)?.to_string();
+            Some((name, value))
+        })
+        .collect();
+    let mut body = Vec::new();
+    if method != HttpMethod::Head {
+        resp.into_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| SendError::Other(format!("{label}: read body: {e}")))?;
+    }
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// Sends HTTP requests for the object stores in this module.
@@ -126,53 +220,15 @@ impl UreqTransport {
     ) -> Result<HttpResponse, StoreError> {
         auth.authorize(&mut req, now_unix_secs())
             .map_err(map_auth_err)?;
-
-        let mut ureq_req = self.agent.request(req.method.as_str(), &req.url);
-        for (k, v) in &req.headers {
-            // `ureq` sets `Host` from the URL; a second Host header is invalid.
-            if k.eq_ignore_ascii_case("host") {
-                continue;
-            }
-            ureq_req = ureq_req.set(k, v);
-        }
-
-        let result =
-            if req.body.is_empty() && !matches!(req.method, HttpMethod::Put | HttpMethod::Post) {
-                ureq_req.call()
-            } else {
-                ureq_req.send_bytes(&req.body)
-            };
-
-        let resp = match result {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
-            Err(ureq::Error::Transport(t)) => {
-                return Err(StoreError::Transient(format!(
-                    "{} {} transport error: {t}",
-                    req.method.as_str(),
-                    req.url
-                )));
-            }
-        };
-
-        let status = resp.status();
-        let mut headers = Vec::new();
-        for name in resp.headers_names() {
-            if let Some(val) = resp.header(&name) {
-                headers.push((name, val.to_string()));
-            }
-        }
-        let mut body = Vec::new();
-        if req.method != HttpMethod::Head {
-            resp.into_reader()
-                .read_to_end(&mut body)
-                .map_err(|e| StoreError::Transient(format!("HTTP body read error: {e}")))?;
-        }
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        blocking_send(
+            &self.agent,
+            req.method,
+            &req.url,
+            &req.headers,
+            &req.body,
+            None,
+        )
+        .map_err(|e| StoreError::Transient(e.into_message()))
     }
 }
 
@@ -309,13 +365,8 @@ macro_rules! http_object_store_impls {
 
 pub(crate) use http_object_store_impls;
 
-// ============================================================================
-// Shared helpers
-// ============================================================================
-
 pub(crate) fn classify_http_error(op: &str, status: u16, body: &[u8]) -> StoreError {
-    let snippet = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
-    let msg = format!("{op} failed with HTTP {status}: {snippet}");
+    let msg = format!("{op} failed with HTTP {status}: {}", body_snippet(body));
     if status == 429 || status >= 500 || status == 408 {
         StoreError::Transient(msg)
     } else {
@@ -372,6 +423,39 @@ pub(crate) fn strip_key_prefix(prefix: &str, full_key: &str) -> String {
 pub(crate) fn range_header(offset: u64, len: u64) -> String {
     let end = offset.saturating_add(len).saturating_sub(1);
     format!("bytes={offset}-{end}")
+}
+
+/// Returns `None` for a 404 and an error for any other failure status.
+fn found(op: &str, resp: HttpResponse) -> Result<Option<HttpResponse>, StoreError> {
+    match resp.status {
+        404 => Ok(None),
+        _ if resp.is_success() => Ok(Some(resp)),
+        status => Err(classify_http_error(op, status, &resp.body)),
+    }
+}
+
+/// Reads the answer to a GET with a [`range_header`]. A server or proxy that
+/// ignores `Range` answers 200 with the whole object, so the range is cut
+/// from it here.
+fn range_body(
+    op: &str,
+    resp: HttpResponse,
+    offset: u64,
+    len: u64,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    match resp.status {
+        416 => Ok(Some(Vec::new())),
+        200 => {
+            let mut body = resp.body;
+            let start = usize::try_from(offset).map_or(body.len(), |o| o.min(body.len()));
+            let end = usize::try_from(len)
+                .map_or(body.len(), |l| start.saturating_add(l).min(body.len()));
+            body.truncate(end);
+            body.drain(..start);
+            Ok(Some(body))
+        }
+        _ => Ok(found(op, resp)?.map(|r| r.body)),
+    }
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
@@ -460,10 +544,6 @@ pub(crate) fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     out
 }
 
-// ============================================================================
-// Google Cloud Storage (GCS) JSON API store
-// ============================================================================
-
 /// Configuration for [`GcsStore`].
 #[derive(Debug, Clone)]
 pub struct GcsConfig {
@@ -474,9 +554,7 @@ pub struct GcsConfig {
 
 impl GcsConfig {
     pub fn new(bucket: impl Into<String>, prefix: impl Into<String>) -> Self {
-        let endpoint = std::env::var("STORAGE_EMULATOR_HOST")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        let endpoint = gcs_emulator_host()
             .map(|h| {
                 if h.starts_with("http://") || h.starts_with("https://") {
                     h
@@ -536,15 +614,16 @@ struct GcsListResponse {
 /// Returns [`NoAuth`] when `STORAGE_EMULATOR_HOST` is set, otherwise
 /// [`GcsAdcAuth::from_env`].
 pub(crate) fn gcs_auth_from_env() -> Arc<dyn AuthProvider> {
-    let emulator = std::env::var("STORAGE_EMULATOR_HOST")
+    match gcs_emulator_host() {
+        Some(_) => Arc::new(NoAuth),
+        None => Arc::new(GcsAdcAuth::from_env()),
+    }
+}
+
+fn gcs_emulator_host() -> Option<String> {
+    std::env::var("STORAGE_EMULATOR_HOST")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .is_some();
-    if emulator {
-        Arc::new(NoAuth)
-    } else {
-        Arc::new(GcsAdcAuth::from_env())
-    }
 }
 
 impl GcsStore<UreqTransport> {
@@ -616,15 +695,10 @@ impl<T: HttpTransport> GcsStore<T> {
     ) -> Result<Option<(Vec<u8>, ObjectMeta)>, StoreError> {
         let full = join_prefix(&self.cfg.prefix, key);
         let url = self.object_url(&full, Some("alt=media"));
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Get, url))
-            .await?;
-        if resp.status == 404 {
+        let req = SignableRequest::new(HttpMethod::Get, url);
+        let Some(resp) = found("GCS GET", self.send(req).await?)? else {
             return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("GCS GET", resp.status, &resp.body));
-        }
+        };
         let etag = Self::generation_header(&resp).unwrap_or_else(|| "0".to_string());
         let meta = ObjectMeta {
             key: key.to_string(),
@@ -648,35 +722,16 @@ impl<T: HttpTransport> GcsStore<T> {
         let url = self.object_url(&full, Some("alt=media"));
         let mut req = SignableRequest::new(HttpMethod::Get, url);
         req.set_header("Range", range_header(offset, len));
-        let resp = self.send(req).await?;
-        if resp.status == 404 {
-            return Ok(None);
-        }
-        if resp.status == 416 {
-            return Ok(Some(Vec::new()));
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error(
-                "GCS GET Range",
-                resp.status,
-                &resp.body,
-            ));
-        }
-        Ok(Some(resp.body))
+        range_body("GCS GET Range", self.send(req).await?, offset, len)
     }
 
     async fn op_head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
         let full = join_prefix(&self.cfg.prefix, key);
         let url = self.object_url(&full, None);
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Get, url))
-            .await?;
-        if resp.status == 404 {
+        let req = SignableRequest::new(HttpMethod::Get, url);
+        let Some(resp) = found("GCS HEAD", self.send(req).await?)? else {
             return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("GCS HEAD", resp.status, &resp.body));
-        }
+        };
         let res: GcsObjectResource = serde_json::from_slice(&resp.body)
             .map_err(|e| StoreError::Permanent(format!("GCS metadata JSON parse: {e}")))?;
         Ok(Some(self.resource_to_meta(res)))
@@ -731,13 +786,8 @@ impl<T: HttpTransport> GcsStore<T> {
     async fn op_delete(&self, key: &str) -> Result<(), StoreError> {
         let full = join_prefix(&self.cfg.prefix, key);
         let url = self.object_url(&full, None);
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Delete, url))
-            .await?;
-        if resp.status == 404 || resp.is_success() {
-            return Ok(());
-        }
-        Err(classify_http_error("GCS DELETE", resp.status, &resp.body))
+        let req = SignableRequest::new(HttpMethod::Delete, url);
+        found("GCS DELETE", self.send(req).await?).map(drop)
     }
 
     async fn op_list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
@@ -778,10 +828,6 @@ impl<T: HttpTransport> GcsStore<T> {
 
 http_object_store_impls!(GcsStore);
 
-// ============================================================================
-// Amazon S3 / S3-compatible REST API store
-// ============================================================================
-
 /// Configuration for [`S3Store`].
 #[derive(Debug, Clone)]
 pub struct S3Config {
@@ -796,14 +842,15 @@ pub struct S3Config {
 impl S3Config {
     pub fn from_env(bucket: impl Into<String>, prefix: impl Into<String>) -> Self {
         let bucket = bucket.into();
-        let region = crate::auth::region_from_env();
-        let custom_endpoint = std::env::var("AWS_ENDPOINT_URL")
-            .or_else(|_| std::env::var("AWS_ENDPOINT_URL_S3"))
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        let (endpoint, path_style) = match custom_endpoint {
+        let (endpoint, path_style) = match crate::auth::s3_endpoint_from_env() {
             Some(ep) => (ep.trim_end_matches('/').to_string(), true),
-            None => (format!("https://s3.{region}.amazonaws.com"), false),
+            None => (
+                format!(
+                    "https://s3.{}.amazonaws.com",
+                    crate::auth::region_from_env()
+                ),
+                false,
+            ),
         };
         Self {
             bucket,
@@ -836,7 +883,8 @@ impl S3Store<UreqTransport> {
     }
 
     /// Creates an [`S3ObjectStore`] from standard AWS settings: `AWS_REGION`,
-    /// `AWS_ENDPOINT_URL`, and credentials from [`S3SigV4Auth::from_env`].
+    /// `AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL`, and credentials from
+    /// [`S3SigV4Auth::from_env`].
     pub fn from_env(bucket: impl Into<String>, prefix: impl Into<String>) -> Self {
         let cfg = S3Config::from_env(bucket, prefix);
         let auth: Arc<dyn AuthProvider> = Arc::new(S3SigV4Auth::from_env());
@@ -886,15 +934,10 @@ impl<T: HttpTransport> S3Store<T> {
         &self,
         key: &str,
     ) -> Result<Option<(Vec<u8>, ObjectMeta)>, StoreError> {
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Get, self.object_url(key)))
-            .await?;
-        if resp.status == 404 {
+        let req = SignableRequest::new(HttpMethod::Get, self.object_url(key));
+        let Some(resp) = found("S3 GET", self.send(req).await?)? else {
             return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("S3 GET", resp.status, &resp.body));
-        }
+        };
         let meta = ObjectMeta {
             key: key.to_string(),
             etag: resp.etag().unwrap_or_default(),
@@ -915,29 +958,14 @@ impl<T: HttpTransport> S3Store<T> {
         }
         let mut req = SignableRequest::new(HttpMethod::Get, self.object_url(key));
         req.set_header("Range", range_header(offset, len));
-        let resp = self.send(req).await?;
-        if resp.status == 404 {
-            return Ok(None);
-        }
-        if resp.status == 416 {
-            return Ok(Some(Vec::new()));
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("S3 GET Range", resp.status, &resp.body));
-        }
-        Ok(Some(resp.body))
+        range_body("S3 GET Range", self.send(req).await?, offset, len)
     }
 
     async fn op_head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
-        let resp = self
-            .send(SignableRequest::new(HttpMethod::Head, self.object_url(key)))
-            .await?;
-        if resp.status == 404 {
+        let req = SignableRequest::new(HttpMethod::Head, self.object_url(key));
+        let Some(resp) = found("S3 HEAD", self.send(req).await?)? else {
             return Ok(None);
-        }
-        if !resp.is_success() {
-            return Err(classify_http_error("S3 HEAD", resp.status, &resp.body));
-        }
+        };
         let size = resp
             .header("content-length")
             .and_then(|s| s.parse::<u64>().ok())
@@ -984,16 +1012,8 @@ impl<T: HttpTransport> S3Store<T> {
     }
 
     async fn op_delete(&self, key: &str) -> Result<(), StoreError> {
-        let resp = self
-            .send(SignableRequest::new(
-                HttpMethod::Delete,
-                self.object_url(key),
-            ))
-            .await?;
-        if resp.status == 404 || resp.is_success() {
-            return Ok(());
-        }
-        Err(classify_http_error("S3 DELETE", resp.status, &resp.body))
+        let req = SignableRequest::new(HttpMethod::Delete, self.object_url(key));
+        found("S3 DELETE", self.send(req).await?).map(drop)
     }
 
     async fn op_list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
@@ -1047,9 +1067,10 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
         let size = extract_xml_tag(block, "Size")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
+        // An unknown time counts as new, so garbage collection keeps the object.
         let last_modified_ms = extract_xml_tag(block, "LastModified")
             .and_then(parse_rfc3339_ms)
-            .unwrap_or(0);
+            .unwrap_or_else(now_unix_ms);
         items.push(ObjectMeta {
             key: xml_unescape(key),
             etag,
@@ -1060,10 +1081,6 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
     let next_token = extract_xml_tag(xml, "NextContinuationToken").map(xml_unescape);
     (items, next_token)
 }
-
-// ============================================================================
-// URI Factory
-// ============================================================================
 
 /// Opens a [`SyncObjectStore`] from a bucket URI or local directory path:
 /// - `gs://<bucket>[/<prefix>]` -> [`GcsObjectStore::from_env`]
@@ -1153,9 +1170,59 @@ pub(crate) fn split_bucket_and_prefix<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::BearerTokenAuth;
     use crate::auth::S3Credentials;
     use crate::auth::StaticS3CredentialProvider;
+    use crate::auth::StaticTokenProvider;
+    use crate::store::poll_immediate;
     use crate::test_http;
+
+    #[test]
+    fn transport_errors_leave_out_the_url_query() {
+        let auth: Arc<dyn AuthProvider> = Arc::new(BearerTokenAuth::new(Arc::new(
+            StaticTokenProvider::new("t"),
+        )));
+        let req = SignableRequest::new(
+            HttpMethod::Get,
+            format!(
+                "http://127.0.0.1:{}/obj?X-Amz-Signature=sekrit",
+                test_http::closed_port()
+            ),
+        );
+        let err = poll_immediate(UreqTransport::new().send(&auth, req)).expect_err("refused");
+        let StoreError::Transient(msg) = err else {
+            panic!("{err:?}");
+        };
+        assert!(msg.starts_with("GET http://127.0.0.1:"), "{msg}");
+        assert!(!msg.contains("sekrit"), "{msg}");
+    }
+
+    #[test]
+    fn range_reads_cut_the_range_from_a_server_that_ignores_it() {
+        let server = test_http::spawn(|_| test_http::MockResponse::new(200, "0123456789"));
+        let gcs = GcsObjectStore::new(
+            GcsConfig::new("b", "").with_endpoint(&server.url),
+            Arc::new(NoAuth),
+        );
+        let s3 = S3ObjectStore::new(
+            S3Config::from_env("b", "").with_endpoint(&server.url, true),
+            Arc::new(NoAuth),
+        );
+        for store in [&gcs as &dyn SyncObjectStore, &s3] {
+            assert_eq!(
+                store.get_range("k", 3, 4).expect("middle"),
+                Some(b"3456".to_vec())
+            );
+            assert_eq!(
+                store.get_range("k", 8, 10).expect("tail"),
+                Some(b"89".to_vec())
+            );
+            assert_eq!(
+                store.get_range("k", 20, 1).expect("past end"),
+                Some(Vec::new())
+            );
+        }
+    }
 
     #[test]
     fn gcs_object_store_with_adc_authorized_user_runs_full_sqlite_roundtrip() {
@@ -1240,5 +1307,14 @@ mod tests {
         assert_eq!(items[0].size, 3);
         assert_eq!(items[0].last_modified_ms, 86_400_000);
         assert_eq!(next.as_deref(), Some("t&2"));
+    }
+
+    #[test]
+    fn s3_listed_object_with_unreadable_time_is_not_old() {
+        let before = now_unix_ms();
+        let xml = "<ListBucketResult><Contents><Key>seg.ltx</Key>\
+                   <LastModified>yesterday</LastModified></Contents></ListBucketResult>";
+        let (items, _) = parse_s3_list_v2_xml(xml);
+        assert!(items[0].last_modified_ms >= before);
     }
 }

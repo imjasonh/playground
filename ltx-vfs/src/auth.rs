@@ -1,11 +1,11 @@
 //! Extensible, trait-based authentication for cloud object stores.
 //!
-//! Core traits ([`AuthProvider`], [`TokenProvider`], [`S3CredentialProvider`])
-//! are always available with zero networking dependencies so custom providers
-//! (such as presigned URL callbacks, browser bearer tokens, or cloud SDK
-//! adapters) work on both native and `wasm32-unknown-unknown` targets.
+//! The core traits ([`AuthProvider`], [`TokenProvider`], and
+//! [`S3CredentialProvider`]) have no networking dependencies, so custom
+//! providers such as presigned URL callbacks or browser bearer tokens work on
+//! native and `wasm32-unknown-unknown` targets.
 //!
-//! When the `cloud` feature is enabled, this module provides:
+//! The `cloud` feature adds:
 //! - [`GcsAdcAuth`]: Google Application Default Credentials (env bearer token,
 //!   `GOOGLE_APPLICATION_CREDENTIALS` or gcloud `authorized_user` /
 //!   `service_account` RS256 JWT / `external_account` Workload Identity
@@ -62,11 +62,8 @@ impl HttpMethod {
     }
 }
 
-/// Outgoing HTTP request mutated in place by an [`AuthProvider`].
-///
-/// Providers can attach headers (such as `Authorization` or `x-amz-date`),
-/// append query parameters (such as SAS tokens), or rewrite the URL (such as
-/// substituting an on-demand presigned URL).
+/// Outgoing HTTP request that an [`AuthProvider`] changes in place: it can add
+/// headers, add query parameters, or replace the URL with a presigned one.
 #[derive(Debug, Clone)]
 pub struct SignableRequest {
     pub method: HttpMethod,
@@ -138,10 +135,20 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-/// Trait implemented by any object-store authentication strategy.
-///
-/// Implement this trait to plug in custom auth mechanisms (for example,
-/// presigned URL callbacks, OIDC tokens, or custom signers).
+impl AuthError {
+    /// Prefixes the message with `source`, keeping the variant.
+    fn context(self, source: &str) -> Self {
+        match self {
+            Self::MissingCredentials(m) => Self::MissingCredentials(format!("{source}: {m}")),
+            Self::InvalidCredentials(m) => Self::InvalidCredentials(format!("{source}: {m}")),
+            Self::TokenExchange(m) => Self::TokenExchange(format!("{source}: {m}")),
+            Self::Signing(m) => Self::Signing(format!("{source}: {m}")),
+        }
+    }
+}
+
+/// Authorizes requests to an object store. Implement it for other schemes,
+/// such as presigned URLs, OIDC tokens, or custom signers.
 pub trait AuthProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -175,24 +182,21 @@ impl AuthProvider for NoAuth {
     }
 }
 
-/// OAuth2 or bearer access token with optional UTC expiry timestamp (Unix seconds).
+/// A bearer access token and, when known, its expiry in Unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessToken {
     pub token: String,
     pub expires_at_secs: Option<u64>,
 }
 
-impl AccessToken {
-    pub fn is_fresh(&self, now_secs: u64, refresh_margin_secs: u64) -> bool {
-        match self.expires_at_secs {
-            None => true,
-            Some(exp) => now_secs.saturating_add(refresh_margin_secs) < exp,
-        }
+impl Expiring for AccessToken {
+    fn expires_at_secs(&self) -> Option<u64> {
+        self.expires_at_secs
     }
 }
 
-/// Trait for sources that mint or supply bearer tokens (for example, GCS ADC,
-/// OAuth2 refresh tokens, service-account JWTs, or metadata servers).
+/// Supplies bearer tokens, for example from an OAuth 2.0 refresh token, a
+/// service account JWT, or a metadata server.
 pub trait TokenProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -241,19 +245,101 @@ impl TokenProvider for StaticTokenProvider {
     }
 }
 
-/// Caching wrapper around any [`TokenProvider`] with a configurable refresh margin.
+trait Expiring: Clone {
+    fn expires_at_secs(&self) -> Option<u64>;
+
+    fn is_fresh(&self, now_secs: u64, margin_secs: u64) -> bool {
+        self.expires_at_secs()
+            .is_none_or(|exp| now_secs.saturating_add(margin_secs) < exp)
+    }
+}
+
+/// One cached token or set of credentials, refreshed `margin_secs` before it
+/// expires.
+struct Cache<V> {
+    margin_secs: u64,
+    value: Mutex<Option<V>>,
+}
+
+impl<V: Expiring> Cache<V> {
+    fn new(margin_secs: u64) -> Self {
+        Self {
+            margin_secs,
+            value: Mutex::new(None),
+        }
+    }
+
+    /// Returns the cached value, or calls `fetch` when it is due for refresh.
+    /// The lock is held across `fetch`, so concurrent callers share one
+    /// refresh. When the refresh fails, a value that hasn't expired yet is
+    /// still returned.
+    fn get(
+        &self,
+        now_secs: u64,
+        fetch: impl FnOnce() -> Result<V, AuthError>,
+    ) -> Result<V, AuthError> {
+        let mut guard = self.value.lock().expect("credential cache mutex");
+        if let Some(v) = guard
+            .as_ref()
+            .filter(|v| v.is_fresh(now_secs, self.margin_secs))
+        {
+            return Ok(v.clone());
+        }
+        match fetch() {
+            Ok(v) => Ok(guard.insert(v).clone()),
+            Err(e) => guard
+                .as_ref()
+                .filter(|v| v.is_fresh(now_secs, 0))
+                .cloned()
+                .ok_or(e),
+        }
+    }
+
+    /// Reports whether [`Cache::get`] would return without fetching. It
+    /// doesn't wait for a refresh in progress, because async transports call
+    /// it on a runtime thread.
+    fn has_fresh(&self, now_secs: u64) -> bool {
+        self.value.try_lock().is_ok_and(|v| {
+            v.as_ref()
+                .is_some_and(|v| v.is_fresh(now_secs, self.margin_secs))
+        })
+    }
+}
+
+/// Returns the first value that `get` produces from `providers`. A provider
+/// that has credentials configured but fails to use them stops the chain, as
+/// in the Google and AWS SDKs, so a broken credentials file doesn't fall
+/// through to a metadata server.
+fn first_configured<P: ?Sized, V>(
+    providers: &[Arc<P>],
+    name: impl Fn(&P) -> &'static str,
+    get: impl Fn(&P) -> Result<V, AuthError>,
+) -> Result<V, AuthError> {
+    let mut missing = Vec::new();
+    for provider in providers {
+        match get(provider) {
+            Ok(v) => return Ok(v),
+            Err(AuthError::MissingCredentials(m)) => {
+                missing.push(format!("{}: {m}", name(provider)));
+            }
+            Err(e) => return Err(e.context(name(provider))),
+        }
+    }
+    Err(AuthError::MissingCredentials(missing.join("; ")))
+}
+
+/// Caches tokens from a [`TokenProvider`] until `refresh_margin_secs` before
+/// they expire.
 pub struct CachedTokenProvider {
     inner: Arc<dyn TokenProvider>,
-    refresh_margin_secs: u64,
-    cached: Mutex<Option<AccessToken>>,
+    cache: Cache<AccessToken>,
 }
 
 impl CachedTokenProvider {
     pub fn new(inner: Arc<dyn TokenProvider>, refresh_margin_secs: u64) -> Self {
         Self {
             inner,
-            refresh_margin_secs,
-            cached: Mutex::new(None),
+            cache: Cache::new(refresh_margin_secs),
         }
     }
 }
@@ -264,27 +350,17 @@ impl TokenProvider for CachedTokenProvider {
     }
 
     fn access_token(&self, now_secs: u64) -> Result<AccessToken, AuthError> {
-        let mut guard = self.cached.lock().expect("CachedTokenProvider mutex");
-        if let Some(tok) = guard.as_ref() {
-            if tok.is_fresh(now_secs, self.refresh_margin_secs) {
-                return Ok(tok.clone());
-            }
-        }
-        let fresh = self.inner.access_token(now_secs)?;
-        *guard = Some(fresh.clone());
-        Ok(fresh)
+        self.cache
+            .get(now_secs, || self.inner.access_token(now_secs))
     }
 
     fn may_block(&self, now_secs: u64) -> bool {
-        let guard = self.cached.lock().expect("CachedTokenProvider mutex");
-        match guard.as_ref() {
-            Some(tok) if tok.is_fresh(now_secs, self.refresh_margin_secs) => false,
-            _ => self.inner.may_block(now_secs),
-        }
+        !self.cache.has_fresh(now_secs) && self.inner.may_block(now_secs)
     }
 }
 
-/// Tries a sequence of [`TokenProvider`] implementations until one succeeds.
+/// Tries a sequence of [`TokenProvider`] implementations until one has
+/// credentials.
 pub struct ChainTokenProvider {
     providers: Vec<Arc<dyn TokenProvider>>,
 }
@@ -301,14 +377,7 @@ impl TokenProvider for ChainTokenProvider {
     }
 
     fn access_token(&self, now_secs: u64) -> Result<AccessToken, AuthError> {
-        let mut errors = Vec::new();
-        for provider in &self.providers {
-            match provider.access_token(now_secs) {
-                Ok(tok) => return Ok(tok),
-                Err(e) => errors.push(format!("{}: {e}", provider.name())),
-            }
-        }
-        Err(AuthError::MissingCredentials(errors.join("; ")))
+        first_configured(&self.providers, |p| p.name(), |p| p.access_token(now_secs))
     }
 
     fn may_block(&self, now_secs: u64) -> bool {
@@ -353,16 +422,14 @@ pub struct S3Credentials {
     pub expires_at_secs: Option<u64>,
 }
 
-impl S3Credentials {
-    pub fn is_fresh(&self, now_secs: u64, refresh_margin_secs: u64) -> bool {
-        match self.expires_at_secs {
-            None => true,
-            Some(exp) => now_secs.saturating_add(refresh_margin_secs) < exp,
-        }
+impl Expiring for S3Credentials {
+    fn expires_at_secs(&self) -> Option<u64> {
+        self.expires_at_secs
     }
 }
 
-/// Trait for sources that provide S3 credentials (env vars, static, STS, IMDS).
+/// Supplies S3 credentials, for example from environment variables, STS, or
+/// IMDS.
 pub trait S3CredentialProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -375,20 +442,18 @@ pub trait S3CredentialProvider: Send + Sync {
     }
 }
 
-/// Caching wrapper around any [`S3CredentialProvider`] that refreshes
-/// temporary credentials `refresh_margin_secs` before they expire.
+/// Caches credentials from an [`S3CredentialProvider`] until
+/// `refresh_margin_secs` before they expire.
 pub struct CachedS3CredentialProvider {
     inner: Arc<dyn S3CredentialProvider>,
-    refresh_margin_secs: u64,
-    cached: Mutex<Option<S3Credentials>>,
+    cache: Cache<S3Credentials>,
 }
 
 impl CachedS3CredentialProvider {
     pub fn new(inner: Arc<dyn S3CredentialProvider>, refresh_margin_secs: u64) -> Self {
         Self {
             inner,
-            refresh_margin_secs,
-            cached: Mutex::new(None),
+            cache: Cache::new(refresh_margin_secs),
         }
     }
 }
@@ -399,34 +464,17 @@ impl S3CredentialProvider for CachedS3CredentialProvider {
     }
 
     fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError> {
-        let mut guard = self
-            .cached
-            .lock()
-            .expect("CachedS3CredentialProvider mutex");
-        if let Some(c) = guard.as_ref() {
-            if c.is_fresh(now_secs, self.refresh_margin_secs) {
-                return Ok(c.clone());
-            }
-        }
-        let fresh = self.inner.credentials(now_secs)?;
-        *guard = Some(fresh.clone());
-        Ok(fresh)
+        self.cache
+            .get(now_secs, || self.inner.credentials(now_secs))
     }
 
     fn may_block(&self, now_secs: u64) -> bool {
-        let guard = self
-            .cached
-            .lock()
-            .expect("CachedS3CredentialProvider mutex");
-        match guard.as_ref() {
-            Some(c) if c.is_fresh(now_secs, self.refresh_margin_secs) => false,
-            _ => self.inner.may_block(now_secs),
-        }
+        !self.cache.has_fresh(now_secs) && self.inner.may_block(now_secs)
     }
 }
 
 /// Tries a sequence of [`S3CredentialProvider`] implementations until one
-/// succeeds.
+/// has credentials.
 pub struct ChainS3CredentialProvider {
     providers: Vec<Arc<dyn S3CredentialProvider>>,
 }
@@ -443,22 +491,7 @@ impl S3CredentialProvider for ChainS3CredentialProvider {
     }
 
     fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError> {
-        let mut errors = Vec::new();
-        for provider in &self.providers {
-            match provider.credentials(now_secs) {
-                Ok(c) => return Ok(c),
-                // A configured source that fails stops the chain, as in the
-                // AWS SDKs, so a broken profile doesn't fall through to IMDS.
-                Err(e @ (AuthError::InvalidCredentials(_) | AuthError::TokenExchange(_))) => {
-                    return Err(AuthError::TokenExchange(format!(
-                        "{}: {e}",
-                        provider.name()
-                    )))
-                }
-                Err(e) => errors.push(format!("{}: {e}", provider.name())),
-            }
-        }
-        Err(AuthError::MissingCredentials(errors.join("; ")))
+        first_configured(&self.providers, |p| p.name(), |p| p.credentials(now_secs))
     }
 
     fn may_block(&self, now_secs: u64) -> bool {
@@ -497,53 +530,11 @@ impl S3CredentialProvider for StaticS3CredentialProvider {
     }
 }
 
-/// [`S3CredentialProvider`] reading `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-/// and optional `AWS_SESSION_TOKEN` from environment variables.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct EnvS3CredentialProvider;
-
-impl S3CredentialProvider for EnvS3CredentialProvider {
-    fn name(&self) -> &'static str {
-        "s3-env"
-    }
-
-    fn may_block(&self, _now_secs: u64) -> bool {
-        false
-    }
-
-    fn credentials(&self, _now_secs: u64) -> Result<S3Credentials, AuthError> {
-        env_s3_credentials(&|name| std::env::var(name).ok())
-    }
-}
-
-pub(crate) fn env_s3_credentials(
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Result<S3Credentials, AuthError> {
-    let access_key_id = env("AWS_ACCESS_KEY_ID")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| AuthError::MissingCredentials("AWS_ACCESS_KEY_ID is not set".to_string()))?;
-    let secret_access_key = env("AWS_SECRET_ACCESS_KEY")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| {
-            AuthError::MissingCredentials("AWS_SECRET_ACCESS_KEY is not set".to_string())
-        })?;
-    let session_token = env("AWS_SESSION_TOKEN").filter(|v| !v.is_empty());
-    Ok(S3Credentials {
-        access_key_id,
-        secret_access_key,
-        session_token,
-        expires_at_secs: None,
-    })
-}
-
-// ============================================================================
-// Cloud auth implementations (GCS ADC + AWS S3 SigV4)
-// ============================================================================
-
 #[cfg(feature = "cloud")]
 mod cloud_auth {
     use super::digest;
     use super::hmac;
+    use super::http;
     use super::AccessToken;
     use super::AuthError;
     use super::AuthProvider;
@@ -552,6 +543,7 @@ mod cloud_auth {
     use super::ChainTokenProvider;
     use super::Deserialize;
     use super::Duration;
+    use super::HttpMethod;
     use super::PathBuf;
     use super::RsaKeyPair;
     use super::S3CredentialProvider;
@@ -562,19 +554,15 @@ mod cloud_auth {
     use super::BASE64_STANDARD;
     use super::BASE64_URL_NO_PAD;
     use super::RSA_PKCS1_SHA256;
+    use crate::cloud_store::percent_encode_component;
+    use crate::cloud_store::percent_encode_path;
+    use crate::cloud_store::SendError;
     use base64::Engine as _;
     use std::sync::Arc;
 
     const GCS_STORAGE_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
     const DEFAULT_GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
     const DEFAULT_TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
-
-    #[derive(Debug, Deserialize)]
-    struct OAuthTokenResponse {
-        access_token: String,
-        #[serde(default)]
-        expires_in: Option<u64>,
-    }
 
     #[derive(Debug, Deserialize)]
     #[serde(tag = "type")]
@@ -783,25 +771,15 @@ mod cloud_auth {
                 "{}/computeMetadata/v1/instance/service-accounts/default/token",
                 base.trim_end_matches('/')
             );
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(2))
-                .build();
-            let resp = agent
-                .get(&url)
-                .set("Metadata-Flavor", "Google")
-                .call()
-                .map_err(|e| {
-                    AuthError::TokenExchange(format!("metadata server request failed: {e}"))
+            let headers = [("Metadata-Flavor".to_string(), "Google".to_string())];
+            let resp = http::call(HttpMethod::Get, &url, &headers, &[], Duration::from_secs(2))
+                .map_err(|e| match e {
+                    SendError::Unreachable(m) => {
+                        AuthError::MissingCredentials(format!("metadata server unreachable: {m}"))
+                    }
+                    SendError::Other(m) => AuthError::TokenExchange(m),
                 })?;
-            let body = resp
-                .into_string()
-                .map_err(|e| AuthError::TokenExchange(format!("metadata response read: {e}")))?;
-            let parsed: OAuthTokenResponse = serde_json::from_str(&body)
-                .map_err(|e| AuthError::TokenExchange(format!("metadata JSON parse: {e}")))?;
-            Ok(AccessToken {
-                token: parsed.access_token,
-                expires_at_secs: parsed.expires_in.map(|ttl| now_secs.saturating_add(ttl)),
-            })
+            http::oauth_token("metadata server", &resp, now_secs)
         }
     }
 
@@ -810,22 +788,22 @@ mod cloud_auth {
         form: &[(&str, &str)],
         now_secs: u64,
     ) -> Result<AccessToken, AuthError> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(10))
-            .build();
-        let resp = agent
-            .post(token_uri)
-            .send_form(form)
-            .map_err(|e| AuthError::TokenExchange(format!("POST {token_uri}: {e}")))?;
-        let body = resp
-            .into_string()
-            .map_err(|e| AuthError::TokenExchange(format!("token response read: {e}")))?;
-        let parsed: OAuthTokenResponse = serde_json::from_str(&body)
-            .map_err(|e| AuthError::TokenExchange(format!("token JSON parse: {e}")))?;
-        Ok(AccessToken {
-            token: parsed.access_token,
-            expires_at_secs: parsed.expires_in.map(|ttl| now_secs.saturating_add(ttl)),
-        })
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        let headers = [(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )];
+        let resp = http::call(
+            HttpMethod::Post,
+            token_uri,
+            &headers,
+            body.as_bytes(),
+            Duration::from_secs(10),
+        )
+        .map_err(|e| AuthError::TokenExchange(e.into_message()))?;
+        http::oauth_token("token endpoint", &resp, now_secs)
     }
 
     fn decode_pem_private_key(pem: &str) -> Result<Vec<u8>, AuthError> {
@@ -1010,24 +988,25 @@ mod cloud_auth {
                 req.set_header("x-amz-security-token", tok);
             }
 
-            let mut canonical_headers_list: Vec<(String, String)> = req
+            let mut canonical: Vec<(String, String)> = req
                 .headers
                 .iter()
                 .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
-                .map(|(k, v)| (k.to_ascii_lowercase(), collapse_header_whitespace(v)))
+                .map(|(k, v)| {
+                    let v = v.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+                    (k.to_ascii_lowercase(), v)
+                })
                 .collect();
-            canonical_headers_list.sort_by(|a, b| a.0.cmp(&b.0));
-
-            let mut canonical_headers = String::new();
-            let mut signed_headers_vec = Vec::with_capacity(canonical_headers_list.len());
-            for (k, v) in &canonical_headers_list {
-                canonical_headers.push_str(k);
-                canonical_headers.push(':');
-                canonical_headers.push_str(v);
-                canonical_headers.push('\n');
-                signed_headers_vec.push(k.as_str());
-            }
-            let signed_headers = signed_headers_vec.join(";");
+            canonical.sort();
+            let canonical_headers: String = canonical
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}\n"))
+                .collect();
+            let signed_headers = canonical
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>()
+                .join(";");
 
             let canonical_uri = canonicalize_uri_path(parsed.path());
             let canonical_query = canonicalize_query(&parsed);
@@ -1074,46 +1053,7 @@ mod cloud_auth {
     }
 
     fn hex_lower(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
-    }
-
-    fn collapse_header_whitespace(value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        let mut prev_space = false;
-        for ch in value.trim().chars() {
-            if ch.is_ascii_whitespace() {
-                if !prev_space {
-                    out.push(' ');
-                    prev_space = true;
-                }
-            } else {
-                out.push(ch);
-                prev_space = false;
-            }
-        }
-        out
-    }
-
-    pub(crate) fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let mut out = String::with_capacity(input.len());
-        for &b in input.as_bytes() {
-            let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-            if unreserved || (!encode_slash && b == b'/') {
-                out.push(b as char);
-            } else {
-                out.push('%');
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0f) as usize] as char);
-            }
-        }
-        out
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     fn canonicalize_uri_path(path: &str) -> String {
@@ -1121,14 +1061,13 @@ mod cloud_auth {
             return "/".to_string();
         }
         // Decode existing percent-escapes once so we don't double-encode valid URLs.
-        let decoded = percent_decode(path);
-        aws_uri_encode(&decoded, false)
+        percent_encode_path(&percent_decode(path))
     }
 
     fn canonicalize_query(url: &Url) -> String {
         let mut pairs: Vec<(String, String)> = url
             .query_pairs()
-            .map(|(k, v)| (aws_uri_encode(&k, true), aws_uri_encode(&v, true)))
+            .map(|(k, v)| (percent_encode_component(&k), percent_encode_component(&v)))
             .collect();
         pairs.sort();
         pairs
@@ -1143,26 +1082,21 @@ mod cloud_auth {
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                    continue;
-                }
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok());
+            if let Some(b) = hex
+                .filter(|_| bytes[i] == b'%')
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(b);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
             }
-            out.push(bytes[i]);
-            i += 1;
         }
         String::from_utf8_lossy(&out).into_owned()
-    }
-
-    fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
     }
 
     pub(crate) fn format_amz_datetime(unix_secs: u64) -> (String, String) {
@@ -1206,6 +1140,8 @@ pub use signed_url::Presigner;
 pub use aws::default_s3_credential_provider;
 #[cfg(feature = "cloud")]
 pub(crate) use aws::region_from_env;
+#[cfg(feature = "cloud")]
+pub(crate) use aws::s3_endpoint_from_env;
 #[cfg(feature = "cloud")]
 pub use aws::EcsS3CredentialProvider;
 #[cfg(feature = "cloud")]
@@ -1269,6 +1205,123 @@ mod tests {
         auth.authorize(&mut req3, 1_250).expect("auth3");
         assert_eq!(req3.header("Authorization"), Some("Bearer tok-2"));
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct FailingTokenProvider(AuthError);
+
+    impl TokenProvider for FailingTokenProvider {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+
+        fn access_token(&self, _now_secs: u64) -> Result<AccessToken, AuthError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn cached_token_survives_a_failed_refresh_until_it_expires() {
+        struct OnceThenFail(AtomicUsize);
+        impl TokenProvider for OnceThenFail {
+            fn name(&self) -> &'static str {
+                "once"
+            }
+            fn access_token(&self, now_secs: u64) -> Result<AccessToken, AuthError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(AuthError::TokenExchange("HTTP 503".to_string()));
+                }
+                Ok(AccessToken {
+                    token: "tok".to_string(),
+                    expires_at_secs: Some(now_secs + 300),
+                })
+            }
+        }
+        let cached = CachedTokenProvider::new(Arc::new(OnceThenFail(AtomicUsize::new(0))), 60);
+        assert_eq!(cached.access_token(1_000).expect("first").token, "tok");
+        assert_eq!(cached.access_token(1_250).expect("stale").token, "tok");
+        assert_eq!(
+            cached.access_token(1_300).expect_err("expired"),
+            AuthError::TokenExchange("HTTP 503".to_string())
+        );
+    }
+
+    #[test]
+    fn may_block_does_not_wait_for_a_refresh_in_progress() {
+        struct Gated(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl TokenProvider for Gated {
+            fn name(&self) -> &'static str {
+                "gated"
+            }
+            fn access_token(&self, _now_secs: u64) -> Result<AccessToken, AuthError> {
+                self.0.lock().expect("gate").recv().expect("open gate");
+                Ok(AccessToken {
+                    token: "tok".to_string(),
+                    expires_at_secs: None,
+                })
+            }
+            fn may_block(&self, _now_secs: u64) -> bool {
+                true
+            }
+        }
+        let (open, gate) = std::sync::mpsc::channel();
+        let cached = Arc::new(CachedTokenProvider::new(
+            Arc::new(Gated(Mutex::new(gate))),
+            60,
+        ));
+        let refresh = std::thread::spawn({
+            let cached = Arc::clone(&cached);
+            move || cached.access_token(0).expect("token")
+        });
+        while cached.cache.value.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        assert!(cached.may_block(0));
+        open.send(()).expect("open");
+        assert_eq!(refresh.join().expect("join").token, "tok");
+        assert!(!cached.may_block(0));
+    }
+
+    #[test]
+    fn chain_stops_at_a_configured_provider_that_fails_and_keeps_its_error() {
+        let next = Arc::new(CountingTokenProvider {
+            calls: AtomicUsize::new(0),
+            ttl: 300,
+        });
+        let chain = |first: AuthError| {
+            ChainTokenProvider::new(vec![
+                Arc::new(FailingTokenProvider(first)),
+                next.clone() as Arc<dyn TokenProvider>,
+            ])
+        };
+        let err = chain(AuthError::TokenExchange("HTTP 503".to_string()))
+            .access_token(0)
+            .expect_err("transient");
+        assert_eq!(
+            err,
+            AuthError::TokenExchange("failing: HTTP 503".to_string())
+        );
+        let err = chain(AuthError::InvalidCredentials("bad JSON".to_string()))
+            .access_token(0)
+            .expect_err("invalid");
+        assert_eq!(
+            err,
+            AuthError::InvalidCredentials("failing: bad JSON".to_string())
+        );
+        assert_eq!(next.calls.load(Ordering::SeqCst), 0);
+
+        let tok = chain(AuthError::MissingCredentials("unset".to_string()))
+            .access_token(0)
+            .expect("falls through");
+        assert_eq!(tok.token, "tok-1");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn unreachable_metadata_server_means_no_credentials() {
+        let port = crate::test_http::closed_port();
+        let gce = GceMetadataTokenProvider::with_host(format!("127.0.0.1:{port}"));
+        let err = gce.access_token(0).expect_err("nothing listens");
+        assert!(matches!(err, AuthError::MissingCredentials(_)), "{err:?}");
     }
 
     #[cfg(feature = "cloud")]

@@ -3,11 +3,8 @@
 //! container credentials, and EC2 IMDSv2. [`default_s3_credential_provider`]
 //! tries them in the order the AWS SDKs use.
 
-use super::env_s3_credentials;
 use super::http;
-use super::http::snippet;
-use super::http::CallError;
-use super::http::Reply;
+use super::http::status_error;
 use super::AuthError;
 use super::AuthProvider as _;
 use super::CachedS3CredentialProvider;
@@ -21,6 +18,8 @@ use super::StaticS3CredentialProvider;
 use crate::cloud_store::extract_xml_tag;
 use crate::cloud_store::parse_rfc3339_ms;
 use crate::cloud_store::xml_unescape;
+use crate::cloud_store::HttpResponse;
+use crate::cloud_store::SendError;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -55,6 +54,15 @@ pub(crate) fn region_from_env() -> String {
     region_with(&process_env())
 }
 
+/// Returns `AWS_ENDPOINT_URL_S3`, or else `AWS_ENDPOINT_URL`.
+pub(crate) fn s3_endpoint_from_env() -> Option<String> {
+    s3_endpoint_with(&process_env())
+}
+
+fn s3_endpoint_with(env: &EnvLookup) -> Option<String> {
+    env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL"))
+}
+
 fn region_with(env: &EnvLookup) -> String {
     env("AWS_REGION")
         .or_else(|| env("AWS_DEFAULT_REGION"))
@@ -85,9 +93,9 @@ pub fn default_s3_credential_provider() -> Arc<dyn S3CredentialProvider> {
 fn default_chain(env: EnvLookup) -> Arc<dyn S3CredentialProvider> {
     let chain = ChainS3CredentialProvider::new(vec![
         Arc::new(EnvProvider { env: env.clone() }),
-        Arc::new(ProfileS3CredentialProvider::with_env(None, env.clone())),
-        Arc::new(WebIdentityS3CredentialProvider::with_env(env.clone())),
-        Arc::new(EcsS3CredentialProvider::with_env(env.clone())),
+        Arc::new(ProfileS3CredentialProvider { env: env.clone() }),
+        Arc::new(WebIdentityS3CredentialProvider { env: env.clone() }),
+        Arc::new(EcsS3CredentialProvider { env: env.clone() }),
         Arc::new(ImdsS3CredentialProvider::with_env(env)),
     ]);
     Arc::new(CachedS3CredentialProvider::new(
@@ -110,15 +118,27 @@ impl S3CredentialProvider for EnvProvider {
     }
 
     fn credentials(&self, _now_secs: u64) -> Result<S3Credentials, AuthError> {
-        env_s3_credentials(&*self.env)
+        env_credentials(&self.env)
     }
 }
 
-// ============================================================================
-// HTTP and parsing helpers
-// ============================================================================
+fn env_credentials(env: &EnvLookup) -> Result<S3Credentials, AuthError> {
+    let (Some(access_key_id), Some(secret_access_key)) =
+        (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY"))
+    else {
+        return Err(AuthError::MissingCredentials(
+            "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not both set".to_string(),
+        ));
+    };
+    Ok(S3Credentials {
+        access_key_id,
+        secret_access_key,
+        session_token: env("AWS_SESSION_TOKEN"),
+        expires_at_secs: None,
+    })
+}
 
-fn call_err(e: CallError) -> AuthError {
+fn call_err(e: SendError) -> AuthError {
     AuthError::TokenExchange(e.into_message())
 }
 
@@ -141,8 +161,8 @@ struct JsonCredentials {
 }
 
 impl JsonCredentials {
-    fn parse(body: &str, source: &str) -> Result<S3Credentials, AuthError> {
-        let c: JsonCredentials = serde_json::from_str(body)
+    fn parse(body: &[u8], source: &str) -> Result<S3Credentials, AuthError> {
+        let c: JsonCredentials = serde_json::from_slice(body)
             .map_err(|e| AuthError::TokenExchange(format!("{source} credentials JSON: {e}")))?;
         if let Some(code) = c.code.as_deref() {
             if code != "Success" {
@@ -159,10 +179,6 @@ impl JsonCredentials {
         })
     }
 }
-
-// ============================================================================
-// STS
-// ============================================================================
 
 fn sts_endpoint(env: &EnvLookup, region: &str) -> String {
     env("AWS_ENDPOINT_URL_STS")
@@ -199,21 +215,18 @@ fn sts_call(
         signer.authorize(&mut req, now_secs)?;
     }
     let reply = http::call(
-        "POST",
+        HttpMethod::Post,
         &req.url,
         &req.headers,
-        Some(&req.body),
+        &req.body,
         Duration::from_secs(10),
     )
     .map_err(call_err)?;
     if reply.status != 200 {
-        return Err(AuthError::TokenExchange(format!(
-            "STS {action} returned HTTP {}: {}",
-            reply.status,
-            snippet(&reply.body)
-        )));
+        return Err(status_error(&format!("STS {action}"), &reply));
     }
-    let creds = extract_xml_tag(&reply.body, "Credentials").ok_or_else(|| {
+    let text = reply.text();
+    let creds = extract_xml_tag(&text, "Credentials").ok_or_else(|| {
         AuthError::TokenExchange(format!("STS {action} response has no Credentials"))
     })?;
     let field = |tag: &str| {
@@ -297,10 +310,6 @@ fn assume_role(
     }
     sts_call(&p.sts_endpoint, &params, Some(&signer), now_secs)
 }
-
-// ============================================================================
-// Shared config and credentials files
-// ============================================================================
 
 type Profile = BTreeMap<String, String>;
 
@@ -394,7 +403,8 @@ impl ProfileFiles {
     }
 }
 
-/// [`S3CredentialProvider`] for a named profile in the AWS shared config
+/// [`S3CredentialProvider`] for the `AWS_PROFILE` (or `default`) profile in
+/// the AWS shared config
 /// (`AWS_CONFIG_FILE`, default `~/.aws/config`) and credentials
 /// (`AWS_SHARED_CREDENTIALS_FILE`, default `~/.aws/credentials`) files.
 ///
@@ -406,8 +416,6 @@ impl ProfileFiles {
 /// `role_session_name`, and `region` apply to the role. SSO and
 /// `credential_process` profiles return an error.
 pub struct ProfileS3CredentialProvider {
-    profile: Option<String>,
-    files: Option<(Option<PathBuf>, Option<PathBuf>)>,
     env: EnvLookup,
 }
 
@@ -415,33 +423,7 @@ impl ProfileS3CredentialProvider {
     /// Uses `AWS_PROFILE` (or `default`) and the file locations from the
     /// environment.
     pub fn from_env() -> Self {
-        Self::with_env(None, process_env())
-    }
-
-    /// Uses the named profile and the file locations from the environment.
-    pub fn new(profile: impl Into<String>) -> Self {
-        Self::with_env(Some(profile.into()), process_env())
-    }
-
-    /// Reads these files instead of the ones the environment names.
-    pub fn with_files(mut self, config: Option<PathBuf>, credentials: Option<PathBuf>) -> Self {
-        self.files = Some((config, credentials));
-        self
-    }
-
-    fn with_env(profile: Option<String>, env: EnvLookup) -> Self {
-        Self {
-            profile,
-            files: None,
-            env,
-        }
-    }
-
-    fn load_files(&self) -> ProfileFiles {
-        match &self.files {
-            Some((config, creds)) => ProfileFiles::load_paths(config.as_deref(), creds.as_deref()),
-            None => ProfileFiles::load(&self.env),
-        }
+        Self { env: process_env() }
     }
 
     fn resolve(
@@ -490,13 +472,14 @@ impl ProfileS3CredentialProvider {
             }
         } else if let Some(cs) = p.get("credential_source") {
             match cs.as_str() {
-                "Environment" => env_s3_credentials(&*self.env)?,
+                "Environment" => env_credentials(&self.env)?,
                 "Ec2InstanceMetadata" => {
                     ImdsS3CredentialProvider::with_env(self.env.clone()).credentials(now_secs)?
                 }
-                "EcsContainer" => {
-                    EcsS3CredentialProvider::with_env(self.env.clone()).credentials(now_secs)?
+                "EcsContainer" => EcsS3CredentialProvider {
+                    env: self.env.clone(),
                 }
+                .credentials(now_secs)?,
                 other => {
                     return Err(AuthError::InvalidCredentials(format!(
                         "profile {name}: unsupported credential_source {other}"
@@ -552,15 +535,11 @@ impl S3CredentialProvider for ProfileS3CredentialProvider {
     }
 
     fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError> {
-        let files = self.load_files();
-        let explicit = self.profile.is_some() || self.env.as_ref()("AWS_PROFILE").is_some();
-        let name = self
-            .profile
-            .clone()
-            .unwrap_or_else(|| active_profile(&self.env));
+        let files = ProfileFiles::load(&self.env);
+        let name = active_profile(&self.env);
         if files.profile(&name).is_none() {
             let msg = format!("profile {name} not found in the AWS config or credentials file");
-            return Err(if explicit {
+            return Err(if self.env.as_ref()("AWS_PROFILE").is_some() {
                 AuthError::InvalidCredentials(msg)
             } else {
                 AuthError::MissingCredentials(msg)
@@ -569,10 +548,6 @@ impl S3CredentialProvider for ProfileS3CredentialProvider {
         self.resolve(&files, &name, &mut Vec::new(), now_secs)
     }
 }
-
-// ============================================================================
-// Web identity
-// ============================================================================
 
 /// [`S3CredentialProvider`] that exchanges an OIDC token file for role
 /// credentials with STS `AssumeRoleWithWebIdentity`, as EKS IRSA and other
@@ -584,40 +559,12 @@ impl S3CredentialProvider for ProfileS3CredentialProvider {
 /// `https://sts.<region>.amazonaws.com`. The token file is read on each
 /// refresh, because the platform rotates it.
 pub struct WebIdentityS3CredentialProvider {
-    source: WebIdentitySource,
-}
-
-enum WebIdentitySource {
-    Env(EnvLookup),
-    Explicit(WebIdentityParams),
+    env: EnvLookup,
 }
 
 impl WebIdentityS3CredentialProvider {
     pub fn from_env() -> Self {
-        Self::with_env(process_env())
-    }
-
-    /// Assumes `role_arn` with the token in `token_file` through the STS
-    /// endpoint at `sts_endpoint`.
-    pub fn new(
-        token_file: impl Into<PathBuf>,
-        role_arn: impl Into<String>,
-        sts_endpoint: impl Into<String>,
-    ) -> Self {
-        Self {
-            source: WebIdentitySource::Explicit(WebIdentityParams {
-                token_file: token_file.into(),
-                role_arn: role_arn.into(),
-                session_name: None,
-                sts_endpoint: sts_endpoint.into().trim_end_matches('/').to_string(),
-            }),
-        }
-    }
-
-    fn with_env(env: EnvLookup) -> Self {
-        Self {
-            source: WebIdentitySource::Env(env),
-        }
+        Self { env: process_env() }
     }
 }
 
@@ -627,32 +574,24 @@ impl S3CredentialProvider for WebIdentityS3CredentialProvider {
     }
 
     fn credentials(&self, now_secs: u64) -> Result<S3Credentials, AuthError> {
-        match &self.source {
-            WebIdentitySource::Explicit(p) => assume_role_with_web_identity(p, now_secs),
-            WebIdentitySource::Env(env) => {
-                let (Some(token_file), Some(role_arn)) =
-                    (env("AWS_WEB_IDENTITY_TOKEN_FILE"), env("AWS_ROLE_ARN"))
-                else {
-                    return Err(AuthError::MissingCredentials(
-                        "AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN are not both set".to_string(),
-                    ));
-                };
-                let region = region_with(env);
-                let p = WebIdentityParams {
-                    token_file: expand_home(&token_file, env),
-                    role_arn,
-                    session_name: env("AWS_ROLE_SESSION_NAME"),
-                    sts_endpoint: sts_endpoint(env, &region),
-                };
-                assume_role_with_web_identity(&p, now_secs)
-            }
-        }
+        let env = &self.env;
+        let (Some(token_file), Some(role_arn)) =
+            (env("AWS_WEB_IDENTITY_TOKEN_FILE"), env("AWS_ROLE_ARN"))
+        else {
+            return Err(AuthError::MissingCredentials(
+                "AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN are not both set".to_string(),
+            ));
+        };
+        let region = region_with(env);
+        let p = WebIdentityParams {
+            token_file: expand_home(&token_file, env),
+            role_arn,
+            session_name: env("AWS_ROLE_SESSION_NAME"),
+            sts_endpoint: sts_endpoint(env, &region),
+        };
+        assume_role_with_web_identity(&p, now_secs)
     }
 }
-
-// ============================================================================
-// ECS container credentials
-// ============================================================================
 
 /// [`S3CredentialProvider`] for the ECS and EKS Pod Identity container
 /// credentials endpoint.
@@ -669,11 +608,7 @@ pub struct EcsS3CredentialProvider {
 
 impl EcsS3CredentialProvider {
     pub fn from_env() -> Self {
-        Self::with_env(process_env())
-    }
-
-    fn with_env(env: EnvLookup) -> Self {
-        Self { env }
+        Self { env: process_env() }
     }
 
     fn endpoint(&self) -> Result<String, AuthError> {
@@ -749,22 +684,14 @@ impl S3CredentialProvider for EcsS3CredentialProvider {
         if let Some(t) = token {
             headers.push(("Authorization".to_string(), t));
         }
-        let reply =
-            http::call("GET", &url, &headers, None, Duration::from_secs(5)).map_err(call_err)?;
+        let reply = http::call(HttpMethod::Get, &url, &headers, &[], Duration::from_secs(5))
+            .map_err(call_err)?;
         if reply.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "container credentials endpoint returned HTTP {}: {}",
-                reply.status,
-                snippet(&reply.body)
-            )));
+            return Err(status_error("container credentials endpoint", &reply));
         }
         JsonCredentials::parse(&reply.body, "container")
     }
 }
-
-// ============================================================================
-// EC2 instance metadata (IMDSv2)
-// ============================================================================
 
 /// [`S3CredentialProvider`] for the EC2 instance profile through IMDSv2.
 ///
@@ -777,7 +704,6 @@ impl S3CredentialProvider for EcsS3CredentialProvider {
 /// credentials so a chain can end with a useful error off EC2.
 pub struct ImdsS3CredentialProvider {
     env: EnvLookup,
-    endpoint: Option<String>,
     session: Mutex<Option<(String, u64)>>,
 }
 
@@ -786,25 +712,15 @@ impl ImdsS3CredentialProvider {
         Self::with_env(process_env())
     }
 
-    /// Uses the metadata service at `endpoint`, such as `http://[fd00:ec2::254]`.
-    pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
-        let mut p = Self::from_env();
-        p.endpoint = Some(endpoint.into());
-        p
-    }
-
     fn with_env(env: EnvLookup) -> Self {
         Self {
             env,
-            endpoint: None,
             session: Mutex::new(None),
         }
     }
 
     fn base(&self) -> String {
-        self.endpoint
-            .clone()
-            .or_else(|| self.env.as_ref()("AWS_EC2_METADATA_SERVICE_ENDPOINT"))
+        self.env.as_ref()("AWS_EC2_METADATA_SERVICE_ENDPOINT")
             .unwrap_or_else(|| DEFAULT_IMDS_ENDPOINT.to_string())
             .trim_end_matches('/')
             .to_string()
@@ -822,47 +738,39 @@ impl ImdsS3CredentialProvider {
             IMDS_TOKEN_TTL_SECS.to_string(),
         )];
         let url = format!("{base}/latest/api/token");
-        let reply =
-            http::call("PUT", &url, &headers, Some(&[]), Duration::from_secs(1)).map_err(|e| {
-                match e {
-                    CallError::Unreachable(m) => {
-                        AuthError::MissingCredentials(format!("instance metadata unreachable: {m}"))
-                    }
-                    CallError::Other(m) => AuthError::TokenExchange(m),
+        let reply = http::call(HttpMethod::Put, &url, &headers, &[], Duration::from_secs(1))
+            .map_err(|e| match e {
+                SendError::Unreachable(m) => {
+                    AuthError::MissingCredentials(format!("instance metadata unreachable: {m}"))
                 }
+                SendError::Other(m) => AuthError::TokenExchange(m),
             })?;
         if reply.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "IMDS token request returned HTTP {}",
-                reply.status
-            )));
+            return Err(status_error("IMDS token request", &reply));
         }
-        let tok = reply.body.trim().to_string();
+        let tok = reply.text().trim().to_string();
         *guard = Some((tok.clone(), now_secs.saturating_add(IMDS_TOKEN_TTL_SECS)));
         Ok(tok)
     }
 
     /// GETs `path` with the session token, refreshing the token once if IMDS
     /// rejects it.
-    fn get(&self, base: &str, path: &str, now_secs: u64) -> Result<Reply, AuthError> {
-        for attempt in 0..2 {
-            let tok = self.session_token(base, now_secs)?;
-            let headers = [("x-aws-ec2-metadata-token".to_string(), tok)];
-            let reply = http::call(
-                "GET",
-                &format!("{base}{path}"),
-                &headers,
-                None,
-                Duration::from_secs(2),
-            )
-            .map_err(call_err)?;
-            if reply.status == 401 && attempt == 0 {
-                *self.session.lock().expect("IMDS session mutex") = None;
-                continue;
-            }
+    fn get(&self, base: &str, path: &str, now_secs: u64) -> Result<HttpResponse, AuthError> {
+        let send = || {
+            let headers = [(
+                "x-aws-ec2-metadata-token".to_string(),
+                self.session_token(base, now_secs)?,
+            )];
+            let url = format!("{base}{path}");
+            http::call(HttpMethod::Get, &url, &headers, &[], Duration::from_secs(2))
+                .map_err(call_err)
+        };
+        let reply = send()?;
+        if reply.status != 401 {
             return Ok(reply);
         }
-        unreachable!("the second attempt always returns")
+        *self.session.lock().expect("IMDS session mutex") = None;
+        send()
     }
 }
 
@@ -888,13 +796,10 @@ impl S3CredentialProvider for ImdsS3CredentialProvider {
             ));
         }
         if roles.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "IMDS role list returned HTTP {}",
-                roles.status
-            )));
+            return Err(status_error("IMDS role list", &roles));
         }
         let role = roles
-            .body
+            .text()
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
@@ -902,10 +807,10 @@ impl S3CredentialProvider for ImdsS3CredentialProvider {
             .to_string();
         let creds = self.get(&base, &format!("{ROLE_PATH}{role}"), now_secs)?;
         if creds.status != 200 {
-            return Err(AuthError::TokenExchange(format!(
-                "IMDS credentials for role {role} returned HTTP {}",
-                creds.status
-            )));
+            return Err(status_error(
+                &format!("IMDS credentials for role {role}"),
+                &creds,
+            ));
         }
         JsonCredentials::parse(&creds.body, "instance metadata")
     }
@@ -944,6 +849,24 @@ mod tests {
     }
 
     #[test]
+    fn service_specific_s3_endpoint_wins_over_the_global_one() {
+        let global = "http://global:9000";
+        let s3 = "http://s3-only:9000";
+        assert_eq!(
+            s3_endpoint_with(&env_of(&[
+                ("AWS_ENDPOINT_URL", global),
+                ("AWS_ENDPOINT_URL_S3", s3),
+            ])),
+            Some(s3.to_string())
+        );
+        assert_eq!(
+            s3_endpoint_with(&env_of(&[("AWS_ENDPOINT_URL", global)])),
+            Some(global.to_string())
+        );
+        assert_eq!(s3_endpoint_with(&env_of(&[])), None);
+    }
+
+    #[test]
     fn ini_parser_reads_profiles_and_skips_nested_settings() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = dir.path().join("config");
@@ -976,14 +899,18 @@ mod tests {
             ("AWS_SHARED_CREDENTIALS_FILE", creds.to_str().expect("utf8")),
             ("AWS_PROFILE", "dev"),
         ]);
-        let c = ProfileS3CredentialProvider::with_env(None, env.clone())
+        let c = ProfileS3CredentialProvider { env: env.clone() }
             .credentials(NOW)
             .expect("dev credentials");
         assert_eq!(c.access_key_id, "AKID_DEV");
         assert_eq!(c.expires_at_secs, None);
         assert_eq!(region_with(&env), "eu-west-1");
 
-        let missing = ProfileS3CredentialProvider::with_env(Some("nope".to_string()), env)
+        let env = env_of(&[
+            ("AWS_CONFIG_FILE", config.to_str().expect("utf8")),
+            ("AWS_PROFILE", "nope"),
+        ]);
+        let missing = ProfileS3CredentialProvider { env }
             .credentials(NOW)
             .expect_err("unknown profile");
         assert!(matches!(missing, AuthError::InvalidCredentials(_)));
@@ -1030,8 +957,9 @@ mod tests {
             ("HOME", dir.path().to_str().expect("utf8")),
             ("AWS_CONFIG_FILE", config.to_str().expect("utf8")),
             ("AWS_ENDPOINT_URL_STS", server.url.as_str()),
+            ("AWS_PROFILE", "app"),
         ]);
-        let c = ProfileS3CredentialProvider::with_env(Some("app".to_string()), env)
+        let c = ProfileS3CredentialProvider { env }
             .credentials(1_800_000_000)
             .expect("assume role");
         assert_eq!(c.access_key_id, "ASIA_ROLE");
@@ -1049,8 +977,11 @@ mod tests {
              [profile b]\nrole_arn = arn:b\nsource_profile = a\n",
         )
         .expect("write config");
-        let err = ProfileS3CredentialProvider::new("a")
-            .with_files(Some(config), None)
+        let env = env_of(&[
+            ("AWS_CONFIG_FILE", config.to_str().expect("utf8")),
+            ("AWS_PROFILE", "a"),
+        ]);
+        let err = ProfileS3CredentialProvider { env }
             .credentials(NOW)
             .expect_err("loop");
         assert!(err.to_string().contains("loop"), "{err}");
@@ -1089,16 +1020,20 @@ mod tests {
             ("AWS_ROLE_SESSION_NAME", "pod"),
             ("AWS_ENDPOINT_URL_STS", server.url.as_str()),
         ]);
-        let c = WebIdentityS3CredentialProvider::with_env(env)
+        let c = WebIdentityS3CredentialProvider { env }
             .credentials(NOW)
             .expect("web identity");
         assert_eq!(c.access_key_id, "ASIA_pod");
 
-        let explicit =
-            WebIdentityS3CredentialProvider::new(&token, "arn:aws:iam::1:role/w", &server.url)
-                .credentials(NOW)
-                .expect("explicit web identity");
-        assert_eq!(explicit.access_key_id, format!("ASIA_ltx-vfs-{NOW}"));
+        let env = env_of(&[
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token.to_str().expect("utf8")),
+            ("AWS_ROLE_ARN", "arn:aws:iam::1:role/w"),
+            ("AWS_ENDPOINT_URL_STS", server.url.as_str()),
+        ]);
+        let unnamed = WebIdentityS3CredentialProvider { env }
+            .credentials(NOW)
+            .expect("default session name");
+        assert_eq!(unnamed.access_key_id, format!("ASIA_ltx-vfs-{NOW}"));
 
         let config = dir.path().join("config");
         std::fs::write(
@@ -1114,13 +1049,13 @@ mod tests {
             ("AWS_CONFIG_FILE", config.to_str().expect("utf8")),
             ("AWS_ENDPOINT_URL_STS", server.url.as_str()),
         ]);
-        let c = ProfileS3CredentialProvider::with_env(None, env)
+        let c = ProfileS3CredentialProvider { env }
             .credentials(NOW)
             .expect("profile web identity");
         assert_eq!(c.access_key_id, "ASIA_prof");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-        let none = WebIdentityS3CredentialProvider::with_env(env_of(&[]))
+        let none = WebIdentityS3CredentialProvider { env: env_of(&[]) }
             .credentials(NOW)
             .expect_err("unset");
         assert!(matches!(none, AuthError::MissingCredentials(_)));
@@ -1153,7 +1088,7 @@ mod tests {
                 token.to_str().expect("utf8"),
             ),
         ]);
-        let c = EcsS3CredentialProvider::with_env(env)
+        let c = EcsS3CredentialProvider { env }
             .credentials(NOW)
             .expect("ecs");
         assert_eq!(c.access_key_id, "ASIA_ECS");
@@ -1163,10 +1098,12 @@ mod tests {
 
     #[test]
     fn ecs_endpoint_rules() {
-        let rel = EcsS3CredentialProvider::with_env(env_of(&[(
-            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-            "/v2/credentials/abc",
-        )]));
+        let rel = EcsS3CredentialProvider {
+            env: env_of(&[(
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "/v2/credentials/abc",
+            )]),
+        };
         assert_eq!(
             rel.endpoint().expect("relative"),
             "http://169.254.170.2/v2/credentials/abc"
@@ -1188,7 +1125,7 @@ mod tests {
         ] {
             assert!(validate_full_uri(bad).is_err(), "{bad}");
         }
-        let none = EcsS3CredentialProvider::with_env(env_of(&[]))
+        let none = EcsS3CredentialProvider { env: env_of(&[]) }
             .credentials(NOW)
             .expect_err("unset");
         assert!(matches!(none, AuthError::MissingCredentials(_)));
@@ -1374,10 +1311,10 @@ mod tests {
             ("AWS_CONTAINER_CREDENTIALS_FULL_URI", ecs_uri.as_str()),
         ]));
         let err = chain.credentials(NOW).expect_err("sts failure");
-        let msg = err.to_string();
         assert!(
-            msg.contains("s3-web-identity") && msg.contains("HTTP 400"),
-            "{msg}"
+            matches!(err, AuthError::InvalidCredentials(ref m)
+                if m.contains("s3-web-identity") && m.contains("HTTP 400")),
+            "{err:?}"
         );
     }
 }
