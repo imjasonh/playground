@@ -56,6 +56,9 @@ pub enum GuestOp {
     /// Run `sql` as one client request, the way the HTTP server and the Worker do: against
     /// `branch`, with `execute_standalone_async`, so that no state is meant to survive it.
     Request { branch: String, sql: String },
+    /// Upsert `orders` row `id` on `main` as one client request with idempotency key `key`:
+    /// the first application inserts the row with amount 0, and each later one adds 1.
+    KeyedRequest { key: String, id: i64 },
 }
 
 /// Result returned by a completed [`GuestOp`].
@@ -117,6 +120,13 @@ pub enum GuestResult {
         session: SessionState,
         tip_txid: u64,
         rows: Option<Vec<(i64, i64)>>,
+        active_borrows: usize,
+    },
+    /// A [`GuestOp::KeyedRequest`] ran. `txid` is the transaction ID that it returned.
+    KeyedRequestDone {
+        key: String,
+        txid: Option<u64>,
+        error: Option<String>,
         active_borrows: usize,
     },
     Rejected {

@@ -613,6 +613,32 @@ async fn run_op(op: GuestOp) -> GuestResult {
                 Err(e) => rejected(&db, e),
             }
         }
+        GuestOp::KeyedRequest { key, id } => {
+            let sql = format!(
+                "INSERT INTO orders (id, amount) VALUES ({id}, 0) \
+                 ON CONFLICT (id) DO UPDATE SET amount = amount + 1;"
+            );
+            let outcome = db
+                .execute_standalone_keyed_async(
+                    &store,
+                    Some("main"),
+                    None,
+                    &sql,
+                    Some(&key),
+                    now_ms,
+                )
+                .await;
+            let (txid, error) = match outcome {
+                Ok(qr) => (Some(qr.tip_txid), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            GuestResult::KeyedRequestDone {
+                key,
+                txid,
+                error,
+                active_borrows: db.active_xfetch_borrows(),
+            }
+        }
         GuestOp::CreateBranch {
             name,
             parent,
