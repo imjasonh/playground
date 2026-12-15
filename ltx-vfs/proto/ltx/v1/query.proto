@@ -1,0 +1,46 @@
+// The gRPC form of the ltx-vfs query protocol. `src/server/grpc.rs` holds
+// the matching Rust messages, written by hand so the build needs no protoc;
+// keep the two in step.
+//
+// Request metadata carries the JSON protocol's headers: `x-ltx-min-txid`,
+// `x-ltx-forwarded-by`, and `traceparent`. Response metadata carries
+// `x-ltx-txid`, on failures too, and a failed call carries the JSON
+// protocol's error code, such as `stale_read`, in `x-ltx-error-code`.
+
+syntax = "proto3";
+
+package ltx.v1;
+
+service Query {
+  // Runs SQL on a branch, as `POST /v1/query` does.
+  rpc Query(QueryRequest) returns (QueryResponse);
+}
+
+message QueryRequest {
+  string sql = 1;
+  // Defaults to `main`.
+  optional string branch = 2;
+}
+
+// A SQL value. A value with no `kind` is NULL.
+message Value {
+  oneof kind {
+    sint64 integer = 1;
+    double real = 2;
+    string text = 3;
+    bytes blob = 4;
+  }
+}
+
+message Row {
+  repeated Value values = 1;
+}
+
+message QueryResponse {
+  repeated string columns = 1;
+  repeated Row rows = 2;
+  uint64 changes = 3;
+  // The branch's transaction ID after the query.
+  uint64 txid = 4;
+  string branch = 5;
+}

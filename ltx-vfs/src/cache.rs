@@ -10,10 +10,12 @@ use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::fmt;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 /// Content-addressed page cache key shared across CoW branches (`(segment_key, pgno)`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -327,22 +329,55 @@ impl Tier1Arena {
     }
 }
 
-/// Content-addressed Tier 2 warm local cache (simulating NVMe ring slab, OPFS, or CF Cache API).
-#[derive(Debug, Clone)]
-pub struct Tier2SlabCache {
-    max_bytes: usize,
+/// Tier 2 page cache between the Tier 1 arena and object storage (Tier 3).
+///
+/// A key names a page of an immutable segment, so an entry never goes stale.
+/// An entry can still be torn or corrupt, so `get` checks the page against
+/// the frame CRC64 from the segment index, and the caller reads a page that
+/// fails the check from object storage.
+///
+/// Several nodes can share one cache, so every method takes `&self`.
+pub trait Tier2Cache: Send + Sync + fmt::Debug {
+    /// Returns a copy of the page at `key` when it is cached and its CRC64 is
+    /// `expected_crc64`.
+    fn get(&self, key: &FrameKey, expected_crc64: u64) -> Option<Vec<u8>>;
+
+    /// Caches `data`, whose CRC64 is `frame_crc64`, at `key`. The cache may
+    /// evict other pages, or drop this one.
+    fn put(&self, key: &FrameKey, data: &[u8], frame_crc64: u64);
+
+    /// Returns how many pages the cache holds.
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Flips a byte of the page written last, as a crash that tears a write
+    /// would, so tests can check the fallback to object storage. Returns
+    /// `false` when the cache is empty.
+    fn corrupt_tail_entry_for_test(&self) -> bool;
+}
+
+#[derive(Debug, Default)]
+struct MemTier2 {
     used_bytes: usize,
     order: VecDeque<FrameKey>,
     pages: BTreeMap<FrameKey, (Vec<u8>, u64)>,
+}
+
+/// In-memory [`Tier2Cache`] that evicts the oldest page first.
+#[derive(Debug)]
+pub struct Tier2SlabCache {
+    max_bytes: usize,
+    inner: Mutex<MemTier2>,
 }
 
 impl Tier2SlabCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
-            used_bytes: 0,
-            order: VecDeque::new(),
-            pages: BTreeMap::new(),
+            inner: Mutex::default(),
         }
     }
 
@@ -351,52 +386,57 @@ impl Tier2SlabCache {
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.used_bytes
+        self.lock().used_bytes
     }
 
-    pub fn len(&self) -> usize {
-        self.pages.len()
+    fn lock(&self) -> std::sync::MutexGuard<'_, MemTier2> {
+        self.inner.lock().expect("Tier2SlabCache mutex")
     }
+}
 
-    pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
-    }
-
-    pub fn get(&self, key: &FrameKey, expected_crc64: u64) -> Option<&[u8]> {
-        let (bytes, stored_crc) = self.pages.get(key)?;
+impl Tier2Cache for Tier2SlabCache {
+    fn get(&self, key: &FrameKey, expected_crc64: u64) -> Option<Vec<u8>> {
+        let inner = self.lock();
+        let (bytes, stored_crc) = inner.pages.get(key)?;
         if *stored_crc != expected_crc64 || crate::ltx::crc64(bytes) != expected_crc64 {
             return None;
         }
-        Some(bytes.as_slice())
+        Some(bytes.clone())
     }
 
-    pub fn put(&mut self, key: FrameKey, data: Vec<u8>, frame_crc64: u64) {
+    fn put(&self, key: &FrameKey, data: &[u8], frame_crc64: u64) {
         if self.max_bytes == 0 || data.len() > self.max_bytes {
             return;
         }
-        if self.pages.contains_key(&key) {
+        let mut inner = self.lock();
+        if inner.pages.contains_key(key) {
             return;
         }
-        while self.used_bytes + data.len() > self.max_bytes {
-            let Some(oldest) = self.order.pop_front() else {
+        while inner.used_bytes + data.len() > self.max_bytes {
+            let Some(oldest) = inner.order.pop_front() else {
                 break;
             };
-            if let Some((evicted, _)) = self.pages.remove(&oldest) {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted.len());
+            if let Some((evicted, _)) = inner.pages.remove(&oldest) {
+                inner.used_bytes = inner.used_bytes.saturating_sub(evicted.len());
             }
         }
-        self.used_bytes += data.len();
-        self.order.push_back(key.clone());
-        self.pages.insert(key, (data, frame_crc64));
+        inner.used_bytes += data.len();
+        inner.order.push_back(key.clone());
+        inner
+            .pages
+            .insert(key.clone(), (data.to_vec(), frame_crc64));
     }
 
-    /// Simulates a crash corrupting the most recently written Tier 2 entry so
-    /// recovery verifies CRC64 fallback to Tier 3 object storage.
-    pub fn corrupt_tail_entry_for_test(&mut self) -> bool {
-        let Some(last_key) = self.order.back().cloned() else {
+    fn len(&self) -> usize {
+        self.lock().pages.len()
+    }
+
+    fn corrupt_tail_entry_for_test(&self) -> bool {
+        let mut inner = self.lock();
+        let Some(last_key) = inner.order.back().cloned() else {
             return false;
         };
-        if let Some((bytes, _)) = self.pages.get_mut(&last_key) {
+        if let Some((bytes, _)) = inner.pages.get_mut(&last_key) {
             if let Some(first) = bytes.first_mut() {
                 *first ^= 0xff;
                 return true;
@@ -505,13 +545,13 @@ mod tests {
 
     #[test]
     fn tier2_detects_corrupted_slab_entry() {
-        let mut t2 = Tier2SlabCache::new(3 * 4096);
+        let t2 = Tier2SlabCache::new(3 * 4096);
         let seg: Arc<str> = Arc::from("main/l0/1.ltx");
         let k1 = FrameKey::new(seg, 1);
         let data = vec![0x5au8; 4096];
         let crc = crate::ltx::crc64(&data);
-        t2.put(k1.clone(), data.clone(), crc);
-        assert_eq!(t2.get(&k1, crc), Some(data.as_slice()));
+        t2.put(&k1, &data, crc);
+        assert_eq!(t2.get(&k1, crc), Some(data));
 
         assert!(t2.corrupt_tail_entry_for_test());
         assert_eq!(t2.get(&k1, crc), None);

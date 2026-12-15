@@ -24,3 +24,9 @@ cargo test --locked --features workers --lib workers
   npm ci --no-audit --no-fund
   npm test
 )
+
+cargo clippy --locked --all-targets --features memmap2 -- -D warnings
+cargo test --locked --features memmap2 --lib tier2_slab
+
+cargo clippy --locked --all-targets --features server -- -D warnings
+cargo test --locked --features server --lib server::
