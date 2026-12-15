@@ -3,10 +3,10 @@
 #
 #   docker build -f ltx-vfs/Containerfile -t ltx-vfs-server .
 #
-# The runtime image has glibc and libgcc only, and runs as the nonroot user.
-# The build stage uses Debian bookworm so its glibc matches the runtime's.
+# The build stage uses Debian bookworm so its glibc matches the runtime's, and
+# its Rust matches rust-toolchain.toml. Update the tags and digests together.
 
-FROM docker.io/library/rust:1-bookworm AS build
+FROM docker.io/library/rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS build
 WORKDIR /src
 COPY wehadababyitsaboy/rust wehadababyitsaboy/rust
 COPY ltx-vfs/Cargo.toml ltx-vfs/Cargo.lock ltx-vfs/rust-toolchain.toml ltx-vfs/README.md ltx-vfs/
@@ -15,9 +15,8 @@ COPY ltx-vfs/src ltx-vfs/src
 WORKDIR /src/ltx-vfs
 RUN cargo build --locked --release --no-default-features --features server --bin ltx-vfs-server
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 COPY --from=build /src/ltx-vfs/target/release/ltx-vfs-server /usr/local/bin/ltx-vfs-server
 USER nonroot:nonroot
-ENV PORT=8080
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/ltx-vfs-server"]
