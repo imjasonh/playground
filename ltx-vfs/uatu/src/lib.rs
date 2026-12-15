@@ -1,6 +1,8 @@
 //! `ltx-vfs` deterministic Wasm VM test harness powered by `uatu`.
 
 pub mod protocol;
+pub mod soak;
+pub mod soak_run;
 pub mod target;
 
 use uatu::vm::DetEngine;
@@ -15,6 +17,9 @@ pub fn load_engine() -> Result<DetEngine, String> {
 #[cfg(test)]
 mod tests {
     use crate::load_engine;
+    use crate::soak::soak_r2_faults;
+    use crate::soak::soak_sim_config;
+    use crate::soak::SoakConfig;
     use crate::target::LtxVfsTarget;
     use crate::target::WRITE_COMMITS_AFTER_QUIET;
     use uatu::explorer::explore;
@@ -137,5 +142,46 @@ mod tests {
         let ops = &report.ledger.eventually[OP_COMPLETES];
         assert!(ops.discharged > 0);
         assert_eq!(ops.inconclusive, 0);
+    }
+
+    /// Runs the soak target at a small scale, with its faults, until a
+    /// deploy beside 20 writers cuts over.
+    #[test]
+    fn soak_target_cuts_over_a_deploy_beside_20_writers() {
+        let engine = load_engine().expect("build/load ltx-vfs guest wasm");
+        let target = LtxVfsTarget::soak(
+            soak_r2_faults(),
+            SoakConfig {
+                rows: 2_000,
+                chunk_rows: 500,
+            },
+        );
+        let mut u = Universe::new(engine, target, 2, soak_sim_config()).expect("universe");
+        let cutover = |u: &Universe<LtxVfsTarget>| {
+            *u.ledger
+                .sometimes
+                .get("soak_cutover_committed")
+                .unwrap_or(&0)
+                > 0
+        };
+        let mut ticks = 0;
+        while !cutover(&u) && ticks < 6_000 {
+            u.tick().expect("tick");
+            ticks += 1;
+        }
+        assert!(
+            u.ledger.violations.is_empty(),
+            "expected zero invariant violations, got {:?}",
+            u.ledger.violations
+        );
+        assert!(cutover(&u), "no cutover in {ticks} ticks");
+        assert!(
+            *u.ledger
+                .sometimes
+                .get("concurrent_write_and_online_deploy")
+                .unwrap_or(&0)
+                > 0
+        );
+        assert!(u.ledger.always["soak_model_tracks_main"].0 > 0);
     }
 }

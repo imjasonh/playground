@@ -8,9 +8,12 @@ use crate::protocol::GuestOp;
 use crate::protocol::GuestResult;
 use crate::protocol::HostReq;
 use crate::protocol::HostResp;
+use crate::protocol::IsolateConfig;
 use crate::protocol::ObjMetaWire;
 use crate::protocol::PutCondWire;
 use crate::protocol::RowOp;
+use crate::soak::soak_isolate_config;
+use crate::soak::Soak;
 use ltx_vfs::engine::EngineError;
 use ltx_vfs::engine::LtxDatabase;
 use ltx_vfs::engine::QueryResult;
@@ -20,6 +23,7 @@ use ltx_vfs::ltx::decode_ltx_segment;
 use ltx_vfs::pagemap::decode_metadata;
 use ltx_vfs::pagemap::BranchRef;
 use ltx_vfs::pagemap::Manifest;
+use ltx_vfs::pagemap::DEFAULT_PREFETCH_MAX_BYTES;
 use ltx_vfs::sequencer::NodeConfig;
 use ltx_vfs::store::CasWriteOutcome;
 use ltx_vfs::store::ObjectMeta;
@@ -47,6 +51,9 @@ pub const WRITE_COMMITS_AFTER_QUIET: &str = "write_commits_after_quiet";
 
 const QUIET_RECOVERY_MS: i64 = 2 * DEFAULT_OP_DEADLINE_MS;
 
+/// Ids that the default workload's write batches draw from.
+const ROW_IDS: usize = 90;
+
 type RowSnapshot = Vec<(i64, i64)>;
 
 /// Per-operation metadata tracked by the harness alongside each Wasm guest execution.
@@ -54,11 +61,15 @@ type RowSnapshot = Vec<(i64, i64)>;
 pub struct OpMeta {
     pub op: GuestOp,
     pub pre_main_rows: Option<Vec<(i64, i64)>>,
+    /// How many of a soak write batch's row ops its commits to `main` have
+    /// applied. Group commit flushes a batch in more than one commit when
+    /// its dirty pages pass the batch size.
+    pub soak_applied: usize,
 }
 
 /// Fault-free read-only view over [`SimR2`] used by the host oracle to run
 /// `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, and row extraction.
-struct R2OracleView {
+pub(crate) struct R2OracleView {
     objects: BTreeMap<String, Vec<u8>>,
     etags: BTreeMap<String, String>,
     modified: BTreeMap<String, i64>,
@@ -71,6 +82,33 @@ impl R2OracleView {
             etags: r2.etags.clone(),
             modified: r2.modified_at_ms.clone(),
         }
+    }
+
+    /// A view of only the objects that opening `bref`'s branch at its head
+    /// reads: the ref, the head manifest, and the manifest's segments.
+    pub(crate) fn for_head(r2: &SimR2, bref: &BranchRef, manifest: &Manifest) -> Self {
+        let mut keys = vec![
+            format!("dst/refs/{}.json", bref.branch),
+            format!("dst/{}", bref.head_manifest),
+        ];
+        keys.extend(manifest.segments.iter().map(|s| format!("dst/{}", s.key)));
+        let mut view = Self {
+            objects: BTreeMap::new(),
+            etags: BTreeMap::new(),
+            modified: BTreeMap::new(),
+        };
+        for key in keys {
+            if let Some(bytes) = r2.objects.get(&key) {
+                view.objects.insert(key.clone(), bytes.clone());
+            }
+            if let Some(etag) = r2.etags.get(&key) {
+                view.etags.insert(key.clone(), etag.clone());
+            }
+            if let Some(ms) = r2.modified_at_ms.get(&key) {
+                view.modified.insert(key, *ms);
+            }
+        }
+        view
     }
 
     fn meta(&self, key: &str, bytes: &[u8]) -> ObjectMeta {
@@ -169,6 +207,8 @@ pub struct LtxVfsTarget {
     pub pre_deploy_rows_on_main: Option<Vec<(i64, i64)>>,
     pub in_quiet: bool,
     pub quiet_write_discharged: bool,
+    /// The soak state, when the target runs at soak scale.
+    pub soak: Option<Soak>,
 }
 
 impl Default for LtxVfsTarget {
@@ -199,14 +239,22 @@ impl LtxVfsTarget {
             pre_deploy_rows_on_main: None,
             in_quiet: false,
             quiet_write_discharged: false,
+            soak: None,
         }
     }
 
-    fn generate_row_ops(&mut self, choices: &mut Choices, count: usize) -> Vec<RowOp> {
+    /// Draws `count` row operations on distinct ids in `1..=id_range`, or
+    /// just past it when ids collide.
+    pub(crate) fn generate_row_ops(
+        &mut self,
+        choices: &mut Choices,
+        count: usize,
+        id_range: usize,
+    ) -> Vec<RowOp> {
         let mut used_ids = BTreeSet::new();
         let mut ops = Vec::with_capacity(count);
         for _ in 0..count {
-            let mut id = (choices.gen_range(90) as i64) + 1;
+            let mut id = (choices.gen_range(id_range) as i64) + 1;
             while used_ids.contains(&id) {
                 id += 1;
             }
@@ -242,6 +290,8 @@ impl LtxVfsTarget {
     fn record_and_verify_ref_commit(
         &mut self,
         ref_key: &str,
+        prev_ref: Option<&[u8]>,
+        meta: &mut OpMeta,
         step: u64,
         ledger: &mut PropertyLedger,
     ) {
@@ -331,6 +381,11 @@ impl LtxVfsTarget {
             if !seg_ok {
                 return;
             }
+        }
+
+        if self.soak.is_some() && bref.branch == "main" {
+            self.soak_verify_main_commit(prev_ref, &bref, &manifest, meta, step, ledger);
+            return;
         }
 
         // Open a fault-free native `LtxDatabase` over `SimR2` and run `PRAGMA integrity_check`
@@ -476,9 +531,11 @@ impl Target for LtxVfsTarget {
         self.last_now_ms = self.last_now_ms.max(now_ms);
 
         // During quiet recovery or initial bootstrap, prioritize committing on `main`.
-        let op = if !self.main_bootstrapped || (self.in_quiet && !self.quiet_write_discharged) {
+        let op = if self.soak.is_some() {
+            self.soak_next_op(choices)
+        } else if !self.main_bootstrapped || (self.in_quiet && !self.quiet_write_discharged) {
             let count = choices.gen_range(5) + 2;
-            let ops = self.generate_row_ops(choices, count);
+            let ops = self.generate_row_ops(choices, count, ROW_IDS);
             GuestOp::GroupWrite {
                 branch: "main".to_string(),
                 ops,
@@ -493,7 +550,7 @@ impl Target for LtxVfsTarget {
                     self.pick_existing_branch(choices)
                 };
                 let count = choices.gen_range(8) + 2;
-                let ops = self.generate_row_ops(choices, count);
+                let ops = self.generate_row_ops(choices, count, ROW_IDS);
                 GuestOp::GroupWrite { branch, ops }
             } else if roll < 62 {
                 // Read + integrity verify, often cycling `PRAGMA ltx_branch` across multiple schemas!
@@ -567,9 +624,11 @@ impl Target for LtxVfsTarget {
                     GuestOp::DeployBranch {
                         source: src,
                         target: "main".to_string(),
+                        // Small chunks interleave writes and crashes with the backfill.
+                        chunk_rows: 15,
                     }
                 } else {
-                    let ops = self.generate_row_ops(choices, 4);
+                    let ops = self.generate_row_ops(choices, 4, ROW_IDS);
                     GuestOp::GroupWrite {
                         branch: "main".to_string(),
                         ops,
@@ -587,7 +646,15 @@ impl Target for LtxVfsTarget {
         let label = op_label(&op);
         let pre_main_rows = self.latest_rows_by_branch.get("main").cloned();
         let bytes = serde_json::to_vec(&op).expect("serialize GuestOp");
-        (bytes, OpMeta { op, pre_main_rows }, label)
+        (
+            bytes,
+            OpMeta {
+                op,
+                pre_main_rows,
+                soak_applied: 0,
+            },
+            label,
+        )
     }
 
     fn on_spawn_active(&mut self, active_metas: &[&Self::OpMeta], ledger: &mut PropertyLedger) {
@@ -603,11 +670,12 @@ impl Target for LtxVfsTarget {
         if active_metas.len() >= 2 {
             ledger.sometimes("concurrent_multi_isolate_ops", true);
         }
+        self.soak_on_spawn(active_metas, ledger);
     }
 
     fn handle_req(
         &mut self,
-        _meta: &mut Self::OpMeta,
+        meta: &mut Self::OpMeta,
         req_bytes: &[u8],
         ctx: &OpCtx<'_>,
         choices: &mut Choices,
@@ -621,8 +689,23 @@ impl Target for LtxVfsTarget {
             HostReq::RegisterIsolate => {
                 self.next_isolate_id += 1;
                 let id = self.next_isolate_id;
+                let config = if self.soak.is_some() {
+                    soak_isolate_config(id)
+                } else {
+                    // A 12-page Tier 1 arena exercises S3-FIFO eviction and xFetch pin safety.
+                    IsolateConfig {
+                        id,
+                        node_id: format!("iso-{id}"),
+                        tier1_frames: 12,
+                        tier2_bytes: 64 * 1024,
+                        prefetch_max_bytes: DEFAULT_PREFETCH_MAX_BYTES,
+                        lease_ttl_ms: 4_000,
+                        retries: 0,
+                        max_read_bytes: 0,
+                    }
+                };
                 (
-                    HostResp::IsolateId(id),
+                    HostResp::Isolate(config),
                     format!("register_isolate(iso-{id})"),
                 )
             }
@@ -667,6 +750,12 @@ impl Target for LtxVfsTarget {
                     PutCondWire::IfMatch(e) => PutPrecondition::IfMatch(e),
                 };
                 let prev_etag = self.r2.etags.get(&key).cloned();
+                let is_ref = key.starts_with("dst/refs/") && key.ends_with(".json");
+                let prev_ref = if is_ref && self.soak.is_some() {
+                    self.r2.objects.get(&key).cloned()
+                } else {
+                    None
+                };
                 let effective_now = now_ms.max(self.last_now_ms);
                 let out = self.r2.put_conditional(
                     &key,
@@ -682,8 +771,14 @@ impl Target for LtxVfsTarget {
                 // conditional write durably committed to R2 and must be verified immediately!
                 if new_etag != prev_etag {
                     mutated = true;
-                    if key.starts_with("dst/refs/") && key.ends_with(".json") {
-                        self.record_and_verify_ref_commit(&key, ctx.step, ledger);
+                    if is_ref {
+                        self.record_and_verify_ref_commit(
+                            &key,
+                            prev_ref.as_deref(),
+                            meta,
+                            ctx.step,
+                            ledger,
+                        );
                     }
                 }
 
@@ -745,6 +840,7 @@ impl Target for LtxVfsTarget {
     ) -> String {
         let res: GuestResult =
             serde_json::from_slice(result_bytes).expect("valid GuestResult JSON");
+        self.soak_on_complete(&meta.op, matches!(res, GuestResult::Rejected { .. }));
         match res {
             GuestResult::WriteCommitted {
                 branch,
@@ -771,6 +867,7 @@ impl Target for LtxVfsTarget {
                     },
                 );
                 ledger.sometimes("write_committed", true);
+                self.soak_check_ack(meta, ctx.step, ledger);
                 if coalesced_pages > 0 {
                     ledger.sometimes("group_commit_coalesced", true);
                 }
@@ -1051,7 +1148,7 @@ fn op_label(op: &GuestOp) -> String {
             branch,
             category_b_shadow,
         } => format!("prep_ddl({branch}, cat_b={category_b_shadow})"),
-        GuestOp::DeployBranch { source, target } => format!("deploy({source}->{target})"),
+        GuestOp::DeployBranch { source, target, .. } => format!("deploy({source}->{target})"),
         GuestOp::RevertDeploy { target } => format!("revert({target})"),
         GuestOp::CompactAndGc { branch, run_gc } => format!("maint({branch}, gc={run_gc})"),
     }
