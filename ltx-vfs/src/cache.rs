@@ -82,20 +82,21 @@ impl Drop for AlignedFrameBuf {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueueTag {
-    Free,
-    Small,
-    Main,
-}
-
 struct FrameSlot {
     buf: AlignedFrameBuf,
     key: Option<FrameKey>,
-    page_kind: PageKind,
     freq: AtomicU32,
     borrow_count: AtomicU32,
-    queue: QueueTag,
+}
+
+impl FrameSlot {
+    /// Counts a hit, saturating at 3 as S3-FIFO does.
+    fn bump_freq(&self) {
+        let cur = self.freq.load(Ordering::Relaxed);
+        if cur < 3 {
+            self.freq.store(cur + 1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Fixed-capacity Tier 1 RAM arena managed by S3-FIFO with two-tier B-tree priority
@@ -131,10 +132,8 @@ impl Tier1Arena {
             slots.push(FrameSlot {
                 buf,
                 key: None,
-                page_kind: PageKind::Leaf,
                 freq: AtomicU32::new(0),
                 borrow_count: AtomicU32::new(0),
-                queue: QueueTag::Free,
             });
         }
         let small_target = (cap / 10).max(1);
@@ -178,10 +177,7 @@ impl Tier1Arena {
     pub fn get_copy(&self, key: &FrameKey) -> Option<&[u8]> {
         let &slot_idx = self.index.get(key)?;
         let slot = &self.slots[slot_idx];
-        let cur = slot.freq.load(Ordering::Relaxed);
-        if cur < 3 {
-            slot.freq.store(cur + 1, Ordering::Relaxed);
-        }
+        slot.bump_freq();
         Some(slot.buf.as_slice())
     }
 
@@ -190,10 +186,7 @@ impl Tier1Arena {
     pub fn fetch_zero_copy(&mut self, key: &FrameKey) -> Option<*const u8> {
         let &slot_idx = self.index.get(key)?;
         let slot = &self.slots[slot_idx];
-        let cur = slot.freq.load(Ordering::Relaxed);
-        if cur < 3 {
-            slot.freq.store(cur + 1, Ordering::Relaxed);
-        }
+        slot.bump_freq();
         slot.borrow_count.fetch_add(1, Ordering::AcqRel);
         self.total_borrows += 1;
         Some(slot.buf.as_ptr())
@@ -226,11 +219,7 @@ impl Tier1Arena {
     pub fn insert(&mut self, key: FrameKey, page_kind: PageKind, data: &[u8]) -> bool {
         assert_eq!(data.len(), self.page_size);
         if let Some(&existing_idx) = self.index.get(&key) {
-            let slot = &self.slots[existing_idx];
-            let cur = slot.freq.load(Ordering::Relaxed);
-            if cur < 3 {
-                slot.freq.store(cur + 1, Ordering::Relaxed);
-            }
+            self.slots[existing_idx].bump_freq();
             return true;
         }
 
@@ -239,12 +228,7 @@ impl Tier1Arena {
             return false;
         };
 
-        let initial_freq = if page_kind.is_high_priority() { 2 } else { 0 };
-        let target_queue = if in_ghost || page_kind.is_high_priority() {
-            QueueTag::Main
-        } else {
-            QueueTag::Small
-        };
+        let high_priority = page_kind.is_high_priority();
 
         let slot = &mut self.slots[slot_idx];
         assert_eq!(
@@ -254,15 +238,14 @@ impl Tier1Arena {
         );
         slot.buf.copy_from(data);
         slot.key = Some(key.clone());
-        slot.page_kind = page_kind;
-        slot.freq.store(initial_freq, Ordering::Relaxed);
-        slot.queue = target_queue;
+        slot.freq
+            .store(if high_priority { 2 } else { 0 }, Ordering::Relaxed);
 
         self.index.insert(key, slot_idx);
-        match target_queue {
-            QueueTag::Small => self.small_q.push_back(slot_idx),
-            QueueTag::Main => self.main_q.push_back(slot_idx),
-            QueueTag::Free => unreachable!(),
+        if in_ghost || high_priority {
+            self.main_q.push_back(slot_idx);
+        } else {
+            self.small_q.push_back(slot_idx);
         }
         true
     }
@@ -286,14 +269,12 @@ impl Tier1Arena {
                     let borrowed = self.slots[idx].borrow_count.load(Ordering::Acquire) > 0;
                     let freq = self.slots[idx].freq.load(Ordering::Relaxed);
                     if borrowed {
-                        // Never evict an xFetch-pinned slot; rotate into Main safely.
-                        self.slots[idx].queue = QueueTag::Main;
+                        // Never evict an xFetch-pinned slot.
                         self.main_q.push_back(idx);
                         continue;
                     }
                     if freq > 0 {
                         self.slots[idx].freq.store(freq - 1, Ordering::Relaxed);
-                        self.slots[idx].queue = QueueTag::Main;
                         self.main_q.push_back(idx);
                         continue;
                     }
@@ -301,7 +282,6 @@ impl Tier1Arena {
                         self.index.remove(&old_key);
                         self.record_ghost(old_key);
                     }
-                    self.slots[idx].queue = QueueTag::Free;
                     self.evictions += 1;
                     return Some(idx);
                 }
@@ -322,7 +302,6 @@ impl Tier1Arena {
                 if let Some(old_key) = self.slots[idx].key.take() {
                     self.index.remove(&old_key);
                 }
-                self.slots[idx].queue = QueueTag::Free;
                 self.evictions += 1;
                 return Some(idx);
             }
