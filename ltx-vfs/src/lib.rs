@@ -16,3 +16,5 @@ pub mod sql_ext;
 pub mod store;
 pub mod vfs;
 mod wasm_libc;
+#[cfg(feature = "workers")]
+pub mod workers;
