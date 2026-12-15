@@ -1,6 +1,7 @@
 //! Wire protocol shared between `ltx-vfs`'s `uatu` harness and its
 //! `wasm32-unknown-unknown` guest (`sqlite3.c` + `ltx-vfs`).
 
+use ltx_vfs::engine::SessionState;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -48,6 +49,9 @@ pub enum GuestOp {
     RevertDeploy { target: String },
     /// Run non-destructive leveled compaction on `branch` and optional mark-and-sweep GC.
     CompactAndGc { branch: String, run_gc: bool },
+    /// Run `sql` as one client request, the way the HTTP server and the Worker do: against
+    /// `branch`, with `execute_standalone_async`, so that no state is meant to survive it.
+    Request { branch: String, sql: String },
 }
 
 /// Result returned by a completed [`GuestOp`].
@@ -96,6 +100,20 @@ pub enum GuestResult {
         compacted: bool,
         expired_branches: Vec<String>,
         deleted_segments: usize,
+    },
+    /// A [`GuestOp::Request`] ran. `error` is the engine error's text when it failed.
+    /// `before` was read just ahead of the request and `session` straight after it, with
+    /// nothing else run on the connection in between. `rows` and `tip_txid` come from a
+    /// read of `orders` that followed.
+    RequestDone {
+        branch: String,
+        error: Option<String>,
+        changes: u64,
+        before: SessionState,
+        session: SessionState,
+        tip_txid: u64,
+        rows: Option<Vec<(i64, i64)>>,
+        active_borrows: usize,
     },
     Rejected {
         reason: String,

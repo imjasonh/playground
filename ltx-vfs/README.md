@@ -316,6 +316,8 @@ To run the deterministic multi-isolate Wasm simulation and fault-injection explo
 bash .github/scripts/test-uatu-app.sh ltx-vfs
 ```
 
+The harness also sends client requests the way the HTTP server runs them: a few statements of plain SQL, with transaction control, `SAVEPOINT`, errors, `ATTACH`, temp tables, and pragma changes, on the server's one shared connection. After each request it checks that the connection is outside a transaction, has nothing attached, holds no temp objects, and has its pragmas back at the values a new connection has. It then reads on the same connection and checks that the rows match a snapshot that a commit made durable. Acknowledged changes must also be in object storage. To make the harness catch another kind of leaked state, add it to `SessionState` in `src/engine.rs`.
+
 ## Fuzzing and soak testing
 
 Three test suites go past the unit and integration tests: coverage-guided fuzzing of the decoders, a differential suite for schema deploys, and a deterministic simulation soak at production scale. CI runs only the differential suite with `cargo test`; run the other two by hand after a change to the code they cover.

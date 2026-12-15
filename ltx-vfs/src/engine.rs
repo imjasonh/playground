@@ -143,6 +143,33 @@ pub struct QueryResult {
     pub active_branch: String,
 }
 
+/// The connection pragmas that [`SessionState`] reports, with the value each has when a
+/// connection opens. Each one changes how later statements behave, so a request that sets one
+/// would change the next request's results.
+const SESSION_PRAGMA_DEFAULTS: [(&str, i64); 7] = [
+    ("foreign_keys", 1),
+    ("recursive_triggers", 0),
+    ("ignore_check_constraints", 0),
+    ("query_only", 0),
+    ("writable_schema", 0),
+    ("defer_foreign_keys", 0),
+    ("read_uncommitted", 0),
+];
+
+/// What a connection carries from one request to the next. See
+/// [`LtxDatabase::session_state`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    /// A transaction or savepoint is open.
+    pub in_transaction: bool,
+    /// The schema names of attached databases, other than `main` and `temp`.
+    pub attached: Vec<String>,
+    /// Tables, indexes, views, and triggers in the `temp` schema.
+    pub temp_objects: u64,
+    /// The value of each pragma in `SESSION_PRAGMA_DEFAULTS`.
+    pub pragmas: Vec<(String, i64)>,
+}
+
 /// Outcome of a group-committed batch of write transactions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupCommitResult {
@@ -697,6 +724,56 @@ impl LtxDatabase {
         }
     }
 
+    /// Reports what a finished request left behind on the connection. Requests don't share a
+    /// session, so a connection that is mid-transaction, holds an `ATTACH`ed database or a
+    /// temp table, or has a changed pragma would hand that state to whoever sends the next
+    /// request.
+    pub fn session_state(&mut self) -> Result<SessionState, EngineError> {
+        let Some(conn) = &self.conn else {
+            return Ok(SessionState::default());
+        };
+        let db = conn.db;
+        let in_transaction = !sqlite_in_autocommit(db);
+        let query = |sql: &str| {
+            exec_raw_step_multi(db, sql)
+                .map(|r| r.rows)
+                .map_err(|(code, message)| EngineError::Sqlite { code, message })
+        };
+        let attached = query("PRAGMA database_list;")?
+            .into_iter()
+            .filter_map(|row| match row.get(1) {
+                Some(SqlValue::Text(name)) if name != "main" && name != "temp" => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let temp_objects = match query("SELECT count(*) FROM sqlite_temp_schema;")?
+            .first()
+            .and_then(|r| r.first())
+        {
+            Some(SqlValue::Integer(n)) => u64::try_from(*n).unwrap_or(0),
+            _ => 0,
+        };
+        let mut pragmas = Vec::with_capacity(SESSION_PRAGMA_DEFAULTS.len());
+        for (name, _) in SESSION_PRAGMA_DEFAULTS {
+            let value = match query(&format!("PRAGMA {name};"))?
+                .first()
+                .and_then(|r| r.first())
+            {
+                Some(SqlValue::Integer(n)) => *n,
+                _ => 0,
+            };
+            pragmas.push((name.to_string(), value));
+        }
+        Ok(SessionState {
+            in_transaction,
+            attached,
+            temp_objects,
+            pragmas,
+        })
+    }
+
     /// Runs [`execute_async`](Self::execute_async) for a request that must stand alone, as
     /// each query of the HTTP protocol does. A request that leaves a transaction open, such
     /// as `BEGIN; INSERT ...` with no `COMMIT`, is rolled back and fails, so that the next
@@ -711,22 +788,80 @@ impl LtxDatabase {
     ) -> Result<QueryResult, EngineError> {
         let result = self
             .execute_async(store, target_branch, min_txid, sql, now_ms)
-            .await?;
-        let Some(conn) = &self.conn else {
-            return Ok(result);
-        };
-        if sqlite_in_autocommit(conn.db) {
-            return Ok(result);
+            .await;
+        let left_transaction_open = self.reset_session();
+        match result {
+            Err(e) => Err(e),
+            Ok(_) if left_transaction_open => Err(EngineError::InvalidArgument(
+                "the request ended inside a transaction; end it with COMMIT or ROLLBACK"
+                    .to_string(),
+            )),
+            Ok(r) => Ok(r),
         }
-        let _ = exec_raw_step_multi(conn.db, "ROLLBACK;");
-        self.ctx
-            .lock()
-            .expect("SharedVfsContext mutex")
-            .statement_staging
-            .clear();
-        Err(EngineError::InvalidArgument(
-            "the request ended inside a transaction; end it with COMMIT or ROLLBACK".to_string(),
-        ))
+    }
+
+    /// Returns the connection to the state it had when it opened, so that the next request
+    /// starts clean: rolls back an open transaction, detaches `ATTACH`ed databases, drops
+    /// temp objects, and restores the pragmas a client can change. Returns whether a
+    /// transaction was open. A connection that can't be restored is closed, and the next
+    /// request opens a new one.
+    fn reset_session(&mut self) -> bool {
+        let Some(conn) = &self.conn else {
+            return false;
+        };
+        let db = conn.db;
+        let was_in_transaction = !sqlite_in_autocommit(db);
+        if was_in_transaction {
+            let _ = exec_raw_step_multi(db, "ROLLBACK;");
+            self.ctx
+                .lock()
+                .expect("SharedVfsContext mutex")
+                .statement_staging
+                .clear();
+        }
+        if self.restore_session_defaults().is_err() {
+            self.conn.take();
+            self.synced_manifest = None;
+        }
+        was_in_transaction
+    }
+
+    fn restore_session_defaults(&mut self) -> Result<(), EngineError> {
+        let state = self.session_state()?;
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        let db = conn.db;
+        let run = |sql: &str| {
+            exec_raw_step_multi(db, sql)
+                .map(|r| r.rows)
+                .map_err(|(code, message)| EngineError::Sqlite { code, message })
+        };
+        for name in &state.attached {
+            run(&format!("DETACH DATABASE {};", quote_ident(name)))?;
+        }
+        if state.temp_objects > 0 {
+            for kind in ["view", "trigger", "index", "table"] {
+                let names = run(&format!(
+                    "SELECT name FROM sqlite_temp_schema WHERE type = '{kind}' AND sql IS NOT NULL;"
+                ))?;
+                for row in names {
+                    if let Some(SqlValue::Text(name)) = row.first() {
+                        let _ = run(&format!(
+                            "DROP {} IF EXISTS temp.{};",
+                            kind.to_ascii_uppercase(),
+                            quote_ident(name)
+                        ));
+                    }
+                }
+            }
+        }
+        if state.pragmas != SESSION_PRAGMA_DEFAULTS.map(|(n, v)| (n.to_string(), v)) {
+            for (name, value) in SESSION_PRAGMA_DEFAULTS {
+                run(&format!("PRAGMA {name} = {value};"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Executes SQL synchronously against the attached [`SyncObjectStore`].

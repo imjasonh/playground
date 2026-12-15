@@ -136,6 +136,29 @@ mod tests {
                 > 0,
             "expected zero-copy xFetch hits inside Wasm guest"
         );
+        for property in [
+            "request_ends_outside_transaction",
+            "request_leaves_no_attached_databases",
+            "request_leaves_no_temp_objects",
+            "request_leaves_pragmas_unchanged",
+            "request_read_matches_linearizable_snapshot",
+            "acked_request_durable_in_r2",
+        ] {
+            assert!(
+                report.ledger.always.get(property).is_some_and(|c| c.0 > 0),
+                "expected client requests to check {property}"
+            );
+        }
+        for point in [
+            "request_committed_changes",
+            "request_rolled_back_open_transaction",
+            "request_failed",
+        ] {
+            assert!(
+                *report.ledger.sometimes.get(point).unwrap_or(&0) > 0,
+                "expected client requests to reach {point}"
+            );
+        }
         let quiet_writes = &report.ledger.eventually[WRITE_COMMITS_AFTER_QUIET];
         assert_eq!(quiet_writes.opened, cfg.branches as u64);
         assert_eq!(quiet_writes.discharged, cfg.branches as u64);

@@ -555,6 +555,63 @@ async fn run_op(op: GuestOp) -> GuestResult {
                 Err(e) => rejected(&db, e),
             }
         }
+        GuestOp::Request { branch, sql } => {
+            let step = async {
+                // A first request on an isolate has no connection to read yet.
+                db.execute_async(&store, Some(&branch), None, "SELECT 1;", now_ms)
+                    .await?;
+                let before = db.session_state()?;
+                let outcome = db
+                    .execute_standalone_async(&store, Some(&branch), None, &sql, now_ms)
+                    .await;
+                let (error, changes) = match &outcome {
+                    Ok(qr) => (None, qr.changes),
+                    Err(e) => (Some(e.to_string()), 0),
+                };
+                let session = db.session_state()?;
+                // This read runs on the connection the request left, so rows from a
+                // transaction that it left open would show up here.
+                let read = db
+                    .execute_async(
+                        &store,
+                        Some(&branch),
+                        None,
+                        "SELECT id, amount FROM orders ORDER BY id ASC;",
+                        now_ms,
+                    )
+                    .await;
+                let (tip_txid, rows) = match read {
+                    Ok(qr) => {
+                        let rows = qr
+                            .rows
+                            .iter()
+                            .filter_map(|r| match (r.first(), r.get(1)) {
+                                (Some(SqlValue::Integer(id)), Some(SqlValue::Integer(amt))) => {
+                                    Some((*id, *amt))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        (qr.tip_txid, Some(rows))
+                    }
+                    Err(_) => (0, None),
+                };
+                Ok::<GuestResult, EngineError>(GuestResult::RequestDone {
+                    branch,
+                    error,
+                    changes,
+                    before,
+                    session,
+                    tip_txid,
+                    rows,
+                    active_borrows: db.active_xfetch_borrows(),
+                })
+            };
+            match step.await {
+                Ok(ok) => ok,
+                Err(e) => rejected(&db, e),
+            }
+        }
         GuestOp::CreateBranch {
             name,
             parent,

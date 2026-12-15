@@ -327,6 +327,48 @@ async fn a_request_that_leaves_a_transaction_open_is_rolled_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_cannot_change_the_session_of_the_next_one() {
+    let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
+    let created = sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
+
+    sql(&node.url, "PRAGMA query_only = 1", &[]).await.ok();
+    sql(&node.url, "PRAGMA foreign_keys = 0", &[]).await.ok();
+    sql(&node.url, "ATTACH DATABASE ':memory:' AS scratch", &[])
+        .await
+        .ok();
+    sql(&node.url, "CREATE TEMP TABLE scratch_t(x)", &[])
+        .await
+        .ok();
+
+    let write = sql(&node.url, "INSERT INTO t VALUES (1)", &[]).await.ok();
+    assert_eq!(write.txid, created.txid + 1);
+
+    let state = sql(
+        &node.url,
+        "SELECT (SELECT count(*) FROM pragma_database_list WHERE name = 'scratch'), \
+         (SELECT count(*) FROM sqlite_temp_schema), \
+         (SELECT foreign_keys FROM pragma_foreign_keys)",
+        &[],
+    )
+    .await
+    .ok();
+    assert_eq!(
+        values(&state),
+        vec![vec![
+            SqlValue::Integer(0),
+            SqlValue::Integer(0),
+            SqlValue::Integer(1)
+        ]]
+    );
+
+    let failed_in_transaction =
+        sql(&node.url, "BEGIN; INSERT INTO t VALUES (2); SELEC 1", &[]).await;
+    assert_eq!(failed_in_transaction.status, 400);
+    let rows = sql(&node.url, "SELECT v FROM t", &[]).await.ok();
+    assert_eq!(values(&rows), vec![vec![SqlValue::Integer(1)]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_check_reports_the_node() {
     let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
     let url = format!("{}{HEALTH_PATH}", node.url);

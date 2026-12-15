@@ -275,6 +275,112 @@ impl LtxVfsTarget {
         ops
     }
 
+    /// Draws one client request: a few statements, mixing row changes with transaction
+    /// control, errors, and changes to the connection's session. What a request leaves on
+    /// the connection is the property under test, so those come up as often as plain SQL.
+    fn request_op(&mut self, choices: &mut Choices) -> GuestOp {
+        let branch = if choices.chance(750, 1000) {
+            "main".to_string()
+        } else {
+            self.pick_existing_branch(choices)
+        };
+        if choices.chance(500, 1000) {
+            return GuestOp::Request {
+                branch,
+                sql: self.transaction_request(choices),
+            };
+        }
+        let count = choices.gen_range(6) + 1;
+        let mut statements = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = (choices.gen_range(ROW_IDS) as i64) + 1;
+            let amount = (choices.gen_range(10_000) as i64) + 10;
+            let flag = u8::from(choices.chance(500, 1000));
+            let statement = match choices.gen_range(26) {
+                0 => "BEGIN;".to_string(),
+                1 => "BEGIN IMMEDIATE;".to_string(),
+                2 => "BEGIN EXCLUSIVE;".to_string(),
+                3 => "COMMIT;".to_string(),
+                4 => "END TRANSACTION;".to_string(),
+                5 => "ROLLBACK;".to_string(),
+                6 => "SAVEPOINT sp;".to_string(),
+                7 => "RELEASE sp;".to_string(),
+                8 => "ROLLBACK TO sp;".to_string(),
+                9 | 10 => {
+                    format!("INSERT OR REPLACE INTO orders(id, amount) VALUES ({id}, {amount});")
+                }
+                11 => format!("INSERT INTO orders(id, amount) VALUES ({id}, {amount});"),
+                12 => format!("DELETE FROM orders WHERE id = {id};"),
+                13 => format!("UPDATE orders SET amount = amount + 1 WHERE id = {id};"),
+                14 => format!("SELECT id, amount FROM orders WHERE id = {id};"),
+                15 => "SELEC 1;".to_string(),
+                16 => "INSERT INTO missing_table VALUES (1);".to_string(),
+                17 => "ATTACH DATABASE ':memory:' AS scratch;".to_string(),
+                18 => "DETACH DATABASE scratch;".to_string(),
+                19 => "CREATE TEMP TABLE scratch_t (x);".to_string(),
+                20 => format!("PRAGMA foreign_keys = {flag};"),
+                21 => format!("PRAGMA query_only = {flag};"),
+                22 => format!("PRAGMA recursive_triggers = {flag};"),
+                23 => format!("PRAGMA ignore_check_constraints = {flag};"),
+                24 => format!("PRAGMA defer_foreign_keys = {flag};"),
+                _ => format!(
+                    "PRAGMA ltx_branch = '{}';",
+                    self.pick_existing_branch(choices)
+                ),
+            };
+            statements.push(statement);
+        }
+        GuestOp::Request {
+            branch,
+            sql: statements.join(" "),
+        }
+    }
+
+    /// Draws a request that is mostly valid: an optional `BEGIN`, some row changes, and an end
+    /// that commits, rolls back, or is missing. Plain SQL errors abort a request before it
+    /// writes, so soup alone rarely reaches a commit.
+    fn transaction_request(&mut self, choices: &mut Choices) -> String {
+        let mut statements = Vec::new();
+        let explicit = choices.chance(700, 1000);
+        if explicit {
+            statements.push(
+                ["BEGIN;", "BEGIN IMMEDIATE;", "BEGIN EXCLUSIVE;"][choices.gen_range(3)]
+                    .to_string(),
+            );
+        }
+        for _ in 0..choices.gen_range(3) + 1 {
+            let id = (choices.gen_range(ROW_IDS) as i64) + 1;
+            let amount = (choices.gen_range(10_000) as i64) + 10;
+            statements.push(match choices.gen_range(4) {
+                0 => format!("INSERT OR REPLACE INTO orders(id, amount) VALUES ({id}, {amount});"),
+                1 => format!("UPDATE orders SET amount = amount + 1 WHERE id = {id};"),
+                2 => format!("DELETE FROM orders WHERE id = {id};"),
+                _ => format!("SELECT id, amount FROM orders WHERE id = {id};"),
+            });
+            if choices.chance(150, 1000) {
+                statements.push(
+                    [
+                        "ATTACH DATABASE ':memory:' AS scratch;",
+                        "CREATE TEMP TABLE scratch_t (x);",
+                        "PRAGMA query_only = 1;",
+                        "PRAGMA foreign_keys = 0;",
+                        "PRAGMA ignore_check_constraints = 1;",
+                    ][choices.gen_range(5)]
+                    .to_string(),
+                );
+            }
+        }
+        if explicit {
+            match choices.gen_range(10) {
+                0..=4 => statements.push("COMMIT;".to_string()),
+                5 | 6 => statements.push("END;".to_string()),
+                7 => statements.push("ROLLBACK;".to_string()),
+                _ => {}
+            }
+        }
+        statements.join(" ")
+    }
+
     fn pick_existing_branch(&self, choices: &mut Choices) -> String {
         let list: Vec<&String> = self.known_branches.iter().collect();
         if list.is_empty() {
@@ -540,6 +646,8 @@ impl Target for LtxVfsTarget {
                 branch: "main".to_string(),
                 ops,
             }
+        } else if choices.chance(200, 1000) {
+            self.request_op(choices)
         } else {
             let roll = choices.gen_range(100);
             if roll < 34 {
@@ -880,6 +988,113 @@ impl Target for LtxVfsTarget {
                 }
                 format!("write_ok({branch}, txid={tip_txid}, coalesced={coalesced_pages})")
             }
+            GuestResult::RequestDone {
+                branch,
+                error,
+                changes,
+                before,
+                session,
+                tip_txid,
+                rows,
+                active_borrows,
+            } => {
+                ledger.always(
+                    "zero_xfetch_borrow_leaks",
+                    active_borrows == 0,
+                    ctx.step,
+                    || format!("leaked {active_borrows} xFetch borrows after RequestDone"),
+                );
+                // Requests don't share a session, so whatever one leaves on the connection
+                // reaches the next request, which may come from another client.
+                ledger.always(
+                    "request_ends_outside_transaction",
+                    !session.in_transaction,
+                    ctx.step,
+                    || {
+                        format!(
+                            "a request on '{branch}' left its transaction open (error: {error:?})"
+                        )
+                    },
+                );
+                ledger.always(
+                    "request_leaves_no_attached_databases",
+                    session.attached.is_empty(),
+                    ctx.step,
+                    || {
+                        format!(
+                            "a request on '{branch}' left {:?} attached (error: {error:?})",
+                            session.attached
+                        )
+                    },
+                );
+                ledger.always(
+                    "request_leaves_no_temp_objects",
+                    session.temp_objects == 0,
+                    ctx.step,
+                    || {
+                        format!(
+                            "a request on '{branch}' left {} temp objects (error: {error:?})",
+                            session.temp_objects
+                        )
+                    },
+                );
+                ledger.always(
+                    "request_leaves_pragmas_unchanged",
+                    session.pragmas == before.pragmas,
+                    ctx.step,
+                    || {
+                        format!(
+                            "a request on '{branch}' changed connection pragmas from {:?} to {:?}",
+                            before.pragmas, session.pragmas
+                        )
+                    },
+                );
+                // The read that followed ran on the connection as the request left it, so
+                // rows that no commit made durable would not match a recorded snapshot.
+                if let (true, Some(rows)) = (tip_txid > 0, &rows) {
+                    let matches_known = self
+                        .valid_snapshots_by_branch_txid
+                        .get(&(branch.clone(), tip_txid))
+                        .is_some_and(|snaps| snaps.contains(rows));
+                    ledger.always(
+                        "request_read_matches_linearizable_snapshot",
+                        matches_known,
+                        ctx.step,
+                        || {
+                            format!(
+                                "the read after a request on '{branch}' at txid={tip_txid} returned {} rows that no commit made durable: {:?}",
+                                rows.len(),
+                                &rows[..rows.len().min(5)]
+                            )
+                        },
+                    );
+                }
+                if error.is_none() && changes > 0 {
+                    let durable_tip = self.tip_by_branch.get(&branch).copied().unwrap_or(0);
+                    ledger.always(
+                        "acked_request_durable_in_r2",
+                        durable_tip >= tip_txid && tip_txid > 0,
+                        ctx.step,
+                        || {
+                            format!(
+                                "a request on '{branch}' acked {changes} changes at txid={tip_txid} but R2's durable tip is {durable_tip}"
+                            )
+                        },
+                    );
+                    ledger.sometimes("request_committed_changes", true);
+                }
+                match &error {
+                    Some(e) if e.contains("ended inside a transaction") => {
+                        ledger.sometimes("request_rolled_back_open_transaction", true);
+                    }
+                    Some(_) => ledger.sometimes("request_failed", true),
+                    None => {}
+                }
+                match error {
+                    Some(e) => format!("request_err({branch}, {e})"),
+                    None => format!("request_ok({branch}, changes={changes}, txid={tip_txid})"),
+                }
+            }
             GuestResult::ReadSnapshot {
                 branch,
                 tip_txid,
@@ -1150,6 +1365,7 @@ fn op_label(op: &GuestOp) -> String {
         } => format!("prep_ddl({branch}, cat_b={category_b_shadow})"),
         GuestOp::DeployBranch { source, target, .. } => format!("deploy({source}->{target})"),
         GuestOp::RevertDeploy { target } => format!("revert({target})"),
+        GuestOp::Request { branch, sql } => format!("request({branch}, {} bytes)", sql.len()),
         GuestOp::CompactAndGc { branch, run_gc } => format!("maint({branch}, gc={run_gc})"),
     }
 }
