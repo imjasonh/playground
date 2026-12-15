@@ -207,8 +207,9 @@ fn calls_writing_ltx_function(tokens: &[Token<'_>]) -> bool {
     tokens.windows(2).any(|pair| {
         let is_call = pair[1] == Token::Punct('(');
         let writes = pair[0].name().is_some_and(|n| {
-            n.len() >= 4
-                && n[..4].eq_ignore_ascii_case("ltx_")
+            n.as_bytes()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"ltx_"))
                 && !n.eq_ignore_ascii_case(READ_ONLY_LTX_FUNCTION)
         });
         is_call && writes
@@ -290,5 +291,12 @@ mod tests {
         ] {
             assert!(!is_read_only(sql), "{sql:?} should be a write");
         }
+    }
+
+    #[test]
+    fn names_with_multibyte_characters_do_not_panic() {
+        assert!(is_read_only("SELECT aéé(1)"));
+        assert!(is_read_only("SELECT \"ltxé\"(1)"));
+        assert!(!is_read_only("SELECT ltx_é(1)"));
     }
 }
