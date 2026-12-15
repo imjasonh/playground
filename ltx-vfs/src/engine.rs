@@ -1506,7 +1506,7 @@ impl LtxDatabase {
             manifest.page_size,
             true,
         )?;
-        let sql = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_ltx_%' ORDER BY rowid;";
+        let sql = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_ltx\\_%' ESCAPE '\\' ORDER BY rowid;";
         let res = self
             .run_hydrating_internal_sql(store, ro_conn.db, sql, now_ms)
             .await;
