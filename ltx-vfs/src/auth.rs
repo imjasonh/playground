@@ -8,9 +8,11 @@
 //! When the `cloud` feature is enabled, this module provides:
 //! - [`GcsAdcAuth`]: Google Application Default Credentials (env bearer token,
 //!   `GOOGLE_APPLICATION_CREDENTIALS` or gcloud `authorized_user` /
-//!   `service_account` RS256 JWT, and GCE/Cloud Run metadata server).
+//!   `service_account` RS256 JWT / `external_account` Workload Identity
+//!   Federation, and GCE/Cloud Run metadata server).
 //! - [`S3SigV4Auth`]: AWS Signature Version 4 signing over any
-//!   [`S3CredentialProvider`] (including [`EnvS3CredentialProvider`]).
+//!   [`S3CredentialProvider`], by default the AWS SDK chain from
+//!   [`default_s3_credential_provider`].
 
 #[cfg(feature = "cloud")]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -592,6 +594,8 @@ mod cloud_auth {
             #[serde(default)]
             token_uri: Option<String>,
         },
+        #[serde(rename = "external_account")]
+        ExternalAccount(Box<super::gcp_external::ExternalAccount>),
     }
 
     /// Reads a pre-minted OAuth2 access token from `GOOGLE_OAUTH_ACCESS_TOKEN`.
@@ -618,8 +622,9 @@ mod cloud_auth {
         }
     }
 
-    /// Exchanges Google ADC JSON (`authorized_user` or `service_account`) for a
-    /// short-lived OAuth2 access token.
+    /// Exchanges Google ADC JSON (`authorized_user`, `service_account`, or
+    /// Workload Identity Federation `external_account` with a file or URL
+    /// credential source) for a short-lived OAuth2 access token.
     pub struct AdcJsonTokenProvider {
         source: AdcSource,
     }
@@ -726,6 +731,9 @@ mod cloud_auth {
                         ],
                         now_secs,
                     )
+                }
+                AdcJson::ExternalAccount(account) => {
+                    account.access_token(GCS_STORAGE_SCOPE, now_secs)
                 }
             }
         }
@@ -888,7 +896,8 @@ mod cloud_auth {
     /// 1. `GOOGLE_OAUTH_ACCESS_TOKEN` environment variable.
     /// 2. `GOOGLE_APPLICATION_CREDENTIALS` or
     ///    `$HOME/.config/gcloud/application_default_credentials.json`
-    ///    (`authorized_user` refresh token or `service_account` RS256 JWT).
+    ///    (`authorized_user` refresh token, `service_account` RS256 JWT, or
+    ///    `external_account` token exchange).
     /// 3. GCE / Cloud Run metadata server (`GCE_METADATA_HOST` or
     ///    `metadata.google.internal`).
     pub struct GcsAdcAuth {
@@ -1183,6 +1192,10 @@ mod cloud_auth {
 
 #[cfg(feature = "cloud")]
 mod aws;
+#[cfg(feature = "cloud")]
+mod gcp_external;
+#[cfg(feature = "cloud")]
+mod http;
 
 #[cfg(feature = "cloud")]
 pub use aws::default_s3_credential_provider;

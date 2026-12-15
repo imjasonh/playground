@@ -1104,6 +1104,38 @@ mod tests {
     }
 
     #[test]
+    fn gcs_object_store_with_workload_identity_federation_runs_full_sqlite_roundtrip() {
+        let server = test_http::fake_gcs("gcs-wif-tok");
+        let sts = test_http::spawn(|req| {
+            assert_eq!(
+                req.form().get("subject_token").map(String::as_str),
+                Some("oidc-subject")
+            );
+            test_http::MockResponse::json(serde_json::json!({
+                "access_token": "gcs-wif-tok",
+                "expires_in": 3600,
+            }))
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let subject = dir.path().join("subject");
+        std::fs::write(&subject, "oidc-subject").expect("write subject token");
+        let adc_json = serde_json::json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/k",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": format!("{}/v1/token", sts.url),
+            "credential_source": { "file": subject.to_str().expect("utf8") },
+        })
+        .to_string();
+        let auth: Arc<dyn AuthProvider> = Arc::new(GcsAdcAuth::from_adc_json(adc_json));
+        let store = GcsObjectStore::new(
+            GcsConfig::new("test-bucket", "tenant-wif").with_endpoint(&server.url),
+            auth,
+        );
+        test_http::exercise_sync_store(Arc::new(store));
+    }
+
+    #[test]
     fn s3_object_store_with_sigv4_runs_full_sqlite_roundtrip() {
         let server = test_http::fake_s3("AKIA_TEST");
         let auth: Arc<dyn AuthProvider> = Arc::new(S3SigV4Auth::new(

@@ -4,6 +4,10 @@
 //! tries them in the order the AWS SDKs use.
 
 use super::env_s3_credentials;
+use super::http;
+use super::http::snippet;
+use super::http::CallError;
+use super::http::Reply;
 use super::AuthError;
 use super::AuthProvider as _;
 use super::CachedS3CredentialProvider;
@@ -114,65 +118,8 @@ impl S3CredentialProvider for EnvProvider {
 // HTTP and parsing helpers
 // ============================================================================
 
-struct Reply {
-    status: u16,
-    body: String,
-}
-
-enum CallError {
-    /// The host didn't answer: refused, unreachable, or timed out.
-    Unreachable(String),
-    Other(String),
-}
-
-fn http_call(
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<Reply, CallError> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout(timeout)
-        .build();
-    let mut req = agent.request(method, url);
-    for (k, v) in headers {
-        if !k.eq_ignore_ascii_case("host") {
-            req = req.set(k, v);
-        }
-    }
-    let result = match body {
-        Some(b) => req.send_bytes(b),
-        None => req.call(),
-    };
-    let resp = match result {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-        Err(ureq::Error::Transport(t)) => {
-            let msg = format!("{method} {url}: {t}");
-            return Err(match t.kind() {
-                ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io => {
-                    CallError::Unreachable(msg)
-                }
-                _ => CallError::Other(msg),
-            });
-        }
-    };
-    let status = resp.status();
-    let body = resp
-        .into_string()
-        .map_err(|e| CallError::Other(format!("{method} {url}: read body: {e}")))?;
-    Ok(Reply { status, body })
-}
-
 fn call_err(e: CallError) -> AuthError {
-    match e {
-        CallError::Unreachable(m) | CallError::Other(m) => AuthError::TokenExchange(m),
-    }
-}
-
-fn snippet(body: &str) -> &str {
-    &body[..body.len().min(256)]
+    AuthError::TokenExchange(e.into_message())
 }
 
 fn rfc3339_secs(input: &str) -> Option<u64> {
@@ -251,7 +198,7 @@ fn sts_call(
     if let Some(signer) = signer {
         signer.authorize(&mut req, now_secs)?;
     }
-    let reply = http_call(
+    let reply = http::call(
         "POST",
         &req.url,
         &req.headers,
@@ -803,7 +750,7 @@ impl S3CredentialProvider for EcsS3CredentialProvider {
             headers.push(("Authorization".to_string(), t));
         }
         let reply =
-            http_call("GET", &url, &headers, None, Duration::from_secs(5)).map_err(call_err)?;
+            http::call("GET", &url, &headers, None, Duration::from_secs(5)).map_err(call_err)?;
         if reply.status != 200 {
             return Err(AuthError::TokenExchange(format!(
                 "container credentials endpoint returned HTTP {}: {}",
@@ -875,14 +822,15 @@ impl ImdsS3CredentialProvider {
             IMDS_TOKEN_TTL_SECS.to_string(),
         )];
         let url = format!("{base}/latest/api/token");
-        let reply = http_call("PUT", &url, &headers, Some(&[]), Duration::from_secs(1)).map_err(
-            |e| match e {
-                CallError::Unreachable(m) => {
-                    AuthError::MissingCredentials(format!("instance metadata unreachable: {m}"))
+        let reply =
+            http::call("PUT", &url, &headers, Some(&[]), Duration::from_secs(1)).map_err(|e| {
+                match e {
+                    CallError::Unreachable(m) => {
+                        AuthError::MissingCredentials(format!("instance metadata unreachable: {m}"))
+                    }
+                    CallError::Other(m) => AuthError::TokenExchange(m),
                 }
-                CallError::Other(m) => AuthError::TokenExchange(m),
-            },
-        )?;
+            })?;
         if reply.status != 200 {
             return Err(AuthError::TokenExchange(format!(
                 "IMDS token request returned HTTP {}",
@@ -900,7 +848,7 @@ impl ImdsS3CredentialProvider {
         for attempt in 0..2 {
             let tok = self.session_token(base, now_secs)?;
             let headers = [("x-aws-ec2-metadata-token".to_string(), tok)];
-            let reply = http_call(
+            let reply = http::call(
                 "GET",
                 &format!("{base}{path}"),
                 &headers,
