@@ -13,8 +13,8 @@ use crate::browser::tier2::Tier2Store;
 use crate::browser::web_lock::acquire_exclusive;
 use crate::browser::writer::commit_time_ms;
 use crate::browser::writer::lock_name;
-use crate::browser::writer::needs_writer_lock;
 use crate::cache::EngineMetrics;
+use crate::classify::is_read_only;
 use crate::engine::LtxDatabase;
 use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
@@ -158,7 +158,7 @@ impl Database {
 
 impl Inner {
     async fn query(&self, sql: &str, branch: &str) -> Result<JsValue, JsValue> {
-        let lock = if needs_writer_lock(sql) {
+        let lock = if !is_read_only(sql) {
             Some(
                 acquire_exclusive(&lock_name(&self.db_id, branch))
                     .await

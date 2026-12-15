@@ -180,7 +180,7 @@ The `workers` Cargo feature, off by default, runs ltx-vfs in a Cloudflare Worker
 | --- | --- |
 | `workers::r2` | `R2ObjectStore`, an `AsyncObjectStore` over an R2 binding. Puts with `If-Match` or `If-None-Match: *` map R2's failed precondition to `PreconditionFailed`. Also covers `Range` reads, `head`, `delete`, and paginated `list`. |
 | `workers::segment_cache` | `SegmentCacheStore` serves `get_range` for `.ltx` segment keys from a `RangeCache`, filling it on a miss. Refs, leases, and `gc_lock.json` change in place, so they always go to the inner store. |
-| `workers::classify` | `is_read_only` sends a statement to the local node only when every statement in it is `SELECT`, a `WITH` that ends in `SELECT`, `EXPLAIN`, or a read-only `PRAGMA`. Anything else, including `ltx_*` functions other than `ltx_deploy_diff`, counts as a write. |
+| `classify` | `is_read_only` sends a statement to the local node only when every statement in it is `SELECT`, a `WITH` that ends in `SELECT`, `EXPLAIN`, or a read-only `PRAGMA`. Anything else, including `ltx_*` functions other than `ltx_deploy_diff`, counts as a write. |
 | `workers::edge` | `EdgeNode::handle` serves the [HTTP query protocol](#http-query-protocol). It runs reads locally and honors `x-ltx-min-txid`. It forwards writes, with `x-ltx-forwarded-by` and a child `traceparent`, to the lease holder's `leader_url` or to a sequencer, and runs a write itself when no other node holds a live lease. |
 | `workers::bindings` | wasm32 only. Connects the traits above to `worker::Bucket`, `caches.default` (`CacheApi`), `fetch`, and Durable Object stubs (`WorkerForwarder`). `serve_query` turns a `worker::Request` into a response. |
 

@@ -7,7 +7,6 @@
 
 #[cfg(target_arch = "wasm32")]
 pub mod bindings;
-pub mod classify;
 pub mod edge;
 mod lock;
 pub mod r2;

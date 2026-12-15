@@ -12,6 +12,7 @@
 //! nodes through a [`Forwarder`], so native tests run it against in-memory
 //! stores and in-process forwarders.
 
+use crate::classify::is_read_only;
 use crate::engine::EngineError;
 use crate::engine::LtxDatabase;
 use crate::pagemap::validate_branch_name;
@@ -32,7 +33,6 @@ use crate::sequencer::SequencerError;
 use crate::store::AsyncObjectStore;
 use crate::store::BoxFuture;
 use crate::store::StoreError;
-use crate::workers::classify::is_read_only;
 use crate::workers::lock::LocalMutex;
 use std::fmt;
 
