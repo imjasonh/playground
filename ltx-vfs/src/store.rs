@@ -11,8 +11,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
-use std::task::RawWaker;
-use std::task::RawWakerVTable;
 use std::task::Waker;
 
 /// Precondition for conditional object writes (`If-None-Match: *` or `If-Match: <etag>`).
@@ -21,6 +19,18 @@ pub enum PutCondition {
     Unconditional,
     IfNoneMatchStar,
     IfMatch(String),
+}
+
+impl PutCondition {
+    /// Reports whether a write may replace an object whose ETag is
+    /// `current_etag`, or `None` when the object doesn't exist.
+    pub fn holds(&self, current_etag: Option<&str>) -> bool {
+        match self {
+            Self::Unconditional => true,
+            Self::IfNoneMatchStar => current_etag.is_none(),
+            Self::IfMatch(expected) => current_etag == Some(expected.as_str()),
+        }
+    }
 }
 
 /// Stored object metadata returned by `GET`, `HEAD`, `PUT`, and `LIST`.
@@ -158,19 +168,8 @@ impl<S: SyncObjectStore + ?Sized> AsyncObjectStore for SyncAsAsyncStore<'_, S> {
 
 /// Evaluates an immediate Sans-I/O future backed by [`SyncAsAsyncStore`].
 pub fn poll_immediate<F: Future>(fut: F) -> F::Output {
-    fn noop_raw_waker() -> RawWaker {
-        fn clone(_: *const ()) -> RawWaker {
-            noop_raw_waker()
-        }
-        fn noop(_: *const ()) {}
-        const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    // SAFETY: No-op waker functions dereference nothing.
-    let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
-    let mut cx = Context::from_waker(&waker);
-    let mut pinned = Box::pin(fut);
-    match pinned.as_mut().poll(&mut cx) {
+    let mut cx = Context::from_waker(Waker::noop());
+    match std::pin::pin!(fut).poll(&mut cx) {
         Poll::Ready(val) => val,
         Poll::Pending => panic!("SyncAsAsyncStore future returned Poll::Pending"),
     }
@@ -246,12 +245,7 @@ impl SyncObjectStore for MemObjectStore {
     ) -> Result<CasWriteOutcome, StoreError> {
         let mut g = self.inner.lock().expect("MemObjectStore mutex");
         let cur_etag = g.entries.get(key).map(|e| e.meta.etag.clone());
-        let ok = match &condition {
-            PutCondition::Unconditional => true,
-            PutCondition::IfNoneMatchStar => cur_etag.is_none(),
-            PutCondition::IfMatch(exp) => cur_etag.as_deref() == Some(exp.as_str()),
-        };
-        if !ok {
+        if !condition.holds(cur_etag.as_deref()) {
             return Ok(CasWriteOutcome::PreconditionFailed {
                 current_etag: cur_etag,
             });
@@ -291,6 +285,16 @@ impl SyncObjectStore for MemObjectStore {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn transient(e: impl fmt::Display) -> StoreError {
+    StoreError::Transient(e.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn permanent(e: impl fmt::Display) -> StoreError {
+    StoreError::Permanent(e.to_string())
+}
+
 /// Directory-backed object store for the native CLI and loadable SQLite extension.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
@@ -303,7 +307,7 @@ pub struct FsObjectStore {
 impl FsObjectStore {
     pub fn new(root: impl Into<std::path::PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
-        std::fs::create_dir_all(&root).map_err(|e| StoreError::Permanent(e.to_string()))?;
+        std::fs::create_dir_all(&root).map_err(permanent)?;
         Ok(Self {
             root,
             lock: Arc::new(Mutex::new(0)),
@@ -351,7 +355,7 @@ impl SyncObjectStore for FsObjectStore {
         let Some(meta) = self.read_meta(key, &path) else {
             return Ok(None);
         };
-        let bytes = std::fs::read(&path).map_err(|e| StoreError::Transient(e.to_string()))?;
+        let bytes = std::fs::read(&path).map_err(transient)?;
         Ok(Some((bytes, meta)))
     }
 
@@ -364,20 +368,15 @@ impl SyncObjectStore for FsObjectStore {
         if !path.is_file() {
             return Ok(None);
         }
-        let mut f = std::fs::File::open(&path).map_err(|e| StoreError::Transient(e.to_string()))?;
-        let size = f
-            .metadata()
-            .map_err(|e| StoreError::Transient(e.to_string()))?
-            .len();
+        let mut f = std::fs::File::open(&path).map_err(transient)?;
+        let size = f.metadata().map_err(transient)?.len();
         if offset >= size {
             return Ok(Some(Vec::new()));
         }
         let to_read = len.min(size - offset) as usize;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(|e| StoreError::Transient(e.to_string()))?;
+        f.seek(SeekFrom::Start(offset)).map_err(transient)?;
         let mut buf = vec![0u8; to_read];
-        f.read_exact(&mut buf)
-            .map_err(|e| StoreError::Transient(e.to_string()))?;
+        f.read_exact(&mut buf).map_err(transient)?;
         Ok(Some(buf))
     }
 
@@ -396,20 +395,14 @@ impl SyncObjectStore for FsObjectStore {
     ) -> Result<CasWriteOutcome, StoreError> {
         let mut seq = self.lock.lock().expect("FsObjectStore mutex");
         let path = self.data_path(key)?;
-        let cur_meta = self.read_meta(key, &path);
-        let cur_etag = cur_meta.map(|m| m.etag);
-        let matches = match &condition {
-            PutCondition::Unconditional => true,
-            PutCondition::IfNoneMatchStar => cur_etag.is_none(),
-            PutCondition::IfMatch(exp) => cur_etag.as_deref() == Some(exp.as_str()),
-        };
-        if !matches {
+        let cur_etag = self.read_meta(key, &path).map(|m| m.etag);
+        if !condition.holds(cur_etag.as_deref()) {
             return Ok(CasWriteOutcome::PreconditionFailed {
                 current_etag: cur_etag,
             });
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| StoreError::Permanent(e.to_string()))?;
+            std::fs::create_dir_all(parent).map_err(permanent)?;
         }
         *seq += 1;
         let etag = format!("fsetag-{}-{now_ms}-{}", *seq, crate::ltx::crc64(&data));
@@ -420,13 +413,12 @@ impl SyncObjectStore for FsObjectStore {
             last_modified_ms: now_ms,
         };
         let tmp_data = path.with_extension(format!("tmp-{}", *seq));
-        std::fs::write(&tmp_data, &data).map_err(|e| StoreError::Transient(e.to_string()))?;
-        std::fs::rename(&tmp_data, &path).map_err(|e| StoreError::Transient(e.to_string()))?;
+        std::fs::write(&tmp_data, &data).map_err(transient)?;
+        std::fs::rename(&tmp_data, &path).map_err(transient)?;
 
         let meta_path = Self::meta_path(&path);
-        let meta_bytes =
-            serde_json::to_vec(&meta).map_err(|e| StoreError::Permanent(e.to_string()))?;
-        std::fs::write(&meta_path, meta_bytes).map_err(|e| StoreError::Transient(e.to_string()))?;
+        let meta_bytes = serde_json::to_vec(&meta).map_err(permanent)?;
+        std::fs::write(&meta_path, meta_bytes).map_err(transient)?;
         Ok(CasWriteOutcome::Committed(meta))
     }
 
