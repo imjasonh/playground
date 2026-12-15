@@ -365,14 +365,21 @@ pub(crate) fn parse_azure_uri(uri: &str) -> Option<Result<AzureUri, StoreError>>
     }))
 }
 
-/// Opens the store an [`AzureUri`] names. The SAS comes from the URI's query
-/// string or, without one, from `AZURE_STORAGE_SAS_TOKEN`.
-pub(crate) fn open_azure_uri(parsed: AzureUri) -> Result<AzureBlobObjectStore, StoreError> {
+/// Opens the store an [`AzureUri`] names over `transport`. The SAS comes from
+/// the URI's query string or, without one, from `AZURE_STORAGE_SAS_TOKEN`.
+pub(crate) fn open_azure_uri<T: HttpTransport>(
+    parsed: AzureUri,
+    transport: T,
+) -> Result<AzureBlobStore<T>, StoreError> {
     let mut cfg = AzureConfig::new(&parsed.account, &parsed.container, &parsed.prefix);
     if let Some(ep) = parsed.endpoint {
         cfg = cfg.with_endpoint(ep);
     }
-    Ok(AzureBlobStore::new(cfg, sas_auth(parsed.sas.as_deref())?))
+    Ok(AzureBlobStore::with_transport(
+        cfg,
+        sas_auth(parsed.sas.as_deref())?,
+        transport,
+    ))
 }
 
 #[cfg(test)]
@@ -502,7 +509,7 @@ mod tests {
         assert_eq!(https.container, "data");
         assert_eq!(https.prefix, "db");
         assert_eq!(https.sas.as_deref(), Some("sv=1&sig=abc"));
-        let store = open_azure_uri(https).expect("open");
+        let store = open_azure_uri(https, UreqTransport::new()).expect("open");
         assert_eq!(
             store.blob_url("k"),
             "https://acct.blob.core.windows.net/data/db/k"

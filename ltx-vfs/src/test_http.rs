@@ -4,8 +4,11 @@
 use crate::engine::LtxDatabase;
 use crate::engine::SqlValue;
 use crate::sequencer::NodeConfig;
+use crate::store::poll_immediate;
+use crate::store::AsyncObjectStore;
 use crate::store::CasWriteOutcome;
 use crate::store::PutCondition;
+use crate::store::SyncAsAsyncStore;
 use crate::store::SyncObjectStore;
 use std::collections::BTreeMap;
 use std::io::BufRead as _;
@@ -443,8 +446,14 @@ where
 /// Checks conditional writes, ranges, listing, and deletion on `store`, then
 /// runs a SQLite transaction over it.
 pub fn exercise_sync_store(store: Arc<dyn SyncObjectStore>) {
+    poll_immediate(exercise_async_store(&SyncAsAsyncStore(&*store)));
+}
+
+/// [`exercise_sync_store`] for an [`AsyncObjectStore`].
+pub async fn exercise_async_store<S: AsyncObjectStore + ?Sized>(store: &S) {
     let meta1 = match store
         .put_conditional("cas.txt", b"v1".to_vec(), PutCondition::IfNoneMatchStar, 10)
+        .await
         .expect("put1")
     {
         CasWriteOutcome::Committed(m) => m,
@@ -452,6 +461,7 @@ pub fn exercise_sync_store(store: Arc<dyn SyncObjectStore>) {
     };
     let again = store
         .put_conditional("cas.txt", b"v2".to_vec(), PutCondition::IfNoneMatchStar, 11)
+        .await
         .expect("put2");
     assert!(
         matches!(again, CasWriteOutcome::PreconditionFailed { current_etag: Some(ref e) } if *e == meta1.etag),
@@ -464,6 +474,7 @@ pub fn exercise_sync_store(store: Arc<dyn SyncObjectStore>) {
             PutCondition::IfMatch("stale".to_string()),
             12,
         )
+        .await
         .expect("put3");
     assert!(matches!(stale, CasWriteOutcome::PreconditionFailed { .. }));
     let ok = store
@@ -473,44 +484,58 @@ pub fn exercise_sync_store(store: Arc<dyn SyncObjectStore>) {
             PutCondition::IfMatch(meta1.etag),
             13,
         )
+        .await
         .expect("put4");
     assert!(matches!(ok, CasWriteOutcome::Committed(_)));
     assert_eq!(
-        store.get_range("cas.txt", 1, 1).expect("range"),
+        store.get_range("cas.txt", 1, 1).await.expect("range"),
         Some(b"2".to_vec())
     );
     let (bytes, _) = store
         .get_with_meta("cas.txt")
+        .await
         .expect("get")
         .expect("exists");
     assert_eq!(bytes, b"v2");
-    let listed = store.list_prefix("cas").expect("list");
+    let listed = store.list_prefix("cas").await.expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].key, "cas.txt");
-    store.delete("cas.txt").expect("delete");
-    assert!(store.head("cas.txt").expect("head").is_none());
-    assert!(store.get_range("cas.txt", 0, 4).expect("range").is_none());
+    store.delete("cas.txt").await.expect("delete");
+    assert!(store.head("cas.txt").await.expect("head").is_none());
+    assert!(store
+        .get_range("cas.txt", 0, 4)
+        .await
+        .expect("range")
+        .is_none());
 
-    let mut db = LtxDatabase::open_sync(
+    let mut db = LtxDatabase::new_sans_io(
         "http-store-test.db",
         NodeConfig {
             node_id: "http-node".to_string(),
             db_id: "app".to_string(),
             ..NodeConfig::default()
         },
-        store,
-        "main",
         1_000,
-    )
-    .expect("open db");
-    db.execute_sync(
+    );
+    db.execute_async(
+        store,
+        Some("main"),
+        None,
         "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); \
          INSERT INTO items VALUES (1, 'http-ok');",
         1_010,
     )
+    .await
     .expect("insert");
     let qr = db
-        .execute_sync("SELECT name FROM items WHERE id = 1;", 1_020)
+        .execute_async(
+            store,
+            Some("main"),
+            None,
+            "SELECT name FROM items WHERE id = 1;",
+            1_020,
+        )
+        .await
         .expect("select");
     assert_eq!(qr.rows, vec![vec![SqlValue::Text("http-ok".to_string())]]);
 }

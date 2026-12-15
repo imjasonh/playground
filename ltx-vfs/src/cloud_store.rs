@@ -17,6 +17,7 @@ use crate::auth::S3SigV4Auth;
 use crate::auth::SignableRequest;
 use crate::azure_store::open_azure_uri;
 use crate::azure_store::parse_azure_uri;
+use crate::azure_store::AzureBlobStore;
 use crate::snapshot_store::SnapshotStore;
 use crate::store::BoxFuture;
 use crate::store::CasWriteOutcome;
@@ -1080,25 +1081,72 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
 /// - `memory://` -> [`MemObjectStore`]
 /// - `file://<path>` or any local path -> [`FsObjectStore`]
 pub fn open_store_from_uri(uri: &str) -> Result<Arc<dyn SyncObjectStore>, StoreError> {
-    if let Some(rest) = uri.strip_prefix("gs://") {
-        let (bucket, prefix) = split_bucket_and_prefix(rest, "gs://")?;
-        return Ok(Arc::new(GcsObjectStore::from_env(bucket, prefix)));
-    }
-    if let Some(rest) = uri.strip_prefix("s3://") {
-        let (bucket, prefix) = split_bucket_and_prefix(rest, "s3://")?;
-        return Ok(Arc::new(S3ObjectStore::from_env(bucket, prefix)));
-    }
-    if let Some(parsed) = parse_azure_uri(uri) {
-        return Ok(Arc::new(open_azure_uri(parsed?)?));
-    }
-    if uri.starts_with("https://") || uri.starts_with("http://") {
-        return Ok(Arc::new(SnapshotStore::new(uri)));
+    if let Some(remote) = open_remote_uri(uri, UreqTransport::new()) {
+        return Ok(match remote? {
+            RemoteStore::Gcs(s) => Arc::new(s),
+            RemoteStore::S3(s) => Arc::new(s),
+            RemoteStore::Azure(s) => Arc::new(s),
+            RemoteStore::Snapshot(s) => Arc::new(s),
+        });
     }
     if uri == "memory://" {
         return Ok(Arc::new(MemObjectStore::new()));
     }
     let local_path = uri.strip_prefix("file://").unwrap_or(uri);
     Ok(Arc::new(FsObjectStore::new(local_path)?))
+}
+
+/// A store over HTTP that a URI names.
+pub(crate) enum RemoteStore<T> {
+    Gcs(GcsStore<T>),
+    S3(S3Store<T>),
+    Azure(AzureBlobStore<T>),
+    Snapshot(SnapshotStore<T>),
+}
+
+/// Opens the HTTP store that `uri` names over `transport`, or returns `None`
+/// for a URI that names no HTTP store, such as a local path.
+pub(crate) fn open_remote_uri<T: HttpTransport>(
+    uri: &str,
+    transport: T,
+) -> Option<Result<RemoteStore<T>, StoreError>> {
+    if let Some(rest) = uri.strip_prefix("gs://") {
+        return Some(
+            split_bucket_and_prefix(rest, "gs://").map(|(bucket, prefix)| {
+                RemoteStore::Gcs(GcsStore::with_transport(
+                    GcsConfig::new(bucket, prefix),
+                    gcs_auth_from_env(),
+                    transport,
+                ))
+            }),
+        );
+    }
+    if let Some(rest) = uri.strip_prefix("s3://") {
+        return Some(
+            split_bucket_and_prefix(rest, "s3://").map(|(bucket, prefix)| {
+                RemoteStore::S3(S3Store::with_transport(
+                    S3Config::from_env(bucket, prefix),
+                    Arc::new(S3SigV4Auth::from_env()),
+                    transport,
+                ))
+            }),
+        );
+    }
+    if let Some(parsed) = parse_azure_uri(uri) {
+        return Some(
+            parsed
+                .and_then(|p| open_azure_uri(p, transport))
+                .map(RemoteStore::Azure),
+        );
+    }
+    if uri.starts_with("https://") || uri.starts_with("http://") {
+        return Some(Ok(RemoteStore::Snapshot(SnapshotStore::with_transport(
+            uri,
+            Arc::new(NoAuth),
+            transport,
+        ))));
+    }
+    None
 }
 
 pub(crate) fn split_bucket_and_prefix<'a>(
