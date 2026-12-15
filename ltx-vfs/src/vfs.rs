@@ -31,6 +31,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::UNIX_EPOCH;
 
 pub const LTX_VFS_NAME: &CStr = c"ltx";
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -1573,14 +1577,31 @@ unsafe extern "C" fn vfs_sleep(_p_vfs: *mut ffi::sqlite3_vfs, microseconds: c_in
     microseconds
 }
 
+/// Milliseconds since the Julian day epoch, as `xCurrentTimeInt64` reports
+/// them. On wasm32 the time stays at 2026-01-01T00:00:00Z, so that simulations
+/// read no ambient clock.
+fn julian_day_ms() -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        212_633_985_600_000
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const UNIX_EPOCH_JULIAN_MS: i64 = 210_866_760_000_000;
+        let since_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        UNIX_EPOCH_JULIAN_MS.saturating_add(since_unix)
+    }
+}
+
 unsafe extern "C" fn vfs_current_time(
     _p_vfs: *mut ffi::sqlite3_vfs,
     p_time_out: *mut f64,
 ) -> c_int {
-    // Julian day for 2026-01-01T00:00:00Z (deterministic virtual timestamp).
     if !p_time_out.is_null() {
-        // SAFETY: Valid output pointer.
-        unsafe { *p_time_out = 2_461_041.5 };
+        // SAFETY: SQLite passes a valid output pointer.
+        unsafe { *p_time_out = julian_day_ms() as f64 / 86_400_000.0 };
     }
     ffi::SQLITE_OK
 }
@@ -1590,8 +1611,8 @@ unsafe extern "C" fn vfs_current_time_int64(
     p_time_out: *mut ffi::sqlite3_int64,
 ) -> c_int {
     if !p_time_out.is_null() {
-        // SAFETY: Valid output pointer.
-        unsafe { *p_time_out = 212_633_985_600_000 };
+        // SAFETY: SQLite passes a valid output pointer.
+        unsafe { *p_time_out = julian_day_ms() };
     }
     ffi::SQLITE_OK
 }
@@ -1659,4 +1680,30 @@ pub fn register_ltx_vfs(make_default: bool) -> Result<(), c_int> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_time_follows_the_system_clock() {
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut julian_ms: ffi::sqlite3_int64 = 0;
+        let mut julian_days = 0.0;
+        // SAFETY: Both outputs are valid, and neither function reads the VFS.
+        unsafe {
+            vfs_current_time_int64(ptr::null_mut(), &mut julian_ms);
+            vfs_current_time(ptr::null_mut(), &mut julian_days);
+        }
+        let unix_ms = julian_ms - 210_866_760_000_000;
+        assert!(
+            (before..before + 60_000).contains(&unix_ms),
+            "{unix_ms} is not near {before}"
+        );
+        assert!(((julian_days * 86_400_000.0) as i64 - julian_ms).abs() < 60_000);
+    }
 }
