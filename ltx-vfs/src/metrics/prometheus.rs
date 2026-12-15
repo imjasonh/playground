@@ -2,14 +2,10 @@
 //! version 0.0.4.
 
 use crate::cache::EngineMetrics;
-use crate::ltx::PageKind;
-use crate::metrics::page_kind_str;
-use crate::metrics::CacheTier;
 use crate::metrics::Counter;
 use crate::metrics::Gauge;
 use crate::metrics::Labels;
 use crate::metrics::Latency;
-use crate::metrics::StoreOp;
 use crate::metrics::LATENCY_BUCKETS_MICROS;
 use std::fmt;
 use std::fmt::Write;
@@ -20,8 +16,8 @@ pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 /// Label names that the exporter sets itself.
 const RESERVED_LABELS: [&str; 4] = ["tier", "page_kind", "op", "le"];
 
-/// A constant label name that Prometheus would reject or that the exporter
-/// already uses.
+/// A constant label name that Prometheus would reject, that the exporter
+/// already uses, or that appears twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidLabelName(pub String);
 
@@ -42,21 +38,16 @@ pub struct PrometheusExporter {
 
 impl PrometheusExporter {
     pub fn new(const_labels: &[(&str, &str)]) -> Result<Self, InvalidLabelName> {
-        let mut rendered = String::new();
-        for (name, value) in const_labels {
-            if !valid_label_name(name) || RESERVED_LABELS.contains(name) {
+        let mut rendered = Vec::with_capacity(const_labels.len());
+        for (i, (name, value)) in const_labels.iter().enumerate() {
+            let repeated = const_labels[..i].iter().any(|(earlier, _)| earlier == name);
+            if !valid_label_name(name) || RESERVED_LABELS.contains(name) || repeated {
                 return Err(InvalidLabelName(name.to_string()));
             }
-            if !rendered.is_empty() {
-                rendered.push(',');
-            }
-            rendered.push_str(name);
-            rendered.push_str("=\"");
-            escape_label_value(value, &mut rendered);
-            rendered.push('"');
+            rendered.push(format!("{name}=\"{}\"", escape_label_value(value)));
         }
         Ok(Self {
-            const_labels: rendered,
+            const_labels: rendered.join(","),
         })
     }
 
@@ -65,28 +56,9 @@ impl PrometheusExporter {
         for counter in Counter::ALL {
             let family = format!("{}_total", counter.name());
             header(&mut out, &family, counter.help(), "counter");
-            match counter {
-                Counter::PageReads => {
-                    for kind in [PageKind::Header, PageKind::Interior, PageKind::Leaf] {
-                        let labels =
-                            format!("tier=\"tier1\",page_kind=\"{}\"", page_kind_str(kind));
-                        let value = m.counter(counter, Labels::tier1(kind));
-                        self.sample(&mut out, &family, &labels, value);
-                    }
-                    for tier in [CacheTier::Tier2, CacheTier::Origin] {
-                        let labels = format!("tier=\"{}\"", tier.as_str());
-                        let value = m.counter(counter, Labels::tier(tier));
-                        self.sample(&mut out, &family, &labels, value);
-                    }
-                }
-                Counter::StoreRequests => {
-                    for op in StoreOp::ALL {
-                        let labels = format!("op=\"{}\"", op.as_str());
-                        let value = m.counter(counter, Labels::op(op));
-                        self.sample(&mut out, &family, &labels, value);
-                    }
-                }
-                _ => self.sample(&mut out, &family, "", m.counter(counter, Labels::NONE)),
+            for &labels in counter.series() {
+                let value = m.counter(counter, labels);
+                self.sample(&mut out, &family, &label_string(labels), value);
             }
         }
         for gauge in Gauge::ALL {
@@ -99,51 +71,40 @@ impl PrometheusExporter {
             header(&mut out, family, latency.help(), "histogram");
             let bucket = format!("{family}_bucket");
             let mut cumulative = 0;
-            for (i, bound) in LATENCY_BUCKETS_MICROS.iter().enumerate() {
-                cumulative += h.buckets[i];
-                let labels = format!("le=\"{}\"", *bound as f64 / 1e6);
-                self.sample(&mut out, &bucket, &labels, cumulative);
+            for (n, bound) in h.buckets.iter().zip(LATENCY_BUCKETS_MICROS) {
+                cumulative += n;
+                let le = format!("le=\"{}\"", bound as f64 / 1e6);
+                self.sample(&mut out, &bucket, &le, cumulative);
             }
             self.sample(&mut out, &bucket, "le=\"+Inf\"", h.count);
-            let sum = format!("{}", h.sum_micros as f64 / 1e6);
-            self.sample_str(&mut out, &format!("{family}_sum"), "", &sum);
+            let sum = h.sum_micros as f64 / 1e6;
+            self.sample(&mut out, &format!("{family}_sum"), "", sum);
             self.sample(&mut out, &format!("{family}_count"), "", h.count);
         }
         out
     }
 
-    fn sample(&self, out: &mut String, name: &str, labels: &str, value: u64) {
-        self.sample_str(out, name, labels, &value.to_string());
-    }
-
-    fn sample_str(&self, out: &mut String, name: &str, labels: &str, value: &str) {
-        out.push_str(name);
-        let sep = if self.const_labels.is_empty() || labels.is_empty() {
-            ""
-        } else {
-            ","
+    fn sample(&self, out: &mut String, name: &str, labels: &str, value: impl fmt::Display) {
+        let _ = match (self.const_labels.as_str(), labels) {
+            ("", "") => writeln!(out, "{name} {value}"),
+            (fixed, "") | ("", fixed) => writeln!(out, "{name}{{{fixed}}} {value}"),
+            (fixed, labels) => writeln!(out, "{name}{{{fixed},{labels}}} {value}"),
         };
-        if !self.const_labels.is_empty() || !labels.is_empty() {
-            let _ = write!(out, "{{{}{sep}{labels}}}", self.const_labels);
-        }
-        out.push(' ');
-        out.push_str(value);
-        out.push('\n');
     }
 }
 
+/// Writes the HELP and TYPE lines of a family. Help text is a static string
+/// with no backslash or newline, so it needs no escaping.
 fn header(out: &mut String, family: &str, help: &str, kind: &str) {
-    out.push_str("# HELP ");
-    out.push_str(family);
-    out.push(' ');
-    for c in help.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            c => out.push(c),
-        }
-    }
-    let _ = writeln!(out, "\n# TYPE {family} {kind}");
+    let _ = writeln!(out, "# HELP {family} {help}\n# TYPE {family} {kind}");
+}
+
+fn label_string(labels: Labels) -> String {
+    let pairs: Vec<String> = labels
+        .pairs()
+        .map(|(name, value)| format!("{name}=\"{value}\""))
+        .collect();
+    pairs.join(",")
 }
 
 fn valid_label_name(name: &str) -> bool {
@@ -154,20 +115,19 @@ fn valid_label_name(name: &str) -> bool {
     first_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with("__")
 }
 
-fn escape_label_value(value: &str, out: &mut String) {
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            c => out.push(c),
-        }
-    }
+fn escape_label_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ltx::PageKind;
+    use crate::metrics::CacheTier;
+    use crate::metrics::StoreOp;
     use std::collections::BTreeMap;
     use std::collections::BTreeSet;
 
@@ -441,6 +401,18 @@ mod tests {
     }
 
     #[test]
+    fn help_text_needs_no_escaping() {
+        let helps = Counter::ALL
+            .map(Counter::help)
+            .into_iter()
+            .chain(Gauge::ALL.map(Gauge::help))
+            .chain(Latency::ALL.map(Latency::help));
+        for help in helps {
+            assert!(!help.contains(['\\', '\n']), "{help:?}");
+        }
+    }
+
+    #[test]
     fn label_values_are_escaped() {
         let exporter = PrometheusExporter::new(&[("branch", "a\"b\\c\nd")]).unwrap();
         let page = exporter.render(&EngineMetrics::default());
@@ -458,6 +430,14 @@ mod tests {
                 InvalidLabelName(name.to_string())
             );
         }
+    }
+
+    #[test]
+    fn repeated_label_names_are_rejected() {
+        assert_eq!(
+            PrometheusExporter::new(&[("node", "a"), ("db", "x"), ("node", "b")]).unwrap_err(),
+            InvalidLabelName("node".to_string())
+        );
     }
 
     #[test]

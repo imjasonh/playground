@@ -1,18 +1,14 @@
 //! A [`MetricsSink`] that records into OpenTelemetry instruments.
 //!
 //! [`OtelSink::new`] builds every instrument and attribute set once, so
-//! recording only indexes arrays. The application owns the
-//! `MeterProvider`, its SDK, and its exporter.
+//! recording allocates nothing. The application owns the `MeterProvider`,
+//! its SDK, and its exporter.
 
-use crate::ltx::PageKind;
-use crate::metrics::page_kind_str;
-use crate::metrics::CacheTier;
 use crate::metrics::Counter;
 use crate::metrics::Gauge;
 use crate::metrics::Labels;
 use crate::metrics::Latency;
 use crate::metrics::MetricsSink;
-use crate::metrics::StoreOp;
 use crate::metrics::LATENCY_BUCKETS_MICROS;
 use opentelemetry::metrics::Counter as OtelCounter;
 use opentelemetry::metrics::Gauge as OtelGauge;
@@ -29,9 +25,7 @@ pub struct OtelSink {
     counters: Vec<OtelCounter<u64>>,
     l0_segments: OtelGauge<u64>,
     latencies: Vec<Histogram<f64>>,
-    tier1_kind_attrs: [Vec<KeyValue>; 3],
-    tier_attrs: [Vec<KeyValue>; 3],
-    op_attrs: [Vec<KeyValue>; 6],
+    attrs: Vec<(Labels, Vec<KeyValue>)>,
 }
 
 impl OtelSink {
@@ -64,36 +58,31 @@ impl OtelSink {
                     .build()
             })
             .collect();
-        let tier = |t: CacheTier| KeyValue::new("tier", t.as_str());
-        let kind = |k: PageKind| KeyValue::new("page_kind", page_kind_str(k));
+        let attrs = Counter::PageReads
+            .series()
+            .iter()
+            .chain(Counter::StoreRequests.series())
+            .map(|&labels| {
+                let kvs = labels.pairs().map(|(k, v)| KeyValue::new(k, v)).collect();
+                (labels, kvs)
+            })
+            .collect();
         Self {
             counters,
             l0_segments,
             latencies,
-            tier1_kind_attrs: [PageKind::Header, PageKind::Interior, PageKind::Leaf]
-                .map(|k| vec![tier(CacheTier::Tier1), kind(k)]),
-            tier_attrs: CacheTier::ALL.map(|t| vec![tier(t)]),
-            op_attrs: StoreOp::ALL.map(|op| vec![KeyValue::new("op", op.as_str())]),
+            attrs,
         }
     }
 
     fn attrs(&self, labels: Labels) -> &[KeyValue] {
-        if let Some(op) = labels.op {
-            return &self.op_attrs[op as usize];
+        if labels == Labels::NONE {
+            return &[];
         }
-        match (labels.tier, labels.page_kind) {
-            (Some(CacheTier::Tier1), Some(k)) => &self.tier1_kind_attrs[kind_index(k)],
-            (Some(t), _) => &self.tier_attrs[t as usize],
-            (None, _) => &[],
-        }
-    }
-}
-
-fn kind_index(kind: PageKind) -> usize {
-    match kind {
-        PageKind::Header => 0,
-        PageKind::Interior => 1,
-        PageKind::Leaf => 2,
+        self.attrs
+            .iter()
+            .find(|(l, _)| *l == labels)
+            .map_or(&[], |(_, kvs)| kvs)
     }
 }
 
@@ -116,6 +105,9 @@ impl MetricsSink for OtelSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ltx::PageKind;
+    use crate::metrics::CacheTier;
+    use crate::metrics::StoreOp;
     use opentelemetry::metrics::HistogramBuilder;
     use opentelemetry::metrics::InstrumentBuilder;
     use opentelemetry::metrics::InstrumentProvider;

@@ -42,8 +42,6 @@ pub enum CacheTier {
 }
 
 impl CacheTier {
-    pub const ALL: [Self; 3] = [Self::Tier1, Self::Tier2, Self::Origin];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Tier1 => "tier1",
@@ -53,8 +51,7 @@ impl CacheTier {
     }
 }
 
-/// The page kind label value.
-pub fn page_kind_str(kind: PageKind) -> &'static str {
+fn page_kind_str(kind: PageKind) -> &'static str {
     match kind {
         PageKind::Header => "header",
         PageKind::Interior => "interior",
@@ -135,7 +132,35 @@ impl Labels {
             op: Some(op),
         }
     }
+
+    /// Returns the name and value of each label that is set.
+    pub fn pairs(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        [
+            self.tier.map(|t| ("tier", t.as_str())),
+            self.page_kind.map(|k| ("page_kind", page_kind_str(k))),
+            self.op.map(|op| ("op", op.as_str())),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
+
+const PAGE_READ_SERIES: [Labels; 5] = [
+    Labels::tier1(PageKind::Header),
+    Labels::tier1(PageKind::Interior),
+    Labels::tier1(PageKind::Leaf),
+    Labels::tier(CacheTier::Tier2),
+    Labels::tier(CacheTier::Origin),
+];
+
+const STORE_REQUEST_SERIES: [Labels; 6] = [
+    Labels::op(StoreOp::Get),
+    Labels::op(StoreOp::GetRange),
+    Labels::op(StoreOp::Head),
+    Labels::op(StoreOp::Put),
+    Labels::op(StoreOp::Delete),
+    Labels::op(StoreOp::List),
+];
 
 /// A monotonic count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -203,6 +228,15 @@ impl Counter {
             Self::GcDeletedSegments => "ltx_gc_deleted_segments",
             Self::ChecksumFailures => "ltx_checksum_failures",
             Self::StoreRequests => "ltx_store_requests",
+        }
+    }
+
+    /// Returns the label sets that the engine reports this counter with.
+    pub fn series(self) -> &'static [Labels] {
+        match self {
+            Self::PageReads => &PAGE_READ_SERIES,
+            Self::StoreRequests => &STORE_REQUEST_SERIES,
+            _ => &[Labels::NONE],
         }
     }
 
@@ -314,19 +348,30 @@ impl Telemetry {
         }
     }
 
-    pub fn now_micros(&self) -> Option<u64> {
+    fn now_micros(&self) -> Option<u64> {
         self.clock.as_ref().map(|c| c.now_micros())
     }
 
-    pub fn add(&self, counter: Counter, labels: Labels, value: u64) {
+    /// Returns the microseconds since `started`, an earlier clock reading.
+    fn elapsed_micros(&self, started: Option<u64>) -> Option<u64> {
+        Some(self.now_micros()?.saturating_sub(started?))
+    }
+
+    fn add(&self, counter: Counter, labels: Labels, value: u64) {
         if let Some(sink) = &self.sink {
             sink.add(counter, labels, value);
         }
     }
 
-    pub fn observe_since(&self, latency: Latency, labels: Labels, started: Option<u64>) {
-        if let (Some(sink), Some(started), Some(now)) = (&self.sink, started, self.now_micros()) {
-            sink.observe(latency, labels, now.saturating_sub(started));
+    fn set(&self, gauge: Gauge, value: u64) {
+        if let Some(sink) = &self.sink {
+            sink.set(gauge, value);
+        }
+    }
+
+    fn observe(&self, latency: Latency, labels: Labels, micros: u64) {
+        if let Some(sink) = &self.sink {
+            sink.observe(latency, labels, micros);
         }
     }
 }
@@ -351,7 +396,7 @@ pub const LATENCY_BUCKETS_MICROS: [u64; 14] = [
 /// below `LATENCY_BUCKETS_MICROS[i]` and above the bound before it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatencyHistogram {
-    pub buckets: [u64; 15],
+    pub buckets: [u64; LATENCY_BUCKETS_MICROS.len() + 1],
     pub count: u64,
     pub sum_micros: u64,
 }
@@ -373,24 +418,19 @@ impl LatencyHistogram {
         }
         let rank = ((q.clamp(0.0, 1.0) * self.count as f64).ceil() as u64).max(1);
         let mut seen = 0;
-        for (i, n) in self.buckets.iter().enumerate() {
+        let bucket = self.buckets.iter().position(|n| {
             seen += n;
-            if seen >= rank {
-                return Some(LATENCY_BUCKETS_MICROS[i.min(LATENCY_BUCKETS_MICROS.len() - 1)]);
-            }
-        }
-        LATENCY_BUCKETS_MICROS.last().copied()
+            seen >= rank
+        });
+        let last = LATENCY_BUCKETS_MICROS.len() - 1;
+        Some(LATENCY_BUCKETS_MICROS[bucket.unwrap_or(last).min(last)])
     }
 
     /// Returns the observations recorded since `earlier`, a previous copy of
     /// this histogram.
     pub fn since(&self, earlier: &Self) -> Self {
-        let mut buckets = [0; 15];
-        for (i, b) in buckets.iter_mut().enumerate() {
-            *b = self.buckets[i].saturating_sub(earlier.buckets[i]);
-        }
         Self {
-            buckets,
+            buckets: std::array::from_fn(|i| self.buckets[i].saturating_sub(earlier.buckets[i])),
             count: self.count.saturating_sub(earlier.count),
             sum_micros: self.sum_micros.saturating_sub(earlier.sum_micros),
         }
@@ -441,20 +481,23 @@ impl EngineMetrics {
     /// counter doesn't use are ignored.
     pub fn counter(&self, counter: Counter, labels: Labels) -> u64 {
         match counter {
-            Counter::PageReads => match (labels.tier, labels.page_kind) {
-                (Some(CacheTier::Tier1), Some(PageKind::Header)) => self.vfs_reads_t1_header,
-                (Some(CacheTier::Tier1), Some(PageKind::Interior)) => self.vfs_reads_t1_interior,
-                (Some(CacheTier::Tier1), _) => self.vfs_reads_t1_leaf,
-                (Some(CacheTier::Tier2), _) => self.vfs_reads_t2_warm,
-                (Some(CacheTier::Origin), _) => self.vfs_reads_t3_origin,
-                (None, _) => {
-                    self.vfs_reads_t1_header
-                        + self.vfs_reads_t1_interior
-                        + self.vfs_reads_t1_leaf
-                        + self.vfs_reads_t2_warm
-                        + self.vfs_reads_t3_origin
+            Counter::PageReads => {
+                let tier1 =
+                    self.vfs_reads_t1_header + self.vfs_reads_t1_interior + self.vfs_reads_t1_leaf;
+                match (labels.tier, labels.page_kind) {
+                    (Some(CacheTier::Tier1) | None, Some(PageKind::Header)) => {
+                        self.vfs_reads_t1_header
+                    }
+                    (Some(CacheTier::Tier1) | None, Some(PageKind::Interior)) => {
+                        self.vfs_reads_t1_interior
+                    }
+                    (Some(CacheTier::Tier1) | None, Some(PageKind::Leaf)) => self.vfs_reads_t1_leaf,
+                    (Some(CacheTier::Tier1), None) => tier1,
+                    (Some(CacheTier::Tier2), _) => self.vfs_reads_t2_warm,
+                    (Some(CacheTier::Origin), _) => self.vfs_reads_t3_origin,
+                    (None, None) => tier1 + self.vfs_reads_t2_warm + self.vfs_reads_t3_origin,
                 }
-            },
+            }
             Counter::XfetchHits => self.vfs_xfetch_hits,
             Counter::XreadCopies => self.vfs_xread_copies,
             Counter::PrefetchBytesFetched => self.vfs_prefetch_bytes_fetched,
@@ -581,10 +624,6 @@ impl NodeMetrics {
         &self.local
     }
 
-    pub fn telemetry(&self) -> &Telemetry {
-        &self.telemetry
-    }
-
     pub fn set_telemetry(&mut self, telemetry: Telemetry) {
         self.telemetry = telemetry;
     }
@@ -592,17 +631,13 @@ impl NodeMetrics {
     #[inline]
     pub fn add(&mut self, counter: Counter, labels: Labels, value: u64) {
         self.local.add(counter, labels, value);
-        if let Some(sink) = &self.telemetry.sink {
-            sink.add(counter, labels, value);
-        }
+        self.telemetry.add(counter, labels, value);
     }
 
     #[inline]
     pub fn set(&mut self, gauge: Gauge, value: u64) {
         self.local.set(gauge, value);
-        if let Some(sink) = &self.telemetry.sink {
-            sink.set(gauge, value);
-        }
+        self.telemetry.set(gauge, value);
     }
 
     /// Returns the clock reading to pass to [`Self::observe_since`], or
@@ -613,14 +648,11 @@ impl NodeMetrics {
     }
 
     pub fn observe_since(&mut self, latency: Latency, labels: Labels, started: Option<u64>) {
-        let (Some(started), Some(now)) = (started, self.telemetry.now_micros()) else {
+        let Some(micros) = self.telemetry.elapsed_micros(started) else {
             return;
         };
-        let micros = now.saturating_sub(started);
         self.local.observe(latency, micros);
-        if let Some(sink) = &self.telemetry.sink {
-            sink.observe(latency, labels, micros);
-        }
+        self.telemetry.observe(latency, labels, micros);
     }
 }
 
@@ -647,8 +679,10 @@ impl<S: ?Sized> InstrumentedStore<S> {
     }
 
     fn end<T>(&self, op: StoreOp, started: Option<u64>, result: T) -> T {
-        self.telemetry
-            .observe_since(Latency::StoreRequest, Labels::op(op), started);
+        if let Some(micros) = self.telemetry.elapsed_micros(started) {
+            self.telemetry
+                .observe(Latency::StoreRequest, Labels::op(op), micros);
+        }
         result
     }
 }
@@ -824,6 +858,23 @@ mod tests {
         assert_eq!(m.counter(Counter::PageReads, Labels::NONE), 5);
         m.set(Gauge::L0Segments, 9);
         assert_eq!(m.gauge(Gauge::L0Segments), 9);
+    }
+
+    #[test]
+    fn tier1_page_reads_without_a_kind_sum_every_kind() {
+        let mut m = EngineMetrics::default();
+        m.add(Counter::PageReads, Labels::tier1(PageKind::Header), 1);
+        m.add(Counter::PageReads, Labels::tier1(PageKind::Interior), 2);
+        m.add(Counter::PageReads, Labels::tier1(PageKind::Leaf), 4);
+        m.add(Counter::PageReads, Labels::tier(CacheTier::Tier2), 8);
+        let tier1 = Labels::tier(CacheTier::Tier1);
+        assert_eq!(m.counter(Counter::PageReads, tier1), 7);
+        let interior = Labels {
+            page_kind: Some(PageKind::Interior),
+            ..Labels::NONE
+        };
+        assert_eq!(m.counter(Counter::PageReads, interior), 2);
+        assert_eq!(m.counter(Counter::PageReads, Labels::NONE), 15);
     }
 
     #[test]
