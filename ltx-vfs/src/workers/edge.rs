@@ -236,7 +236,7 @@ impl EdgeNode {
         let mut db = self.db.lock().await;
         let min_txid = (min_txid > 0).then_some(min_txid);
         match db
-            .execute_async(store, Some(query.branch()), min_txid, &query.sql, now_ms)
+            .execute_standalone_async(store, Some(query.branch()), min_txid, &query.sql, now_ms)
             .await
         {
             Ok(result) => {

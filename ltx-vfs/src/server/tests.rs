@@ -307,6 +307,26 @@ async fn errors_carry_the_txid_and_protocol_codes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_leaves_a_transaction_open_is_rolled_back() {
+    let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
+    let created = sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
+
+    let open = sql(&node.url, "BEGIN; INSERT INTO t VALUES (1)", &[]).await;
+    assert_eq!(open.status, 400);
+    assert_eq!(open.error().code, ErrorCode::BadRequest);
+
+    let after = sql(&node.url, "INSERT INTO t VALUES (2)", &[]).await.ok();
+    assert_eq!(after.txid, created.txid + 1);
+    let rows = sql(&node.url, "SELECT v FROM t", &[]).await.ok();
+    assert_eq!(values(&rows), vec![vec![SqlValue::Integer(2)]]);
+
+    let committed = sql(&node.url, "BEGIN; INSERT INTO t VALUES (3); COMMIT", &[])
+        .await
+        .ok();
+    assert_eq!(committed.txid, after.txid + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_check_reports_the_node() {
     let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
     let url = format!("{}{HEALTH_PATH}", node.url);

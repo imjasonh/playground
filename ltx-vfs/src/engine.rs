@@ -697,6 +697,38 @@ impl LtxDatabase {
         }
     }
 
+    /// Runs [`execute_async`](Self::execute_async) for a request that must stand alone, as
+    /// each query of the HTTP protocol does. A request that leaves a transaction open, such
+    /// as `BEGIN; INSERT ...` with no `COMMIT`, is rolled back and fails, so that the next
+    /// request doesn't run inside it and report writes that no commit has made durable.
+    pub async fn execute_standalone_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        target_branch: Option<&str>,
+        min_txid: Option<u64>,
+        sql: &str,
+        now_ms: i64,
+    ) -> Result<QueryResult, EngineError> {
+        let result = self
+            .execute_async(store, target_branch, min_txid, sql, now_ms)
+            .await?;
+        let Some(conn) = &self.conn else {
+            return Ok(result);
+        };
+        if sqlite_in_autocommit(conn.db) {
+            return Ok(result);
+        }
+        let _ = exec_raw_step_multi(conn.db, "ROLLBACK;");
+        self.ctx
+            .lock()
+            .expect("SharedVfsContext mutex")
+            .statement_staging
+            .clear();
+        Err(EngineError::InvalidArgument(
+            "the request ended inside a transaction; end it with COMMIT or ROLLBACK".to_string(),
+        ))
+    }
+
     /// Executes SQL synchronously against the attached [`SyncObjectStore`].
     pub fn execute_sync(&mut self, sql: &str, now_ms: i64) -> Result<QueryResult, EngineError> {
         let sync_store = {
