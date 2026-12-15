@@ -134,6 +134,29 @@ fn shadow_copy_of_a_table_that_views_and_triggers_name() {
 }
 
 #[test]
+fn failed_deploy_drops_its_shadow_table_and_triggers() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); \
+         CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER); \
+         INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1), (2, 1), (3, 99);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE c; CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p(id));",
+    );
+    let before = eng.names("main");
+    assert!(eng.deploy("feat").is_err());
+    assert_eq!(eng.names("main"), before);
+    assert_eq!(
+        eng.ok("main", "SELECT COUNT(*) FROM c"),
+        [[SqlValue::Integer(3)]]
+    );
+}
+
+#[test]
 fn names_that_look_like_internal_ones_are_deployed() {
     let mut eng = Engine::new();
     eng.ok(

@@ -254,6 +254,22 @@ fn sqlite_errmsg(db: *mut ffi::sqlite3) -> String {
     }
 }
 
+/// SQL that drops the shadow tables and sync triggers of `plan`.
+fn shadow_cleanup_sql(plan: &DeployPlan) -> String {
+    let mut cleanup = String::from("BEGIN IMMEDIATE;");
+    for st in &plan.shadow_tables {
+        cleanup.push_str(&format!(
+            " DROP TRIGGER IF EXISTS {}; DROP TRIGGER IF EXISTS {}; DROP TRIGGER IF EXISTS {}; DROP TABLE IF EXISTS {};",
+            quote_ident(&format!("_ltx_trg_ins_{}", st.table_name)),
+            quote_ident(&format!("_ltx_trg_upd_{}", st.table_name)),
+            quote_ident(&format!("_ltx_trg_del_{}", st.table_name)),
+            quote_ident(&st.shadow_name),
+        ));
+    }
+    cleanup.push_str(" COMMIT;");
+    cleanup
+}
+
 fn exec_raw_step_multi(db: *mut ffi::sqlite3, sql: &str) -> Result<QueryResult, (i32, String)> {
     exec_raw_step_multi_outcome(db, sql).map(|outcome| outcome.result)
 }
@@ -1755,6 +1771,61 @@ impl LtxDatabase {
             });
         }
 
+        let applied = self
+            .apply_deploy_plan_async(
+                store,
+                target,
+                &plan,
+                &initial_target_objs,
+                chunk_rows,
+                now_ms,
+            )
+            .await;
+        let (final_state, total_backfill_batches) = match applied {
+            Ok(done) => done,
+            Err(e) => {
+                if !plan.shadow_tables.is_empty() {
+                    let _ = self
+                        .exec_deploy_step_with_cas_retry(
+                            store,
+                            target,
+                            &shadow_cleanup_sql(&plan),
+                            PreDeployPin::Keep,
+                            now_ms,
+                        )
+                        .await;
+                }
+                return Err(e);
+            }
+        };
+        let pre_deploy_manifest = final_state
+            .manifest
+            .pre_deploy_manifest
+            .clone()
+            .unwrap_or(initial_head);
+
+        Ok(DeployOutcome {
+            source_branch: source.to_string(),
+            target_branch: target.to_string(),
+            applied_changes: plan.rows.len(),
+            shadow_tables_copied: plan.shadow_tables.len(),
+            backfill_batches: total_backfill_batches,
+            new_tip_txid: final_state.manifest.tip_txid,
+            pre_deploy_manifest,
+        })
+    }
+
+    /// Runs the shadow copies and the cutover of `plan` on `target`, and
+    /// returns the committed state and the number of backfill batches.
+    async fn apply_deploy_plan_async<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        target: &str,
+        plan: &DeployPlan,
+        initial_target_objs: &[SchemaObject],
+        chunk_rows: usize,
+        now_ms: i64,
+    ) -> Result<(BranchState, usize), EngineError> {
         // The first commit that this deploy makes on `target` records the head it
         // replaces as the pre-deploy manifest, and the later commits carry that
         // forward. The head that `target` had when the deploy started can lose its
@@ -1887,28 +1958,7 @@ impl LtxDatabase {
             None => Vec::new(),
         };
         if current_target_objs != initial_target_objs {
-            // Another concurrent `ltx_deploy_branch` modified `target`'s schema while we backfilled!
-            // Clean up our shadow artifacts if any remain and abort cleanly.
-            let mut cleanup = String::from("BEGIN IMMEDIATE;");
-            for st in &plan.shadow_tables {
-                cleanup.push_str(&format!(
-                    " DROP TRIGGER IF EXISTS {}; DROP TRIGGER IF EXISTS {}; DROP TRIGGER IF EXISTS {}; DROP TABLE IF EXISTS {};",
-                    quote_ident(&format!("_ltx_trg_ins_{}", st.table_name)),
-                    quote_ident(&format!("_ltx_trg_upd_{}", st.table_name)),
-                    quote_ident(&format!("_ltx_trg_del_{}", st.table_name)),
-                    quote_ident(&st.shadow_name),
-                ));
-            }
-            cleanup.push_str(" COMMIT;");
-            let _ = self
-                .exec_deploy_step_with_cas_retry(
-                    store,
-                    target,
-                    &cleanup,
-                    PreDeployPin::Keep,
-                    now_ms,
-                )
-                .await;
+            // Another concurrent `ltx_deploy_branch` modified `target`'s schema while we backfilled.
             return Err(EngineError::SchemaConflict(format!(
                 "concurrent schema drift detected on target branch '{target}' during deploy"
             )));
@@ -1948,21 +1998,7 @@ impl LtxDatabase {
         let final_state = self
             .exec_cutover_with_fk_check(store, target, &cutover, pre_deploy, now_ms)
             .await?;
-        let pre_deploy_manifest = final_state
-            .manifest
-            .pre_deploy_manifest
-            .clone()
-            .unwrap_or(initial_head);
-
-        Ok(DeployOutcome {
-            source_branch: source.to_string(),
-            target_branch: target.to_string(),
-            applied_changes: plan.rows.len(),
-            shadow_tables_copied: plan.shadow_tables.len(),
-            backfill_batches: total_backfill_batches,
-            new_tip_txid: final_state.manifest.tip_txid,
-            pre_deploy_manifest,
-        })
+        Ok((final_state, total_backfill_batches))
     }
 
     async fn exec_deploy_step_with_cas_retry<S: AsyncObjectStore + ?Sized>(
