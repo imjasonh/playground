@@ -111,7 +111,10 @@ impl Database {
                     .map_err(|e| store_error(&e))?,
             )
         };
-        let writer_id = cfg.writer_id.clone().unwrap_or_else(origin_writer_id);
+        let writer_id = match cfg.writer_id.clone() {
+            Some(id) => id,
+            None => origin_writer_id().await.map_err(|e| store_error(&e))?,
+        };
         let engine = LtxDatabase::new_sans_io(
             unique_db_filename(&cfg.db_id),
             cfg.node_config(&writer_id),
@@ -193,16 +196,26 @@ impl Inner {
 
 /// Returns the writer ID shared by the origin's tabs, creating it on first
 /// use. Without `localStorage`, as in a worker, each database gets its own.
-fn origin_writer_id() -> String {
+///
+/// Creating the ID takes a Web Lock, so tabs that open at once, as after a
+/// session restore, agree on one ID instead of fencing each other out.
+async fn origin_writer_id() -> Result<String, StoreError> {
     if let Some(id) = local_storage_get(WRITER_ID_KEY) {
-        return id;
+        return Ok(id);
     }
     let id = format!(
         "browser-{:012x}",
         (js_sys::Math::random() * (1u64 << 48) as f64) as u64
     );
+    if local_storage().is_none() {
+        return Ok(id);
+    }
+    let _lock = acquire_exclusive(WRITER_ID_KEY).await?;
+    if let Some(id) = local_storage_get(WRITER_ID_KEY) {
+        return Ok(id);
+    }
     local_storage_set(WRITER_ID_KEY, &id);
-    id
+    Ok(id)
 }
 
 /// Returns a SQLite file name no other `Database` in this module instance

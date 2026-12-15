@@ -19,6 +19,7 @@ use js_sys::Promise;
 use js_sys::Reflect;
 use js_sys::Uint8Array;
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -264,6 +265,48 @@ async fn databases_share_writes_across_tabs_and_fence_other_writers() {
     let metrics = tab_a.metrics().unwrap();
     assert!(get(&metrics, "engine").is_object());
     assert!(get(&metrics, "opfs").is_null());
+}
+
+#[wasm_bindgen_test]
+async fn tabs_create_the_origin_writer_id_one_at_a_time() {
+    let storage = get(&js_sys::global(), "localStorage");
+    let call = |method: &str, args: &[&str]| {
+        let f: Function = get(&storage, method).unchecked_into();
+        let args: Array = args.iter().map(|a| JsValue::from_str(a)).collect();
+        f.apply(&storage, &args).unwrap();
+    };
+    call("removeItem", &["ltx-vfs:writer-id"]);
+    let held = acquire_exclusive("ltx-vfs:writer-id").await.unwrap();
+
+    let s3 = MockS3::new("bucket");
+    let db_id = unique("app");
+    let no_opfs = [("opfsBytes", JsValue::from(0))];
+    let opened = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&opened);
+    let cfg = config(&s3, &db_id, &no_opfs);
+    let open = future_to_promise(async move {
+        *slot.borrow_mut() = Some(Database::open(cfg).await?);
+        Ok(JsValue::UNDEFINED)
+    });
+    sleep(50).await;
+    assert!(opened.borrow().is_none());
+    // Another tab creates the ID while this one waits for the lock.
+    call("setItem", &["ltx-vfs:writer-id", "browser-other-tab"]);
+    drop(held);
+    within(2_000, open).await.unwrap();
+    let tab = opened.take().unwrap();
+    query(&tab, "CREATE TABLE t (v)").await.unwrap();
+    let other_tab = Database::open(config(
+        &s3,
+        &db_id,
+        &[
+            ("opfsBytes", JsValue::from(0)),
+            ("writerId", "browser-other-tab".into()),
+        ],
+    ))
+    .await
+    .unwrap();
+    query(&other_tab, "INSERT INTO t VALUES (1)").await.unwrap();
 }
 
 #[wasm_bindgen_test]
