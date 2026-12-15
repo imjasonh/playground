@@ -20,6 +20,8 @@ message QueryRequest {
   string sql = 1;
   // Defaults to `main`.
   optional string branch = 2;
+  // Sent again with each retry of a write, so the write applies once.
+  optional string idempotency_key = 3;
 }
 
 // A SQL value. A value with no `kind` is NULL.

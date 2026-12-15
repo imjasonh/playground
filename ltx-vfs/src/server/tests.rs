@@ -165,6 +165,56 @@ async fn follower_forwards_writes_to_the_leader_and_reads_its_own_write() {
     assert_eq!(values(&on_leader), vec![vec![SqlValue::Integer(1)]]);
 }
 
+async fn keyed_sql(url: &str, sql: &str, key: &str) -> Reply {
+    let body = serde_json::json!({ "sql": sql, "idempotency_key": key }).to_string();
+    post_body(url, QUERY_PATH, body, &[]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_write_applies_once_through_any_node() {
+    let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
+    let leader = start_node("node-a", Arc::clone(&store)).await;
+    let follower = start_node("node-b", Arc::clone(&store)).await;
+    sql(
+        &leader.url,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+        &[],
+    )
+    .await
+    .ok();
+
+    let insert = "INSERT INTO t(v) VALUES ('once') RETURNING id";
+    let first = keyed_sql(&follower.url, insert, "req-1").await.ok();
+    let retried = keyed_sql(&follower.url, insert, "req-1").await.ok();
+    let on_leader = keyed_sql(&leader.url, insert, "req-1").await.ok();
+    assert_eq!(retried.txid, first.txid);
+    assert_eq!(values(&retried), values(&first));
+    assert_eq!(on_leader.txid, first.txid);
+
+    let mut racing = tokio::task::JoinSet::new();
+    for i in 0..4 {
+        let url = if i % 2 == 0 {
+            &leader.url
+        } else {
+            &follower.url
+        }
+        .clone();
+        racing.spawn(
+            async move { keyed_sql(&url, "INSERT INTO t(v) VALUES ('raced')", "req-2").await },
+        );
+    }
+    let txids: Vec<u64> = racing
+        .join_all()
+        .await
+        .iter()
+        .map(|reply| reply.ok().txid)
+        .collect();
+    assert!(txids.iter().all(|&txid| txid == txids[0]), "{txids:?}");
+
+    let count = sql(&leader.url, "SELECT count(*) FROM t", &[]).await.ok();
+    assert_eq!(values(&count), vec![vec![SqlValue::Integer(2)]]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forwarding_back_to_the_same_node_is_refused() {
     let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
@@ -417,6 +467,7 @@ fn grpc_request(sql: &str, min_txid: Option<u64>) -> tonic::Request<proto::Query
     let mut request = tonic::Request::new(proto::QueryRequest {
         sql: sql.to_string(),
         branch: None,
+        idempotency_key: None,
     });
     if let Some(min_txid) = min_txid {
         request

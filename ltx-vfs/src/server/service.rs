@@ -187,11 +187,12 @@ fn run_database(
         let branch = job.request.branch().to_string();
         let now = now_ms();
         let min_txid = (job.min_txid > 0).then_some(job.min_txid);
-        let result = poll_immediate(db.execute_standalone_async(
+        let result = poll_immediate(db.execute_standalone_keyed_async(
             &adapter,
             Some(&branch),
             min_txid,
             &job.request.sql,
+            job.request.idempotency_key.as_deref(),
             now,
         ));
         let mut known = txids.lock().expect("txid map mutex");

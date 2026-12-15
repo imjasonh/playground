@@ -49,6 +49,12 @@ pub struct QueryRequest {
     /// Branch to run on. A missing branch means `main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// A key that the client generates for one logical request and sends again with each
+    /// retry of it. A write with a key applies once: a retry of it within 24 hours returns
+    /// the first response, with the same `txid`. See
+    /// [`LtxDatabase::execute_standalone_keyed_async`](crate::engine::LtxDatabase::execute_standalone_keyed_async).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl QueryRequest {

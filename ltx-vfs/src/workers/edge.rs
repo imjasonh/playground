@@ -243,7 +243,14 @@ impl EdgeNode {
         let mut db = self.db.lock().await;
         let min_txid = (min_txid > 0).then_some(min_txid);
         match db
-            .execute_standalone_async(store, Some(query.branch()), min_txid, &query.sql, now_ms)
+            .execute_standalone_keyed_async(
+                store,
+                Some(query.branch()),
+                min_txid,
+                &query.sql,
+                query.idempotency_key.as_deref(),
+                now_ms,
+            )
             .await
         {
             Ok(result) => {
@@ -335,6 +342,7 @@ mod tests {
         sequencer: Option<&'n EdgeNode>,
         now_ms: Cell<i64>,
         sent: RefCell<Vec<(ForwardTarget, ForwardRequest)>>,
+        lose_next_response: Cell<bool>,
     }
 
     impl<'n> Router<'n> {
@@ -345,14 +353,26 @@ mod tests {
                 sequencer: None,
                 now_ms: Cell::new(1_000),
                 sent: RefCell::default(),
+                lose_next_response: Cell::new(false),
             }
         }
 
         fn send(&self, to: &EdgeNode, sql: &str, min_txid: Option<u64>) -> EdgeResponse {
+            self.send_keyed(to, sql, min_txid, None)
+        }
+
+        fn send_keyed(
+            &self,
+            to: &EdgeNode,
+            sql: &str,
+            min_txid: Option<u64>,
+            idempotency_key: Option<&str>,
+        ) -> EdgeResponse {
             let req = EdgeRequest {
                 body: serde_json::to_vec(&QueryRequest {
                     sql: sql.to_string(),
                     branch: None,
+                    idempotency_key: idempotency_key.map(str::to_string),
                 })
                 .unwrap(),
                 min_txid: min_txid.map(|t| t.to_string()),
@@ -388,9 +408,13 @@ mod tests {
                     forwarded_by: Some(request.forwarded_by),
                     traceparent: Some(request.traceparent),
                 };
-                Ok(to
+                let response = to
                     .handle(self.store, self, req, self.now_ms.get(), [9; 24])
-                    .await)
+                    .await;
+                if self.lose_next_response.replace(false) {
+                    return Err("connection reset".to_string());
+                }
+                Ok(response)
             })
         }
     }
@@ -516,6 +540,28 @@ mod tests {
         let read = ok(&router.send(&edge, "SELECT x FROM t", Some(written.txid)));
         assert_eq!(read.rows, vec![vec![WireValue(SqlValue::Integer(42))]]);
         assert_eq!(router.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_write_whose_response_was_lost_applies_once_when_retried() {
+        let store = store();
+        let edge = node("edge-1", None, WriteRoute::Sequencer);
+        let seq = node("seq-tenant", None, WriteRoute::Lease);
+        let mut router = Router::new(&store);
+        router.sequencer = Some(&seq);
+        ok(&router.send(&edge, "CREATE TABLE t (x)", None));
+
+        let insert = "INSERT INTO t VALUES (1)";
+        router.lose_next_response.set(true);
+        let lost = router.send_keyed(&edge, insert, None, Some("req-1"));
+        assert_eq!(err(&lost).code, ErrorCode::Unavailable);
+        let retried = ok(&router.send_keyed(&edge, insert, None, Some("req-1")));
+        let again = ok(&router.send_keyed(&edge, insert, None, Some("req-1")));
+        assert_eq!(again.txid, retried.txid);
+        assert_eq!(again.changes, 1);
+
+        let read = ok(&router.send(&edge, "SELECT count(*) FROM t", Some(retried.txid)));
+        assert_eq!(read.rows, vec![vec![WireValue(SqlValue::Integer(1))]]);
     }
 
     #[test]

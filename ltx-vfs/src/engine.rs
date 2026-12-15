@@ -1197,6 +1197,15 @@ impl LtxDatabase {
                 // Reset connection so SQLite drops any uncommitted in-pager cached pages!
                 self.reset_connection_after_failed_commit(store, &bname, now_ms)
                     .await;
+                // A sync-backed VFS commits in xSync and reports a failed commit as
+                // SQLITE_BUSY, which servers read as "forward to the leader". A keyed
+                // request commits here instead, so it reports the failure the same way.
+                if is_sync_backed {
+                    return Err(EngineError::Sqlite {
+                        code: ffi::SQLITE_BUSY,
+                        message: format!("database is locked ({err})"),
+                    });
+                }
                 return Err(err);
             }
         }
