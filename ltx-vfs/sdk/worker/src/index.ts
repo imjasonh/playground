@@ -69,13 +69,19 @@ export class LtxError extends Error {
 export interface ClientOptions {
   /** Base URL of a node, such as `https://db.example.com`. */
   url: string;
-  /** Sends requests. Defaults to the global `fetch`; pass a service binding's `fetch` to call a Worker directly. */
+  /**
+   * Sends requests. Defaults to the global `fetch`. Pass a service binding's
+   * `fetch` to call a Worker directly.
+   */
   fetch?: (request: Request) => Promise<Response>;
   /** Headers to send with every request, such as `authorization`. */
   headers?: Record<string, string>;
   /** Retries after the first attempt. Defaults to 4. */
   retries?: number;
-  /** Backoff before the first retry, in milliseconds. Doubles each retry. Defaults to 50. */
+  /**
+   * Backoff before the first retry, in milliseconds. Doubles each retry.
+   * Defaults to 50.
+   */
   backoffMs?: number;
   /** Largest backoff, in milliseconds. Defaults to 2000. */
   maxBackoffMs?: number;

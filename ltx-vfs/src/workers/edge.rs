@@ -287,7 +287,6 @@ impl EdgeNode {
 }
 
 fn error_code(e: &EngineError) -> ErrorCode {
-    // SQLite's primary result codes.
     const SQLITE_BUSY: i32 = 5;
     const SQLITE_LOCKED: i32 = 6;
     const SQLITE_IOERR: i32 = 10;

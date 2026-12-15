@@ -7,7 +7,10 @@ browsers. The package isn't published.
 ```ts
 import {LtxClient} from '@ltx-vfs/worker';
 
-const db = new LtxClient({url: 'https://db.example.com'});
+const db = new LtxClient({
+  url: 'https://db.example.com',
+  headers: {authorization: `Bearer ${token}`},
+});
 await db.query("INSERT INTO notes (body) VALUES ('hello')");
 const {rows} = await db.query('SELECT id, body FROM notes', {branch: 'main'});
 ```
@@ -30,6 +33,7 @@ To call a Worker through a service binding, pass its `fetch`:
 const db = new LtxClient({
   url: 'https://ltx',
   fetch: (request) => env.LTX.fetch(request),
+  headers: {authorization: `Bearer ${env.LTX_AUTH_TOKEN}`},
 });
 ```
 
