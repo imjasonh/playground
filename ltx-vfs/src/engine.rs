@@ -254,6 +254,55 @@ fn sqlite_errmsg(db: *mut ffi::sqlite3) -> String {
     }
 }
 
+/// Starts the message of the error that `_ltx_deploy_assert` raises.
+const DEPLOY_ASSERT_PREFIX: &str = "deploy cutover";
+
+/// SQL function `_ltx_deploy_assert(ok, message)`, which fails the statement
+/// with `message` when `ok` is false.
+unsafe extern "C" fn deploy_assert(
+    ctx: *mut ffi::sqlite3_context,
+    _argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    // SAFETY: SQLite passes the two arguments the function is registered with.
+    unsafe {
+        if ffi::sqlite3_value_int64(*argv) != 0 {
+            ffi::sqlite3_result_null(ctx);
+            return;
+        }
+        let message = ffi::sqlite3_value_text(*argv.add(1));
+        if message.is_null() {
+            ffi::sqlite3_result_error(ctx, c"deploy cutover check failed".as_ptr(), -1);
+        } else {
+            ffi::sqlite3_result_error(ctx, message as *const c_char, -1);
+        }
+    }
+}
+
+fn register_deploy_assert(db: *mut ffi::sqlite3) -> Result<(), EngineError> {
+    // SAFETY: `db` is an open connection, and the function keeps no user data.
+    let rc = unsafe {
+        ffi::sqlite3_create_function_v2(
+            db,
+            c"_ltx_deploy_assert".as_ptr(),
+            2,
+            ffi::SQLITE_UTF8,
+            ptr::null_mut(),
+            Some(deploy_assert),
+            None,
+            None,
+            None,
+        )
+    };
+    if rc != ffi::SQLITE_OK {
+        return Err(EngineError::Sqlite {
+            code: rc,
+            message: "failed to register _ltx_deploy_assert".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// SQL that drops the shadow tables and sync triggers of `plan`.
 fn shadow_cleanup_sql(plan: &DeployPlan) -> String {
     let mut cleanup = String::from("BEGIN IMMEDIATE;");
@@ -1919,14 +1968,17 @@ impl LtxDatabase {
                     _ => break,
                 };
 
-                let copy_where = match cursor_rowid {
-                    Some(last) => format!("WHERE rowid > {last} AND rowid <= {next_max}"),
-                    None => format!("WHERE rowid <= {next_max}"),
+                let range = match cursor_rowid {
+                    Some(last) => format!("rowid > {last} AND rowid <= {next_max}"),
+                    None => format!("rowid <= {next_max}"),
                 };
+                // A row that breaks a constraint of the new schema fails the
+                // step. The sync triggers already copied the rows they skip.
                 let backfill_sql = format!(
                     "BEGIN IMMEDIATE; \
-                     INSERT OR IGNORE INTO {q_shd} ({insert_cols}) \
-                     SELECT {insert_cols} FROM {q_tbl} {copy_where} ORDER BY rowid ASC; \
+                     INSERT INTO {q_shd} ({insert_cols}) \
+                     SELECT {insert_cols} FROM {q_tbl} WHERE {range} \
+                     AND rowid NOT IN (SELECT rowid FROM {q_shd} WHERE {range}) ORDER BY rowid ASC; \
                      COMMIT;"
                 );
                 self.exec_deploy_step_with_cas_retry(
@@ -1979,6 +2031,19 @@ impl LtxDatabase {
             let trg_del = quote_ident(&format!("_ltx_trg_del_{}", st.table_name));
             let q_tbl = quote_ident(&st.table_name);
             let q_shd = quote_ident(&st.shadow_name);
+            let message = format!(
+                "{DEPLOY_ASSERT_PREFIX} would lose or resurrect rows of table {}",
+                st.table_name
+            )
+            .replace('\'', "''");
+            // REPLACE writes on the table and new UNIQUE constraints can make
+            // the shadow table drop or keep rows that the sync triggers miss.
+            cutover.push_str(&format!(
+                " SELECT _ltx_deploy_assert(\
+                    NOT EXISTS (SELECT rowid FROM {q_tbl} EXCEPT SELECT rowid FROM {q_shd}) \
+                    AND NOT EXISTS (SELECT rowid FROM {q_shd} EXCEPT SELECT rowid FROM {q_tbl}), \
+                    '{message}');"
+            ));
             cutover.push_str(&format!(
                 " DROP TRIGGER IF EXISTS {trg_ins}; \
                   DROP TRIGGER IF EXISTS {trg_upd}; \
@@ -2118,6 +2183,7 @@ impl LtxDatabase {
                 page_size,
                 false,
             )?;
+            register_deploy_assert(conn.db)?;
             let check_res = self
                 .run_hydrating_internal_sql(store, conn.db, cutover_without_commit, now_ms)
                 .await;
@@ -2129,10 +2195,17 @@ impl LtxDatabase {
                         .lock()
                         .expect("SharedVfsContext mutex")
                         .group_commit_mode = false;
-                    return Err(e);
+                    return Err(match e {
+                        EngineError::Sqlite { message, .. }
+                            if message.starts_with(DEPLOY_ASSERT_PREFIX) =>
+                        {
+                            EngineError::SchemaConflict(message)
+                        }
+                        other => other,
+                    });
                 }
             };
-            if !qr.rows.is_empty() {
+            if let Some(violation) = qr.rows.first() {
                 let _ = exec_raw_step_multi(conn.db, "ROLLBACK; PRAGMA foreign_keys = ON;");
                 {
                     let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
@@ -2140,8 +2213,7 @@ impl LtxDatabase {
                     g.group_batches.remove(branch);
                 }
                 return Err(EngineError::SchemaConflict(format!(
-                    "PRAGMA foreign_key_check failed during deploy cutover: {:?}",
-                    qr.rows[0]
+                    "PRAGMA foreign_key_check failed during deploy cutover: {violation:?}"
                 )));
             }
             let commit_res = self

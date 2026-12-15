@@ -157,6 +157,32 @@ fn failed_deploy_drops_its_shadow_table_and_triggers() {
 }
 
 #[test]
+fn shadow_copy_refuses_rows_that_break_a_new_unique_constraint() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT); \
+         INSERT INTO t VALUES (1, 1, 'x'), (2, 1, 'x'), (3, 2, 'y');",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, UNIQUE (a, b));",
+    );
+    let before = eng.names("main");
+    assert!(eng.deploy("feat").is_err());
+    assert_eq!(eng.names("main"), before);
+    assert_eq!(
+        eng.ok("main", "SELECT id FROM t ORDER BY id"),
+        [
+            [SqlValue::Integer(1)],
+            [SqlValue::Integer(2)],
+            [SqlValue::Integer(3)]
+        ]
+    );
+}
+
+#[test]
 fn names_that_look_like_internal_ones_are_deployed() {
     let mut eng = Engine::new();
     eng.ok(
