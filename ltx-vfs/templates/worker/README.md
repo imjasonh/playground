@@ -18,6 +18,10 @@ directory to start a Worker of your own.
 ## Configure
 
 1. Create the bucket: `npx wrangler r2 bucket create ltx-vfs-data`.
+1. Set the token that callers send as `authorization: Bearer <token>`:
+   `npx wrangler secret put LTX_AUTH_TOKEN`. For `wrangler dev`, put
+   `LTX_AUTH_TOKEN=<token>` in `.dev.vars`. The Worker answers every request
+   with an error until the secret exists.
 1. In `wrangler.toml`, set `LTX_DB_ID` to the database ID and
    `LTX_CACHE_URL` to a URL on the Worker's custom domain. The Cache API
    stores nothing on `workers.dev`.
@@ -43,9 +47,10 @@ release that matches the locked `worker` crate and builds the Worker. Send it
 a query:
 
 ```bash
-curl -s localhost:8787/v1/query -d '{"sql": "CREATE TABLE notes (body TEXT)"}'
-curl -s localhost:8787/v1/query -d '{"sql": "SELECT count(*) FROM notes"}'
+auth='authorization: Bearer <token>'
+curl -s localhost:8787/v1/query -H "$auth" -d '{"sql": "CREATE TABLE notes (body TEXT)"}'
+curl -s localhost:8787/v1/query -H "$auth" -d '{"sql": "SELECT count(*) FROM notes"}'
 ```
 
 The `@ltx-vfs/worker` client in `../../sdk/worker` speaks the same protocol
-from another Worker or from Node.js.
+from another Worker or from Node.js. Pass the token in its `headers` option.

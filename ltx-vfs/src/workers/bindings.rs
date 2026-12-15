@@ -15,6 +15,7 @@ use crate::protocol::TXID_HEADER;
 use crate::store::AsyncObjectStore;
 use crate::store::BoxFuture;
 use crate::store::StoreError;
+use crate::workers::edge::is_authorized;
 use crate::workers::edge::EdgeNode;
 use crate::workers::edge::EdgeRequest;
 use crate::workers::edge::EdgeResponse;
@@ -294,17 +295,27 @@ impl Forwarder for WorkerForwarder {
 }
 
 /// Answers `POST /v1/query` with `node`, and any other request with 404 or
-/// 405.
+/// 405. With a `token`, a request without `authorization: Bearer {token}`
+/// gets 401. Pass `None` only where no caller outside the deployment can
+/// reach the handler, such as a Durable Object.
 pub async fn serve_query<S, F>(
     node: &EdgeNode,
     store: &S,
     forwarder: &F,
+    token: Option<&str>,
     mut req: Request,
 ) -> worker::Result<Response>
 where
     S: AsyncObjectStore + ?Sized,
     F: Forwarder + ?Sized,
 {
+    if let Some(token) = token {
+        if !is_authorized(req.headers().get("authorization")?.as_deref(), token) {
+            let mut response = Response::error("unauthorized", 401)?;
+            response.headers_mut().set("www-authenticate", "Bearer")?;
+            return Ok(response);
+        }
+    }
     if req.path() != QUERY_PATH {
         return Response::error("not found", 404);
     }

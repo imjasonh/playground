@@ -120,6 +120,22 @@ pub fn query_url(leader_url: &str) -> String {
     format!("{}{QUERY_PATH}", leader_url.trim_end_matches('/'))
 }
 
+/// Reports whether an `authorization` header is `Bearer {token}`. An empty
+/// token matches nothing. The comparison takes the same time for every
+/// header of the token's length.
+pub fn is_authorized(authorization: Option<&str>, token: &str) -> bool {
+    let Some(given) = authorization.and_then(|h| h.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    !token.is_empty()
+        && given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
 /// How a node routes the writes it receives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteRoute {
@@ -654,6 +670,21 @@ mod tests {
         for (e, want) in cases {
             assert_eq!(error_code(&e), want, "{e}");
         }
+    }
+
+    #[test]
+    fn only_the_bearer_token_authorizes() {
+        assert!(is_authorized(Some("Bearer s3cret"), "s3cret"));
+        for header in [
+            None,
+            Some("s3cret"),
+            Some("Bearer s3cre"),
+            Some("Bearer s3cret2"),
+            Some("bearer s3cret"),
+        ] {
+            assert!(!is_authorized(header, "s3cret"), "{header:?}");
+        }
+        assert!(!is_authorized(Some("Bearer "), ""));
     }
 
     #[test]

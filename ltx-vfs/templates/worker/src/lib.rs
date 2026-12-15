@@ -1,5 +1,5 @@
 //! A Cloudflare Worker that serves `POST /v1/query` for one ltx-vfs database
-//! stored in R2.
+//! stored in R2. Callers send the `LTX_AUTH_TOKEN` secret as a bearer token.
 //!
 //! Each isolate keeps one `EdgeNode` with its own node ID and runs reads on
 //! it. With the `LTX_SEQUENCER` Durable Object binding, every write goes to
@@ -30,6 +30,7 @@ use worker::State;
 
 const BUCKET_BINDING: &str = "LTX_BUCKET";
 const SEQUENCER_BINDING: &str = "LTX_SEQUENCER";
+const TOKEN_SECRET: &str = "LTX_AUTH_TOKEN";
 
 type Store = SegmentCacheStore<R2ObjectStore<WorkerBucket>, CacheApi>;
 
@@ -52,7 +53,11 @@ fn node_config(env: &Env, role: &str) -> worker::Result<NodeConfig> {
 fn store(env: &Env) -> worker::Result<Store> {
     let bucket = R2ObjectStore::new(WorkerBucket(env.bucket(BUCKET_BINDING)?));
     let cache_url = env.var("LTX_CACHE_URL")?.to_string();
-    Ok(SegmentCacheStore::new(bucket, CacheApi::default(), cache_url))
+    Ok(SegmentCacheStore::new(
+        bucket,
+        CacheApi::default(),
+        cache_url,
+    ))
 }
 
 #[event(fetch)]
@@ -70,7 +75,15 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response
             EDGE_NODE.with(|cell| cell.get_or_init(|| node).clone())
         }
     };
-    serve_query(&node, &store(&env)?, &WorkerForwarder::new(sequencer), req).await
+    let token = env.secret(TOKEN_SECRET)?.to_string();
+    serve_query(
+        &node,
+        &store(&env)?,
+        &WorkerForwarder::new(sequencer),
+        Some(&token),
+        req,
+    )
+    .await
 }
 
 /// The write sequencer for one database. Its state lives in R2, not in
@@ -94,10 +107,18 @@ impl DurableObject for LtxSequencer {
         let node = match self.node.get() {
             Some(node) => node,
             None => {
-                let node = EdgeNode::new(node_config(&self.env, "seq")?, WriteRoute::Lease, now_ms());
+                let node =
+                    EdgeNode::new(node_config(&self.env, "seq")?, WriteRoute::Lease, now_ms());
                 self.node.get_or_init(|| node)
             }
         };
-        serve_query(node, &store(&self.env)?, &WorkerForwarder::new(None), req).await
+        serve_query(
+            node,
+            &store(&self.env)?,
+            &WorkerForwarder::new(None),
+            None,
+            req,
+        )
+        .await
     }
 }

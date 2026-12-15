@@ -34,9 +34,10 @@ CI builds it but nothing deploys it, so copy the directory and change it.
 
     ```bash
     npx wrangler dev
-    curl -s localhost:8787/v1/query -d '{"sql": "CREATE TABLE notes (body TEXT)"}'
-    curl -s localhost:8787/v1/query -d "{\"sql\": \"INSERT INTO notes VALUES ('hello')\"}"
-    curl -s localhost:8787/v1/query -d '{"sql": "SELECT * FROM notes"}'
+    auth='authorization: Bearer <token>'
+    curl -s localhost:8787/v1/query -H "$auth" -d '{"sql": "CREATE TABLE notes (body TEXT)"}'
+    curl -s localhost:8787/v1/query -H "$auth" -d "{\"sql\": \"INSERT INTO notes VALUES ('hello')\"}"
+    curl -s localhost:8787/v1/query -H "$auth" -d '{"sql": "SELECT * FROM notes"}'
     npx wrangler deploy
     ```
 
@@ -48,14 +49,19 @@ bucket.
 
 ## Protect the endpoint
 
-The template runs whatever SQL a request sends, including `DROP TABLE`. It
-has no authentication. Before you deploy:
+The template runs whatever SQL a request sends, including `DROP TABLE`, for
+any caller that sends `authorization: Bearer <token>` with the
+`LTX_AUTH_TOKEN` secret:
 
-- Set `workers_dev = false` and add no route, so nothing outside Cloudflare
-  reaches it, and call it from your other Workers through a
-  [service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/).
-- Or put Cloudflare Access in front of a route, or check a token in the
-  Worker's `fetch` handler before `serve_query`.
+```bash
+npx wrangler secret put LTX_AUTH_TOKEN
+```
+
+For `wrangler dev`, put `LTX_AUTH_TOKEN=<token>` in `.dev.vars`. Without the
+secret, the Worker answers every request with an error. To keep the Worker
+off the internet as well, set `workers_dev = false`, add no route, and call
+it from your other Workers through a
+[service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/).
 
 ## Writes
 
@@ -89,6 +95,7 @@ export default {
     const db = new LtxClient({
       url: 'https://ltx',
       fetch: (req) => env.LTX.fetch(req),
+      headers: {authorization: `Bearer ${env.LTX_AUTH_TOKEN}`},
     });
     await db.query("INSERT INTO notes (body) VALUES ('hello')");
     const {rows} = await db.query('SELECT id, body FROM notes');
