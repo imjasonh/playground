@@ -647,17 +647,19 @@ fn renamed_column<'a>(
 enum TableAlterStrategy {
     DirectAlter(Vec<String>),
     ShadowCopy(ShadowTablePlan),
+    /// A statement has no column list, so a copy couldn't keep the rows.
+    Unparsable,
 }
 
 fn classify_table_alter(
     target_obj: &SchemaObject,
     source_obj: &SchemaObject,
 ) -> TableAlterStrategy {
-    let Some(tgt) = parse_create_table(&target_obj.name, &target_obj.sql) else {
-        return fallback_shadow(target_obj, source_obj);
-    };
-    let Some(src) = parse_create_table(&source_obj.name, &source_obj.sql) else {
-        return fallback_shadow(target_obj, source_obj);
+    let (Some(tgt), Some(src)) = (
+        parse_create_table(&target_obj.name, &target_obj.sql),
+        parse_create_table(&source_obj.name, &source_obj.sql),
+    ) else {
+        return TableAlterStrategy::Unparsable;
     };
 
     if let Some((old, new)) = renamed_column(&tgt, &src) {
@@ -722,21 +724,6 @@ fn classify_table_alter(
     }
 
     build_shadow_plan(&tgt, &src, source_obj)
-}
-
-fn fallback_shadow(target_obj: &SchemaObject, source_obj: &SchemaObject) -> TableAlterStrategy {
-    let shadow_name = format!("_ltx_shadow_{}", target_obj.name);
-    let create_shadow_sql = rewrite_create_table_name(&source_obj.sql, &shadow_name)
-        .unwrap_or_else(|_| source_obj.sql.clone());
-    TableAlterStrategy::ShadowCopy(ShadowTablePlan {
-        table_name: target_obj.name.clone(),
-        shadow_name,
-        create_shadow_sql,
-        shared_columns: Vec::new(),
-        added_not_null_no_default: Vec::new(),
-        check_clauses: Vec::new(),
-        newly_not_null_existing: Vec::new(),
-    })
 }
 
 fn build_shadow_plan(
@@ -1027,6 +1014,18 @@ pub fn plan_3way_schema_deploy(
                             });
                             shadow_tables.push(plan);
                         }
+                        TableAlterStrategy::Unparsable => rows.push(DeployDiffRow {
+                            seq: rows.len() + 1,
+                            change_type: "CONFLICT".to_string(),
+                            object_type: "table".to_string(),
+                            object_name: so.name.clone(),
+                            ddl_sql: so.sql.clone(),
+                            requires_table_copy: false,
+                            conflict_reason: Some(format!(
+                                "can't find the columns of table '{}' to copy its rows",
+                                so.name
+                            )),
+                        }),
                     }
                 } else {
                     let drop_kw = so.object_type.to_ascii_uppercase();
@@ -1207,5 +1206,14 @@ mod tests {
         let plan = plan_3way_schema_deploy(&base, &target, &source);
         assert!(plan.has_conflicts());
         assert!(plan.first_conflict().unwrap().contains("divergent DDL"));
+    }
+
+    #[test]
+    fn altering_a_table_without_a_column_list_is_a_conflict() {
+        let base = vec![tbl("stat", "CREATE VIRTUAL TABLE stat USING dbstat")];
+        let source = vec![tbl("stat", "CREATE VIRTUAL TABLE stat USING dbstat(main)")];
+        let plan = plan_3way_schema_deploy(&base, &base, &source);
+        assert!(plan.shadow_tables.is_empty());
+        assert!(plan.first_conflict().unwrap().contains("stat"));
     }
 }
