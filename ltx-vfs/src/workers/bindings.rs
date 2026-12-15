@@ -14,7 +14,9 @@ use crate::protocol::TRACEPARENT_HEADER;
 use crate::protocol::TXID_HEADER;
 use crate::store::AsyncObjectStore;
 use crate::store::BoxFuture;
+use crate::store::ObjectMeta;
 use crate::store::StoreError;
+use crate::store::StoredObjectOpt;
 use crate::workers::edge::is_authorized;
 use crate::workers::edge::EdgeNode;
 use crate::workers::edge::EdgeRequest;
@@ -24,9 +26,7 @@ use crate::workers::edge::ForwardTarget;
 use crate::workers::edge::Forwarder;
 use crate::workers::r2::Precondition;
 use crate::workers::r2::R2Binding;
-use crate::workers::r2::R2Body;
 use crate::workers::r2::R2ListPage;
-use crate::workers::r2::R2Object;
 use crate::workers::r2::R2Range;
 use crate::workers::segment_cache::RangeCache;
 use std::fmt::Display;
@@ -81,23 +81,23 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-fn r2_object(o: &worker::Object) -> R2Object {
-    R2Object {
+fn object_meta(o: &worker::Object) -> ObjectMeta {
+    ObjectMeta {
         key: o.key(),
         etag: o.etag(),
         size: o.size(),
-        uploaded_ms: o.uploaded().as_millis() as i64,
+        last_modified_ms: o.uploaded().as_millis() as i64,
     }
 }
 
-/// Reads the metadata of an `R2Object` that the raw `put` resolved to.
-fn raw_r2_object(value: &JsValue) -> Result<R2Object, StoreError> {
+/// Reads the metadata of the `R2Object` that the raw `put` resolved to.
+fn raw_object_meta(value: &JsValue) -> Result<ObjectMeta, StoreError> {
     let object: &worker::worker_sys::R2Object = value.unchecked_ref();
-    Ok(R2Object {
+    Ok(ObjectMeta {
         key: object.key().map_err(js_error)?,
         etag: object.etag().map_err(js_error)?,
         size: object.size().map_err(js_error)? as u64,
-        uploaded_ms: object.uploaded().map_err(js_error)?.get_time() as i64,
+        last_modified_ms: object.uploaded().map_err(js_error)?.get_time() as i64,
     })
 }
 
@@ -105,7 +105,7 @@ fn raw_r2_object(value: &JsValue) -> Result<R2Object, StoreError> {
 pub struct WorkerBucket(pub Bucket);
 
 impl R2Binding for WorkerBucket {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<R2Object>, StoreError>> {
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>> {
         Box::pin(async move {
             Ok(self
                 .0
@@ -113,7 +113,7 @@ impl R2Binding for WorkerBucket {
                 .await
                 .map_err(transient)?
                 .as_ref()
-                .map(r2_object))
+                .map(object_meta))
         })
     }
 
@@ -121,7 +121,7 @@ impl R2Binding for WorkerBucket {
         &'a self,
         key: &'a str,
         range: Option<R2Range>,
-    ) -> BoxFuture<'a, Result<Option<R2Body>, StoreError>> {
+    ) -> BoxFuture<'a, Result<StoredObjectOpt, StoreError>> {
         Box::pin(async move {
             let mut get = self.0.get(key);
             if let Some(r) = range {
@@ -133,7 +133,7 @@ impl R2Binding for WorkerBucket {
             let Some(object) = get.execute().await.map_err(transient)? else {
                 return Ok(None);
             };
-            let meta = r2_object(&object);
+            let meta = object_meta(&object);
             let bytes = match object.body() {
                 Some(body) => body.bytes().await.map_err(transient)?,
                 None => Vec::new(),
@@ -147,7 +147,7 @@ impl R2Binding for WorkerBucket {
         key: &'a str,
         data: Vec<u8>,
         only_if: Option<Precondition>,
-    ) -> BoxFuture<'a, Result<Option<R2Object>, StoreError>> {
+    ) -> BoxFuture<'a, Result<Option<ObjectMeta>, StoreError>> {
         Box::pin(async move {
             // `worker`'s put builder takes only R2Conditional, which has no
             // `If-None-Match: *`. The raw binding also takes `Headers`.
@@ -166,7 +166,7 @@ impl R2Binding for WorkerBucket {
             if result.is_null() {
                 return Ok(None);
             }
-            raw_r2_object(&result).map(Some)
+            raw_object_meta(&result).map(Some)
         })
     }
 
@@ -186,7 +186,7 @@ impl R2Binding for WorkerBucket {
             }
             let page = list.execute().await.map_err(transient)?;
             Ok(R2ListPage {
-                objects: page.objects().iter().map(r2_object).collect(),
+                objects: page.objects().iter().map(object_meta).collect(),
                 truncated: page.truncated(),
                 cursor: page.cursor(),
             })
