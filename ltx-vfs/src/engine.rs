@@ -56,6 +56,14 @@ const FORK_UNDO_ATTEMPTS: usize = 3;
 /// the ref.
 const FORK_PENDING_MS: i64 = 60_000;
 
+/// Hydration rounds in a row that may stage no new page before a statement
+/// gives up on its cold misses. Each round fetches the pages one run of the
+/// statement missed, so a scan over pages in many segments takes as many
+/// rounds as segments. A round that stages a page makes progress, and a
+/// statement touches finitely many pages, so only rounds without progress
+/// need a bound.
+const MAX_IDLE_HYDRATION_ROUNDS: usize = 8;
+
 /// Writes `new_ref`, the first ref of a branch or of a fork in progress, at
 /// `ref_key` and returns the ref's ETag.
 ///
@@ -774,11 +782,9 @@ impl LtxDatabase {
         // when needed so a cold-page cache miss (`SQLITE_IOERR_READ`) rolls back cleanly,
         // hydrates the coalesced byte range asynchronously, and retries deterministically.
         let started_in_autocommit = sqlite_in_autocommit(db);
-        let max_hydration_rounds = 64usize;
-        let mut round = 0usize;
+        let mut idle_rounds = 0usize;
 
         let mut query_res = loop {
-            round += 1;
             {
                 let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
                 g.pending_misses.clear();
@@ -806,14 +812,14 @@ impl LtxDatabase {
                         || (outcome.read_only
                             && !wrote
                             && sqlite_in_autocommit(db) == started_in_autocommit);
-                    if missed && can_rerun && round <= max_hydration_rounds {
+                    if missed && can_rerun && idle_rounds < MAX_IDLE_HYDRATION_ROUNDS {
                         if use_savepoint {
                             let _ = exec_raw_step_multi(
                                 db,
                                 "ROLLBACK TO _ltx_hydrate; RELEASE _ltx_hydrate;",
                             );
                         }
-                        self.hydrate_pending_async(store, now_ms).await?;
+                        idle_rounds = self.next_idle_rounds(store, idle_rounds, now_ms).await?;
                         continue;
                     }
                     if use_savepoint {
@@ -842,8 +848,8 @@ impl LtxDatabase {
                         )
                     };
 
-                    if retryable && round <= max_hydration_rounds {
-                        self.hydrate_pending_async(store, now_ms).await?;
+                    if retryable && idle_rounds < MAX_IDLE_HYDRATION_ROUNDS {
+                        idle_rounds = self.next_idle_rounds(store, idle_rounds, now_ms).await?;
                         continue;
                     }
 
@@ -1086,7 +1092,8 @@ impl LtxDatabase {
         now_ms: i64,
     ) -> Result<QueryResult, EngineError> {
         let started_in_autocommit = sqlite_in_autocommit(db);
-        for _ in 0..64 {
+        let mut idle_rounds = 0usize;
+        while idle_rounds < MAX_IDLE_HYDRATION_ROUNDS {
             {
                 let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
                 g.pending_misses.clear();
@@ -1117,7 +1124,7 @@ impl LtxDatabase {
                             .clear();
                         return Err(EngineError::Sqlite { code, message });
                     }
-                    self.hydrate_pending_async(store, now_ms).await?;
+                    idle_rounds = self.next_idle_rounds(store, idle_rounds, now_ms).await?;
                 }
             }
         }
@@ -1127,13 +1134,26 @@ impl LtxDatabase {
         })
     }
 
+    /// Hydrates the pending misses, and returns the count of hydration rounds
+    /// in a row, ending with this one, that staged no new page.
+    async fn next_idle_rounds<S: AsyncObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        idle_rounds: usize,
+        now_ms: i64,
+    ) -> Result<usize, EngineError> {
+        let staged = self.hydrate_pending_async(store, now_ms).await?;
+        Ok(if staged > 0 { 0 } else { idle_rounds + 1 })
+    }
+
     /// Loads the branches and fetches the cold pages that the last statement
     /// asked the VFS for, and stages the pages for the statement's next run.
+    /// Returns how many of those pages weren't staged before.
     async fn hydrate_pending_async<S: AsyncObjectStore + ?Sized>(
         &mut self,
         store: &S,
         now_ms: i64,
-    ) -> Result<(), EngineError> {
+    ) -> Result<usize, EngineError> {
         let (misses, branch_reqs) = {
             let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
             (
@@ -1145,15 +1165,18 @@ impl LtxDatabase {
             self.refresh_branch_async(store, &breq.branch, breq.snapshot_txid, now_ms)
                 .await?;
         }
+        let mut staged = 0usize;
         for plan in misses {
             let pages = self.hydrate_plan_async(store, &plan).await?;
             let mut g = self.ctx.lock().expect("SharedVfsContext mutex");
             for (pgno, bytes) in pages {
-                g.statement_staging
-                    .insert(FrameKey::new(Arc::clone(&plan.segment_key), pgno), bytes);
+                let key = FrameKey::new(Arc::clone(&plan.segment_key), pgno);
+                if g.statement_staging.insert(key, bytes).is_none() {
+                    staged += 1;
+                }
             }
         }
-        Ok(())
+        Ok(staged)
     }
 
     async fn reset_connection_after_failed_commit<S: AsyncObjectStore + ?Sized>(
