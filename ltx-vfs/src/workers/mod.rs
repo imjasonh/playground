@@ -2,3 +2,4 @@
 //! query handler that sends writes to the lease holder.
 
 pub mod r2;
+pub mod segment_cache;
