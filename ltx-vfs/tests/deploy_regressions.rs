@@ -395,6 +395,43 @@ fn partial_unique_index_checks_only_the_rows_it_covers() {
     assert!(err.to_string().contains("duplicates"), "{err}");
 }
 
+#[test]
+fn renaming_a_column_that_a_table_check_names_keeps_its_values() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a < 100), CHECK (a > 0)); \
+         INSERT INTO t VALUES (1, 5);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok("feat", "ALTER TABLE t RENAME COLUMN a TO b;");
+    eng.deploy("feat").expect("deploy");
+    assert_eq!(
+        eng.ok("main", "SELECT id, b FROM t"),
+        [[SqlValue::Integer(1), SqlValue::Integer(5)]]
+    );
+}
+
+#[test]
+fn renaming_a_column_and_changing_its_check_deploys_the_new_check() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (id > 0)); \
+         INSERT INTO t VALUES (1, 5);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, b INTEGER CHECK (id < 100));",
+    );
+    eng.deploy("feat").expect("deploy");
+    let err = eng
+        .exec("main", "INSERT INTO t VALUES (200, 1)")
+        .expect_err("the new CHECK rejects id 200");
+    assert!(err.to_string().contains("CHECK constraint"), "{err}");
+}
+
 fn cut_off_deploy_fixture() -> (Engine, Arc<CutoffStore>) {
     let cutoff = Arc::new(CutoffStore {
         inner: Arc::new(MemObjectStore::new()),

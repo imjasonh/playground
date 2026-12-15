@@ -187,8 +187,8 @@ pub fn normalize_sql(sql: &str) -> String {
 struct ParsedColumn {
     name: String,
     norm_name: String,
-    affinity: SqliteAffinity,
-    raw_type: String,
+    norm_type: String,
+    norm_constraints: String,
     not_null: bool,
     default_expr: Option<String>,
     constant_default: bool,
@@ -198,33 +198,6 @@ struct ParsedColumn {
     has_fk: bool,
     generated: bool,
     raw_def: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SqliteAffinity {
-    Integer,
-    Text,
-    Blob,
-    Real,
-    Numeric,
-}
-
-impl SqliteAffinity {
-    /// Applies SQLite 3.1 determination of column affinity rules.
-    fn from_type_str(type_str: &str) -> Self {
-        let up = type_str.trim().to_ascii_uppercase();
-        if up.contains("INT") {
-            Self::Integer
-        } else if up.contains("CHAR") || up.contains("CLOB") || up.contains("TEXT") {
-            Self::Text
-        } else if up.is_empty() || up.contains("BLOB") {
-            Self::Blob
-        } else if up.contains("REAL") || up.contains("FLOA") || up.contains("DOUB") {
-            Self::Real
-        } else {
-            Self::Numeric
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,8 +474,8 @@ fn parse_column_def(item: &str) -> Option<ParsedColumn> {
     Some(ParsedColumn {
         norm_name: name.to_ascii_lowercase(),
         name,
-        affinity: SqliteAffinity::from_type_str(&raw_type),
-        raw_type,
+        norm_type: normalize_sql(&raw_type),
+        norm_constraints,
         not_null,
         default_expr,
         constant_default,
@@ -618,6 +591,52 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// Replaces the identifier `from` with `to` in normalized SQL, outside string literals.
+fn rename_ident(norm: &str, from: &str, to: &str) -> String {
+    let is_word = |c: char| c == '_' || c.is_alphanumeric();
+    let mut out = String::with_capacity(norm.len());
+    let mut rest = norm;
+    while let Some(c) = rest.chars().next() {
+        let len = match c {
+            '\'' | '"' => rest[1..].find(c).map_or(rest.len(), |i| i + 2),
+            c if is_word(c) => rest.find(|c| !is_word(c)).unwrap_or(rest.len()),
+            c => c.len_utf8(),
+        };
+        let token = &rest[..len];
+        out.push_str(if c != '\'' && token == from { to } else { token });
+        rest = &rest[len..];
+    }
+    out
+}
+
+/// Returns the column that `src` renames when renaming it in `tgt` gives `src` with nothing
+/// else changed. `RENAME COLUMN` also rewrites the constraints that name the column.
+fn renamed_column<'a>(
+    tgt: &'a ParsedTable,
+    src: &'a ParsedTable,
+) -> Option<(&'a ParsedColumn, &'a ParsedColumn)> {
+    if tgt.columns.len() != src.columns.len() {
+        return None;
+    }
+    let pairs = || tgt.columns.iter().zip(&src.columns);
+    let mut renamed = pairs().filter(|(t, s)| t.norm_name != s.norm_name);
+    let (old, new) = renamed.next()?;
+    if renamed.next().is_some() {
+        return None;
+    }
+    let from = normalize_sql(&quote_ident(&old.name));
+    let to = normalize_sql(&quote_ident(&new.name));
+    let rename = |norm: &str| rename_ident(norm, &from, &to);
+    let mut table_constraints: Vec<String> =
+        tgt.table_constraints_norm.iter().map(|c| rename(c)).collect();
+    table_constraints.sort();
+    let unchanged = pairs().all(|(t, s)| {
+        t.norm_type == s.norm_type && rename(&t.norm_constraints) == s.norm_constraints
+    }) && table_constraints == src.table_constraints_norm
+        && rename(&tgt.tail_options_norm) == src.tail_options_norm;
+    unchanged.then_some((old, new))
+}
+
 enum TableAlterStrategy {
     DirectAlter(Vec<String>),
     ShadowCopy(ShadowTablePlan),
@@ -634,47 +653,21 @@ fn classify_table_alter(
         return fallback_shadow(target_obj, source_obj);
     };
 
+    if let Some((old, new)) = renamed_column(&tgt, &src) {
+        return TableAlterStrategy::DirectAlter(vec![format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {}",
+            quote_ident(&target_obj.name),
+            quote_ident(&old.name),
+            quote_ident(&new.name)
+        )]);
+    }
+
     // Any table-level constraint change (`PRIMARY KEY`, `FOREIGN KEY`, `CHECK`, `UNIQUE`, `WITHOUT ROWID`)
     // requires a Category B shadow-table copy.
     if tgt.table_constraints_norm != src.table_constraints_norm
         || tgt.tail_options_norm != src.tail_options_norm
     {
         return build_shadow_plan(&tgt, &src, source_obj);
-    }
-
-    // Check for single-column `ALTER TABLE RENAME COLUMN` (same count, types, and constraints;
-    // exactly one position changed column name).
-    if tgt.columns.len() == src.columns.len() {
-        let mut diff_positions = Vec::new();
-        let mut all_compatible = true;
-        for (idx, (tc, sc)) in tgt.columns.iter().zip(src.columns.iter()).enumerate() {
-            let same_props = tc.affinity == sc.affinity
-                && normalize_sql(&tc.raw_type) == normalize_sql(&sc.raw_type)
-                && tc.not_null == sc.not_null
-                && tc.default_expr.as_ref().map(|s| normalize_sql(s))
-                    == sc.default_expr.as_ref().map(|s| normalize_sql(s))
-                && tc.primary_key == sc.primary_key
-                && tc.unique == sc.unique
-                && tc.has_check == sc.has_check
-                && tc.has_fk == sc.has_fk;
-            if !same_props {
-                all_compatible = false;
-                break;
-            }
-            if tc.norm_name != sc.norm_name {
-                diff_positions.push(idx);
-            }
-        }
-        if all_compatible && diff_positions.len() == 1 {
-            let pos = diff_positions[0];
-            let rename_sql = format!(
-                "ALTER TABLE {} RENAME COLUMN {} TO {}",
-                quote_ident(&target_obj.name),
-                quote_ident(&tgt.columns[pos].name),
-                quote_ident(&src.columns[pos].name)
-            );
-            return TableAlterStrategy::DirectAlter(vec![rename_sql]);
-        }
     }
 
     // Check for pure Category A `ALTER TABLE ADD COLUMN`: all target columns preserved identically
