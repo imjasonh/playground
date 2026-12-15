@@ -35,7 +35,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 const DEFAULT_GCS_ENDPOINT: &str = "https://storage.googleapis.com";
-const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
+pub(crate) const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
 
 pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()

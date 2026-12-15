@@ -21,14 +21,17 @@ required-features = ["cli"]
 default = ["cli", "cloud"]
 cli = ["dep:clap", "dep:whbiab", "cloud"]
 cloud = ["dep:base64", "dep:ring", "dep:ureq", "dep:url"]
+async-http = ["cloud", "dep:reqwest", "dep:tokio"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt"], optional = true }
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 url = { version = "2", optional = true }
 whbiab = { path = "../wehadababyitsaboy/rust", optional = true }

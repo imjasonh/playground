@@ -2,6 +2,8 @@
 //! sequencer, zero-copy `xFetch` two-tier cache, CoW branching, and online
 //! shadow-table schema promotion.
 
+#[cfg(feature = "async-http")]
+pub mod async_http;
 pub mod auth;
 #[cfg(feature = "cloud")]
 pub mod azure_store;

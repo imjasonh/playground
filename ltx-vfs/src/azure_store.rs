@@ -307,7 +307,7 @@ fn parse_list_blobs_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
 
 /// Returns SAS auth from `sas`, or from `AZURE_STORAGE_SAS_TOKEN` when `sas`
 /// is `None`.
-fn sas_auth(sas: Option<&str>) -> Result<Arc<dyn AuthProvider>, StoreError> {
+pub(crate) fn sas_auth(sas: Option<&str>) -> Result<Arc<dyn AuthProvider>, StoreError> {
     let sas = match sas {
         Some(s) => s.to_string(),
         None => std::env::var(SAS_ENV)

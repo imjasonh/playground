@@ -6,3 +6,5 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 rustup target add wasm32-unknown-unknown
 cargo clippy --locked --target wasm32-unknown-unknown --no-default-features -- -D warnings
+cargo clippy --locked --all-targets --features async-http -- -D warnings
+cargo test --locked --features async-http --lib async_http
