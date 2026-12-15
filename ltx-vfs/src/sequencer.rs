@@ -58,6 +58,14 @@ pub struct SegmentName<'a> {
 /// How many keys a segment upload tries before it gives up.
 const SEGMENT_KEY_ATTEMPTS: usize = 8;
 
+/// How many manifests, and how many page maps, a node caches. Every commit
+/// adds one of each.
+const MAX_CACHED_MANIFESTS: usize = 64;
+
+/// How many segment indexes a node caches before it drops those that the
+/// manifest it is working with doesn't name.
+const MAX_CACHED_INDEXES: usize = 1024;
+
 pub const DEFAULT_LEASE_TTL_MS: i64 = 3_000;
 pub const DEFAULT_GC_GRACE_MS: i64 = 600_000;
 pub const DEFAULT_L0_COMPACT_THRESHOLD: usize = 16;
@@ -275,6 +283,47 @@ impl Default for NodeConfig {
     }
 }
 
+/// A map that keeps the [`MAX_CACHED_MANIFESTS`] entries it used last.
+struct LruMap<K, V> {
+    clock: u64,
+    entries: BTreeMap<K, (u64, V)>,
+}
+
+impl<K, V> Default for LruMap<K, V> {
+    fn default() -> Self {
+        Self {
+            clock: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Ord + Clone, V> LruMap<K, V> {
+    fn get<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.clock += 1;
+        let (used, value) = self.entries.get_mut(key)?;
+        *used = self.clock;
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.clock += 1;
+        self.entries.insert(key, (self.clock, value));
+        if self.entries.len() > MAX_CACHED_MANIFESTS {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(key, _)| key.clone())
+                .expect("the map is not empty");
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
 /// Per-node cache, lease table, manifest/index cache, and telemetry state.
 pub struct NodeEngine {
     pub cfg: NodeConfig,
@@ -282,9 +331,9 @@ pub struct NodeEngine {
     pub tier1: Tier1Arena,
     pub tier2: Arc<dyn Tier2Cache>,
     pub metrics: NodeMetrics,
-    manifest_cache: BTreeMap<String, Manifest>,
+    manifest_cache: LruMap<String, Manifest>,
     index_cache: BTreeMap<String, Vec<LtxIndexEntry>>,
-    pagemap_cache: BTreeMap<(String, Option<u64>), Arc<PageMap>>,
+    pagemap_cache: LruMap<(String, Option<u64>), Arc<PageMap>>,
     leases: BTreeMap<String, LeaseDoc>,
     manifest_nonce: u64,
 }
@@ -304,9 +353,9 @@ impl NodeEngine {
             tier1,
             tier2,
             metrics,
-            manifest_cache: BTreeMap::new(),
+            manifest_cache: LruMap::default(),
             index_cache: BTreeMap::new(),
-            pagemap_cache: BTreeMap::new(),
+            pagemap_cache: LruMap::default(),
             leases: BTreeMap::new(),
             manifest_nonce: 0,
         }
@@ -359,6 +408,14 @@ impl NodeEngine {
             "no free key for a segment of branch '{}' after {SEGMENT_KEY_ATTEMPTS} attempts",
             segment.branch
         )))
+    }
+
+    fn cache_index(&mut self, segment_key: String, index: Vec<LtxIndexEntry>, manifest: &Manifest) {
+        self.index_cache.insert(segment_key, index);
+        if self.index_cache.len() > MAX_CACHED_INDEXES {
+            self.index_cache
+                .retain(|key, _| manifest.segments.iter().any(|seg| seg.key == *key));
+        }
     }
 
     pub fn cached_lease_epoch(&self, branch: &str) -> Option<u64> {
@@ -500,14 +557,15 @@ impl NodeEngine {
                         return Err(SequencerError::Ltx(e));
                     }
                 };
-                self.index_cache.insert(seg.key.clone(), entries);
+                self.cache_index(seg.key.clone(), entries, &manifest);
             }
         }
-        let pm = PageMap::from_manifest(&manifest, &self.index_cache, snapshot_txid)
-            .map_err(SequencerError::CorruptMetadata)?;
-        let arc_pm = Arc::new(pm);
-        self.pagemap_cache.insert(cache_key, Arc::clone(&arc_pm));
-        Ok(arc_pm)
+        let pm = Arc::new(
+            PageMap::from_manifest(&manifest, &self.index_cache, snapshot_txid)
+                .map_err(SequencerError::CorruptMetadata)?,
+        );
+        self.pagemap_cache.insert(cache_key, Arc::clone(&pm));
+        Ok(pm)
     }
 
     /// Executes a coalesced `Range` fetch for a cold page miss, verifies per-frame CRC64,
@@ -807,7 +865,7 @@ impl NodeEngine {
                             self.tier1.insert(fk, entry.page_kind, page_bytes);
                         }
                     }
-                    self.index_cache.insert(seg_key.to_string(), index);
+                    self.cache_index(seg_key.to_string(), index, &new_manifest);
                 }
                 self.manifest_cache
                     .insert(manifest_rel.clone(), new_manifest.clone());
@@ -1015,7 +1073,7 @@ impl NodeEngine {
             .await?
         {
             CasWriteOutcome::Committed(_) => {
-                self.index_cache.insert(merged_rel, encoded.index);
+                self.cache_index(merged_rel, encoded.index, &new_manifest);
                 self.manifest_cache.insert(manifest_rel, new_manifest);
                 self.metrics.add(Counter::CompactionRuns, Labels::NONE, 1);
                 Ok(true)
@@ -1365,4 +1423,72 @@ pub struct GcReport {
     pub expired_branches: Vec<String>,
     pub deleted_segments: Vec<String>,
     pub live_segment_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::poll_immediate;
+    use crate::store::MemObjectStore;
+    use crate::store::SyncAsAsyncStore;
+
+    #[test]
+    fn caches_stay_bounded_across_many_commits() {
+        let mem = MemObjectStore::default();
+        let store = SyncAsAsyncStore(&mem);
+        let mut node = NodeEngine::new(NodeConfig::default());
+        let mut state = poll_immediate(node.resolve_branch(&store, "main", None, 0)).unwrap();
+        let commits = MAX_CACHED_MANIFESTS * 2;
+        for i in 0..commits {
+            let mut batch = BatchBuffer::new(
+                DEFAULT_PAGE_SIZE,
+                1,
+                state.head_manifest().map(str::to_string),
+            );
+            batch.write_page(1, &vec![i as u8; DEFAULT_PAGE_SIZE as usize]);
+            batch.record_tx_committed();
+            state = poll_immediate(node.commit_batch(
+                &store,
+                &state,
+                &batch,
+                PreDeployPin::Keep,
+                i as i64,
+            ))
+            .unwrap();
+        }
+        assert_eq!(state.manifest.tip_txid, commits as u64);
+        assert_eq!(node.manifest_cache.entries.len(), MAX_CACHED_MANIFESTS);
+        assert_eq!(node.pagemap_cache.entries.len(), MAX_CACHED_MANIFESTS);
+
+        let live = Manifest {
+            segments: vec![SegmentMeta {
+                level: 1,
+                min_txid: 1,
+                max_txid: 1,
+                key: "live".to_string(),
+                bytes: 0,
+                index_offset: 0,
+            }],
+            ..Manifest::empty("main", DEFAULT_PAGE_SIZE)
+        };
+        node.index_cache.clear();
+        for i in 0..MAX_CACHED_INDEXES {
+            node.cache_index(format!("dead-{i}"), Vec::new(), &live);
+        }
+        node.cache_index("live".to_string(), Vec::new(), &live);
+        assert_eq!(node.index_cache.keys().collect::<Vec<_>>(), ["live"]);
+    }
+
+    #[test]
+    fn lru_map_drops_the_entry_used_longest_ago() {
+        let mut map = LruMap::default();
+        map.insert(0, "kept by reads");
+        for i in 1..=MAX_CACHED_MANIFESTS * 2 {
+            assert!(map.get(&0).is_some(), "entry 0 dropped at insert {i}");
+            map.insert(i, "filler");
+        }
+        assert_eq!(map.entries.len(), MAX_CACHED_MANIFESTS);
+        assert!(map.get(&1).is_none());
+        assert!(map.get(&(MAX_CACHED_MANIFESTS * 2)).is_some());
+    }
 }

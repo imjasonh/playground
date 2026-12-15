@@ -138,286 +138,167 @@ unsafe extern "C" fn free_userdata(p: *mut c_void) {
     }
 }
 
+/// The value that a control function returns.
+enum Output {
+    Text(String),
+    Int(i64),
+}
+
+/// Runs a control function on a helper database over the calling
+/// connection's store, then reloads the branches that its first two
+/// arguments name in the calling connection's context.
+///
+/// # Safety
+///
+/// SQLite must have passed `ctx` and the `argc` values in `argv`.
+unsafe fn control_fn(
+    ctx: *mut ffi::sqlite3_context,
+    argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+    run: impl FnOnce(
+        &mut LtxDatabase,
+        &SyncAsAsyncStore<'_, dyn SyncObjectStore>,
+        &[String],
+        i64,
+    ) -> Result<Output, EngineError>,
+) {
+    // SAFETY: The caller passes a live context and `argc` arguments.
+    let ctx_id = unsafe { fn_user_data(ctx) }.ctx_id;
+    let mut args = Vec::new();
+    for i in 0..argc as usize {
+        // SAFETY: `i < argc`.
+        match unsafe { arg_text(argv, i) } {
+            Some(arg) => args.push(arg),
+            // The arguments after the branch names take their default when NULL.
+            None if i >= 2 => break,
+            None => {
+                // SAFETY: Valid `ctx`.
+                unsafe { set_result_error(ctx, "branch names must not be NULL") };
+                return;
+            }
+        }
+    }
+    let result = open_helper_db(ctx_id).and_then(|(mut helper, store, now_ms)| {
+        let out = run(&mut helper, &SyncAsAsyncStore(&*store), &args, now_ms)
+            .map_err(|e| e.to_string())?;
+        let branches: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
+        sync_parent_ctx_branches(ctx_id, &branches);
+        Ok(out)
+    });
+    // SAFETY: Valid `ctx`.
+    unsafe {
+        match result {
+            Ok(Output::Text(text)) => set_result_text(ctx, &text),
+            Ok(Output::Int(n)) => ffi::sqlite3_result_int64(ctx, n),
+            Err(msg) => set_result_error(ctx, &msg),
+        }
+    }
+}
+
+/// `ltx_create_branch(name, parent [, mode])`.
 unsafe extern "C" fn sql_create_branch(
     ctx: *mut ffi::sqlite3_context,
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) {
-    if !(2..=3).contains(&argc) {
-        // SAFETY: Valid `ctx`.
-        unsafe {
-            set_result_error(ctx, "ltx_create_branch expects (name, parent [, mode])");
-        }
-        return;
-    }
-    // SAFETY: Extracting user data and function arguments.
-    let (ud, name, parent, mode_str) = unsafe {
-        let ud = fn_user_data(ctx);
-        let name = arg_text(argv, 0);
-        let parent = arg_text(argv, 1);
-        let mode_str = if argc == 3 {
-            arg_text(argv, 2).unwrap_or_else(|| "cow".to_string())
-        } else {
-            "cow".to_string()
-        };
-        (ud, name, parent, mode_str)
-    };
-    let (Some(name), Some(parent)) = (name, parent) else {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "branch name and parent must be non-null") };
-        return;
-    };
-    let mode = match BranchMode::parse(&mode_str) {
-        Ok(m) => m,
-        Err(msg) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &msg) };
-            return;
-        }
-    };
-
-    let (mut helper, store, now_ms) = match open_helper_db(ud.ctx_id) {
-        Ok(t) => t,
-        Err(msg) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &msg) };
-            return;
-        }
-    };
-    let adapter = SyncAsAsyncStore(&*store);
-    match poll_immediate(helper.create_branch_async(&adapter, &name, &parent, mode, None, now_ms)) {
-        Ok(bref) => {
-            sync_parent_ctx_branches(ud.ctx_id, &[&name, &parent]);
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_text(ctx, &bref.head_manifest) };
-        }
-        Err(e) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &e.to_string()) };
-        }
+    // SAFETY: SQLite passes the function's context and arguments.
+    unsafe {
+        control_fn(ctx, argc, argv, |db, store, args, now_ms| {
+            let mode = BranchMode::parse(args.get(2).map_or("cow", String::as_str))
+                .map_err(EngineError::InvalidArgument)?;
+            let bref = poll_immediate(
+                db.create_branch_async(store, &args[0], &args[1], mode, None, now_ms),
+            )?;
+            Ok(Output::Text(bref.head_manifest))
+        })
     }
 }
 
+/// `ltx_delete_branch(name)`.
 unsafe extern "C" fn sql_delete_branch(
     ctx: *mut ffi::sqlite3_context,
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) {
-    if argc != 1 {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "ltx_delete_branch expects (name)") };
-        return;
-    }
-    // SAFETY: Extracting user data and arg 0.
-    let (ud, Some(name)) = (unsafe {
-        let ud = fn_user_data(ctx);
-        (ud, arg_text(argv, 0))
-    }) else {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "branch name must be non-null") };
-        return;
-    };
-
-    let (mut helper, store, now_ms) = match open_helper_db(ud.ctx_id) {
-        Ok(t) => t,
-        Err(msg) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &msg) };
-            return;
-        }
-    };
-    let adapter = SyncAsAsyncStore(&*store);
-    match poll_immediate(helper.delete_branch_async(&adapter, &name, now_ms)) {
-        Ok(()) => {
-            sync_parent_ctx_branches(ud.ctx_id, &[&name]);
-            // SAFETY: Valid `ctx`.
-            unsafe { ffi::sqlite3_result_int(ctx, 1) };
-        }
-        Err(e) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &e.to_string()) };
-        }
+    // SAFETY: SQLite passes the function's context and arguments.
+    unsafe {
+        control_fn(ctx, argc, argv, |db, store, args, now_ms| {
+            poll_immediate(db.delete_branch_async(store, &args[0], now_ms))?;
+            Ok(Output::Int(1))
+        })
     }
 }
 
+/// `ltx_deploy_branch(source, target)`.
 unsafe extern "C" fn sql_deploy_branch(
     ctx: *mut ffi::sqlite3_context,
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) {
-    if argc != 2 {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "ltx_deploy_branch expects (source, target)") };
-        return;
-    }
-    // SAFETY: Extracting user data and args 0..=1.
-    let (ud, Some(source), Some(target)) = (unsafe {
-        let ud = fn_user_data(ctx);
-        (ud, arg_text(argv, 0), arg_text(argv, 1))
-    }) else {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "source and target branch names must be non-null") };
-        return;
-    };
-
-    let (mut helper, store, now_ms) = match open_helper_db(ud.ctx_id) {
-        Ok(t) => t,
-        Err(msg) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &msg) };
-            return;
-        }
-    };
-    let adapter = SyncAsAsyncStore(&*store);
-    match poll_immediate(helper.deploy_branch_async(
-        &adapter,
-        &source,
-        &target,
-        DEFAULT_SHADOW_BACKFILL_CHUNK,
-        now_ms,
-    )) {
-        Ok(outcome) => {
-            sync_parent_ctx_branches(ud.ctx_id, &[&source, &target]);
-            let json = serde_json::to_string(&outcome).unwrap_or_default();
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_text(ctx, &json) };
-        }
-        Err(e) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &e.to_string()) };
-        }
+    // SAFETY: SQLite passes the function's context and arguments.
+    unsafe {
+        control_fn(ctx, argc, argv, |db, store, args, now_ms| {
+            let outcome = poll_immediate(db.deploy_branch_async(
+                store,
+                &args[0],
+                &args[1],
+                DEFAULT_SHADOW_BACKFILL_CHUNK,
+                now_ms,
+            ))?;
+            Ok(Output::Text(
+                serde_json::to_string(&outcome).unwrap_or_default(),
+            ))
+        })
     }
 }
 
+/// `ltx_fast_forward(source, target)`.
 unsafe extern "C" fn sql_fast_forward(
     ctx: *mut ffi::sqlite3_context,
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) {
-    if argc != 2 {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "ltx_fast_forward expects (source, target)") };
-        return;
-    }
-    // SAFETY: Extracting user data and args.
-    let (ud, Some(source), Some(target)) = (unsafe {
-        let ud = fn_user_data(ctx);
-        (ud, arg_text(argv, 0), arg_text(argv, 1))
-    }) else {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "source and target branch names must be non-null") };
-        return;
-    };
-
-    let (mut helper, store, now_ms) = match open_helper_db(ud.ctx_id) {
-        Ok(t) => t,
-        Err(msg) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &msg) };
-            return;
-        }
-    };
-    let adapter = SyncAsAsyncStore(&*store);
-    match poll_immediate(helper.fast_forward_async(&adapter, &source, &target, now_ms)) {
-        Ok(tip) => {
-            sync_parent_ctx_branches(ud.ctx_id, &[&source, &target]);
-            // SAFETY: Valid `ctx`.
-            unsafe { ffi::sqlite3_result_int64(ctx, tip as i64) };
-        }
-        Err(e) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &e.to_string()) };
-        }
+    // SAFETY: SQLite passes the function's context and arguments.
+    unsafe {
+        control_fn(ctx, argc, argv, |db, store, args, now_ms| {
+            let tip = poll_immediate(db.fast_forward_async(store, &args[0], &args[1], now_ms))?;
+            Ok(Output::Int(tip as i64))
+        })
     }
 }
 
+/// `ltx_revert_deploy(target)`.
 unsafe extern "C" fn sql_revert_deploy(
     ctx: *mut ffi::sqlite3_context,
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) {
-    if argc != 1 {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "ltx_revert_deploy expects (target)") };
-        return;
-    }
-    // SAFETY: Extracting user data and arg 0.
-    let (ud, Some(target)) = (unsafe {
-        let ud = fn_user_data(ctx);
-        (ud, arg_text(argv, 0))
-    }) else {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "target branch name must be non-null") };
-        return;
-    };
-
-    let (mut helper, store, now_ms) = match open_helper_db(ud.ctx_id) {
-        Ok(t) => t,
-        Err(msg) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &msg) };
-            return;
-        }
-    };
-    let adapter = SyncAsAsyncStore(&*store);
-    match poll_immediate(helper.revert_deploy_async(&adapter, &target, now_ms)) {
-        Ok(tip) => {
-            sync_parent_ctx_branches(ud.ctx_id, &[&target]);
-            // SAFETY: Valid `ctx`.
-            unsafe { ffi::sqlite3_result_int64(ctx, tip as i64) };
-        }
-        Err(e) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &e.to_string()) };
-        }
+    // SAFETY: SQLite passes the function's context and arguments.
+    unsafe {
+        control_fn(ctx, argc, argv, |db, store, args, now_ms| {
+            let tip = poll_immediate(db.revert_deploy_async(store, &args[0], now_ms))?;
+            Ok(Output::Int(tip as i64))
+        })
     }
 }
 
+/// `ltx_deploy_cleanup(target)`.
 unsafe extern "C" fn sql_deploy_cleanup(
     ctx: *mut ffi::sqlite3_context,
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) {
-    if argc != 1 {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "ltx_deploy_cleanup expects (target)") };
-        return;
-    }
-    // SAFETY: Extracting user data and arg 0.
-    let (ud, Some(target)) = (unsafe {
-        let ud = fn_user_data(ctx);
-        (ud, arg_text(argv, 0))
-    }) else {
-        // SAFETY: Valid `ctx`.
-        unsafe { set_result_error(ctx, "target branch name must be non-null") };
-        return;
-    };
-
-    let (mut helper, store, now_ms) = match open_helper_db(ud.ctx_id) {
-        Ok(t) => t,
-        Err(msg) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &msg) };
-            return;
-        }
-    };
-    let adapter = SyncAsAsyncStore(&*store);
-    match poll_immediate(helper.remove_deploy_leftovers_async(&adapter, &target, now_ms)) {
-        Ok(removed) => {
-            sync_parent_ctx_branches(ud.ctx_id, &[&target]);
-            // SAFETY: Valid `ctx`.
-            unsafe { ffi::sqlite3_result_int64(ctx, removed.len() as i64) };
-        }
-        Err(e) => {
-            // SAFETY: Valid `ctx`.
-            unsafe { set_result_error(ctx, &e.to_string()) };
-        }
+    // SAFETY: SQLite passes the function's context and arguments.
+    unsafe {
+        control_fn(ctx, argc, argv, |db, store, args, now_ms| {
+            let removed =
+                poll_immediate(db.remove_deploy_leftovers_async(store, &args[0], now_ms))?;
+            Ok(Output::Int(removed.len() as i64))
+        })
     }
 }
 
-// ---------------------------------------------------------------------------
-// Eponymous Table-Valued Virtual Table: `ltx_deploy_diff(source, target)`
-// ---------------------------------------------------------------------------
+// `ltx_deploy_diff(source, target)`, a table-valued function.
 
 #[repr(C)]
 struct DeployDiffVtab {
@@ -543,41 +424,42 @@ unsafe extern "C" fn vtab_close(p_cursor: *mut ffi::sqlite3_vtab_cursor) -> c_in
 
 unsafe extern "C" fn vtab_filter(
     p_cursor: *mut ffi::sqlite3_vtab_cursor,
-    idx_num: c_int,
+    _idx_num: c_int,
     _idx_str: *const c_char,
-    argc: c_int,
+    _argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) -> c_int {
-    if idx_num != 1 || argc < 2 {
-        return ffi::SQLITE_ERROR;
-    }
-    // SAFETY: Valid cursor and `argv[0..2]` supplied by SQLite.
+    // SAFETY: Valid cursor, and `vtab_best_index` asks for the two arguments.
     let (cur, source, target, ctx_id) = unsafe {
         let cur = &mut *(p_cursor as *mut DeployDiffCursor);
         let vtab = &*(cur.base.pVtab as *const DeployDiffVtab);
         (cur, arg_text(argv, 0), arg_text(argv, 1), vtab.ctx_id)
     };
-    let (Some(source), Some(target)) = (source, target) else {
-        return ffi::SQLITE_ERROR;
+    let rows = match (source, target) {
+        (Some(source), Some(target)) => {
+            open_helper_db(ctx_id).and_then(|(mut helper, store, now_ms)| {
+                poll_immediate(helper.deploy_diff_async(
+                    &SyncAsAsyncStore(&*store),
+                    &source,
+                    &target,
+                    now_ms,
+                ))
+                .map_err(|e| e.to_string())
+            })
+        }
+        _ => Err("source and target must not be NULL".to_string()),
     };
-
-    let Ok((mut helper, store, now_ms)) = open_helper_db(ctx_id) else {
-        return ffi::SQLITE_ERROR;
-    };
-    let adapter = SyncAsAsyncStore(&*store);
-    match poll_immediate(helper.deploy_diff_async(&adapter, &source, &target, now_ms)) {
+    match rows {
         Ok(rows) => {
             cur.rows = rows;
             cur.idx = 0;
             ffi::SQLITE_OK
         }
-        Err(e) => {
-            if let Ok(cmsg) = CString::new(e.to_string().replace('\0', " ")) {
+        Err(msg) => {
+            if let Ok(cmsg) = CString::new(msg.replace('\0', " ")) {
                 // SAFETY: Setting `zErrMsg` with `sqlite3_mprintf` as required by SQLite vtab API.
                 unsafe {
-                    if !(*cur.base.pVtab).zErrMsg.is_null() {
-                        ffi::sqlite3_free((*cur.base.pVtab).zErrMsg as *mut c_void);
-                    }
+                    ffi::sqlite3_free((*cur.base.pVtab).zErrMsg as *mut c_void);
                     (*cur.base.pVtab).zErrMsg = ffi::sqlite3_mprintf(c"%s".as_ptr(), cmsg.as_ptr());
                 }
             }
@@ -646,7 +528,8 @@ unsafe extern "C" fn vtab_rowid(
 
 static DEPLOY_DIFF_MODULE: ffi::sqlite3_module = ffi::sqlite3_module {
     iVersion: 0,
-    xCreate: None, // Eponymous-only table-valued function!
+    // No xCreate, so the module is eponymous-only: CREATE VIRTUAL TABLE can't use it.
+    xCreate: None,
     xConnect: Some(vtab_connect),
     xBestIndex: Some(vtab_best_index),
     xDisconnect: Some(vtab_disconnect),
@@ -687,7 +570,8 @@ pub unsafe fn register_ltx_sql_functions(
         c_int,
         unsafe extern "C" fn(*mut ffi::sqlite3_context, c_int, *mut *mut ffi::sqlite3_value),
     )] = &[
-        (c"ltx_create_branch", -1, sql_create_branch),
+        (c"ltx_create_branch", 2, sql_create_branch),
+        (c"ltx_create_branch", 3, sql_create_branch),
         (c"ltx_delete_branch", 1, sql_delete_branch),
         (c"ltx_deploy_branch", 2, sql_deploy_branch),
         (c"ltx_fast_forward", 2, sql_fast_forward),
@@ -697,13 +581,15 @@ pub unsafe fn register_ltx_sql_functions(
 
     for &(name, n_arg, func) in funcs {
         let ud = Box::into_raw(Box::new(FnUserData { ctx_id: cid })) as *mut c_void;
+        // Direct-only keeps a view or trigger in a database's schema from
+        // changing branches when someone reads it.
         // SAFETY: Registering UTF-8 SQL scalar function with destructor `free_userdata`.
         let rc = unsafe {
             ffi::sqlite3_create_function_v2(
                 db,
                 name.as_ptr(),
                 n_arg,
-                ffi::SQLITE_UTF8,
+                ffi::SQLITE_UTF8 | ffi::SQLITE_DIRECTONLY,
                 ud,
                 Some(func),
                 None,
@@ -759,26 +645,8 @@ pub unsafe extern "C" fn sqlite3_ltxvfs_init(
         return rc;
     }
     if !db.is_null() {
-        let store: Arc<dyn SyncObjectStore> = {
-            #[cfg(feature = "cloud")]
-            {
-                if let Ok(uri) = std::env::var("LTX_BUCKET") {
-                    if !uri.trim().is_empty() {
-                        match crate::cloud_store::open_store_from_uri(&uri) {
-                            Ok(s) => s,
-                            Err(_) => return ffi::SQLITE_CANTOPEN,
-                        }
-                    } else {
-                        Arc::new(crate::store::MemObjectStore::new())
-                    }
-                } else {
-                    Arc::new(crate::store::MemObjectStore::new())
-                }
-            }
-            #[cfg(not(feature = "cloud"))]
-            {
-                Arc::new(crate::store::MemObjectStore::new())
-            }
+        let Ok(store) = extension_store() else {
+            return ffi::SQLITE_CANTOPEN;
         };
         let node = crate::sequencer::NodeEngine::new(NodeConfig::default());
         let (ctx_id, _) = crate::vfs::register_context(
@@ -788,13 +656,27 @@ pub unsafe extern "C" fn sqlite3_ltxvfs_init(
             1_000,
         );
         // SAFETY: `db` is non-null and supplied by SQLite's extension loader.
-        if let Err(EngineError::Sqlite { code, .. }) =
-            unsafe { register_ltx_sql_functions(db, Some(ctx_id)) }
-        {
-            return code;
+        if let Err(e) = unsafe { register_ltx_sql_functions(db, Some(ctx_id)) } {
+            return match e {
+                EngineError::Sqlite { code, .. } => code,
+                _ => ffi::SQLITE_ERROR,
+            };
         }
     }
     ffi::SQLITE_OK
+}
+
+/// Opens the store that `LTX_BUCKET` names, or an in-memory one.
+#[cfg(not(target_arch = "wasm32"))]
+fn extension_store() -> Result<Arc<dyn SyncObjectStore>, crate::store::StoreError> {
+    #[cfg(feature = "cloud")]
+    if let Some(uri) = std::env::var("LTX_BUCKET")
+        .ok()
+        .filter(|uri| !uri.trim().is_empty())
+    {
+        return crate::cloud_store::open_store_from_uri(&uri);
+    }
+    Ok(Arc::new(crate::store::MemObjectStore::new()))
 }
 
 #[cfg(all(test, feature = "cloud"))]

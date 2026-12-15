@@ -298,6 +298,140 @@ fn names_that_look_like_internal_ones_are_deployed() {
     assert_eq!(eng.names("main"), ["altx_seen", "t", "xltx_notes"]);
 }
 
+#[test]
+fn shadow_copy_of_a_quoted_non_ascii_column() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, \"café\" TEXT); INSERT INTO t VALUES (1, 'x');",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, \"café\" TEXT CHECK (\"café\" <> ''));",
+    );
+    eng.deploy("feat").expect("deploy");
+    assert_eq!(
+        eng.ok("main", "SELECT id, \"café\" FROM t"),
+        [[SqlValue::Integer(1), SqlValue::Text("x".into())]]
+    );
+}
+
+#[test]
+fn added_columns_that_alter_table_rejects_are_shadow_copied() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); INSERT INTO t VALUES (1, 3);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, \
+           created TEXT DEFAULT CURRENT_TIMESTAMP, \
+           doubled INTEGER DEFAULT (2 * 2), \
+           tripled INTEGER GENERATED ALWAYS AS (a * 3) STORED);",
+    );
+    eng.deploy("feat").expect("deploy");
+    assert_eq!(
+        eng.ok(
+            "main",
+            "SELECT id, a, created IS NOT NULL, doubled, tripled FROM t"
+        ),
+        [[
+            SqlValue::Integer(1),
+            SqlValue::Integer(3),
+            SqlValue::Integer(1),
+            SqlValue::Integer(4),
+            SqlValue::Integer(9)
+        ]]
+    );
+}
+
+#[test]
+fn shadow_copy_of_a_table_with_generated_columns() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, \
+           b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL); \
+         INSERT INTO t (id, a) VALUES (1, 3);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0), \
+           b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL, \
+           c INTEGER NOT NULL GENERATED ALWAYS AS (a + 1) STORED);",
+    );
+    eng.deploy("feat").expect("deploy");
+    eng.ok("main", "INSERT INTO t (id, a) VALUES (2, 5)");
+    assert_eq!(
+        eng.ok("main", "SELECT id, a, b, c FROM t ORDER BY id"),
+        [
+            [1, 3, 6, 4].map(SqlValue::Integer),
+            [2, 5, 10, 6].map(SqlValue::Integer)
+        ]
+    );
+}
+
+#[test]
+fn partial_unique_index_checks_only_the_rows_it_covers() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, live INTEGER); \
+         INSERT INTO t VALUES (1, 5, 0), (2, 5, 0), (3, 5, 1), (4, 6, 1);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok("feat", "CREATE UNIQUE INDEX t_a ON t (a) WHERE live = 1;");
+    eng.deploy("feat").expect("deploy");
+    assert!(eng.names("main").contains(&"t_a".to_string()));
+
+    eng.ok("main", "INSERT INTO t VALUES (5, 6, 0)");
+    eng.fork("feat2", BranchMode::SchemaOnly);
+    eng.ok("feat2", "CREATE UNIQUE INDEX t_a_all ON t (a) WHERE a > 5;");
+    let err = eng.deploy("feat2").expect_err("rows 4 and 5 share a = 6");
+    assert!(err.to_string().contains("duplicates"), "{err}");
+}
+
+#[test]
+fn renaming_a_column_that_a_table_check_names_keeps_its_values() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a < 100), CHECK (a > 0)); \
+         INSERT INTO t VALUES (1, 5);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok("feat", "ALTER TABLE t RENAME COLUMN a TO b;");
+    eng.deploy("feat").expect("deploy");
+    assert_eq!(
+        eng.ok("main", "SELECT id, b FROM t"),
+        [[SqlValue::Integer(1), SqlValue::Integer(5)]]
+    );
+}
+
+#[test]
+fn renaming_a_column_and_changing_its_check_deploys_the_new_check() {
+    let mut eng = Engine::new();
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (id > 0)); \
+         INSERT INTO t VALUES (1, 5);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, b INTEGER CHECK (id < 100));",
+    );
+    eng.deploy("feat").expect("deploy");
+    let err = eng
+        .exec("main", "INSERT INTO t VALUES (200, 1)")
+        .expect_err("the new CHECK rejects id 200");
+    assert!(err.to_string().contains("CHECK constraint"), "{err}");
+}
+
 fn cut_off_deploy_fixture() -> (Engine, Arc<CutoffStore>) {
     let cutoff = Arc::new(CutoffStore {
         inner: Arc::new(MemObjectStore::new()),
@@ -419,4 +553,90 @@ fn removing_deploy_leftovers_through_sql_and_on_a_clean_branch() {
         eng.names("main"),
         ["ltx_shadow_orders", "orders", "trg_orders"]
     );
+}
+
+/// Commits a trigger on `t` through another connection to `main` just before
+/// the `race_at`th write of `main`'s ref.
+struct RaceStore {
+    inner: Arc<MemObjectStore>,
+    ref_puts: AtomicUsize,
+    race_at: usize,
+}
+
+impl SyncObjectStore for RaceStore {
+    fn get_with_meta(&self, key: &str) -> Result<StoredObjectOpt, StoreError> {
+        self.inner.get_with_meta(key)
+    }
+
+    fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_range(key, offset, len)
+    }
+
+    fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError> {
+        self.inner.head(key)
+    }
+
+    fn put_conditional(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        condition: PutCondition,
+        now_ms: i64,
+    ) -> Result<CasWriteOutcome, StoreError> {
+        if key.ends_with("refs/main.json")
+            && self.ref_puts.fetch_add(1, Ordering::SeqCst) + 1 == self.race_at
+        {
+            Engine::over(self.inner.clone()).ok(
+                "main",
+                "CREATE TRIGGER audit AFTER INSERT ON t BEGIN SELECT 1; END;",
+            );
+        }
+        self.inner.put_conditional(key, data, condition, now_ms)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.inner.list_prefix(prefix)
+    }
+}
+
+/// Deploys a shadow copy of `t` over a [`RaceStore`], and returns the store
+/// and the result.
+fn deploy_racing_a_trigger(race_at: usize) -> (Arc<RaceStore>, Engine, Result<(), EngineError>) {
+    let store = Arc::new(RaceStore {
+        inner: Arc::new(MemObjectStore::new()),
+        ref_puts: AtomicUsize::new(0),
+        race_at,
+    });
+    let mut eng = Engine::over(store.clone());
+    eng.ok(
+        "main",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (1, 1), (2, 2);",
+    );
+    eng.fork("feat", BranchMode::SchemaOnly);
+    eng.ok(
+        "feat",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0));",
+    );
+    store.ref_puts.store(0, Ordering::SeqCst);
+    let deployed = eng.deploy("feat");
+    (store, eng, deployed)
+}
+
+#[test]
+fn schema_change_that_races_the_cutover_commit_fails_the_deploy() {
+    let (store, _, deployed) = deploy_racing_a_trigger(usize::MAX);
+    deployed.expect("deploy without a race");
+    let cutover = store.ref_puts.load(Ordering::SeqCst);
+
+    let (_, mut eng, deployed) = deploy_racing_a_trigger(cutover);
+    let err = deployed.expect_err("the cutover would drop the new trigger");
+    assert!(
+        matches!(err, EngineError::SchemaConflict(_)),
+        "unexpected error: {err}"
+    );
+    assert_eq!(eng.names("main"), ["audit", "t"]);
 }

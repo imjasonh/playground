@@ -60,6 +60,8 @@ pub struct UniqueIndexCheck {
     pub index_name: String,
     pub table_name: String,
     pub columns: Vec<String>,
+    /// The `WHERE` expression of a partial index.
+    pub predicate: Option<String>,
 }
 
 impl DeployPlan {
@@ -185,8 +187,8 @@ pub fn normalize_sql(sql: &str) -> String {
 struct ParsedColumn {
     name: String,
     norm_name: String,
-    affinity: SqliteAffinity,
-    raw_type: String,
+    norm_type: String,
+    norm_constraints: String,
     not_null: bool,
     default_expr: Option<String>,
     constant_default: bool,
@@ -194,34 +196,8 @@ struct ParsedColumn {
     unique: bool,
     has_check: bool,
     has_fk: bool,
+    generated: bool,
     raw_def: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SqliteAffinity {
-    Integer,
-    Text,
-    Blob,
-    Real,
-    Numeric,
-}
-
-impl SqliteAffinity {
-    /// Applies SQLite 3.1 determination of column affinity rules.
-    fn from_type_str(type_str: &str) -> Self {
-        let up = type_str.trim().to_ascii_uppercase();
-        if up.contains("INT") {
-            Self::Integer
-        } else if up.contains("CHAR") || up.contains("CLOB") || up.contains("TEXT") {
-            Self::Text
-        } else if up.is_empty() || up.contains("BLOB") {
-            Self::Blob
-        } else if up.contains("REAL") || up.contains("FLOA") || up.contains("DOUB") {
-            Self::Real
-        } else {
-            Self::Numeric
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,17 +264,18 @@ fn unquote_ident_head(s: &str) -> Option<(String, &str)> {
         let close = if first == b'[' { b']' } else { first };
         let bytes = s.as_bytes();
         let mut i = 1usize;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while i < bytes.len() {
             if bytes[i] == close {
                 if i + 1 < bytes.len() && bytes[i + 1] == close && close != b']' {
-                    out.push(close as char);
+                    out.push(close);
                     i += 2;
                     continue;
                 }
-                return Some((out, &s[i + 1..]));
+                let name = String::from_utf8(out).expect("dropping ASCII quotes keeps UTF-8");
+                return Some((name, &s[i + 1..]));
             }
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
         }
         None
@@ -422,9 +399,6 @@ fn extract_default_expr(rest: &str) -> Option<(String, bool)> {
                 let is_const = tok_up == "NULL"
                     || tok_up == "TRUE"
                     || tok_up == "FALSE"
-                    || tok_up == "CURRENT_TIME"
-                    || tok_up == "CURRENT_DATE"
-                    || tok_up == "CURRENT_TIMESTAMP"
                     || tok.parse::<f64>().is_ok();
                 return Some((tok, is_const));
             }
@@ -491,6 +465,7 @@ fn parse_column_def(item: &str) -> Option<ParsedColumn> {
     let unique = up_constraints.contains("UNIQUE");
     let has_check = up_constraints.contains("CHECK(") || up_constraints.contains("CHECK (");
     let has_fk = up_constraints.contains("REFERENCES ");
+    let generated = up_constraints.starts_with("AS(") || up_constraints.contains(" AS(");
     let (default_expr, constant_default) = match extract_default_expr(constraints_part) {
         Some((e, c)) => (Some(e), c),
         None => (None, false),
@@ -499,8 +474,8 @@ fn parse_column_def(item: &str) -> Option<ParsedColumn> {
     Some(ParsedColumn {
         norm_name: name.to_ascii_lowercase(),
         name,
-        affinity: SqliteAffinity::from_type_str(&raw_type),
-        raw_type,
+        norm_type: normalize_sql(&raw_type),
+        norm_constraints,
         not_null,
         default_expr,
         constant_default,
@@ -508,6 +483,7 @@ fn parse_column_def(item: &str) -> Option<ParsedColumn> {
         unique,
         has_check,
         has_fk,
+        generated,
         raw_def: item.trim().to_string(),
     })
 }
@@ -566,11 +542,13 @@ fn parse_unique_index(index_name: &str, tbl_name: &str, sql: &str) -> Option<Uni
         return None;
     }
     let open = sql.find('(')?;
-    let close = sql.rfind(')')?;
-    if close <= open {
-        return None;
-    }
+    let close = matching_paren(sql, open)?;
     let cols_body = &sql[open + 1..close];
+    let tail = sql[close + 1..].trim().trim_end_matches(';');
+    let predicate = tail
+        .get(..5)
+        .filter(|kw| kw.eq_ignore_ascii_case("WHERE"))
+        .map(|_| tail[5..].trim().to_string());
     let mut cols = Vec::new();
     for part in split_top_level_commas(cols_body) {
         if let Some((col_name, _)) = unquote_ident_head(&part) {
@@ -584,24 +562,114 @@ fn parse_unique_index(index_name: &str, tbl_name: &str, sql: &str) -> Option<Uni
         index_name: index_name.to_string(),
         table_name: tbl_name.to_string(),
         columns: cols,
+        predicate,
     })
+}
+
+/// Returns the index of the `)` that closes the `(` at `open`, skipping quoted text.
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"' | b'`' | b'[') => {
+                let close = if q == b'[' { b']' } else { q };
+                i += bytes[i + 1..].iter().position(|&b| b == close)? + 1;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replaces the identifier `from` with `to` in normalized SQL, outside string literals.
+fn rename_ident(norm: &str, from: &str, to: &str) -> String {
+    let is_word = |c: char| c == '_' || c.is_alphanumeric();
+    let mut out = String::with_capacity(norm.len());
+    let mut rest = norm;
+    while let Some(c) = rest.chars().next() {
+        let len = match c {
+            '\'' | '"' => rest[1..].find(c).map_or(rest.len(), |i| i + 2),
+            c if is_word(c) => rest.find(|c| !is_word(c)).unwrap_or(rest.len()),
+            c => c.len_utf8(),
+        };
+        let token = &rest[..len];
+        out.push_str(if c != '\'' && token == from {
+            to
+        } else {
+            token
+        });
+        rest = &rest[len..];
+    }
+    out
+}
+
+/// Returns the column that `src` renames when renaming it in `tgt` gives `src` with nothing
+/// else changed. `RENAME COLUMN` also rewrites the constraints that name the column.
+fn renamed_column<'a>(
+    tgt: &'a ParsedTable,
+    src: &'a ParsedTable,
+) -> Option<(&'a ParsedColumn, &'a ParsedColumn)> {
+    if tgt.columns.len() != src.columns.len() {
+        return None;
+    }
+    let pairs = || tgt.columns.iter().zip(&src.columns);
+    let mut renamed = pairs().filter(|(t, s)| t.norm_name != s.norm_name);
+    let (old, new) = renamed.next()?;
+    if renamed.next().is_some() {
+        return None;
+    }
+    let from = normalize_sql(&quote_ident(&old.name));
+    let to = normalize_sql(&quote_ident(&new.name));
+    let rename = |norm: &str| rename_ident(norm, &from, &to);
+    let mut table_constraints: Vec<String> = tgt
+        .table_constraints_norm
+        .iter()
+        .map(|c| rename(c))
+        .collect();
+    table_constraints.sort();
+    let unchanged = pairs().all(|(t, s)| {
+        t.norm_type == s.norm_type && rename(&t.norm_constraints) == s.norm_constraints
+    }) && table_constraints == src.table_constraints_norm
+        && rename(&tgt.tail_options_norm) == src.tail_options_norm;
+    unchanged.then_some((old, new))
 }
 
 enum TableAlterStrategy {
     DirectAlter(Vec<String>),
     ShadowCopy(ShadowTablePlan),
+    /// A statement has no column list, so a copy couldn't keep the rows.
+    Unparsable,
 }
 
 fn classify_table_alter(
     target_obj: &SchemaObject,
     source_obj: &SchemaObject,
 ) -> TableAlterStrategy {
-    let Some(tgt) = parse_create_table(&target_obj.name, &target_obj.sql) else {
-        return fallback_shadow(target_obj, source_obj);
+    let (Some(tgt), Some(src)) = (
+        parse_create_table(&target_obj.name, &target_obj.sql),
+        parse_create_table(&source_obj.name, &source_obj.sql),
+    ) else {
+        return TableAlterStrategy::Unparsable;
     };
-    let Some(src) = parse_create_table(&source_obj.name, &source_obj.sql) else {
-        return fallback_shadow(target_obj, source_obj);
-    };
+
+    if let Some((old, new)) = renamed_column(&tgt, &src) {
+        return TableAlterStrategy::DirectAlter(vec![format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {}",
+            quote_ident(&target_obj.name),
+            quote_ident(&old.name),
+            quote_ident(&new.name)
+        )]);
+    }
 
     // Any table-level constraint change (`PRIMARY KEY`, `FOREIGN KEY`, `CHECK`, `UNIQUE`, `WITHOUT ROWID`)
     // requires a Category B shadow-table copy.
@@ -609,41 +677,6 @@ fn classify_table_alter(
         || tgt.tail_options_norm != src.tail_options_norm
     {
         return build_shadow_plan(&tgt, &src, source_obj);
-    }
-
-    // Check for single-column `ALTER TABLE RENAME COLUMN` (same count, types, and constraints;
-    // exactly one position changed column name).
-    if tgt.columns.len() == src.columns.len() {
-        let mut diff_positions = Vec::new();
-        let mut all_compatible = true;
-        for (idx, (tc, sc)) in tgt.columns.iter().zip(src.columns.iter()).enumerate() {
-            let same_props = tc.affinity == sc.affinity
-                && normalize_sql(&tc.raw_type) == normalize_sql(&sc.raw_type)
-                && tc.not_null == sc.not_null
-                && tc.default_expr.as_ref().map(|s| normalize_sql(s))
-                    == sc.default_expr.as_ref().map(|s| normalize_sql(s))
-                && tc.primary_key == sc.primary_key
-                && tc.unique == sc.unique
-                && tc.has_check == sc.has_check
-                && tc.has_fk == sc.has_fk;
-            if !same_props {
-                all_compatible = false;
-                break;
-            }
-            if tc.norm_name != sc.norm_name {
-                diff_positions.push(idx);
-            }
-        }
-        if all_compatible && diff_positions.len() == 1 {
-            let pos = diff_positions[0];
-            let rename_sql = format!(
-                "ALTER TABLE {} RENAME COLUMN {} TO {}",
-                quote_ident(&target_obj.name),
-                quote_ident(&tgt.columns[pos].name),
-                quote_ident(&src.columns[pos].name)
-            );
-            return TableAlterStrategy::DirectAlter(vec![rename_sql]);
-        }
     }
 
     // Check for pure Category A `ALTER TABLE ADD COLUMN`: all target columns preserved identically
@@ -666,7 +699,13 @@ fn classify_table_alter(
                     && !c.unique
                     && !c.has_check
                     && !c.has_fk
-                    && (!c.not_null || c.constant_default)
+                    && !c.generated
+                    && match &c.default_expr {
+                        None => !c.not_null,
+                        Some(d) => {
+                            c.constant_default && !(c.not_null && d.eq_ignore_ascii_case("NULL"))
+                        }
+                    }
             });
             if all_direct_addable {
                 let stmts = appended
@@ -687,21 +726,6 @@ fn classify_table_alter(
     build_shadow_plan(&tgt, &src, source_obj)
 }
 
-fn fallback_shadow(target_obj: &SchemaObject, source_obj: &SchemaObject) -> TableAlterStrategy {
-    let shadow_name = format!("_ltx_shadow_{}", target_obj.name);
-    let create_shadow_sql = rewrite_create_table_name(&source_obj.sql, &shadow_name)
-        .unwrap_or_else(|_| source_obj.sql.clone());
-    TableAlterStrategy::ShadowCopy(ShadowTablePlan {
-        table_name: target_obj.name.clone(),
-        shadow_name,
-        create_shadow_sql,
-        shared_columns: Vec::new(),
-        added_not_null_no_default: Vec::new(),
-        check_clauses: Vec::new(),
-        newly_not_null_existing: Vec::new(),
-    })
-}
-
 fn build_shadow_plan(
     tgt: &ParsedTable,
     src: &ParsedTable,
@@ -717,7 +741,7 @@ fn build_shadow_plan(
     let mut added_not_null_no_default = Vec::new();
     let mut newly_not_null_existing = Vec::new();
 
-    for sc in &src.columns {
+    for sc in src.columns.iter().filter(|c| !c.generated) {
         if let Some(tc) = tgt_by_norm.get(sc.norm_name.as_str()) {
             shared_columns.push(sc.name.clone());
             if sc.not_null && !tc.not_null {
@@ -806,8 +830,8 @@ pub fn plan_3way_schema_deploy(
     all_keys.extend(target_map.keys().cloned());
     all_keys.extend(source_map.keys().cloned());
 
-    // Order keys deterministically: drops of triggers/views/indexes first, table changes next,
-    // creations of indexes/views/triggers last.
+    // Drop triggers, views, and indexes first, change tables next, and create indexes, views,
+    // and triggers last.
     let mut sorted_keys: Vec<(String, String)> = all_keys.into_iter().collect();
     sorted_keys.sort_by_key(|(otype, name)| {
         let rank = match otype.as_str() {
@@ -820,8 +844,6 @@ pub fn plan_3way_schema_deploy(
         (rank, name.clone())
     });
 
-    // Track tables dropped in target or undergoing Category B shadow copy so dependent
-    // indexes/triggers/views on shadowed tables are recreated cleanly at cutover.
     let mut target_dropped_tables: BTreeSet<String> = BTreeSet::new();
     for (otype, tname) in base_map.keys() {
         if otype == "table" && !target_map.contains_key(&(otype.clone(), tname.clone())) {
@@ -920,7 +942,7 @@ pub fn plan_3way_schema_deploy(
                 });
             }
             ObjDelta::Dropped(bo) => {
-                // Check if target added a new index/trigger on a table source is dropping!
+                // Target may have added an index or trigger on a table that source drops.
                 if bo.object_type == "table" {
                     let dropped_norm = bo.name.to_ascii_lowercase();
                     let target_added_dep = target_objs.iter().any(|to| {
@@ -992,6 +1014,18 @@ pub fn plan_3way_schema_deploy(
                             });
                             shadow_tables.push(plan);
                         }
+                        TableAlterStrategy::Unparsable => rows.push(DeployDiffRow {
+                            seq: rows.len() + 1,
+                            change_type: "CONFLICT".to_string(),
+                            object_type: "table".to_string(),
+                            object_name: so.name.clone(),
+                            ddl_sql: so.sql.clone(),
+                            requires_table_copy: false,
+                            conflict_reason: Some(format!(
+                                "can't find the columns of table '{}' to copy its rows",
+                                so.name
+                            )),
+                        }),
                     }
                 } else {
                     let drop_kw = so.object_type.to_ascii_uppercase();
@@ -1017,8 +1051,8 @@ pub fn plan_3way_schema_deploy(
         }
     }
 
-    // Any index or trigger on a Category B shadow-copied table that was dropped by `DROP TABLE T`
-    // during cutover (even if unchanged in source!) must be recreated in `direct_post_ddl`!
+    // The cutover's `DROP TABLE` removes every index and trigger on a shadowed table, changed
+    // or not, so `direct_post_ddl` re-creates them.
     if !shadowed_table_norms.is_empty() {
         let already_post: BTreeSet<String> =
             direct_post_ddl.iter().map(|s| normalize_sql(s)).collect();
@@ -1036,7 +1070,7 @@ pub fn plan_3way_schema_deploy(
                 direct_post_ddl.push(so.sql.clone());
             }
         }
-        // Also recreate any target-only index/trigger added on `target` since `fork_txid`!
+        // Target may have added its own index or trigger since the fork.
         for to in target_objs {
             let key = (
                 to.object_type.to_ascii_lowercase(),
@@ -1089,7 +1123,6 @@ mod tests {
             "orders",
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER, note TEXT)",
         )];
-        // Target independently added a non-conflicting index on orders!
         let mut target = base.clone();
         target.push(idx(
             "idx_target_amount",
@@ -1118,8 +1151,7 @@ mod tests {
         assert!(!plan_ren.rows[0].requires_table_copy);
         assert!(plan_ren.rows[0].ddl_sql.contains("RENAME COLUMN"));
 
-        // Case 3: Category B DROP COLUMN + CHECK constraint -> requires shadow table copy,
-        // AND preserves target's independent `idx_target_amount` in `direct_post_ddl`!
+        // DROP COLUMN with a new CHECK needs a shadow copy, and target's own index survives it.
         let src_cat_b = vec![tbl(
             "orders",
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount >= 0))",
@@ -1174,5 +1206,14 @@ mod tests {
         let plan = plan_3way_schema_deploy(&base, &target, &source);
         assert!(plan.has_conflicts());
         assert!(plan.first_conflict().unwrap().contains("divergent DDL"));
+    }
+
+    #[test]
+    fn altering_a_table_without_a_column_list_is_a_conflict() {
+        let base = vec![tbl("stat", "CREATE VIRTUAL TABLE stat USING dbstat")];
+        let source = vec![tbl("stat", "CREATE VIRTUAL TABLE stat USING dbstat(main)")];
+        let plan = plan_3way_schema_deploy(&base, &base, &source);
+        assert!(plan.shadow_tables.is_empty());
+        assert!(plan.first_conflict().unwrap().contains("stat"));
     }
 }

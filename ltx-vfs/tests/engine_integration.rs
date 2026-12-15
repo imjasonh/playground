@@ -696,6 +696,123 @@ fn schema_cookie_stored_after_a_branch_switch_does_not_wrap() {
 }
 
 #[test]
+fn a_transaction_after_a_leading_comment_runs_in_async_mode() {
+    let store = Arc::new(MemObjectStore::new());
+    let adapter = SyncAsAsyncStore(&*store);
+    let run = |db: &mut LtxDatabase, sql: &str| {
+        poll_immediate(db.execute_async(&adapter, Some("main"), None, sql, 1_000))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    let mut db = LtxDatabase::new_sans_io("t.db", make_cfg("node-t", "tenant1", 64), 1_000);
+    run(&mut db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    run(
+        &mut db,
+        "-- note\n/* two */ BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); COMMIT;",
+    );
+    assert_eq!(
+        run(&mut db, "SELECT COUNT(*) FROM t").rows,
+        [[SqlValue::Integer(2)]]
+    );
+}
+
+#[test]
+fn transactions_after_other_statements_run_in_async_mode() {
+    let store = Arc::new(MemObjectStore::new());
+    let adapter = SyncAsAsyncStore(&*store);
+    let run = |db: &mut LtxDatabase, sql: &str| {
+        poll_immediate(db.execute_async(&adapter, Some("main"), None, sql, 1_000))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    let mut db = LtxDatabase::new_sans_io("multi.db", make_cfg("node-m", "tenant1", 64), 1_000);
+    run(
+        &mut db,
+        "CREATE TABLE t (x); BEGIN; INSERT INTO t VALUES (1); ROLLBACK;",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES ('a; BEGIN'); BEGIN; INSERT INTO t VALUES (2); COMMIT;",
+    );
+    assert_eq!(
+        run(&mut db, "SELECT x FROM t ORDER BY rowid").rows,
+        [[SqlValue::Text("a; BEGIN".into())], [SqlValue::Integer(2)]]
+    );
+}
+
+#[test]
+fn views_and_triggers_cannot_call_branch_control_functions() {
+    let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
+    let mut db = LtxDatabase::open_sync(
+        "direct.db",
+        make_cfg("node-d", "tenant1", 64),
+        Arc::clone(&store),
+        "main",
+        1_000,
+    )
+    .unwrap();
+    db.execute_sync(
+        "CREATE TABLE t (x); \
+         CREATE VIEW forks AS SELECT ltx_create_branch('forked', 'main'); \
+         CREATE TRIGGER cleanup AFTER INSERT ON t BEGIN SELECT ltx_deploy_cleanup('main'); END;",
+        1_010,
+    )
+    .unwrap();
+    for (sql, function) in [
+        ("SELECT * FROM forks", "ltx_create_branch"),
+        ("INSERT INTO t VALUES (1)", "ltx_deploy_cleanup"),
+    ] {
+        let err = db.execute_sync(sql, 1_020).expect_err(sql).to_string();
+        assert!(err.contains(&format!("unsafe use of {function}")), "{err}");
+    }
+    let adapter = SyncAsAsyncStore(&*store);
+    assert!(poll_immediate(db.delete_branch_async(&adapter, "forked", 1_030)).is_err());
+    db.execute_sync("SELECT ltx_create_branch('forked', 'main', NULL)", 1_040)
+        .unwrap();
+}
+
+#[test]
+fn sql_for_another_branch_fails_inside_an_open_transaction() {
+    let store: Arc<dyn SyncObjectStore> = Arc::new(MemObjectStore::new());
+    let adapter = SyncAsAsyncStore(&*store);
+    let mut db = LtxDatabase::open_sync(
+        "open-tx.db",
+        make_cfg("node-o", "tenant1", 64),
+        Arc::clone(&store),
+        "main",
+        1_000,
+    )
+    .unwrap();
+    let count = |db: &mut LtxDatabase, branch: &str| {
+        poll_immediate(db.execute_async(
+            &adapter,
+            Some(branch),
+            None,
+            "SELECT count(*) FROM t",
+            1_100,
+        ))
+        .unwrap()
+        .rows
+    };
+    db.execute_sync(
+        "CREATE TABLE t (x); SELECT ltx_create_branch('feat', 'main');",
+        1_010,
+    )
+    .unwrap();
+    db.execute_sync("BEGIN; INSERT INTO t VALUES (1);", 1_020)
+        .unwrap();
+    poll_immediate(db.execute_async(
+        &adapter,
+        Some("feat"),
+        None,
+        "INSERT INTO t VALUES (2)",
+        1_030,
+    ))
+    .expect_err("the open transaction is on main");
+    db.execute_sync("COMMIT;", 1_040).unwrap();
+    assert_eq!(count(&mut db, "main"), [[SqlValue::Integer(1)]]);
+    assert_eq!(count(&mut db, "feat"), [[SqlValue::Integer(0)]]);
+}
+
+#[test]
 fn commit_fails_when_the_branch_moved_after_the_transaction_read_it() {
     let store = Arc::new(MemObjectStore::new());
     let adapter = SyncAsAsyncStore(&*store);

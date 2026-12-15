@@ -17,8 +17,12 @@ use std::sync::Arc;
 const CHUNK_PAGES: usize = 64;
 pub const DEFAULT_PREFETCH_MAX_BYTES: u32 = 128 * 1024;
 
-/// Validates a branch name against `[a-zA-Z0-9._-]{1,64}`.
+/// Validates a branch name against `[a-zA-Z0-9._-]{1,64}`, other than `.` and
+/// `..`, which would be dot segments in the branch's object keys.
 pub fn validate_branch_name(name: &str) -> Result<(), String> {
+    if matches!(name, "." | "..") {
+        return Err(format!("branch name '{name}' is reserved"));
+    }
     if name.is_empty() || name.len() > 64 {
         return Err(format!(
             "branch name must be 1..=64 characters, got length {}",
@@ -646,6 +650,16 @@ impl BatchBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_names_reject_dot_segments() {
+        for ok in ["main", "a.b", "...", ".hidden", "v1.2-rc_3"] {
+            assert_eq!(validate_branch_name(ok), Ok(()), "{ok}");
+        }
+        for bad in [".", "..", "", "a/b", "a b"] {
+            assert!(validate_branch_name(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn metadata_envelope_round_trips_and_rejects_every_bit_flip() {
