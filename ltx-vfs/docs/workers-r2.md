@@ -83,7 +83,7 @@ same key on each retry: the node that runs the write records the key and the
 response in the write's commit, and a retry with the key returns that response
 and its `txid` without running the write again, whether it reaches the same
 isolate, another one, or the sequencer. Keys last 24 hours. Read-only requests
-need none. The [protocol](../README.md#retries-and-idempotency-keys) section
+need none. The [protocol](protocol.md#retries-and-idempotency-keys) doc
 has the details.
 
 Reads run on the isolate that gets the request. A client that sends the highest

@@ -90,7 +90,7 @@ curl -s localhost:8080/v1/query -d '{"sql": "SELECT * FROM notes"}'
 ```
 
 The response is `{"columns", "rows", "changes", "txid", "branch"}`. The
-[protocol](../README.md#http-query-protocol) section lists the errors and
+[protocol](protocol.md) doc lists the errors and
 headers. The server listens on every interface and has no authentication, so
 bind it to a private network, or put it behind a proxy that checks callers.
 

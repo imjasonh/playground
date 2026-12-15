@@ -105,7 +105,7 @@ example when the environment is frozen or its connection drops. The driver
 sends an idempotency key with each call and the same key on each retry, and the
 writer records the key in the write's commit, so the retry returns the first
 result without running the write again. Keys last 24 hours; the
-[protocol](../README.md#retries-and-idempotency-keys) section has the details.
+[protocol](protocol.md#retries-and-idempotency-keys) doc has the details.
 
 For a database with steady writes, set reserved concurrency to 1 on the
 function:
@@ -123,7 +123,7 @@ with `sql.Open("ltx", url)`, or accept the retries if writes are rare.
 `ltx-vfs-server` exports a span for each query, with a child span for each S3
 request, and the engine's metrics, over OTLP/HTTP. It exports nothing until
 the `OTEL_*` variables ask it to; the
-[server's README section](../README.md#export-metrics-and-traces) lists them.
+[observability reference](observability.md#export-metrics-and-traces) lists them.
 The server inherits the function's environment.
 
 On Lambda, run the

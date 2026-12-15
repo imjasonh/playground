@@ -14,7 +14,7 @@ The image holds two programs:
 
 You don't install a `sqlite3` binary or load the VFS into a Go SQLite driver.
 The VFS lives in the Rust process, and the Go side speaks the
-[HTTP query protocol](../README.md#http-query-protocol).
+[HTTP query protocol](protocol.md).
 
 Authentication is ambient. On Cloud Run, the server finds the service account
 through the metadata server, so the image and the environment hold no keys.
@@ -76,7 +76,7 @@ What to know about the driver:
   records the key with the write's result in the write's commit, so a retry of
   a write that committed returns the first result instead of running again,
   whichever instance it reaches. Keys last 24 hours (see
-  [Retries and idempotency keys](../README.md#retries-and-idempotency-keys)).
+  [Retries and idempotency keys](protocol.md#retries-and-idempotency-keys)).
   A failure is an `*ltxsql.Error` with `Code` and `Retryable()`.
 - **Read your writes.** The driver sends the highest transaction ID it has
   seen as `x-ltx-min-txid`, so a read after a write sees it.
@@ -155,7 +155,7 @@ Your options:
   caps both reads and writes at one instance's capacity.
 - **A writer service and reader services** that forward writes. Run the stock
   `ltx-vfs-server` image as described in
-  [Deploy to Cloud Run](../README.md#deploy-to-cloud-run), and point your Go
+  [Deploy to Cloud Run](runtimes.md#deploy-to-cloud-run), and point your Go
   app at the reader's URL with `sql.Open("ltx", url)` instead of starting a
   child process. The writer is deployed with
   `--allow-unauthenticated --ingress internal`, so anything in the VPC can run
@@ -166,7 +166,7 @@ Your options:
 `ltx-vfs-server` exports a span for each query, with a child span for each
 Cloud Storage request, and the engine's metrics, over OTLP/HTTP. It exports
 nothing until the `OTEL_*` variables ask it to; the
-[server's README section](../README.md#export-metrics-and-traces) lists them.
+[observability reference](observability.md#export-metrics-and-traces) lists them.
 The server inherits your Go program's environment, so set them on the service.
 
 On Cloud Run, run an OpenTelemetry Collector as a sidecar. The server sends to
@@ -260,7 +260,7 @@ Timing on Cloud Run:
   trace. A client that sends one gets the query span inside its trace.
 
 The stock `ltx-vfs-server` services in
-[Deploy to Cloud Run](../README.md#deploy-to-cloud-run) take the same sidecar
+[Deploy to Cloud Run](runtimes.md#deploy-to-cloud-run) take the same sidecar
 and variables. A reader that forwards a write sends the writer a child of its
 own query span, so the writer's span joins the reader's trace.
 
