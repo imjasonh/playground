@@ -17,6 +17,7 @@ use crate::auth::S3SigV4Auth;
 use crate::auth::SignableRequest;
 use crate::azure_store::open_azure_uri;
 use crate::azure_store::parse_azure_uri;
+use crate::snapshot_store::SnapshotStore;
 use crate::store::BoxFuture;
 use crate::store::CasWriteOutcome;
 use crate::store::FsObjectStore;
@@ -1073,6 +1074,9 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
 ///   `https://<account>.blob.core.windows.net/<container>[/<prefix>][?<sas>]`
 ///   -> [`crate::azure_store::AzureBlobObjectStore`], with the SAS from the
 ///   URI's query string or `AZURE_STORAGE_SAS_TOKEN`
+/// - any other `https://` or `http://` URL -> a read-only
+///   [`crate::snapshot_store::SnapshotObjectStore`] over the SQLite or LTX
+///   file at that URL
 /// - `memory://` -> [`MemObjectStore`]
 /// - `file://<path>` or any local path -> [`FsObjectStore`]
 pub fn open_store_from_uri(uri: &str) -> Result<Arc<dyn SyncObjectStore>, StoreError> {
@@ -1086,6 +1090,9 @@ pub fn open_store_from_uri(uri: &str) -> Result<Arc<dyn SyncObjectStore>, StoreE
     }
     if let Some(parsed) = parse_azure_uri(uri) {
         return Ok(Arc::new(open_azure_uri(parsed?)?));
+    }
+    if uri.starts_with("https://") || uri.starts_with("http://") {
+        return Ok(Arc::new(SnapshotStore::new(uri)));
     }
     if uri == "memory://" {
         return Ok(Arc::new(MemObjectStore::new()));

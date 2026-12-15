@@ -14,6 +14,8 @@ pub mod pagemap;
 pub mod protocol;
 pub mod schema_diff;
 pub mod sequencer;
+#[cfg(feature = "cloud")]
+pub mod snapshot_store;
 pub mod sql_ext;
 pub mod store;
 #[cfg(all(test, feature = "cloud"))]
