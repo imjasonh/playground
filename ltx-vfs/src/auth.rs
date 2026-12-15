@@ -533,45 +533,6 @@ impl S3CredentialProvider for StaticS3CredentialProvider {
     }
 }
 
-/// [`S3CredentialProvider`] reading `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-/// and optional `AWS_SESSION_TOKEN` from environment variables.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct EnvS3CredentialProvider;
-
-impl S3CredentialProvider for EnvS3CredentialProvider {
-    fn name(&self) -> &'static str {
-        "s3-env"
-    }
-
-    fn may_block(&self, _now_secs: u64) -> bool {
-        false
-    }
-
-    fn credentials(&self, _now_secs: u64) -> Result<S3Credentials, AuthError> {
-        env_s3_credentials(&|name| std::env::var(name).ok())
-    }
-}
-
-pub(crate) fn env_s3_credentials(
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Result<S3Credentials, AuthError> {
-    let access_key_id = env("AWS_ACCESS_KEY_ID")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| AuthError::MissingCredentials("AWS_ACCESS_KEY_ID is not set".to_string()))?;
-    let secret_access_key = env("AWS_SECRET_ACCESS_KEY")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| {
-            AuthError::MissingCredentials("AWS_SECRET_ACCESS_KEY is not set".to_string())
-        })?;
-    let session_token = env("AWS_SESSION_TOKEN").filter(|v| !v.is_empty());
-    Ok(S3Credentials {
-        access_key_id,
-        secret_access_key,
-        session_token,
-        expires_at_secs: None,
-    })
-}
-
 // ============================================================================
 // Cloud auth implementations (GCS ADC + AWS S3 SigV4)
 // ============================================================================
