@@ -110,6 +110,16 @@ describe('LtxClient', () => {
     assert.equal(client.txid('other'), undefined);
   });
 
+  it('files a txid under the branch the answer names', async () => {
+    const node = fakeNode([ok(40, [], 'feature'), ok(3)]);
+    const client = new LtxClient({url: 'https://db.test', fetch: node.fetch});
+    await client.query("PRAGMA ltx_branch = 'feature'; SELECT 1");
+    await client.query('SELECT 1');
+    assert.equal(node.sent[1].headers.get(MIN_TXID_HEADER), null);
+    assert.equal(client.txid('feature'), 40n);
+    assert.equal(client.txid(), 3n);
+  });
+
   it('retries retryable errors with growing backoff', async () => {
     const node = fakeNode([
       fail(503, 'stale_read', 1),

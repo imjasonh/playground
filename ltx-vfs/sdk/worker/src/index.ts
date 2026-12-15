@@ -159,7 +159,7 @@ export class LtxClient {
       throw errorFromResponse(response.status, text);
     }
     const result = decodeResult(JSON.parse(text), response.headers.get(TXID_HEADER));
-    this.remember(branch, result.txid);
+    this.remember(result.branch, result.txid);
     return result;
   }
 
