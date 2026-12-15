@@ -111,6 +111,85 @@ That serializes all requests, writes and reads. To scale reads, run a
 single-writer service next to the function and point the Go code at its URL
 with `sql.Open("ltx", url)`, or accept the retries if writes are rare.
 
+## Metrics and traces
+
+`ltx-vfs-server` exports a span for each query, with a child span for each S3
+request, and the engine's metrics, over OTLP/HTTP. It exports nothing until
+the `OTEL_*` variables ask it to; the
+[server's README section](../README.md#export-metrics-and-traces) lists them.
+The server inherits the function's environment.
+
+On Lambda, run the
+[AWS Distro for OpenTelemetry (ADOT) Collector](https://aws-otel.github.io/docs/getting-started/lambda)
+as a Lambda extension. The server sends to it on `localhost:4318`, and it
+writes traces to X-Ray and metrics to CloudWatch with the execution role's
+credentials.
+
+The server flushes before every reply. Lambda sets
+`AWS_LAMBDA_FUNCTION_NAME`, and with it the server exports each query's span
+and the current metrics before it answers your Go program, so nothing waits
+in a buffer while Lambda freezes the environment. The cost is one loopback
+request to the Collector per query.
+
+1. Container images can't use Lambda layers, so put the Collector's layer in
+   the image. Find the ADOT Collector layer ARN for your region and
+   architecture in the ADOT documentation, and download its contents next to
+   the `Containerfile`:
+
+    ```bash
+    curl -sSfL -o adot.zip "$(aws lambda get-layer-version-by-arn \
+      --arn ADOT_COLLECTOR_LAYER_ARN --query Content.Location --output text)"
+    unzip -d ltx-vfs/examples/go/adot adot.zip
+    ```
+
+1. Save the Collector's configuration as
+   `ltx-vfs/examples/go/adot/collector-config/config.yaml`, replacing the
+   layer's default:
+
+    ```yaml
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: localhost:4318
+    exporters:
+      awsxray: {}
+      awsemf:
+        namespace: ltx-vfs
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          exporters: [awsxray]
+        metrics:
+          receivers: [otlp]
+          exporters: [awsemf]
+    ```
+
+1. Add the layer to the runtime stage of
+   [`examples/go/Containerfile`](../examples/go/Containerfile), before
+   `USER`:
+
+    ```dockerfile
+    COPY ltx-vfs/examples/go/adot/ /opt/
+    ```
+
+1. Give the execution role the `AWSXRayDaemonWriteAccess` managed policy.
+   `AWSLambdaBasicExecutionRole` already lets `awsemf` write the CloudWatch
+   embedded metric format logs that become metrics.
+
+1. Set the variables on the function, beside `LTX_BUCKET` and `LTX_DB`:
+
+    ```bash
+    aws lambda update-function-configuration --function-name todos --environment \
+      'Variables={LTX_BUCKET=s3://my-bucket/prefix,LTX_DB=app,OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318,OTEL_SERVICE_NAME=todos}'
+    ```
+
+Traces appear in X-Ray under the service name, and metrics in CloudWatch under
+the `ltx-vfs` namespace. The `ltxsql` driver sends no `traceparent`, and
+Lambda's own trace header is `X-Amzn-Trace-Id`, so each query starts its own
+trace.
+
 ## Limits
 
 - The server reads each page it needs from S3 on a cold start, and the
@@ -122,3 +201,6 @@ with `sql.Open("ltx", url)`, or accept the retries if writes are rare.
   against a real account. The handler's translation of function URL events is
   unit tested, and the Go packages are tested against a real `ltx-vfs-server`
   and a directory bucket.
+- The ADOT Collector hasn't run with this image on Lambda. The server's
+  flush before each reply is tested against a local OTLP receiver and an
+  `otelcol` binary.

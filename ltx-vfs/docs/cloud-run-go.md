@@ -148,9 +148,114 @@ Your options:
   app at the reader's URL with `sql.Open("ltx", url)` instead of starting a
   child process.
 
+## Metrics and traces
+
+`ltx-vfs-server` exports a span for each query, with a child span for each
+Cloud Storage request, and the engine's metrics, over OTLP/HTTP. It exports
+nothing until the `OTEL_*` variables ask it to; the
+[server's README section](../README.md#export-metrics-and-traces) lists them.
+The server inherits your Go program's environment, so set them on the service.
+
+On Cloud Run, run an OpenTelemetry Collector as a sidecar. The server sends to
+it on `localhost:4318`, and it writes traces to Cloud Trace and metrics to
+Cloud Monitoring with the service account's credentials. The server doesn't
+attach Google credentials to its own export requests, so it can't send to
+`telemetry.googleapis.com` directly.
+
+1. Let the service account write telemetry:
+
+    ```bash
+    for role in roles/cloudtrace.agent roles/monitoring.metricWriter; do
+      gcloud projects add-iam-policy-binding PROJECT \
+        --member serviceAccount:todos@PROJECT.iam.gserviceaccount.com --role "$role"
+    done
+    ```
+
+1. Save the Collector's configuration as `collector.yaml`:
+
+    ```yaml
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: localhost:4318
+    processors:
+      batch: {}
+      resourcedetection:
+        detectors: [env, gcp]
+    exporters:
+      googlecloud: {}
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [resourcedetection, batch]
+          exporters: [googlecloud]
+        metrics:
+          receivers: [otlp]
+          processors: [resourcedetection, batch]
+          exporters: [googlecloud]
+    ```
+
+    Store it in Secret Manager, readable by the service account:
+
+    ```bash
+    gcloud secrets create todos-otelcol --data-file collector.yaml
+    gcloud secrets add-iam-policy-binding todos-otelcol \
+      --member serviceAccount:todos@PROJECT.iam.gserviceaccount.com \
+      --role roles/secretmanager.secretAccessor
+    ```
+
+1. Deploy the app with the Collector beside it. The app container depends on
+   the Collector, so Cloud Run starts the Collector first and waits for its
+   health check:
+
+    ```bash
+    gcloud run deploy todos \
+      --service-account todos@PROJECT.iam.gserviceaccount.com \
+      --max-instances 1 --no-cpu-throttling \
+      --container app --image REGION-docker.pkg.dev/PROJECT/REPO/todos --port 8080 \
+      --depends-on collector \
+      --set-env-vars LTX_BUCKET=gs://my-bucket/prefix,LTX_DB=app,OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318,OTEL_SERVICE_NAME=todos,OTEL_EXPORTER_OTLP_TIMEOUT=3000 \
+      --container collector --image otel/opentelemetry-collector-contrib:0.120.0 \
+      --args=--config=/etc/otelcol/config.yaml \
+      --set-secrets=/etc/otelcol/config.yaml=todos-otelcol:latest \
+      --startup-probe=httpGet.path=/,httpGet.port=13133
+    ```
+
+Traces appear in Cloud Trace under the service name, and metrics in Cloud
+Monitoring as `workload.googleapis.com/ltx_...`, such as
+`workload.googleapis.com/ltx_store_requests`.
+
+Timing on Cloud Run:
+
+- The server sends metrics every `OTEL_METRIC_EXPORT_INTERVAL` (60 seconds by
+  default) and spans in batches every 5 seconds, from background threads.
+  With request-based billing, Cloud Run throttles the CPU between requests,
+  so those exports can wait for the next request. `--no-cpu-throttling`
+  (instance-based billing) keeps them on schedule.
+- On SIGTERM, Cloud Run allows 10 seconds before it kills the instance. Your
+  program cancels its context, `ltxsql.Server.Close` sends SIGTERM to the
+  server, and the server finishes its requests and flushes both signals.
+  `Close` kills the server after 5 seconds, so keep
+  `OTEL_EXPORTER_OTLP_TIMEOUT` below 5000 milliseconds.
+- The `ltxsql` driver sends no `traceparent`, so each query starts its own
+  trace. A client that sends one gets the query span inside its trace.
+
+The stock `ltx-vfs-server` services in
+[Deploy to Cloud Run](../README.md#deploy-to-cloud-run) take the same sidecar
+and variables. A reader that forwards a write sends the writer a child of its
+own query span, so the writer's span joins the reader's trace.
+
 ## Limits
 
 - The first request after a cold start waits for the server to start.
 - The example's `Containerfile` and the Cloud Run deployment haven't been run
   against a real project. The Go packages are tested against a real
   `ltx-vfs-server` and a directory bucket.
+- The Collector sidecar hasn't run on Cloud Run either. The server's export
+  is tested against a local OTLP receiver and an `otelcol` binary.

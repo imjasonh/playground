@@ -58,9 +58,11 @@ local S3 stand-in. Nothing has run against the real services.
 
 ## Observability
 
-- Query spans don't go to OpenTelemetry. The OpenTelemetry API's span builder
-  can't set the span IDs that the object-store `traceparent` headers already
-  carry, so `QuerySpan` serializes to JSON.
+- Query spans reach OpenTelemetry only from `ltx-vfs-server`. On Workers,
+  the `worker` crate has no span API, so Workers Traces shows the platform's
+  spans and not one per query.
+- The Collector setups in the Cloud Run and Lambda guides haven't run on
+  either platform.
 - `ltx-bench` populates a database without compacting it unless you pass
   `--compact`. An uncompacted cold lookup makes 31 requests instead of 6.
 
