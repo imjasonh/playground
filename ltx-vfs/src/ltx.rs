@@ -49,12 +49,38 @@ const CRC64_TABLE: [u64; 256] = build_crc64_table();
 
 /// Computes CRC64-ECMA-182 over `bytes`.
 pub fn crc64(bytes: &[u8]) -> u64 {
-    let mut crc = !0u64;
-    for &b in bytes {
-        let idx = ((crc ^ (b as u64)) & 0xff) as usize;
-        crc = (crc >> 8) ^ CRC64_TABLE[idx];
+    let mut crc = Crc64::new();
+    crc.update(bytes);
+    crc.finish()
+}
+
+/// Computes [`crc64`] over bytes that arrive in pieces.
+#[derive(Debug, Clone, Copy)]
+pub struct Crc64(u64);
+
+impl Crc64 {
+    pub fn new() -> Self {
+        Self(!0u64)
     }
-    !crc
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut crc = self.0;
+        for &b in bytes {
+            let idx = ((crc ^ (b as u64)) & 0xff) as usize;
+            crc = (crc >> 8) ^ CRC64_TABLE[idx];
+        }
+        self.0 = crc;
+    }
+
+    pub fn finish(self) -> u64 {
+        !self.0
+    }
+}
+
+impl Default for Crc64 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// B-tree page role used for two-tier cache prioritization and telemetry.
@@ -269,21 +295,22 @@ pub fn encode_ltx_segment(
     let index_section_bytes = 8 + pages.len() * LTX_INDEX_ENTRY_LEN + 8;
     let total_bytes = LTX_HEADER_LEN + frames_bytes + index_section_bytes + LTX_TRAILER_LEN;
 
+    let mut header = LtxHeader {
+        version: LTX_VERSION,
+        flags: 0,
+        page_size,
+        min_txid,
+        max_txid,
+        epoch,
+        db_size_pages,
+        page_count,
+        index_offset,
+        header_crc64: 0,
+    };
+    let header_bytes = encode_ltx_header(&header);
+    header.header_crc64 = u64::from_le_bytes(header_bytes[56..].try_into().expect("8 bytes"));
     let mut out = Vec::with_capacity(total_bytes);
-    out.extend_from_slice(&LTX_MAGIC);
-    out.extend_from_slice(&LTX_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&page_size.to_le_bytes());
-    out.extend_from_slice(&min_txid.to_le_bytes());
-    out.extend_from_slice(&max_txid.to_le_bytes());
-    out.extend_from_slice(&epoch.to_le_bytes());
-    out.extend_from_slice(&db_size_pages.to_le_bytes());
-    out.extend_from_slice(&page_count.to_le_bytes());
-    out.extend_from_slice(&index_offset.to_le_bytes());
-    debug_assert_eq!(out.len(), 56);
-    let header_crc64 = crc64(&out[..56]);
-    out.extend_from_slice(&header_crc64.to_le_bytes());
-    debug_assert_eq!(out.len(), LTX_HEADER_LEN);
+    out.extend_from_slice(&header_bytes);
 
     let mut index = Vec::with_capacity(pages.len());
     for (&pgno, buf) in pages {
@@ -301,10 +328,45 @@ pub fn encode_ltx_segment(
     }
     debug_assert_eq!(out.len() as u64, index_offset);
 
-    let index_start = out.len();
-    out.extend_from_slice(&page_count.to_le_bytes());
+    out.extend_from_slice(&encode_ltx_index(&index));
+    out.extend_from_slice(&LTX_TRAILER_MAGIC);
+    let file_crc64 = crc64(&out);
+    out.extend_from_slice(&file_crc64.to_le_bytes());
+    debug_assert_eq!(out.len(), total_bytes);
+
+    Ok(EncodedSegment {
+        bytes: out,
+        header,
+        index,
+    })
+}
+
+/// Encodes the 64-byte LTX v2 header, computing its CRC64 and ignoring
+/// `header.header_crc64` and `header.version`.
+pub fn encode_ltx_header(header: &LtxHeader) -> [u8; LTX_HEADER_LEN] {
+    let mut out = [0u8; LTX_HEADER_LEN];
+    out[..8].copy_from_slice(&LTX_MAGIC);
+    out[8..10].copy_from_slice(&LTX_VERSION.to_le_bytes());
+    out[10..12].copy_from_slice(&header.flags.to_le_bytes());
+    out[12..16].copy_from_slice(&header.page_size.to_le_bytes());
+    out[16..24].copy_from_slice(&header.min_txid.to_le_bytes());
+    out[24..32].copy_from_slice(&header.max_txid.to_le_bytes());
+    out[32..40].copy_from_slice(&header.epoch.to_le_bytes());
+    out[40..44].copy_from_slice(&header.db_size_pages.to_le_bytes());
+    out[44..48].copy_from_slice(&header.page_count.to_le_bytes());
+    out[48..56].copy_from_slice(&header.index_offset.to_le_bytes());
+    let crc = crc64(&out[..56]);
+    out[56..].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// Encodes an LTX v2 index section: the entry count, the entries, and the
+/// index CRC64. The trailer follows it in a segment.
+pub fn encode_ltx_index(index: &[LtxIndexEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + index.len() * LTX_INDEX_ENTRY_LEN + 8);
+    out.extend_from_slice(&(index.len() as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    for entry in &index {
+    for entry in index {
         out.extend_from_slice(&entry.pgno.to_le_bytes());
         out.extend_from_slice(&[entry.page_kind as u8, 0, 0, 0]);
         out.extend_from_slice(&entry.frame_offset.to_le_bytes());
@@ -312,32 +374,9 @@ pub fn encode_ltx_segment(
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&entry.frame_crc64.to_le_bytes());
     }
-    let index_crc64 = crc64(&out[index_start..]);
+    let index_crc64 = crc64(&out);
     out.extend_from_slice(&index_crc64.to_le_bytes());
-
-    out.extend_from_slice(&LTX_TRAILER_MAGIC);
-    let file_crc64 = crc64(&out);
-    out.extend_from_slice(&file_crc64.to_le_bytes());
-    debug_assert_eq!(out.len(), total_bytes);
-
-    let header = LtxHeader {
-        version: LTX_VERSION,
-        flags: 0,
-        page_size,
-        min_txid,
-        max_txid,
-        epoch,
-        db_size_pages,
-        page_count,
-        index_offset,
-        header_crc64,
-    };
-
-    Ok(EncodedSegment {
-        bytes: out,
-        header,
-        index,
-    })
+    out
 }
 
 /// Decodes and verifies the 64-byte LTX v2 header.
@@ -616,6 +655,17 @@ mod tests {
         let dec = decode_ltx_segment(&enc.bytes).unwrap();
         assert_eq!(dec.header, enc.header);
         assert_eq!(dec.pages, pages);
+    }
+
+    #[test]
+    fn incremental_crc64_matches_one_shot() {
+        let bytes: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut crc = Crc64::new();
+        for piece in bytes.chunks(777) {
+            crc.update(piece);
+        }
+        assert_eq!(crc.finish(), crc64(&bytes));
+        assert_eq!(crc64(b"123456789"), 0x995d_c9bb_df19_39fa);
     }
 
     #[test]
