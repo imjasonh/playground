@@ -55,10 +55,6 @@ pub(crate) fn map_auth_err(err: AuthError) -> StoreError {
     }
 }
 
-// ============================================================================
-// Transport
-// ============================================================================
-
 /// Response returned by an [`HttpTransport`].
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -369,10 +365,6 @@ macro_rules! http_object_store_impls {
 
 pub(crate) use http_object_store_impls;
 
-// ============================================================================
-// Shared helpers
-// ============================================================================
-
 pub(crate) fn classify_http_error(op: &str, status: u16, body: &[u8]) -> StoreError {
     let msg = format!("{op} failed with HTTP {status}: {}", body_snippet(body));
     if status == 429 || status >= 500 || status == 408 {
@@ -551,10 +543,6 @@ pub(crate) fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     }
     out
 }
-
-// ============================================================================
-// Google Cloud Storage (GCS) JSON API store
-// ============================================================================
 
 /// Configuration for [`GcsStore`].
 #[derive(Debug, Clone)]
@@ -840,10 +828,6 @@ impl<T: HttpTransport> GcsStore<T> {
 
 http_object_store_impls!(GcsStore);
 
-// ============================================================================
-// Amazon S3 / S3-compatible REST API store
-// ============================================================================
-
 /// Configuration for [`S3Store`].
 #[derive(Debug, Clone)]
 pub struct S3Config {
@@ -1097,10 +1081,6 @@ fn parse_s3_list_v2_xml(xml: &str) -> (Vec<ObjectMeta>, Option<String>) {
     let next_token = extract_xml_tag(xml, "NextContinuationToken").map(xml_unescape);
     (items, next_token)
 }
-
-// ============================================================================
-// URI Factory
-// ============================================================================
 
 /// Opens a [`SyncObjectStore`] from a bucket URI or local directory path:
 /// - `gs://<bucket>[/<prefix>]` -> [`GcsObjectStore::from_env`]

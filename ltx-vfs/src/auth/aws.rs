@@ -138,10 +138,6 @@ fn env_credentials(env: &EnvLookup) -> Result<S3Credentials, AuthError> {
     })
 }
 
-// ============================================================================
-// HTTP and parsing helpers
-// ============================================================================
-
 fn call_err(e: SendError) -> AuthError {
     AuthError::TokenExchange(e.into_message())
 }
@@ -183,10 +179,6 @@ impl JsonCredentials {
         })
     }
 }
-
-// ============================================================================
-// STS
-// ============================================================================
 
 fn sts_endpoint(env: &EnvLookup, region: &str) -> String {
     env("AWS_ENDPOINT_URL_STS")
@@ -318,10 +310,6 @@ fn assume_role(
     }
     sts_call(&p.sts_endpoint, &params, Some(&signer), now_secs)
 }
-
-// ============================================================================
-// Shared config and credentials files
-// ============================================================================
 
 type Profile = BTreeMap<String, String>;
 
@@ -561,10 +549,6 @@ impl S3CredentialProvider for ProfileS3CredentialProvider {
     }
 }
 
-// ============================================================================
-// Web identity
-// ============================================================================
-
 /// [`S3CredentialProvider`] that exchanges an OIDC token file for role
 /// credentials with STS `AssumeRoleWithWebIdentity`, as EKS IRSA and other
 /// workload identity setups configure.
@@ -608,10 +592,6 @@ impl S3CredentialProvider for WebIdentityS3CredentialProvider {
         assume_role_with_web_identity(&p, now_secs)
     }
 }
-
-// ============================================================================
-// ECS container credentials
-// ============================================================================
 
 /// [`S3CredentialProvider`] for the ECS and EKS Pod Identity container
 /// credentials endpoint.
@@ -712,10 +692,6 @@ impl S3CredentialProvider for EcsS3CredentialProvider {
         JsonCredentials::parse(&reply.body, "container")
     }
 }
-
-// ============================================================================
-// EC2 instance metadata (IMDSv2)
-// ============================================================================
 
 /// [`S3CredentialProvider`] for the EC2 instance profile through IMDSv2.
 ///

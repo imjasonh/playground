@@ -1,11 +1,11 @@
 //! Extensible, trait-based authentication for cloud object stores.
 //!
-//! Core traits ([`AuthProvider`], [`TokenProvider`], [`S3CredentialProvider`])
-//! are always available with zero networking dependencies so custom providers
-//! (such as presigned URL callbacks, browser bearer tokens, or cloud SDK
-//! adapters) work on both native and `wasm32-unknown-unknown` targets.
+//! The core traits ([`AuthProvider`], [`TokenProvider`], and
+//! [`S3CredentialProvider`]) have no networking dependencies, so custom
+//! providers such as presigned URL callbacks or browser bearer tokens work on
+//! native and `wasm32-unknown-unknown` targets.
 //!
-//! When the `cloud` feature is enabled, this module provides:
+//! The `cloud` feature adds:
 //! - [`GcsAdcAuth`]: Google Application Default Credentials (env bearer token,
 //!   `GOOGLE_APPLICATION_CREDENTIALS` or gcloud `authorized_user` /
 //!   `service_account` RS256 JWT / `external_account` Workload Identity
@@ -62,11 +62,8 @@ impl HttpMethod {
     }
 }
 
-/// Outgoing HTTP request mutated in place by an [`AuthProvider`].
-///
-/// Providers can attach headers (such as `Authorization` or `x-amz-date`),
-/// append query parameters (such as SAS tokens), or rewrite the URL (such as
-/// substituting an on-demand presigned URL).
+/// Outgoing HTTP request that an [`AuthProvider`] changes in place: it can add
+/// headers, add query parameters, or replace the URL with a presigned one.
 #[derive(Debug, Clone)]
 pub struct SignableRequest {
     pub method: HttpMethod,
@@ -150,10 +147,8 @@ impl AuthError {
     }
 }
 
-/// Trait implemented by any object-store authentication strategy.
-///
-/// Implement this trait to plug in custom auth mechanisms (for example,
-/// presigned URL callbacks, OIDC tokens, or custom signers).
+/// Authorizes requests to an object store. Implement it for other schemes,
+/// such as presigned URLs, OIDC tokens, or custom signers.
 pub trait AuthProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -187,7 +182,7 @@ impl AuthProvider for NoAuth {
     }
 }
 
-/// OAuth2 or bearer access token with optional UTC expiry timestamp (Unix seconds).
+/// A bearer access token and, when known, its expiry in Unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessToken {
     pub token: String,
@@ -200,8 +195,8 @@ impl Expiring for AccessToken {
     }
 }
 
-/// Trait for sources that mint or supply bearer tokens (for example, GCS ADC,
-/// OAuth2 refresh tokens, service-account JWTs, or metadata servers).
+/// Supplies bearer tokens, for example from an OAuth 2.0 refresh token, a
+/// service account JWT, or a metadata server.
 pub trait TokenProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -333,7 +328,8 @@ fn first_configured<P: ?Sized, V>(
     Err(AuthError::MissingCredentials(missing.join("; ")))
 }
 
-/// Caching wrapper around any [`TokenProvider`] with a configurable refresh margin.
+/// Caches tokens from a [`TokenProvider`] until `refresh_margin_secs` before
+/// they expire.
 pub struct CachedTokenProvider {
     inner: Arc<dyn TokenProvider>,
     cache: Cache<AccessToken>,
@@ -432,7 +428,8 @@ impl Expiring for S3Credentials {
     }
 }
 
-/// Trait for sources that provide S3 credentials (env vars, static, STS, IMDS).
+/// Supplies S3 credentials, for example from environment variables, STS, or
+/// IMDS.
 pub trait S3CredentialProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -445,8 +442,8 @@ pub trait S3CredentialProvider: Send + Sync {
     }
 }
 
-/// Caching wrapper around any [`S3CredentialProvider`] that refreshes
-/// temporary credentials `refresh_margin_secs` before they expire.
+/// Caches credentials from an [`S3CredentialProvider`] until
+/// `refresh_margin_secs` before they expire.
 pub struct CachedS3CredentialProvider {
     inner: Arc<dyn S3CredentialProvider>,
     cache: Cache<S3Credentials>,
@@ -532,10 +529,6 @@ impl S3CredentialProvider for StaticS3CredentialProvider {
         Ok(self.creds.clone())
     }
 }
-
-// ============================================================================
-// Cloud auth implementations (GCS ADC + AWS S3 SigV4)
-// ============================================================================
 
 #[cfg(feature = "cloud")]
 mod cloud_auth {
