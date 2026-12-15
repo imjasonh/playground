@@ -14,6 +14,7 @@ pub mod cache;
 pub mod cloud_store;
 pub mod engine;
 pub mod ltx;
+pub mod metrics;
 pub mod pagemap;
 pub mod protocol;
 pub mod schema_diff;
@@ -28,6 +29,7 @@ pub mod store;
 mod test_http;
 #[cfg(feature = "memmap2")]
 pub mod tier2_slab;
+pub mod trace;
 pub mod vfs;
 mod wasm_libc;
 #[cfg(feature = "workers")]

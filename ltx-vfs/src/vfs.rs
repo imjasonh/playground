@@ -4,6 +4,9 @@
 
 use crate::cache::FrameKey;
 use crate::ltx::DEFAULT_PAGE_SIZE;
+use crate::metrics::CacheTier;
+use crate::metrics::Counter;
+use crate::metrics::Labels;
 use crate::pagemap::validate_branch_name;
 use crate::pagemap::BatchBuffer;
 use crate::pagemap::PageMap;
@@ -580,9 +583,13 @@ unsafe extern "C" fn main_read(
     if let Some(cached) = ctx.node.tier1.get_copy(&fk) {
         dst.copy_from_slice(&cached[in_page_off..in_page_off + amt]);
         let counters = page1_counters(cached);
-        ctx.node.metrics.record_t1_hit(slice.page_kind);
-        ctx.node.metrics.vfs_xread_copies += 1;
-        ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
+        ctx.node
+            .metrics
+            .add(Counter::PageReads, Labels::tier1(slice.page_kind), 1);
+        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
+        ctx.node
+            .metrics
+            .add(Counter::PrefetchBytesConsumed, Labels::NONE, amt as u64);
         if pgno == 1 {
             file.apply_page1_virtual_header(counters, in_page_off, dst);
         }
@@ -592,9 +599,13 @@ unsafe extern "C" fn main_read(
     // 4. Tier 2 warm slab hit.
     if let Some(owned) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
         ctx.node.tier1.insert(fk, slice.page_kind, &owned);
-        ctx.node.metrics.vfs_reads_t2_warm += 1;
-        ctx.node.metrics.vfs_xread_copies += 1;
-        ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
+        ctx.node
+            .metrics
+            .add(Counter::PageReads, Labels::tier(CacheTier::Tier2), 1);
+        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
+        ctx.node
+            .metrics
+            .add(Counter::PrefetchBytesConsumed, Labels::NONE, amt as u64);
         dst.copy_from_slice(&owned[in_page_off..in_page_off + amt]);
         let counters = page1_counters(&owned);
         if pgno == 1 {
@@ -607,8 +618,10 @@ unsafe extern "C" fn main_read(
     if let Some(staged) = ctx.statement_staging.get(&fk) {
         dst.copy_from_slice(&staged[in_page_off..in_page_off + amt]);
         let counters = page1_counters(staged);
-        ctx.node.metrics.vfs_xread_copies += 1;
-        ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
+        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
+        ctx.node
+            .metrics
+            .add(Counter::PrefetchBytesConsumed, Labels::NONE, amt as u64);
         if pgno == 1 {
             file.apply_page1_virtual_header(counters, in_page_off, dst);
         }
@@ -633,8 +646,12 @@ unsafe extern "C" fn main_read(
                     if fetched_pgno == pgno {
                         dst.copy_from_slice(&bytes[in_page_off..in_page_off + amt]);
                         let counters = page1_counters(&bytes);
-                        ctx.node.metrics.vfs_xread_copies += 1;
-                        ctx.node.metrics.vfs_prefetch_bytes_consumed += amt as u64;
+                        ctx.node.metrics.add(Counter::XreadCopies, Labels::NONE, 1);
+                        ctx.node.metrics.add(
+                            Counter::PrefetchBytesConsumed,
+                            Labels::NONE,
+                            amt as u64,
+                        );
                         if pgno == 1 {
                             file.apply_page1_virtual_header(counters, in_page_off, dst);
                         }
@@ -1137,14 +1154,20 @@ unsafe extern "C" fn main_fetch(
     if ctx.node.tier1.get_copy(&fk).is_none() {
         if let Some(owned) = ctx.node.tier2.get(&fk, slice.frame_crc64) {
             ctx.node.tier1.insert(fk.clone(), slice.page_kind, &owned);
-            ctx.node.metrics.vfs_reads_t2_warm += 1;
+            ctx.node
+                .metrics
+                .add(Counter::PageReads, Labels::tier(CacheTier::Tier2), 1);
         }
     }
 
     if let Some(ptr) = ctx.node.tier1.fetch_zero_copy(&fk) {
-        ctx.node.metrics.record_t1_hit(slice.page_kind);
-        ctx.node.metrics.vfs_xfetch_hits += 1;
-        ctx.node.metrics.vfs_prefetch_bytes_consumed += page_size;
+        ctx.node
+            .metrics
+            .add(Counter::PageReads, Labels::tier1(slice.page_kind), 1);
+        ctx.node.metrics.add(Counter::XfetchHits, Labels::NONE, 1);
+        ctx.node
+            .metrics
+            .add(Counter::PrefetchBytesConsumed, Labels::NONE, page_size);
         // SAFETY: `ptr` points to a 4 KB-aligned `FrameSlot` whose `borrow_count` is now `>= 1`.
         unsafe {
             *pp = ptr as *mut c_void;

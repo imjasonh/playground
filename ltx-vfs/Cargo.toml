@@ -7,6 +7,7 @@ description = "Sans-I/O object-storage-backed SQLite VFS with CoW branching and 
 repository = "https://github.com/imjasonh/playground"
 readme = "README.md"
 publish = false
+default-run = "ltx-vfs"
 
 [lib]
 name = "ltx_vfs"
@@ -18,6 +19,11 @@ path = "src/bin/ltx-vfs.rs"
 required-features = ["cli"]
 
 [[bin]]
+name = "ltx-bench"
+path = "src/bin/ltx-bench.rs"
+required-features = ["cli"]
+
+[[bin]]
 name = "ltx-vfs-server"
 path = "src/bin/ltx-vfs-server.rs"
 required-features = ["server"]
@@ -26,6 +32,9 @@ required-features = ["server"]
 default = ["cli", "cloud"]
 cli = ["dep:clap", "dep:whbiab", "cloud"]
 cloud = ["dep:base64", "dep:ring", "dep:ureq", "dep:url"]
+prometheus = []
+analytics-engine = []
+otel = ["dep:opentelemetry"]
 workers = ["dep:worker"]
 memmap2 = ["dep:memmap2"]
 server = [
@@ -54,6 +63,7 @@ base64 = { version = "0.22", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 memmap2 = { version = "0.9", optional = true }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
 prost = { version = "0.14", optional = true }
 ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"] }
