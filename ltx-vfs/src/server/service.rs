@@ -6,6 +6,7 @@ use crate::engine::LtxDatabase;
 use crate::pagemap::LeaseDoc;
 use crate::protocol::add_forwarding_hop;
 use crate::protocol::forwarded_through;
+use crate::protocol::parse_min_txid;
 use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
 use crate::protocol::QueryRequest;
@@ -27,7 +28,6 @@ use libsqlite3_sys as ffi;
 use ring::rand::SecureRandom;
 use ring::rand::SystemRandom;
 use std::collections::HashMap;
-use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -40,19 +40,23 @@ use tokio::sync::oneshot;
 /// How long a forwarded query may take before the forwarding node gives up.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a query's SQL may run. Shorter than [`FORWARD_TIMEOUT`], so that a
+/// forwarded query fails on the leader before the forwarding node gives up.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// Queries that wait for the database task before callers see backpressure.
 const QUEUE_DEPTH: usize = 256;
 
 /// A failed query: the protocol error and the branch's transaction ID to send
 /// in [`TXID_HEADER`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryFailure {
-    pub error: ErrorResponse,
-    pub txid: u64,
+#[derive(Debug)]
+pub(super) struct QueryFailure {
+    pub(super) error: ErrorResponse,
+    pub(super) txid: u64,
 }
 
 impl QueryFailure {
-    fn new(code: ErrorCode, message: impl Into<String>, txid: u64) -> Self {
+    pub(super) fn new(code: ErrorCode, message: impl Into<String>, txid: u64) -> Self {
         Self {
             error: ErrorResponse {
                 code,
@@ -63,23 +67,22 @@ impl QueryFailure {
     }
 }
 
-impl fmt::Display for QueryFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}: {}", self.error.code, self.error.message)
-    }
+/// The protocol's request headers.
+struct QueryContext {
+    /// The value of [`MIN_TXID_HEADER`], or 0.
+    min_txid: u64,
+    forwarded_by: Option<String>,
+    trace: Option<TraceContext>,
 }
 
-impl std::error::Error for QueryFailure {}
-
-/// What a query carries besides its body: the protocol's request headers.
-#[derive(Debug, Clone, Default)]
-pub struct QueryContext {
-    /// The value of [`MIN_TXID_HEADER`], or 0.
-    pub min_txid: u64,
-    /// The value of [`FORWARDED_HEADER`].
-    pub forwarded_by: Option<String>,
-    /// The parsed [`TRACEPARENT_HEADER`].
-    pub trace: Option<TraceContext>,
+impl QueryContext {
+    fn parse<'h>(header: impl Fn(&str) -> Option<&'h str>) -> Result<Self, String> {
+        Ok(Self {
+            min_txid: parse_min_txid(header(MIN_TXID_HEADER))?,
+            forwarded_by: header(FORWARDED_HEADER).map(str::to_string),
+            trace: header(TRACEPARENT_HEADER).and_then(TraceContext::parse),
+        })
+    }
 }
 
 struct Job {
@@ -96,74 +99,20 @@ struct DbFailure {
     foreign_lease: Option<LeaseDoc>,
 }
 
-/// A cloneable, `Send` handle to one database, which a dedicated thread owns.
-///
-/// The thread runs every query in order, and makes the object store's
-/// blocking calls itself, so they never hold up an async runtime worker.
-#[derive(Clone)]
-pub struct DatabaseHandle {
-    jobs: mpsc::Sender<Job>,
-    txids: Arc<Mutex<HashMap<String, u64>>>,
-}
+type Txids = Mutex<HashMap<String, u64>>;
 
-impl DatabaseHandle {
-    /// Opens the database that `cfg.db_id` names in `store`, on a new thread.
-    pub fn open(cfg: NodeConfig, store: Arc<dyn SyncObjectStore>) -> io::Result<Self> {
-        let (jobs, rx) = mpsc::channel(QUEUE_DEPTH);
-        let txids = Arc::new(Mutex::new(HashMap::new()));
-        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
-        let thread_txids = Arc::clone(&txids);
-        std::thread::Builder::new()
-            .name(format!("ltx-db-{}", cfg.db_id))
-            .spawn(move || run_database(cfg, store, rx, thread_txids, opened_tx))?;
-        opened_rx
-            .recv()
-            .map_err(|_| io::Error::other("database thread exited before opening"))?
-            .map_err(|err| io::Error::other(format!("open database: {err}")))?;
-        Ok(Self { jobs, txids })
-    }
-
-    /// Returns the last transaction ID this handle saw on `branch`, or 0.
-    pub fn known_txid(&self, branch: &str) -> u64 {
-        self.txids
-            .lock()
-            .expect("txid map mutex")
-            .get(branch)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// Reports whether the database thread is still running.
-    pub fn is_running(&self) -> bool {
-        !self.jobs.is_closed()
-    }
-
-    async fn run(&self, request: QueryRequest, min_txid: u64) -> Result<QueryResponse, DbFailure> {
-        let branch = request.branch().to_string();
-        let (reply, response) = oneshot::channel();
-        let job = Job {
-            request,
-            min_txid,
-            reply,
-        };
-        let stopped = || DbFailure {
-            failure: QueryFailure::new(
-                ErrorCode::Unavailable,
-                "database task stopped",
-                self.known_txid(&branch),
-            ),
-            foreign_lease: None,
-        };
-        self.jobs.send(job).await.map_err(|_| stopped())?;
-        response.await.map_err(|_| stopped())?
-    }
+/// Returns the last transaction ID the database thread saw on `branch`, or 0.
+fn last_txid(txids: &Txids, branch: &str) -> u64 {
+    let txids = txids.lock().expect("txid map mutex");
+    txids.get(branch).copied().unwrap_or(0)
 }
 
 fn run_database(
     cfg: NodeConfig,
     store: Arc<dyn SyncObjectStore>,
+    query_timeout: Duration,
     mut jobs: mpsc::Receiver<Job>,
-    txids: Arc<Mutex<HashMap<String, u64>>>,
+    txids: Arc<Txids>,
     opened: std::sync::mpsc::Sender<Result<(), EngineError>>,
 ) {
     let node_id = cfg.node_id.clone();
@@ -175,51 +124,59 @@ fn run_database(
     });
     let filename = format!("ltx-server-{}-{}.db", cfg.db_id, cfg.node_id);
     let mut db = match LtxDatabase::open_sync(filename, cfg, Arc::clone(&store), "main", now_ms()) {
-        Ok(db) => {
-            let _ = opened.send(Ok(()));
-            db
-        }
+        Ok(db) => db,
         Err(err) => {
             let _ = opened.send(Err(err));
             return;
         }
     };
+    let _ = opened.send(Ok(()));
+    db.set_query_time_limit(Some(query_timeout));
     let adapter = SyncAsAsyncStore(&*store);
     while let Some(job) = jobs.blocking_recv() {
-        let branch = job.request.branch().to_string();
+        if job.reply.is_closed() {
+            continue;
+        }
+        let branch = job.request.branch();
         let now = now_ms();
         let min_txid = (job.min_txid > 0).then_some(job.min_txid);
         let result = poll_immediate(db.execute_standalone_async(
             &adapter,
-            Some(&branch),
+            Some(branch),
             min_txid,
             &job.request.sql,
             now,
         ));
-        let mut known = txids.lock().expect("txid map mutex");
         let result = match result {
             Ok(res) => {
-                known.insert(branch, res.tip_txid);
+                let mut known = txids.lock().expect("txid map mutex");
+                known.insert(branch.to_string(), res.tip_txid);
                 Ok(QueryResponse::from(res))
             }
             Err(err) => {
-                let txid = match &err {
-                    EngineError::StaleRead { actual_txid, .. } => *actual_txid,
-                    _ => known.get(&branch).copied().unwrap_or(0),
+                let txid = match err {
+                    EngineError::StaleRead { actual_txid, .. } => actual_txid,
+                    _ => last_txid(&txids, branch),
                 };
-                drop(known);
-                let (code, retry_on_leader) = classify(&err);
-                let foreign_lease = retry_on_leader
-                    .then(|| poll_immediate(lease_reader.read_lease(&adapter, &branch)))
+                let (code, lease_conflict) = classify(&err);
+                let foreign_lease = lease_conflict
+                    .then(|| poll_immediate(lease_reader.read_lease(&adapter, branch)))
                     .and_then(Result::ok)
                     .flatten()
                     .filter(|lease| lease.leader_id != node_id && lease.expires_at_ms > now);
-                let code = match (&foreign_lease, code) {
-                    (Some(_), _) => ErrorCode::NotLeader,
-                    (None, code) => code,
+                let code = if foreign_lease.is_some() {
+                    ErrorCode::NotLeader
+                } else {
+                    code
+                };
+                let message = match err {
+                    EngineError::Sqlite { code, .. } if code & 0xff == ffi::SQLITE_INTERRUPT => {
+                        format!("the query ran longer than {query_timeout:?}")
+                    }
+                    err => err.to_string(),
                 };
                 Err(DbFailure {
-                    failure: QueryFailure::new(code, err.to_string(), txid),
+                    failure: QueryFailure::new(code, message, txid),
                     foreign_lease,
                 })
             }
@@ -269,14 +226,17 @@ fn classify(err: &EngineError) -> (ErrorCode, bool) {
 
 /// Serves the query protocol for one database on one node.
 ///
-/// A query runs on this node. When a write fails because another live node
-/// holds the branch's lease and advertised a `leader_url`, the service
-/// forwards the query there, with this node added to [`FORWARDED_HEADER`] and
-/// a child span in [`TRACEPARENT_HEADER`].
+/// A dedicated thread owns the database and runs its queries in order, and
+/// makes the object store's blocking calls itself, so they never hold up an
+/// async runtime worker. When a write fails because another live node holds
+/// the branch's lease and advertised a `leader_url`, the service forwards the
+/// query there, with this node added to [`FORWARDED_HEADER`] and a child span
+/// in [`TRACEPARENT_HEADER`].
 #[derive(Clone)]
 pub struct LtxService {
     node_id: Arc<str>,
-    db: DatabaseHandle,
+    jobs: mpsc::Sender<Job>,
+    txids: Arc<Txids>,
     random: SystemRandom,
 }
 
@@ -285,59 +245,110 @@ impl LtxService {
     /// among the nodes that share the bucket, and `cfg.advertise_url` is the
     /// base URL where other nodes reach this one.
     pub fn open(cfg: NodeConfig, store: Arc<dyn SyncObjectStore>) -> io::Result<Self> {
+        Self::open_with_query_timeout(cfg, store, QUERY_TIMEOUT)
+    }
+
+    pub(super) fn open_with_query_timeout(
+        cfg: NodeConfig,
+        store: Arc<dyn SyncObjectStore>,
+        query_timeout: Duration,
+    ) -> io::Result<Self> {
         let node_id = Arc::from(cfg.node_id.as_str());
+        let (jobs, rx) = mpsc::channel(QUEUE_DEPTH);
+        let txids = Arc::default();
+        let thread_txids = Arc::clone(&txids);
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("ltx-db-{}", cfg.db_id))
+            .spawn(move || run_database(cfg, store, query_timeout, rx, thread_txids, opened_tx))?;
+        opened_rx
+            .recv()
+            .map_err(|_| io::Error::other("database thread exited before opening"))?
+            .map_err(|err| io::Error::other(format!("open database: {err}")))?;
         Ok(Self {
             node_id,
-            db: DatabaseHandle::open(cfg, store)?,
+            jobs,
+            txids,
             random: SystemRandom::new(),
         })
     }
 
-    /// Returns this node's ID.
-    pub fn node_id(&self) -> &str {
+    pub(super) fn node_id(&self) -> &str {
         &self.node_id
     }
 
-    /// Returns the handle to the database task.
-    pub fn database(&self) -> &DatabaseHandle {
-        &self.db
+    pub(super) fn known_txid(&self, branch: &str) -> u64 {
+        last_txid(&self.txids, branch)
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        !self.jobs.is_closed()
     }
 
     /// Runs `request` here, or forwards it to the node that holds the lease.
-    pub async fn query(
+    /// `header` returns the value of a request header.
+    pub(super) async fn query<'h>(
         &self,
         request: QueryRequest,
-        cx: QueryContext,
+        header: impl Fn(&str) -> Option<&'h str>,
     ) -> Result<QueryResponse, QueryFailure> {
+        let fail =
+            |code, message| QueryFailure::new(code, message, self.known_txid(request.branch()));
+        let cx =
+            QueryContext::parse(header).map_err(|message| fail(ErrorCode::BadRequest, message))?;
         if forwarded_through(cx.forwarded_by.as_deref(), &self.node_id) {
-            return Err(QueryFailure::new(
-                ErrorCode::LoopDetected,
-                format!(
-                    "query already passed through node {} ({FORWARDED_HEADER}: {})",
-                    self.node_id,
-                    cx.forwarded_by.as_deref().unwrap_or_default()
-                ),
-                self.db.known_txid(request.branch()),
-            ));
+            let message = format!(
+                "query already passed through node {} ({FORWARDED_HEADER}: {})",
+                self.node_id,
+                cx.forwarded_by.as_deref().unwrap_or_default()
+            );
+            return Err(fail(ErrorCode::LoopDetected, message));
         }
-        match self.db.run(request.clone(), cx.min_txid).await {
-            Ok(response) => Ok(response),
+        let (lease, failure) = match self.run_here(request.clone(), cx.min_txid).await {
+            Ok(response) => return Ok(response),
             Err(DbFailure {
                 foreign_lease: Some(lease),
                 failure,
-            }) => match lease.leader_url {
-                Some(url) => self.forward(url, request, cx).await,
-                None => Err(QueryFailure::new(
-                    ErrorCode::NotLeader,
-                    format!(
-                        "node {} holds the lease and advertises no URL: {}",
-                        lease.leader_id, failure.error.message
-                    ),
-                    failure.txid,
-                )),
-            },
-            Err(DbFailure { failure, .. }) => Err(failure),
+            }) => (lease, failure),
+            Err(DbFailure { failure, .. }) => return Err(failure),
+        };
+        let Some(url) = lease.leader_url else {
+            let message = format!(
+                "node {} holds the lease and advertises no URL: {}",
+                lease.leader_id, failure.error.message
+            );
+            return Err(QueryFailure::new(
+                ErrorCode::NotLeader,
+                message,
+                failure.txid,
+            ));
+        };
+        self.forward(url, request, cx).await
+    }
+
+    async fn run_here(
+        &self,
+        request: QueryRequest,
+        min_txid: u64,
+    ) -> Result<QueryResponse, DbFailure> {
+        let stopped = DbFailure {
+            failure: QueryFailure::new(
+                ErrorCode::Unavailable,
+                "database task stopped",
+                self.known_txid(request.branch()),
+            ),
+            foreign_lease: None,
+        };
+        let (reply, response) = oneshot::channel();
+        let job = Job {
+            request,
+            min_txid,
+            reply,
+        };
+        if self.jobs.send(job).await.is_err() {
+            return Err(stopped);
         }
+        response.await.unwrap_or(Err(stopped))
     }
 
     async fn forward(
@@ -346,11 +357,10 @@ impl LtxService {
         request: QueryRequest,
         cx: QueryContext,
     ) -> Result<QueryResponse, QueryFailure> {
-        let fallback_txid = self.db.known_txid(request.branch());
-        let parent = match cx.trace {
-            Some(trace) => trace,
-            None => TraceContext::new_root(self.random_bytes()),
-        };
+        let fallback_txid = self.known_txid(request.branch());
+        let parent = cx
+            .trace
+            .unwrap_or_else(|| TraceContext::new_root(self.random_bytes()));
         let traceparent = parent.child(self.random_bytes()).to_string();
         let forwarded_by = add_forwarding_hop(cx.forwarded_by.as_deref(), &self.node_id);
         let url = format!("{}{QUERY_PATH}", leader_url.trim_end_matches('/'));
@@ -376,6 +386,7 @@ impl LtxService {
         })
     }
 
+    /// Returns random bytes that aren't all zero, as trace and span IDs must be.
     fn random_bytes<const N: usize>(&self) -> [u8; N] {
         let mut bytes = [0u8; N];
         loop {
@@ -442,7 +453,7 @@ fn post_query(
     }
 }
 
-pub(crate) fn now_ms() -> i64 {
+fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

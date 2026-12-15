@@ -36,14 +36,18 @@ use crate::vfs::SharedVfsContext;
 use libsqlite3_sys as ffi;
 use serde::Deserialize;
 use serde::Serialize;
+use std::cell::Cell;
 use std::ffi::c_char;
 use std::ffi::c_int;
+use std::ffi::c_void;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 
 pub const DEFAULT_GROUP_COMMIT_MAX_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SHADOW_BACKFILL_CHUNK: usize = 1_000;
@@ -520,6 +524,28 @@ fn sqlite_in_autocommit(db: *mut ffi::sqlite3) -> bool {
     unsafe { ffi::sqlite3_get_autocommit(db) != 0 }
 }
 
+/// SQLite progress handler that interrupts the running statement once the
+/// deadline in `arg` has passed.
+unsafe extern "C" fn interrupt_after_deadline(arg: *mut c_void) -> c_int {
+    // SAFETY: `arg` is the `LtxDatabase::deadline` box, which outlives the
+    // connection the handler is installed on.
+    let deadline = unsafe { &*arg.cast::<Cell<Option<Instant>>>() };
+    c_int::from(deadline.get().is_some_and(|d| Instant::now() >= d))
+}
+
+fn install_deadline(conn: &RawSqliteConn, deadline: &Cell<Option<Instant>>) {
+    // SAFETY: `conn.db` is open, and `deadline` lives in a box that the
+    // `LtxDatabase` drops after closing the connection.
+    unsafe {
+        ffi::sqlite3_progress_handler(
+            conn.db,
+            1_000,
+            Some(interrupt_after_deadline),
+            ptr::from_ref(deadline).cast_mut().cast(),
+        );
+    }
+}
+
 fn open_raw_connection(
     db_filename: &str,
     ctx_id: u64,
@@ -585,6 +611,10 @@ pub struct LtxDatabase {
     ctx: Arc<Mutex<SharedVfsContext>>,
     conn: Option<RawSqliteConn>,
     synced_manifest: Option<(String, Option<String>)>,
+    /// When a statement on `conn` must stop. Boxed so that `conn`'s progress
+    /// handler can hold its address.
+    deadline: Box<Cell<Option<Instant>>>,
+    query_time_limit: Option<Duration>,
 }
 
 impl Drop for LtxDatabase {
@@ -608,6 +638,8 @@ impl LtxDatabase {
             ctx,
             conn: None,
             synced_manifest: None,
+            deadline: Box::default(),
+            query_time_limit: None,
         }
     }
 
@@ -626,13 +658,24 @@ impl LtxDatabase {
         let node = NodeEngine::new(cfg);
         let (ctx_id, ctx) = register_context(name.clone(), node, Some(store), now_ms);
         let conn = open_raw_connection(&name, ctx_id, initial_branch, None, page_size, false)?;
+        let deadline = Box::default();
+        install_deadline(&conn, &deadline);
         Ok(Self {
             ctx_id,
             db_filename: name,
             ctx,
             conn: Some(conn),
             synced_manifest: None,
+            deadline,
+            query_time_limit: None,
         })
+    }
+
+    /// Makes [`execute_standalone_async`](Self::execute_standalone_async) stop
+    /// a request's SQL with `SQLITE_INTERRUPT` once it has run for `limit`.
+    /// Needs a clock, so `wasm32-unknown-unknown` callers must leave it unset.
+    pub fn set_query_time_limit(&mut self, limit: Option<Duration>) {
+        self.query_time_limit = limit;
     }
 
     pub fn ctx_id(&self) -> u64 {
@@ -706,6 +749,7 @@ impl LtxDatabase {
                 page_size,
                 false,
             )?;
+            install_deadline(&c, &self.deadline);
             self.conn = Some(c);
         }
         Ok(self.conn.as_ref().expect("opened").db)
@@ -786,9 +830,12 @@ impl LtxDatabase {
         sql: &str,
         now_ms: i64,
     ) -> Result<QueryResult, EngineError> {
+        self.deadline
+            .set(self.query_time_limit.map(|limit| Instant::now() + limit));
         let result = self
             .execute_async(store, target_branch, min_txid, sql, now_ms)
             .await;
+        self.deadline.set(None);
         let left_transaction_open = self.reset_session();
         match result {
             Err(e) => Err(e),

@@ -8,16 +8,10 @@
 
 use crate::engine::SqlValue;
 use crate::protocol;
-use crate::protocol::parse_min_txid;
 use crate::protocol::ErrorCode;
-use crate::protocol::TraceContext;
 use crate::protocol::WireValue;
-use crate::protocol::FORWARDED_HEADER;
-use crate::protocol::MIN_TXID_HEADER;
-use crate::protocol::TRACEPARENT_HEADER;
 use crate::protocol::TXID_HEADER;
 use crate::server::service::LtxService;
-use crate::server::service::QueryContext;
 use crate::server::service::QueryFailure;
 use axum::body::Body;
 use axum::extract::Request;
@@ -46,16 +40,16 @@ pub mod proto {
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct QueryRequest {
         #[prost(string, tag = "1")]
-        pub sql: ::prost::alloc::string::String,
+        pub sql: String,
         #[prost(string, optional, tag = "2")]
-        pub branch: ::core::option::Option<::prost::alloc::string::String>,
+        pub branch: Option<String>,
     }
 
     /// A SQL value. A value with no `kind` is `NULL`.
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct Value {
         #[prost(oneof = "value::Kind", tags = "1, 2, 3, 4")]
-        pub kind: ::core::option::Option<value::Kind>,
+        pub kind: Option<value::Kind>,
     }
 
     pub mod value {
@@ -66,31 +60,31 @@ pub mod proto {
             #[prost(double, tag = "2")]
             Real(f64),
             #[prost(string, tag = "3")]
-            Text(::prost::alloc::string::String),
+            Text(String),
             #[prost(bytes = "vec", tag = "4")]
-            Blob(::prost::alloc::vec::Vec<u8>),
+            Blob(Vec<u8>),
         }
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct Row {
         #[prost(message, repeated, tag = "1")]
-        pub values: ::prost::alloc::vec::Vec<Value>,
+        pub values: Vec<Value>,
     }
 
     /// A query's result: the same fields as the JSON `QueryResponse`.
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct QueryResponse {
         #[prost(string, repeated, tag = "1")]
-        pub columns: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+        pub columns: Vec<String>,
         #[prost(message, repeated, tag = "2")]
-        pub rows: ::prost::alloc::vec::Vec<Row>,
+        pub rows: Vec<Row>,
         #[prost(uint64, tag = "3")]
         pub changes: u64,
         #[prost(uint64, tag = "4")]
         pub txid: u64,
         #[prost(string, tag = "5")]
-        pub branch: ::prost::alloc::string::String,
+        pub branch: String,
     }
 }
 
@@ -151,10 +145,10 @@ fn grpc_code(code: ErrorCode) -> tonic::Code {
 }
 
 fn error_code_name(code: ErrorCode) -> String {
-    serde_json::to_value(code)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default()
+    match serde_json::to_value(code) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => unreachable!("ErrorCode serializes as a string"),
+    }
 }
 
 /// Returns the protocol error code that a failed call's status carries.
@@ -169,18 +163,15 @@ pub fn metadata_txid(metadata: &MetadataMap) -> Option<u64> {
 }
 
 fn insert_txid(metadata: &mut MetadataMap, txid: u64) {
-    metadata.insert(
-        TXID_HEADER,
-        MetadataValue::try_from(txid.to_string()).expect("decimal is valid metadata"),
-    );
+    metadata.insert(TXID_HEADER, MetadataValue::from(txid));
 }
 
 fn failure_status(failure: QueryFailure) -> tonic::Status {
     let mut status = tonic::Status::new(grpc_code(failure.error.code), failure.error.message);
     insert_txid(status.metadata_mut(), failure.txid);
-    if let Ok(code) = MetadataValue::try_from(error_code_name(failure.error.code)) {
-        status.metadata_mut().insert(ERROR_CODE_METADATA, code);
-    }
+    let code = MetadataValue::try_from(error_code_name(failure.error.code))
+        .expect("error code names are ASCII");
+    status.metadata_mut().insert(ERROR_CODE_METADATA, code);
     status
 }
 
@@ -195,26 +186,13 @@ impl UnaryService<proto::QueryRequest> for QueryMethod {
     fn call(&mut self, request: tonic::Request<proto::QueryRequest>) -> Self::Future {
         let service = self.0.clone();
         Box::pin(async move {
-            let header = |name: &str| {
-                request
-                    .metadata()
-                    .get(name)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string)
-            };
-            let min_txid = parse_min_txid(header(MIN_TXID_HEADER).as_deref())
-                .map_err(tonic::Status::invalid_argument)?;
-            let cx = QueryContext {
-                min_txid,
-                forwarded_by: header(FORWARDED_HEADER),
-                trace: header(TRACEPARENT_HEADER).and_then(|v| TraceContext::parse(&v)),
-            };
-            let message = request.into_inner();
+            let (metadata, _, message) = request.into_parts();
+            let header = |name: &str| metadata.get(name).and_then(|v| v.to_str().ok());
             let query = protocol::QueryRequest {
                 sql: message.sql,
                 branch: message.branch,
             };
-            let response = service.query(query, cx).await.map_err(failure_status)?;
+            let response = service.query(query, header).await.map_err(failure_status)?;
             let txid = response.txid;
             let mut response = tonic::Response::new(proto::QueryResponse::from(response));
             insert_txid(response.metadata_mut(), txid);
@@ -247,7 +225,7 @@ impl QueryClient {
         })
     }
 
-    /// Calls `Query`. Set [`MIN_TXID_HEADER`] and the other protocol headers
+    /// Calls `Query`. Set [`protocol::MIN_TXID_HEADER`] and the other protocol headers
     /// in the request's metadata.
     pub async fn query(
         &mut self,

@@ -2,10 +2,12 @@ use super::grpc::metadata_txid;
 use super::grpc::proto;
 use super::grpc::status_error_code;
 use super::grpc::QueryClient;
+use super::http::HEALTH_PATH;
 use super::*;
 use crate::engine::SqlValue;
 use crate::protocol::ErrorCode;
 use crate::protocol::ErrorResponse;
+use crate::protocol::QueryRequest;
 use crate::protocol::QueryResponse;
 use crate::protocol::TraceContext;
 use crate::protocol::WireValue;
@@ -18,10 +20,13 @@ use crate::store::FsObjectStore;
 use crate::store::MemObjectStore;
 use crate::store::SyncObjectStore;
 use axum::http::HeaderMap;
+use axum::routing::post;
 use axum::Json;
+use axum::Router;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 struct Node {
@@ -37,13 +42,12 @@ async fn listen() -> (TcpListener, String) {
     (listener, url)
 }
 
-async fn start_node_on(
-    listener: TcpListener,
-    url: String,
+async fn open_service(
     node_id: &str,
     advertise_url: Option<String>,
     store: Arc<dyn SyncObjectStore>,
-) -> Node {
+    query_timeout: Duration,
+) -> LtxService {
     let cfg = NodeConfig {
         node_id: node_id.to_string(),
         db_id: "app".to_string(),
@@ -51,15 +55,31 @@ async fn start_node_on(
         advertise_url,
         ..NodeConfig::default()
     };
-    let service = tokio::task::spawn_blocking(move || LtxService::open(cfg, store))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        LtxService::open_with_query_timeout(cfg, store, query_timeout)
+    })
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+fn serve_node(listener: TcpListener, url: String, service: LtxService) -> Node {
     let (stop, stopped) = oneshot::channel::<()>();
     tokio::spawn(serve(listener, service, async {
         let _ = stopped.await;
     }));
     Node { url, _stop: stop }
+}
+
+async fn start_node_on(
+    listener: TcpListener,
+    url: String,
+    node_id: &str,
+    advertise_url: Option<String>,
+    store: Arc<dyn SyncObjectStore>,
+) -> Node {
+    let service = open_service(node_id, advertise_url, store, Duration::from_secs(25)).await;
+    serve_node(listener, url, service)
 }
 
 async fn start_node(node_id: &str, store: Arc<dyn SyncObjectStore>) -> Node {
@@ -397,6 +417,72 @@ async fn temp_objects_are_dropped_after_a_request_that_made_the_connection_read_
     assert_eq!(write.txid, created.txid + 1);
 }
 
+const RUNAWAY_SQL: &str =
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runaway_query_stops_at_the_time_limit() {
+    let store = Arc::new(MemObjectStore::new());
+    let service = open_service("node-a", None, store, Duration::from_millis(200)).await;
+    let (listener, url) = listen().await;
+    let node = serve_node(listener, url, service);
+    let created = sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
+
+    let runaway = sql(
+        &node.url,
+        &format!("BEGIN; INSERT INTO t VALUES (1); {RUNAWAY_SQL}"),
+        &[],
+    )
+    .await;
+    assert_eq!(runaway.status, 400);
+    let error = runaway.error();
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert!(
+        error.message.contains("ran longer than"),
+        "{}",
+        error.message
+    );
+
+    let write = sql(&node.url, "INSERT INTO t VALUES (2)", &[]).await.ok();
+    assert_eq!(write.txid, created.txid + 1);
+    let rows = sql(&node.url, "SELECT v FROM t", &[]).await.ok();
+    assert_eq!(values(&rows), vec![vec![SqlValue::Integer(2)]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_whose_caller_gave_up_does_not_run() {
+    let store = Arc::new(MemObjectStore::new());
+    let service = open_service("node-a", None, store, Duration::from_millis(300)).await;
+    let query = |sql: &str| QueryRequest {
+        sql: sql.to_string(),
+        branch: None,
+    };
+    let no_headers = |_: &str| None;
+    service
+        .query(query("CREATE TABLE t(v)"), no_headers)
+        .await
+        .unwrap();
+
+    let runaway = tokio::spawn({
+        let service = service.clone();
+        async move { service.query(query(RUNAWAY_SQL), no_headers).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(50),
+        service.query(query("INSERT INTO t VALUES (1)"), no_headers),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the insert finished during the runaway");
+    runaway.await.unwrap().unwrap_err();
+
+    let rows = service
+        .query(query("SELECT count(*) FROM t"), no_headers)
+        .await
+        .unwrap();
+    assert_eq!(values(&rows), vec![vec![SqlValue::Integer(0)]]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_check_reports_the_node() {
     let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
@@ -479,4 +565,20 @@ async fn grpc_query_matches_the_json_protocol() {
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert_eq!(status_error_code(&status), Some(ErrorCode::StaleRead));
     assert_eq!(metadata_txid(status.metadata()), Some(txid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_bad_min_txid_carries_the_error_code_and_txid() {
+    let node = start_node("node-a", Arc::new(MemObjectStore::new())).await;
+    let created = sql(&node.url, "CREATE TABLE t(v)", &[]).await.ok();
+    let mut client = QueryClient::connect(node.url.clone()).await.unwrap();
+
+    let mut request = grpc_request("SELECT 1", None);
+    request
+        .metadata_mut()
+        .insert(MIN_TXID_HEADER, "x".parse().unwrap());
+    let status = client.query(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status_error_code(&status), Some(ErrorCode::BadRequest));
+    assert_eq!(metadata_txid(status.metadata()), Some(created.txid));
 }
