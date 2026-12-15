@@ -22,6 +22,7 @@ use crate::protocol::ErrorResponse;
 use crate::store::AsyncObjectStore;
 use crate::store::StoreError;
 use futures_util::lock::Mutex;
+use js_sys::Array;
 use js_sys::Function;
 use js_sys::Reflect;
 use serde::Serialize;
@@ -173,15 +174,14 @@ impl Inner {
             None
         };
         let mut engine = self.engine.lock().await;
-        let clock_key = format!("ltx-vfs:{}:clock", self.db_id);
-        let now = match lock {
-            Some(_) => {
-                let last = local_storage_get(&clock_key).and_then(|v| v.parse().ok());
-                let now = commit_time_ms(now_ms(), last);
-                local_storage_set(&clock_key, &now.to_string());
-                now
-            }
-            None => now_ms(),
+        let now = if lock.is_some() {
+            let clock_key = format!("ltx-vfs:{}:clock", self.db_id);
+            let last = local_storage_get(&clock_key).and_then(|v| v.parse().ok());
+            let now = commit_time_ms(now_ms(), last);
+            local_storage_set(&clock_key, &now.to_string());
+            now
+        } else {
+            now_ms()
         };
         let result = engine
             .execute_async(self.store.objects(), Some(branch), None, sql, now)
@@ -243,26 +243,24 @@ fn local_storage() -> Option<JsValue> {
     storage.is_object().then_some(storage)
 }
 
-fn local_storage_get(key: &str) -> Option<String> {
+/// Calls `localStorage[method](...args)`. Returns `None` when there's no
+/// `localStorage` or the call throws, as it does when storage is full.
+fn local_storage_call(method: &str, args: &[&str]) -> Option<JsValue> {
     let storage = local_storage()?;
-    let get: Function = Reflect::get(&storage, &"getItem".into())
+    let method: Function = Reflect::get(&storage, &method.into())
         .ok()?
         .dyn_into()
         .ok()?;
-    get.call1(&storage, &key.into()).ok()?.as_string()
+    let args: Array = args.iter().map(|arg| JsValue::from_str(arg)).collect();
+    method.apply(&storage, &args).ok()
+}
+
+fn local_storage_get(key: &str) -> Option<String> {
+    local_storage_call("getItem", &[key])?.as_string()
 }
 
 fn local_storage_set(key: &str, value: &str) {
-    let Some(storage) = local_storage() else {
-        return;
-    };
-    if let Some(set) = Reflect::get(&storage, &"setItem".into())
-        .ok()
-        .and_then(|f| f.dyn_into::<Function>().ok())
-    {
-        // A full or blocked localStorage only costs the cross-tab clock.
-        drop(set.call2(&storage, &key.into(), &value.into()));
-    }
+    local_storage_call("setItem", &[key, value]);
 }
 
 /// Returns `config[name]` if it's a function, or `None` if it's missing.
