@@ -1,0 +1,56 @@
+# Starter configuration for an ltx-vfs Worker. This directory is a template:
+# CI builds it, and nothing deploys it.
+
+name = "ltx-vfs-worker"
+main = "build/worker/shim.mjs"
+compatibility_date = "2025-04-01"
+
+# worker-build releases in lockstep with the `worker` crate, so install the
+# version that matches the locked `worker`.
+[build]
+command = "cargo +stable install -q worker-build@$(cargo pkgid worker | cut -d@ -f2) && worker-build --release"
+
+[vars]
+# Object keys start with this database ID.
+LTX_DB_ID = "app"
+# Prefix of the Cache API keys for segment ranges. Use a URL on the Worker's
+# own domain: the Cache API stores nothing on workers.dev.
+LTX_CACHE_URL = "https://ltx.example.com/_ltx-cache/ltx-vfs-data"
+
+# Create with: wrangler r2 bucket create ltx-vfs-data
+[[r2_buckets]]
+binding = "LTX_BUCKET"
+bucket_name = "ltx-vfs-data"
+
+# Optional. Without this binding and migration, each isolate takes the writer
+# lease when it is free, and writes on other isolates fail with not_leader
+# until it expires.
+[durable_objects]
+bindings = [{ name = "LTX_SEQUENCER", class_name = "LtxSequencer" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LtxSequencer"]
+
+# Optional. With this binding, each request writes the node's metrics since
+# its last request to the dataset: a reads, a writes, and a latency data
+# point, indexed by LTX_DB_ID. The README lists the columns. Analytics Engine
+# creates the dataset on the first write.
+[[analytics_engine_datasets]]
+binding = "LTX_METRICS"
+dataset = "ltx_vfs_metrics"
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
+[observability.issues]
+enabled = true

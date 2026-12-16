@@ -1,0 +1,1 @@
+€{"branch":"main","epoch":1,"tip_txid":4,"base_txid":0,"page_size":4096,"db_size_pages":3,"pre_deploy_manifest":null,"segments":[{"level":0,"min_txid":1,"max_txid":4,"key":"main/l0/000000001-000000004-e1-a1b2.ltx","bytes":4400,"index_offset":4160}]}

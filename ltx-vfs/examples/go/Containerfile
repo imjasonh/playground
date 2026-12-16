@@ -1,0 +1,30 @@
+# Builds the Go example with ltx-vfs-server beside it. Build from the
+# repository root, and pick the command with CMD:
+#
+#   docker build -f ltx-vfs/examples/go/Containerfile --build-arg CMD=cloudrun -t todos-cloudrun .
+#   docker build -f ltx-vfs/examples/go/Containerfile --build-arg CMD=lambda -t todos-lambda .
+#
+# The runtime image has glibc and libgcc only, which ltx-vfs-server needs and
+# the Go program doesn't, and runs as the nonroot user. The Rust build stage
+# uses Debian bookworm so its glibc matches the runtime's.
+
+FROM docker.io/library/rust:1-bookworm AS server
+WORKDIR /src
+COPY wehadababyitsaboy/rust wehadababyitsaboy/rust
+COPY ltx-vfs/Cargo.toml ltx-vfs/Cargo.lock ltx-vfs/rust-toolchain.toml ltx-vfs/README.md ltx-vfs/
+COPY ltx-vfs/c-shim ltx-vfs/c-shim
+COPY ltx-vfs/src ltx-vfs/src
+WORKDIR /src/ltx-vfs
+RUN cargo build --locked --release --no-default-features --features server --bin ltx-vfs-server
+
+FROM docker.io/library/golang:1.27-bookworm AS app
+ARG CMD
+WORKDIR /src
+COPY ltx-vfs/examples/go/ .
+RUN test -n "${CMD}" && CGO_ENABLED=0 go build -trimpath -o /out/app ./cmd/${CMD}
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=server /src/ltx-vfs/target/release/ltx-vfs-server /usr/local/bin/ltx-vfs-server
+COPY --from=app /out/app /usr/local/bin/app
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/app"]

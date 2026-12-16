@@ -1,0 +1,11 @@
+{
+  "thresholds": {
+    "group_commit.tps": {"min": 50},
+    "group_commit.puts_per_batch": {"max": 3},
+    "cold_lookup.store_requests_max": {"max": 12},
+    "fanout.store_requests_per_read": {"max": 2},
+    "failover.rows_visible": {"min": 2, "max": 2},
+    "failover.lease_wait_ms": {"max": 1500},
+    "hotpath.tier1_reads_per_query": {"min": 1}
+  }
+}

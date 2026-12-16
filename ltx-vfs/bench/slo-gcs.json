@@ -1,0 +1,13 @@
+{
+  "thresholds": {
+    "group_commit.tps": {"min": 100},
+    "group_commit.puts_per_batch": {"max": 3},
+    "cold_lookup.p99_ms": {"max": 500},
+    "cold_lookup.store_requests_max": {"max": 8},
+    "fanout.p99_ms": {"max": 60},
+    "fanout.store_requests_per_read": {"max": 1},
+    "failover.recovery_ms": {"max": 5000},
+    "failover.rows_visible": {"min": 2, "max": 2},
+    "hotpath.sink_overhead_pct": {"max": 5}
+  }
+}

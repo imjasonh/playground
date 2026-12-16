@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ltx-vfs in the browser</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, sans-serif;
+      line-height: 1.5;
+    }
+    body {
+      max-inline-size: 60rem;
+      margin-inline: auto;
+      padding: 1rem;
+    }
+    form {
+      display: grid;
+      gap: 0.75rem;
+    }
+    fieldset {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+      gap: 0.75rem;
+      border: 1px solid GrayText;
+      border-radius: 0.5rem;
+    }
+    label {
+      display: grid;
+      gap: 0.25rem;
+      font-weight: 600;
+    }
+    input, textarea, button {
+      font: inherit;
+      padding: 0.4rem 0.6rem;
+    }
+    textarea {
+      font-family: ui-monospace, monospace;
+      min-block-size: 6rem;
+      field-sizing: content;
+    }
+    button {
+      justify-self: start;
+      min-block-size: 2.75rem;
+      cursor: pointer;
+    }
+    .table-wrapper {
+      overflow: auto;
+      max-block-size: min(30rem, 70vh);
+      margin-block: 1rem;
+    }
+    table {
+      border-collapse: separate;
+      border-spacing: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    caption {
+      text-align: start;
+      font-weight: 600;
+    }
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      background: Canvas;
+    }
+    th, td {
+      padding: 0.25rem 0.75rem;
+      border-block-end: 1px solid GrayText;
+      text-align: start;
+      white-space: nowrap;
+    }
+    [role="alert"] {
+      color: light-dark(#a50e0e, #f28b82);
+      white-space: pre-wrap;
+    }
+    pre {
+      overflow: auto;
+      font-size: 0.875rem;
+    }
+  </style>
+</head>
+<body>
+  <h1>ltx-vfs in the browser</h1>
+
+  <form id="connect">
+    <fieldset>
+      <legend>Bucket</legend>
+      <label>Endpoint <input name="endpoint" type="url" required value="http://localhost:9000"></label>
+      <label>Bucket <input name="bucket" required value="ltx"></label>
+      <label>Prefix <input name="prefix" value="browser-example"></label>
+      <label>Database ID <input name="dbId" required value="app"></label>
+    </fieldset>
+    <button type="submit">Open</button>
+  </form>
+
+  <form id="run" hidden>
+    <label>SQL <textarea name="sql" required spellcheck="false">CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO notes (body) VALUES ('hello from ' || datetime('now'));</textarea></label>
+    <label>Branch <input name="branch" value="main"></label>
+    <button type="submit">Run</button>
+  </form>
+
+  <p id="status" role="status"></p>
+  <p id="error" role="alert"></p>
+  <div id="result" class="table-wrapper" tabindex="0" role="region" aria-labelledby="result-caption" hidden>
+    <table>
+      <caption id="result-caption"></caption>
+      <thead></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <details>
+    <summary>Metrics</summary>
+    <pre id="metrics"></pre>
+  </details>
+
+  <script type="module">
+    import init, { Database } from "./pkg/ltx_vfs.js";
+
+    const connectForm = document.querySelector("#connect");
+    const runForm = document.querySelector("#run");
+    const status = document.querySelector("#status");
+    const error = document.querySelector("#error");
+    const result = document.querySelector("#result");
+    const metrics = document.querySelector("#metrics");
+    let db;
+
+    await init();
+
+    function cellText(value) {
+      if (value === null) return "NULL";
+      if (typeof value === "object") return JSON.stringify(value);
+      return String(value);
+    }
+
+    function showResult({ columns, rows, changes, txid, branch }) {
+      result.querySelector("caption").textContent =
+        `${rows.length} rows, ${changes} changed, ${branch} at txid ${txid}`;
+      const headRow = document.createElement("tr");
+      for (const name of columns) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = name;
+        headRow.append(th);
+      }
+      result.querySelector("thead").replaceChildren(headRow);
+      result.querySelector("tbody").replaceChildren(...rows.map((row) => {
+        const tr = document.createElement("tr");
+        for (const value of row) {
+          const td = document.createElement("td");
+          td.textContent = cellText(value);
+          tr.append(td);
+        }
+        return tr;
+      }));
+      result.hidden = false;
+    }
+
+    async function submitting(form, pending, action) {
+      const button = form.querySelector("button");
+      button.disabled = true;
+      error.textContent = "";
+      status.textContent = pending;
+      try {
+        status.textContent = (await action()) ?? "";
+      } catch (err) {
+        status.textContent = "";
+        error.textContent = err.code ? `${err.code}: ${err.message}` : String(err);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    connectForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitting(connectForm, "Opening…", async () => {
+        db = await Database.open(Object.fromEntries(new FormData(connectForm)));
+        runForm.hidden = false;
+        return "Open.";
+      });
+    });
+
+    runForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const { sql, branch } = Object.fromEntries(new FormData(runForm));
+      submitting(runForm, "Running…", async () => {
+        try {
+          showResult(await db.query(sql, branch || undefined));
+        } finally {
+          metrics.textContent = JSON.stringify(db.metrics(), null, 2);
+        }
+      });
+    });
+  </script>
+</body>
+</html>

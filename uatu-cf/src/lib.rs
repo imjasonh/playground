@@ -21,15 +21,23 @@ pub struct R2FaultConfig {
     pub transient_permille: u32,
     /// Probability (per 1000) of injecting a permanent R2 error.
     pub permanent_permille: u32,
-    /// Probability (per 1000) that a mutating write (`put`, `upload_complete`)
-    /// COMMITS to R2 and then returns a transient `10001` error (dropped reply /
-    /// unknown outcome).
+    /// Probability (per 1000) that a mutating write (`put`, `put_conditional`,
+    /// `upload_complete`) COMMITS to R2 and then returns a transient `10001`
+    /// error (dropped reply / unknown outcome).
     pub unknown_outcome_permille: u32,
     /// Probability (per 1000) when healthy of entering a correlated R2 brownout
     /// (consecutive transient `10001` failures that can exhaust retry budgets).
     pub brownout_start_permille: u32,
     /// Inclusive `(min, max)` number of consecutive R2 calls affected by a brownout.
     pub brownout_len_range: (u32, u32),
+    /// Probability (per 1000) of flipping one bit in bytes returned by `get`,
+    /// `get_with_meta`, or `get_range`.
+    #[serde(default)]
+    pub corrupt_bitflip_permille: u32,
+    /// Probability (per 1000) of omitting an entry during `list_prefix` to
+    /// exercise stale list visibility handling.
+    #[serde(default)]
+    pub stale_list_permille: u32,
 }
 
 impl Default for R2FaultConfig {
@@ -40,6 +48,8 @@ impl Default for R2FaultConfig {
             unknown_outcome_permille: 25,
             brownout_start_permille: 12,
             brownout_len_range: (4, 10),
+            corrupt_bitflip_permille: 0,
+            stale_list_permille: 0,
         }
     }
 }
@@ -52,8 +62,39 @@ impl R2FaultConfig {
             unknown_outcome_permille: 0,
             brownout_start_permille: 0,
             brownout_len_range: (0, 0),
+            corrupt_bitflip_permille: 0,
+            stale_list_permille: 0,
         }
     }
+}
+
+/// Conditional write precondition for [`SimR2::put_conditional`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PutPrecondition {
+    /// Overwrite unconditionally.
+    Unconditional,
+    /// Succeed only when the object does not exist (`If-None-Match: *`).
+    IfNoneMatchStar,
+    /// Succeed only when the object exists and its ETag matches (`If-Match`).
+    IfMatch(String),
+}
+
+/// Metadata for a stored R2 object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct R2ObjectMeta {
+    pub key: String,
+    pub etag: String,
+    pub size: u64,
+    pub last_modified_ms: i64,
+}
+
+/// Result of a conditional `PutObject` operation that reached R2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PutCasOutcome {
+    /// Object was written and assigned a fresh ETag (`200 OK`).
+    Committed(R2ObjectMeta),
+    /// Precondition did not match (`412 Precondition Failed`).
+    PreconditionFailed { current_etag: Option<String> },
 }
 
 /// Counters for simulated R2 operations and injected faults.
@@ -62,6 +103,8 @@ pub struct R2Stats {
     pub puts: u64,
     pub gets: u64,
     pub deletes: u64,
+    pub lists: u64,
+    pub cas_conflicts: u64,
     pub uploads_started: u64,
     pub uploads_completed: u64,
     pub uploads_aborted: u64,
@@ -69,6 +112,7 @@ pub struct R2Stats {
     pub permanent_injected: u64,
     pub brownouts_started: u64,
     pub brownout_faults: u64,
+    pub bitflips_injected: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -78,10 +122,13 @@ pub struct PendingUpload {
 }
 
 /// Deterministic in-memory simulation of Cloudflare R2 (object store +
-/// streaming multipart uploads + fault injection).
+/// ETag conditional writes + streaming multipart uploads + fault injection).
 #[derive(Debug, Clone, Default)]
 pub struct SimR2 {
     pub objects: BTreeMap<String, Vec<u8>>,
+    pub etags: BTreeMap<String, String>,
+    pub modified_at_ms: BTreeMap<String, i64>,
+    pub next_etag_seq: u64,
     pub uploads: BTreeMap<u64, PendingUpload>,
     pub next_upload_id: u64,
     pub brownout_remaining: u32,
@@ -89,6 +136,58 @@ pub struct SimR2 {
 }
 
 impl SimR2 {
+    fn alloc_etag(&mut self) -> String {
+        self.next_etag_seq += 1;
+        format!("etag-{}", self.next_etag_seq)
+    }
+
+    fn meta_for(&self, key: &str, bytes: &[u8]) -> R2ObjectMeta {
+        let etag = self
+            .etags
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| "etag-0".to_string());
+        let last_modified_ms = self.modified_at_ms.get(key).copied().unwrap_or(0);
+        R2ObjectMeta {
+            key: key.to_string(),
+            etag,
+            size: bytes.len() as u64,
+            last_modified_ms,
+        }
+    }
+
+    fn record_write(&mut self, key: &str, data: Vec<u8>, now_ms: i64) -> R2ObjectMeta {
+        let etag = self.alloc_etag();
+        let size = data.len() as u64;
+        self.objects.insert(key.to_string(), data);
+        self.etags.insert(key.to_string(), etag.clone());
+        self.modified_at_ms.insert(key.to_string(), now_ms);
+        R2ObjectMeta {
+            key: key.to_string(),
+            etag,
+            size,
+            last_modified_ms: now_ms,
+        }
+    }
+
+    fn maybe_corrupt_bytes(
+        &mut self,
+        mut bytes: Vec<u8>,
+        faults: &R2FaultConfig,
+        choices: &mut Choices,
+    ) -> Vec<u8> {
+        if faults.corrupt_bitflip_permille > 0
+            && !bytes.is_empty()
+            && choices.chance(faults.corrupt_bitflip_permille, 1000)
+        {
+            let idx = choices.gen_range(bytes.len());
+            let bit = choices.gen_range(8) as u8;
+            bytes[idx] ^= 1u8 << bit;
+            self.stats.bitflips_injected += 1;
+        }
+        bytes
+    }
+
     fn maybe_pre_fault(
         &mut self,
         faults: &R2FaultConfig,
@@ -148,12 +247,46 @@ impl SimR2 {
     ) -> Result<(), String> {
         self.maybe_pre_fault(faults, choices)?;
         self.stats.puts += 1;
-        self.objects.insert(key.to_string(), data);
+        self.record_write(key, data, 0);
         if choices.chance(faults.unknown_outcome_permille, 1000) {
             self.stats.transient_injected += 1;
             return Err("R2 error 10001: response lost after commit (unknown outcome)".into());
         }
         Ok(())
+    }
+
+    pub fn put_conditional(
+        &mut self,
+        key: &str,
+        data: Vec<u8>,
+        precondition: &PutPrecondition,
+        now_ms: i64,
+        faults: &R2FaultConfig,
+        choices: &mut Choices,
+    ) -> Result<PutCasOutcome, String> {
+        self.maybe_pre_fault(faults, choices)?;
+        let current_etag = self
+            .objects
+            .get(key)
+            .map(|bytes| self.meta_for(key, bytes).etag);
+        let matches = match precondition {
+            PutPrecondition::Unconditional => true,
+            PutPrecondition::IfNoneMatchStar => current_etag.is_none(),
+            PutPrecondition::IfMatch(expected) => {
+                current_etag.as_deref() == Some(expected.as_str())
+            }
+        };
+        if !matches {
+            self.stats.cas_conflicts += 1;
+            return Ok(PutCasOutcome::PreconditionFailed { current_etag });
+        }
+        self.stats.puts += 1;
+        let meta = self.record_write(key, data, now_ms);
+        if choices.chance(faults.unknown_outcome_permille, 1000) {
+            self.stats.transient_injected += 1;
+            return Err("R2 error 10001: response lost after CAS commit (unknown outcome)".into());
+        }
+        Ok(PutCasOutcome::Committed(meta))
     }
 
     pub fn get(
@@ -164,7 +297,37 @@ impl SimR2 {
     ) -> Result<Option<Vec<u8>>, String> {
         self.maybe_pre_fault(faults, choices)?;
         self.stats.gets += 1;
-        Ok(self.objects.get(key).cloned())
+        Ok(self
+            .objects
+            .get(key)
+            .cloned()
+            .map(|b| self.maybe_corrupt_bytes(b, faults, choices)))
+    }
+
+    pub fn get_with_meta(
+        &mut self,
+        key: &str,
+        faults: &R2FaultConfig,
+        choices: &mut Choices,
+    ) -> Result<Option<(Vec<u8>, R2ObjectMeta)>, String> {
+        self.maybe_pre_fault(faults, choices)?;
+        self.stats.gets += 1;
+        let Some(raw) = self.objects.get(key).cloned() else {
+            return Ok(None);
+        };
+        let meta = self.meta_for(key, &raw);
+        let out = self.maybe_corrupt_bytes(raw, faults, choices);
+        Ok(Some((out, meta)))
+    }
+
+    pub fn head(
+        &mut self,
+        key: &str,
+        faults: &R2FaultConfig,
+        choices: &mut Choices,
+    ) -> Result<Option<R2ObjectMeta>, String> {
+        self.maybe_pre_fault(faults, choices)?;
+        Ok(self.objects.get(key).map(|bytes| self.meta_for(key, bytes)))
     }
 
     pub fn get_range(
@@ -177,11 +340,36 @@ impl SimR2 {
     ) -> Result<Option<Vec<u8>>, String> {
         self.maybe_pre_fault(faults, choices)?;
         self.stats.gets += 1;
-        Ok(self.objects.get(key).map(|bytes| {
-            let start = (offset as usize).min(bytes.len());
-            let end = start.saturating_add(len as usize).min(bytes.len());
-            bytes[start..end].to_vec()
-        }))
+        let Some(bytes) = self.objects.get(key) else {
+            return Ok(None);
+        };
+        let start = (offset as usize).min(bytes.len());
+        let end = start.saturating_add(len as usize).min(bytes.len());
+        let slice = bytes[start..end].to_vec();
+        Ok(Some(self.maybe_corrupt_bytes(slice, faults, choices)))
+    }
+
+    pub fn list_prefix(
+        &mut self,
+        prefix: &str,
+        faults: &R2FaultConfig,
+        choices: &mut Choices,
+    ) -> Result<Vec<R2ObjectMeta>, String> {
+        self.maybe_pre_fault(faults, choices)?;
+        self.stats.lists += 1;
+        let mut items: Vec<R2ObjectMeta> = self
+            .objects
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| self.meta_for(k, v))
+            .collect();
+        if faults.stale_list_permille > 0 && !items.is_empty() {
+            items.retain(|_| !choices.chance(faults.stale_list_permille, 1000));
+            if items.len() > 1 && choices.chance(faults.stale_list_permille, 1000) {
+                items.reverse();
+            }
+        }
+        Ok(items)
     }
 
     pub fn size(
@@ -203,6 +391,8 @@ impl SimR2 {
         self.maybe_pre_fault(faults, choices)?;
         self.stats.deletes += 1;
         self.objects.remove(key);
+        self.etags.remove(key);
+        self.modified_at_ms.remove(key);
         Ok(())
     }
 
@@ -252,7 +442,7 @@ impl SimR2 {
         if let Some(u) = self.uploads.remove(&upload_id) {
             self.stats.uploads_completed += 1;
             let len = u.buf.len() as u64;
-            self.objects.insert(u.key, u.buf);
+            self.record_write(&u.key, u.buf, 0);
             if choices.chance(faults.unknown_outcome_permille, 1000) {
                 self.stats.transient_injected += 1;
                 return Err(
@@ -446,11 +636,9 @@ mod tests {
     fn r2_brownout_injects_consecutive_10001_errors_then_recovers() {
         let mut r2 = SimR2::default();
         let faults = R2FaultConfig {
-            transient_permille: 0,
-            permanent_permille: 0,
-            unknown_outcome_permille: 0,
             brownout_start_permille: 1000,
             brownout_len_range: (5, 5),
+            ..R2FaultConfig::none()
         };
         let mut choices = Choices::from_seed(42);
 
@@ -497,11 +685,8 @@ mod tests {
             .unwrap();
 
         let unknown_faults = R2FaultConfig {
-            transient_permille: 0,
-            permanent_permille: 0,
             unknown_outcome_permille: 1000,
-            brownout_start_permille: 0,
-            brownout_len_range: (0, 0),
+            ..R2FaultConfig::none()
         };
         let err = r2
             .upload_complete(id, &unknown_faults, &mut choices)
@@ -517,6 +702,119 @@ mod tests {
             .upload_complete(id, &R2FaultConfig::none(), &mut choices)
             .unwrap_err();
         assert!(retry_err.contains("unknown upload id"), "{retry_err}");
+    }
+
+    #[test]
+    fn r2_conditional_put_cas_list_and_bitflip_faults() {
+        let mut r2 = SimR2::default();
+        let none = R2FaultConfig::none();
+        let mut choices = Choices::from_seed(17);
+
+        // If-Match on missing object fails with 412.
+        assert_eq!(
+            r2.put_conditional(
+                "db/refs/main.json",
+                b"v0".to_vec(),
+                &PutPrecondition::IfMatch("etag-1".into()),
+                1000,
+                &none,
+                &mut choices,
+            )
+            .unwrap(),
+            PutCasOutcome::PreconditionFailed { current_etag: None }
+        );
+
+        // If-None-Match: * creates the object.
+        let meta1 = match r2
+            .put_conditional(
+                "db/refs/main.json",
+                b"v1".to_vec(),
+                &PutPrecondition::IfNoneMatchStar,
+                1000,
+                &none,
+                &mut choices,
+            )
+            .unwrap()
+        {
+            PutCasOutcome::Committed(m) => m,
+            other => panic!("expected Committed, got {other:?}"),
+        };
+        assert_eq!(meta1.last_modified_ms, 1000);
+
+        // Second If-None-Match: * fails with current ETag.
+        assert_eq!(
+            r2.put_conditional(
+                "db/refs/main.json",
+                b"v2".to_vec(),
+                &PutPrecondition::IfNoneMatchStar,
+                1100,
+                &none,
+                &mut choices,
+            )
+            .unwrap(),
+            PutCasOutcome::PreconditionFailed {
+                current_etag: Some(meta1.etag.clone()),
+            }
+        );
+
+        // If-Match with matching ETag updates object and advances ETag.
+        let meta2 = match r2
+            .put_conditional(
+                "db/refs/main.json",
+                b"v2".to_vec(),
+                &PutPrecondition::IfMatch(meta1.etag.clone()),
+                1200,
+                &none,
+                &mut choices,
+            )
+            .unwrap()
+        {
+            PutCasOutcome::Committed(m) => m,
+            other => panic!("expected Committed, got {other:?}"),
+        };
+        assert_ne!(meta1.etag, meta2.etag);
+        assert_eq!(
+            r2.head("db/refs/main.json", &none, &mut choices).unwrap(),
+            Some(meta2.clone())
+        );
+
+        // Prefix listing and stale list omission fault.
+        r2.put_conditional(
+            "db/refs/feat.json",
+            b"f1".to_vec(),
+            &PutPrecondition::Unconditional,
+            1300,
+            &none,
+            &mut choices,
+        )
+        .unwrap();
+        let listed = r2.list_prefix("db/refs/", &none, &mut choices).unwrap();
+        assert_eq!(listed.len(), 2);
+        let stale_faults = R2FaultConfig {
+            stale_list_permille: 1000,
+            ..R2FaultConfig::none()
+        };
+        assert!(r2
+            .list_prefix("db/refs/", &stale_faults, &mut choices)
+            .unwrap()
+            .is_empty());
+
+        // Bit-flip fault flips exactly one bit on read without mutating stored bytes.
+        let flip_faults = R2FaultConfig {
+            corrupt_bitflip_permille: 1000,
+            ..R2FaultConfig::none()
+        };
+        let (corrupted, read_meta) = r2
+            .get_with_meta("db/refs/main.json", &flip_faults, &mut choices)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_meta, meta2);
+        assert_ne!(corrupted, b"v2");
+        assert_eq!(
+            r2.get("db/refs/main.json", &none, &mut choices).unwrap(),
+            Some(b"v2".to_vec())
+        );
+        assert_eq!(r2.stats.bitflips_injected, 1);
     }
 
     #[test]

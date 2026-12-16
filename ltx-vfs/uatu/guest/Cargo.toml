@@ -1,0 +1,20 @@
+[package]
+name = "ltx-vfs-uatu-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ltx-vfs = { path = "../..", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = "debuginfo"
+
+[lints.rust]
+unused = "deny"

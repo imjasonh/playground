@@ -69,6 +69,20 @@ for app in "${apps[@]}"; do
     result=1
   fi
 
+  # An app with checks that the commands above don't reach, such as builds
+  # with other Cargo features or targets, runs them from scripts/ci.sh.
+  if [ -f "$app/scripts/ci.sh" ]; then
+    if (
+      cd "$app"
+      bash scripts/ci.sh
+    ); then
+      echo "${app}: scripts/ci.sh passed"
+    else
+      echo "::error title=Rust app checks failed::${app}: scripts/ci.sh"
+      result=1
+    fi
+  fi
+
   # Cloudflare Worker apps compile to wasm; verify the deployable artifact too.
   # Plain `cargo build --target wasm32` is not enough: deploy runs wrangler's
   # [build] command (`worker-build`) with the pinned Wrangler, after
