@@ -3,7 +3,7 @@ module github.com/imjasonh/playground/pasta
 go 1.27.0
 
 require (
-	cuelang.org/go v0.18.0
+	cuelang.org/go v0.18.1
 	github.com/alex-pinkus/tree-sitter-swift v0.0.0-20261004031734-82bb3a533e08
 	github.com/andybalholm/brotli v1.3.0
 	github.com/tetratelabs/wazero v1.12.0
