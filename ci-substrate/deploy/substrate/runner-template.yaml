@@ -10,9 +10,10 @@
 # --preview is for the external volume, which is behind Substrate's
 # ExternalVolumes preview gate (ateapi needs --preview=ExternalVolumes).
 #
-# The inputs volume is an external volume of the casfs-tenant-a StorageClass
-# (see casfs-csi.yaml). The casfs-csi driver on the actor's node mounts it,
-# fetches from that node's cascache with tenant-a's token, and the runner
+# The inputs volume is an external volume of the casfs-tenant-a
+# ExternalVolumeClass (see casfs-volume-class.yaml). The casfs-csi driver on
+# the actor's node mounts it, fetches from that node's cascache with
+# tenant-a's token, and the runner
 # makes each exec root on it with a mkdir, so no input byte crosses the
 # egress gateway and the sandbox holds no credential for the CAS. The
 # capacity is nominal: the volume is served from the driver's memory.
@@ -68,7 +69,8 @@ volumes:
   external:
     template:
       capacityBytes: 1073741824 # 1Gi
-      storageClassName: casfs-tenant-a
+      externalVolumeClass:
+        name: casfs-tenant-a
 resources:
   limits:
     cpuMillicores: 1000

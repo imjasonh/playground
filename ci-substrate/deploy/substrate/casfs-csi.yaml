@@ -2,7 +2,7 @@
 # node. One pod per worker node, beside cascache. atelet dials its Node
 # service over the unix socket in the kubelet plugins directory and ateapi
 # dials its Controller service through the Service below. When atelet starts
-# an actor whose template has an external volume of the casfs StorageClass,
+# an actor whose template has an external volume of the casfs volume class,
 # the driver mounts a casfs inputs volume under /var/lib/ate on the host, and
 # atelet binds it into the sandbox. The runner then makes each exec root with
 # a mkdir, and the driver fetches each file from the node's cascache, with the
@@ -12,9 +12,9 @@
 # mounts have to propagate out of the pod (Bidirectional) for atelet and the
 # sandbox to see them. It holds the tenant table, as cascache does.
 #
-# Substrate lets a template in any atespace name any StorageClass, so the
-# driver is what keeps a tenant's class to that tenant's atespace. Each class
-# names its atespace, and when ateapi asks for a volume the driver lists that
+# Substrate lets a template in any atespace name any ExternalVolumeClass, so
+# the driver is what keeps a tenant's class to that tenant's atespace. Each
+# class names its atespace, and when ateapi asks for a volume the driver lists that
 # atespace's actors and refuses a volume for an actor that isn't in it. The
 # driver acts as the casfs-csi ServiceAccount, which needs the viewer role in
 # each atespace it serves, and no role anywhere else (see README.md).
@@ -127,32 +127,3 @@ spec:
   selector: {app: casfs-csi}
   ports:
     - {name: grpc, port: 9095, targetPort: 9095}
----
-# Registers the driver with Substrate. ateapi dials the controller endpoint
-# and atelet the node socket. The hop from ateapi to the controller is
-# plaintext, like the rest of this demo's gRPC.
-apiVersion: ate.dev/v1
-kind: CSIDriverConfig
-metadata:
-  name: casfs.ci-substrate.imjasonh.com
-spec:
-  driverName: casfs.ci-substrate.imjasonh.com
-  controllerEndpoint: dns:///casfs-csi.ci-substrate.svc.cluster.local:9095
-  nodeSocketOverride: unix:///var/lib/kubelet/plugins/casfs.ci-substrate.imjasonh.com/csi.sock
----
-# One StorageClass per tenant. The instance parameter is the Remote Execution
-# instance the volume serves, which decides the token the driver fetches
-# with. The atespace parameter is the one atespace whose actors may have a
-# volume of the class: a template in another atespace may name it, but the
-# driver refuses the volume when ateapi creates it for that template's actor.
-# Both parameters are required; the driver refuses a class without them.
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: casfs-tenant-a
-provisioner: casfs.ci-substrate.imjasonh.com
-reclaimPolicy: Delete
-volumeBindingMode: Immediate
-parameters:
-  instance: tenant-a
-  atespace: tenant-a

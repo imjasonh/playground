@@ -5,7 +5,7 @@
 // Identity services on TCP for ateapi. Each volume it publishes is a casfs
 // inputs volume for one tenant's instance, fetched from the node-local
 // cascache with that tenant's token. Only an actor in the atespace that the
-// StorageClass names can have one. An actor's inputs come from its own node,
+// ExternalVolumeClass names can have one. An actor's inputs come from its own node,
 // and the sandbox holds no credential.
 package main
 
@@ -49,13 +49,13 @@ type config struct {
 	NodeID string `env:"NODE_ID, required"`
 	// Tenants is the JSON tenant table that cas and cascache read: tokens to
 	// instance names. The driver fetches as the tenant whose instance a
-	// volume's StorageClass names.
+	// volume's ExternalVolumeClass names.
 	Tenants string `env:"TENANTS, required"`
 	// AteAddr is Substrate's control API, which the driver asks which
 	// atespace an actor is in. AteServerName is the name on its serving
 	// certificate and the audience of the token in AteTokenFile. The
 	// driver's ServiceAccount needs the viewer role in each atespace whose
-	// StorageClass it serves.
+	// ExternalVolumeClass it serves.
 	AteAddr       string `env:"ATE_ADDR, default=api.ate-system.svc:443"`
 	AteServerName string `env:"ATE_SERVER_NAME, default=api.ate-system.svc"`
 	AteCAFile     string `env:"ATE_CA_FILE, default=/run/ate/trust-bundle.pem"`
