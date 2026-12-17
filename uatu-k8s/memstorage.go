@@ -363,6 +363,31 @@ func (s *memStorage) Delete(
 	return nil
 }
 
+func (s *memStorage) DeleteOnce(_ context.Context, key string, origState *storage.ObjState, out runtime.Object) error {
+	if err := s.maybeFault("delete"); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, exists := s.records[key]
+	if !exists {
+		return storage.NewKeyNotFoundError(key, int64(s.rv))
+	}
+	if int64(rec.rv) != origState.Rev {
+		return storage.NewResourceVersionConflictsError(key, int64(s.rv))
+	}
+	s.rv++
+	delete(s.records, key)
+	s.notifyLocked(historyEvent{rv: s.rv, key: key, evType: watch.Deleted, prev: rec.data})
+	if out != nil {
+		if _, err := s.decode(rec.data, s.rv, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *memStorage) Get(ctx context.Context, key string, opts storage.GetOptions, objPtr runtime.Object) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -483,6 +508,59 @@ func (s *memStorage) GuaranteedUpdate(
 		}
 	}
 	return nil
+}
+
+func (s *memStorage) UpdateOnce(
+	_ context.Context, key string, origState *storage.ObjState, obj runtime.Object, _ uint64,
+	destination runtime.Object, ignoreNotFound bool,
+) (*storage.ObjState, error) {
+	if err := s.maybeFault("update"); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, exists := s.records[key]
+	if !exists && !ignoreNotFound {
+		return nil, storage.NewKeyNotFoundError(key, int64(s.rv))
+	}
+	var curRev int64
+	if exists {
+		curRev = int64(rec.rv)
+	}
+	if curRev != origState.Rev {
+		return nil, storage.NewResourceVersionConflictsError(key, int64(s.rv))
+	}
+	if err := s.ver.PrepareObjectForStorage(obj); err != nil {
+		return nil, err
+	}
+	newData, err := s.encode(obj)
+	if err != nil {
+		return nil, err
+	}
+
+	if exists && bytes.Equal(rec.data, newData) {
+		if destination != nil {
+			if _, err := s.decode(rec.data, rec.rv, destination); err != nil {
+				return nil, err
+			}
+		}
+		return &storage.ObjState{Obj: obj, Rev: int64(rec.rv), Data: rec.data, Current: true}, nil
+	}
+
+	s.rv++
+	s.records[key] = storedRecord{key: key, rv: s.rv, data: newData}
+	evType := watch.Modified
+	if !exists {
+		evType = watch.Added
+	}
+	s.notifyLocked(historyEvent{rv: s.rv, key: key, evType: evType, data: newData, prev: rec.data})
+	if destination != nil {
+		if _, err := s.decode(newData, s.rv, destination); err != nil {
+			return nil, err
+		}
+	}
+	return &storage.ObjState{Obj: obj, Rev: int64(s.rv), Data: newData, Current: true}, nil
 }
 
 func (s *memStorage) Watch(ctx context.Context, key string, opts storage.ListOptions) (watch.Interface, error) {

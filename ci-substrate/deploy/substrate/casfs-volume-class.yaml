@@ -1,0 +1,16 @@
+# One ExternalVolumeClass per tenant, with kubectl ate --preview create
+# external-volume-class. The instance parameter is the Remote Execution
+# instance the volume serves, which decides the token the driver fetches
+# with. The atespace parameter is the one atespace whose actors may have a
+# volume of the class: a template in another atespace may name it, but the
+# driver refuses the volume when ateapi creates it for that template's actor.
+# Both parameters are required; the driver refuses a class without them.
+# External volume classes are immutable: delete and recreate one to change it.
+metadata:
+  name: casfs-tenant-a
+csi:
+  csiDriver:
+    name: casfs
+  parameters:
+    instance: tenant-a
+    atespace: tenant-a

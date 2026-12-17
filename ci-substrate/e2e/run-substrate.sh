@@ -23,9 +23,9 @@
 # It creates the tenant-a atespace, the token Secret the egress gateway
 # injects, the credential provider's grant of that Secret's namespace to the
 # atespace, the WorkerPools, the casfs CSI driver with tenant-a's
-# StorageClass, the runner ActorTemplate, and the pool Deployment. External
-# volumes are behind Substrate's ExternalVolumes preview gate, so it turns
-# that on in ate-api-server. Then it runs the Go e2e tests against cas and checks that
+# external volume class, the runner ActorTemplate, and the pool Deployment.
+# External volumes are behind Substrate's ExternalVolumes preview gate, so it
+# turns that on in ate-api-server. Then it runs the Go e2e tests against cas and checks that
 # an actor executed the action (the ActionResult's worker is an actor name,
 # not a Deployment runner) and read its inputs from the casfs volume. Last,
 # it checks that the pool sizes the burst WorkerPool: zero workers while the
@@ -230,14 +230,24 @@ PY
 fi
 
 echo "==> casfs CSI driver"
-# A StorageClass's parameters are immutable, so an older class without the
-# atespace parameter is replaced.
-if kubectl get storageclass casfs-tenant-a >/dev/null 2>&1 &&
-  [[ -z "$(kubectl get storageclass casfs-tenant-a -o jsonpath='{.parameters.atespace}')" ]]; then
-  kubectl delete storageclass casfs-tenant-a
-fi
 ko apply -f "${OVERLAY}/casfs-csi.yaml"
 kubectl -n ci-substrate rollout status daemonset/casfs-csi --timeout=180s
+# Substrate keeps CSI drivers and external volume classes in its own database,
+# not in Kubernetes. A class is immutable, so one with other parameters than
+# the manifest's is replaced.
+if ! kubectl ate get csi-drivers -o json | grep -q '"name": *"casfs"'; then
+  kubectl ate --preview create csi-driver -f "${OVERLAY}/casfs-csi-driver.yaml"
+fi
+if kubectl ate get external-volume-classes -o json | grep -q '"name": *"casfs-tenant-a"' &&
+  ! kubectl ate get external-volume-class casfs-tenant-a -o json |
+    python3 -c 'import json,sys
+want={"instance":"tenant-a","atespace":"tenant-a"}
+sys.exit(0 if json.load(sys.stdin).get("csi",{}).get("parameters")==want else 1)'; then
+  kubectl ate delete external-volume-class casfs-tenant-a
+fi
+if ! kubectl ate get external-volume-classes -o json | grep -q '"name": *"casfs-tenant-a"'; then
+  kubectl ate --preview create external-volume-class -f "${OVERLAY}/casfs-volume-class.yaml"
+fi
 
 echo "==> Runner ActorTemplate"
 KO_DOCKER_REPO="${ACTOR_IMAGE_REPO}" ko resolve -f "${OVERLAY}/runner-template.yaml" >"${WORKDIR}/runner-template.yaml"
@@ -410,8 +420,8 @@ CI_SUBSTRATE_E2E_CLEAN_ISOLATION=1 \
   exit 1
 }
 
-echo "==> Another atespace's template naming ${ATESPACE}'s StorageClass gets no volume"
-# Substrate lets any template name any StorageClass. The driver is what
+echo "==> Another atespace's template naming ${ATESPACE}'s ExternalVolumeClass gets no volume"
+# Substrate lets any template name any ExternalVolumeClass. The driver is what
 # refuses: an actor in the intruder atespace has no volume of casfs-tenant-a.
 INTRUDER=intruder
 intruder_cleanup() {
@@ -425,7 +435,7 @@ sed "s/atespace: ${ATESPACE}$/atespace: ${INTRUDER}/" "${WORKDIR}/runner-templat
 kubectl ate --preview create actor-template -f "${WORKDIR}/intruder-template.yaml"
 kubectl ate --preview create actor probe -a "${INTRUDER}" --template ci-runner
 if resume_out="$(kubectl ate --preview resume actor probe -a "${INTRUDER}" 2>&1)"; then
-  echo "an actor in ${INTRUDER} resumed with ${ATESPACE}'s StorageClass" >&2
+  echo "an actor in ${INTRUDER} resumed with ${ATESPACE}'s ExternalVolumeClass" >&2
   intruder_cleanup
   exit 1
 fi

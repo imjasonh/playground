@@ -16,9 +16,11 @@ caching, and remote execution with the runner Deployment in
 | File | What it is |
 |------|------------|
 | `workerpool.yaml` | Two `WorkerPool`s of gVisor workers labeled `workload: ci-runner`: `ci-runner-base`, one worker on the always-on node, and `ci-runner`, the burst pool on autoscaled nodes, whose replicas the pool sets. Actors from the runner template land on either. |
-| `casfs-csi.yaml` | The `casfs-csi` DaemonSet, its controller Service, the `CSIDriverConfig` that tells Substrate where the driver listens, the tenant's `StorageClass` (`casfs-tenant-a`, parameters `instance: tenant-a` and `atespace: tenant-a`), and the driver's ServiceAccount. The driver mounts an inputs volume for each actor on the actor's node and serves it from that node's `cascache` with the tenant's token. |
+| `casfs-csi.yaml` | The `casfs-csi` DaemonSet, its controller Service, and the driver's ServiceAccount. The driver mounts an inputs volume for each actor on the actor's node and serves it from that node's `cascache` with the tenant's token. |
+| `casfs-csi-driver.yaml` | The `CsiDriver` that tells Substrate where the driver's controller listens. Created with `kubectl ate --preview create csi-driver`. |
+| `casfs-volume-class.yaml` | The tenant's `ExternalVolumeClass` (`casfs-tenant-a`, parameters `instance: tenant-a` and `atespace: tenant-a`). Created with `kubectl ate --preview create external-volume-class`. |
 | `egress-cas.yaml` | The egress policy every runner actor gets: plain gRPC to the `cas` Service only, with Substrate's egress gateway injecting a short-lived signed Actor JWT (`actorJwt`) into `x-ci-substrate-tenant` — no per-tenant token Secrets or `k8s-credential-provider-namespace-policy` needed. |
-| `runner-template.yaml` | The `ActorTemplate` for default and clean-room runner actors: `GOLDEN_SNAPSHOT_MODE_ENABLED` memory snapshots, actor name projected into `/system/name` (re-read per lease), and an external `inputs` volume of the tenant's `StorageClass` mounted at `/inputs`. |
+| `runner-template.yaml` | The `ActorTemplate` for default and clean-room runner actors: `GOLDEN_SNAPSHOT_MODE_ENABLED` memory snapshots, actor name projected into `/system/name` (re-read per lease), and an external `inputs` volume of the tenant's `ExternalVolumeClass` mounted at `/inputs`. |
 | `runner-env-template.yaml` | Companion volume-free `ActorTemplate` (`ci-runner-env`, `-input-mode=copy`) used for pre-warmed Substrate Tag environments (`ci-substrate/env=<tag>`), since Substrate Tag cloning does not support external volumes. |
 | `pool.yaml` | The `pool` Deployment for the tenant, its per-tenant ServiceAccount (`ci-substrate-pool-tenant-a`) in `ci-substrate`, and a Role letting that ServiceAccount change only the burst `WorkerPool`'s scale. It sizes the tenant's actors across RBE platform queues (`default`, `ci-substrate/env=<tag>`, `ci-substrate/isolation=clean`) and sizes the burst `WorkerPool` to its actors. |
 
@@ -40,7 +42,7 @@ Substrate, and runs it there. By hand, for each CI tenant:
    Deployment in `ate-system`. Substrate keeps external volumes behind it.
 5. Grant the CSI driver's ServiceAccount `viewer` and the tenant pool's
    ServiceAccount `editor` in the atespace. The driver refuses a volume for an
-   actor that isn't in the `StorageClass`'s `atespace` (which it learns by
+   actor that isn't in the `ExternalVolumeClass`'s `atespace` (which it learns by
    listing actors), and the pool creates, resumes, suspends, reverts, and deletes
    actors and their egress policies in only that atespace. Both reach
    `ate-api-server` through the `ci-substrate` namespace's
@@ -60,18 +62,21 @@ Substrate, and runs it there. By hand, for each CI tenant:
 
    If the atespace already has an access policy, add the members with
    `kubectl ate update access-policy` instead.
-6. Deploy the CSI driver and the tenant's `StorageClass`:
+6. Deploy the CSI driver, register it with Substrate, and create the
+   tenant's `ExternalVolumeClass`:
 
    ```bash
    ko apply -f casfs-csi.yaml
    kubectl -n ci-substrate rollout status daemonset/casfs-csi
+   kubectl ate --preview create csi-driver -f casfs-csi-driver.yaml
+   kubectl ate --preview create external-volume-class -f casfs-volume-class.yaml
    ```
 
-   For another tenant, add a `StorageClass` with that tenant's instance
+   For another tenant, add an `ExternalVolumeClass` with that tenant's instance
    name as the `instance` parameter and its atespace as the `atespace`
    parameter, and give the ServiceAccount `viewer` there. The driver
    resolves the instance to a token from the `tenants` Secret, so the
-   `StorageClass` needs no secret of its own. A `StorageClass`'s parameters
+   `ExternalVolumeClass` needs no secret of its own. An `ExternalVolumeClass`'s parameters
    can't change, so delete and recreate one to change them.
 7. Resolve and create the actor templates (`--preview` is needed for
    `runner-template.yaml`'s external volume):
@@ -155,7 +160,7 @@ the API needs to create an actor from a template with external volumes.
 
 How a volume reaches the sandbox: when Substrate assigns the actor to a
 worker, `ate-api-server` calls the driver's `CreateVolume` through the
-`casfs-csi` Service (the `CSIDriverConfig` names it) and records the volume
+`casfs-csi` Service (the `CsiDriver` names it) and records the volume
 id. `atelet` on the worker's node then calls `NodePublishVolume` on the
 driver's socket under
 `/var/lib/kubelet/plugins/casfs.ci-substrate.imjasonh.com/`, the driver

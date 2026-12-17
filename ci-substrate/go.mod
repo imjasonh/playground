@@ -3,15 +3,15 @@ module github.com/imjasonh/playground/ci-substrate
 go 1.27.0
 
 require (
-	cloud.google.com/go/longrunning v1.5.0
-	github.com/bazelbuild/remote-apis v0.0.0-20261207155247-78a9395b6530
+	cloud.google.com/go/longrunning v1.6.0
+	github.com/bazelbuild/remote-apis v0.0.0-20261215222534-034bc9824afe
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/container-storage-interface/spec v1.14.0
 	github.com/google/uuid v1.6.0
 	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/klauspost/compress v1.21.0
 	github.com/sethvargo/go-envconfig v1.4.3
-	go.ate.dev/substrate v1.0.1
+	go.ate.dev/substrate v1.1.0
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.73.0
 	go.opentelemetry.io/contrib/instrumentation/runtime v0.73.0
 	go.opentelemetry.io/otel v1.48.0
@@ -22,8 +22,8 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	golang.org/x/sync v0.25.0
-	google.golang.org/genproto v0.0.0-20261208174415-ec42e8b014cb
-	google.golang.org/genproto/googleapis/bytestream v0.0.0-20261208174415-ec42e8b014cb
+	google.golang.org/genproto v0.0.0-20261214173527-5f09e1c32006
+	google.golang.org/genproto/googleapis/bytestream v0.0.0-20261214173527-5f09e1c32006
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 	sigs.k8s.io/yaml v1.6.0
@@ -44,6 +44,6 @@ require (
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261214173527-5f09e1c32006 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261214173527-5f09e1c32006 // indirect
 )

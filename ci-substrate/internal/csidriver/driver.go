@@ -1,7 +1,7 @@
 // Package csidriver is the CSI driver that gives a Substrate actor its
 // inputs from its own node. It runs on every worker node. When ateapi
 // creates an actor from a template with an external volume of this driver's
-// StorageClass, CreateVolume names a volume for that actor; when atelet
+// ExternalVolumeClass, CreateVolume names a volume for that actor; when atelet
 // starts the actor on a node, NodePublishVolume on that node mounts a casfs
 // inputs volume at the path atelet hands it, and atelet binds that path into
 // the sandbox. The runner in the sandbox then makes each action's exec root
@@ -9,12 +9,12 @@
 // each file from the node's cascache as the action reads it.
 //
 // The driver holds the tenant table, as cascache does, and fetches as the
-// tenant whose instance the volume's StorageClass names. The sandbox never
+// tenant whose instance the volume's ExternalVolumeClass names. The sandbox never
 // holds the token, and no input byte crosses the sandbox's network path or
 // Substrate's egress gateway.
 //
-// A StorageClass is per tenant, and Substrate lets a template in any atespace
-// name any StorageClass, so the driver enforces who may use one. The class
+// An ExternalVolumeClass is per tenant, and Substrate lets a template in any atespace
+// name any ExternalVolumeClass, so the driver enforces who may use one. The class
 // names its atespace, and CreateVolume denies a volume for an actor that is
 // not in that atespace. That check runs where the driver can still refuse:
 // the volume is never created, so the actor never resumes with it.
@@ -49,13 +49,12 @@ import (
 )
 
 const (
-	// DriverName is the CSI driver name: the StorageClass provisioner and
-	// the CSIDriverConfig name.
+	// DriverName is the CSI driver name that the CsiDriver registers.
 	DriverName = "casfs.ci-substrate.imjasonh.com"
-	// InstanceParameter is the StorageClass parameter that names the Remote
-	// Execution instance a volume serves. Its StorageClass is per tenant.
+	// InstanceParameter is the ExternalVolumeClass parameter that names the Remote
+	// Execution instance a volume serves. Its ExternalVolumeClass is per tenant.
 	InstanceParameter = "instance"
-	// AtespaceParameter is the StorageClass parameter that names the one
+	// AtespaceParameter is the ExternalVolumeClass parameter that names the one
 	// atespace whose actors may have a volume of the class.
 	AtespaceParameter = "atespace"
 	version           = "v1"
@@ -86,7 +85,7 @@ type Config struct {
 	Fetcher tree.Fetcher
 	// Tenants gives the token for each volume's instance.
 	Tenants *tenant.Registry
-	// Actors checks that a volume's actor is in its StorageClass's atespace.
+	// Actors checks that a volume's actor is in its ExternalVolumeClass's atespace.
 	Actors ActorDirectory
 	// Mount serves an inputs volume at dir. It defaults to
 	// casfs.MountVolume; tests replace it.
@@ -181,7 +180,7 @@ func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCa
 }
 
 // CreateVolume checks that the request names an instance some tenant may use
-// and that the actor it is for is in the StorageClass's atespace, and returns
+// and that the actor it is for is in the ExternalVolumeClass's atespace, and returns
 // a volume named after the request. The volume context carries the instance
 // to NodePublishVolume. A denied volume is PermissionDenied; one the driver
 // could not check is Unavailable, which ateapi retries.
@@ -227,12 +226,12 @@ func (d *Driver) ValidateVolumeCapabilities(_ context.Context, req *csi.Validate
 }
 
 // checkAtespace refuses a volume for an actor outside the atespace the
-// StorageClass names. It fails closed: a class with no atespace, a name that
+// ExternalVolumeClass names. It fails closed: a class with no atespace, a name that
 // isn't an actor's volume, and a directory that can't answer all refuse.
 func (d *Driver) checkAtespace(ctx context.Context, name string, params map[string]string) error {
 	atespace := params[AtespaceParameter]
 	if atespace == "" {
-		return status.Errorf(codes.InvalidArgument, "StorageClass parameter %q is required", AtespaceParameter)
+		return status.Errorf(codes.InvalidArgument, "ExternalVolumeClass parameter %q is required", AtespaceParameter)
 	}
 	m := volumeName.FindStringSubmatch(name)
 	if m == nil {
@@ -243,8 +242,8 @@ func (d *Driver) checkAtespace(ctx context.Context, name string, params map[stri
 		return status.Errorf(codes.Unavailable, "checking the atespace of actor %s: %v", m[1], err)
 	}
 	if !in {
-		slog.Warn("refusing a volume for an actor outside the StorageClass's atespace", "volume", name, "atespace", atespace)
-		return status.Errorf(codes.PermissionDenied, "actor %s is not in atespace %q, the only one that may use this StorageClass", m[1], atespace)
+		slog.Warn("refusing a volume for an actor outside the ExternalVolumeClass's atespace", "volume", name, "atespace", atespace)
+		return status.Errorf(codes.PermissionDenied, "actor %s is not in atespace %q, the only one that may use this ExternalVolumeClass", m[1], atespace)
 	}
 	return nil
 }
@@ -255,7 +254,7 @@ func (d *Driver) checkAtespace(ctx context.Context, name string, params map[stri
 func (d *Driver) instanceOf(params map[string]string) (string, error) {
 	instance, ok := params[InstanceParameter]
 	if !ok || instance == "" {
-		return "", status.Errorf(codes.InvalidArgument, "StorageClass parameter %q is required", InstanceParameter)
+		return "", status.Errorf(codes.InvalidArgument, "ExternalVolumeClass parameter %q is required", InstanceParameter)
 	}
 	if _, ok := d.cfg.Tenants.TokenFor(instance); !ok {
 		return "", status.Errorf(codes.InvalidArgument, "no tenant may use instance %q", instance)

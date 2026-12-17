@@ -198,19 +198,19 @@ each worker node, would fix locality but keep every input byte on the
 tunnel-to-gateway-to-cache path and add a component per node whose only job
 is to be near the actor. Instead, the `casfs-csi` DaemonSet is a CSI driver
 for Substrate's external volumes: the `ActorTemplate` declares an `inputs`
-volume of the tenant's `StorageClass`, `ate-api-server` creates it through
+volume of the tenant's `ExternalVolumeClass`, `ate-api-server` creates it through
 the driver's controller Service, and `atelet` has the driver on the actor's
 node publish it and binds the mount into the sandbox. The inputs path has no
 gateway hop at all, the policy's one rule is `cas` for leases, outputs, and
 results, and the sandbox never holds the cache token: the driver resolves the
-`StorageClass` parameter `instance` to a token with `tenant.Registry.TokenFor`.
+`ExternalVolumeClass` parameter `instance` to a token with `tenant.Registry.TokenFor`.
 Substrate's `ExternalVolumes` preview gate guards this. The `pool` sends
 `Ate-Preview-Allowed: true` on every call, and `run-substrate.sh` turns the
 gate on in `ate-api-server`.
 
-A `StorageClass` belongs to one atespace, and the driver enforces it.
+An `ExternalVolumeClass` belongs to one atespace, and the driver enforces it.
 Substrate authorizes by atespace and nothing finer: any template, in any
-atespace its author can write to, may name any `StorageClass`. A Kubernetes
+atespace its author can write to, may name any `ExternalVolumeClass`. A Kubernetes
 admission policy can't close that, because `ActorTemplate`s live in
 `ateapi`'s database, not in the Kubernetes API. So the class carries an
 `atespace` parameter, and on `CreateVolume` the driver checks that the actor
@@ -248,7 +248,7 @@ The demo's other limits:
   runner reads outputs from, so an action's outputs must fit in memory. On
   the CSI path that memory is the driver pod's, so its limit bounds the
   outputs of every actor on the node at once.
-- The `StorageClass` is per tenant and is bound to the tenant's atespace by
+- The `ExternalVolumeClass` is per tenant and is bound to the tenant's atespace by
   its `atespace` parameter, which needs the `casfs-csi` ServiceAccount to
   have `viewer` in that atespace. The driver checks at `CreateVolume`, once
   per volume. It lists the atespace's actors, one page at a time, so the
@@ -272,7 +272,7 @@ see [PRODUCTION.md](PRODUCTION.md).
 | Milestone | In this demo |
 |-----------|--------------|
 | M1 Control plane state | `cas` is a StatefulSet. Blobs, the action cache, and job records are files on its PVC (`internal/blob`, `internal/actioncache`, `internal/exec`), so a restart keeps them. Tenants come from a Secret. No Postgres or Redis; one replica owns the state. |
-| M2 Substrate lifecycle | `pool` (`internal/actorpool`, `internal/substrate`) runs per tenant: it prewarms `WARM` actors as snapshots, resumes one per queued job up to `MAX`, suspends idle ones, and replaces crashed ones. It sizes a burst `WorkerPool` to the actors that don't fit on the always-on node's workers, down to zero when they're all suspended. The overlay under `deploy/substrate/` has the `WorkerPool`, `ActorTemplate` with its external inputs volume, the `casfs-csi` driver with its `CSIDriverConfig` and the tenant's `StorageClass`, the egress policy, token Secret, and pool Deployment; `e2e/run-substrate.sh` applies it, runs an action in an actor, and checks the actor read its inputs from the volume. |
+| M2 Substrate lifecycle | `pool` (`internal/actorpool`, `internal/substrate`) runs per tenant: it prewarms `WARM` actors as snapshots, resumes one per queued job up to `MAX`, suspends idle ones, and replaces crashed ones. It sizes a burst `WorkerPool` to the actors that don't fit on the always-on node's workers, down to zero when they're all suspended. The overlay under `deploy/substrate/` has the `WorkerPool`, `ActorTemplate` with its external inputs volume, the `casfs-csi` driver with its `CsiDriver` and the tenant's `ExternalVolumeClass`, the egress policy, token Secret, and pool Deployment; `e2e/run-substrate.sh` applies it, runs an action in an actor, and checks the actor read its inputs from the volume. |
 | M3 Artifact push | The runner uploads stdout, stderr, output files, and output `Tree`s after `FindMissingBlobs`, so a blob `cas` already holds is not sent again. `remote.Client.Upload` routes blobs up to `remote.MaxBatchBytes` through `BatchUpdateBlobs` and larger ones through `ByteStream.Write`. |
 | M4 Bazel RBE API | `cas` implements CAS, ActionCache, ByteStream, Capabilities, and Execution (`Execute`, `WaitExecution`) from `bazelbuild/remote-apis`, with a per-instance queue and `WorkerService` leases (`api/worker/v1`) for runners. `Status` tells the pool how deep each queue is. |
 | M5 Node-local CAS + verification | `cascache` is the node-local proxy; every served blob is SHA-256-verified in flight, a poison is dropped, and the request falls back to the origin. `casfs` (`internal/casfs`) is the lazy-hydration filesystem: a go-fuse mount of an input `Directory` tree that fetches a file's blob from `cascache` on first read. A runner with `/dev/fuse` mounts it itself; a Substrate actor gets it as an inputs volume that `casfs-csi` (`internal/csidriver`) mounts on the actor's node, so an actor's inputs come from its own node's cache without crossing the egress gateway. |
@@ -714,7 +714,7 @@ bash e2e/run-substrate.sh
 ```
 
 The script creates the atespace, token Secret, credential grant,
-`WorkerPool`, the `casfs-csi` driver and `tenant-a`'s `StorageClass`, the
+`WorkerPool`, the `casfs-csi` driver and `tenant-a`'s `ExternalVolumeClass`, the
 `ActorTemplate`, and the pool for `tenant-a`, turns on the `ExternalVolumes`
 preview gate in `ate-api-server`, scales the runner Deployment to zero so
 actors do the work, then runs the Go e2e suite and checks that the worker that ran

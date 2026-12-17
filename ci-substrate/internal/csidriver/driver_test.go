@@ -257,8 +257,8 @@ func TestCreateVolumeNamesTheInstance(t *testing.T) {
 	}
 }
 
-// A StorageClass belongs to one atespace. Substrate lets any template name
-// any StorageClass, so a tenant in another atespace that names this one gets
+// An ExternalVolumeClass belongs to one atespace. Substrate lets any template name
+// any ExternalVolumeClass, so a tenant in another atespace that names this one gets
 // no volume, and so no view of the tenant's cache.
 func TestCreateVolumeRefusesAnotherAtespace(t *testing.T) {
 	create := func(dir csidriver.ActorDirectory, uid, class string) error {
