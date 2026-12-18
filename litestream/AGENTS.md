@@ -75,3 +75,26 @@ Before submitting changes:
 - [ ] Run `pre-commit run --all-files`
 - [ ] For page iteration: test with >1GB databases
 - [ ] Show investigation evidence in PR (see [AI_PR_GUIDE.md](AI_PR_GUIDE.md))
+
+## Resolving upstream conflicts (playground fork)
+
+This directory is a `git subtree` of upstream plus the patches in
+[PATCHES.md](PATCHES.md). When you resolve the conflicts of a nightly upstream
+pull, also bring `PATCHES.md` up to date in the same pull request:
+
+1. Review every row against upstream's new `main`. Search upstream for the
+   row's symbols, tests, and behavior, and read upstream's recent commits to
+   the files the patch touches. A patch that upstream applied, literally or in
+   concept (a different fix for the same bug counts), is done: keep upstream's
+   version, drop our code for it, and delete the row. When only part of a
+   patch is covered, trim our code to the rest and edit the row.
+2. Keep the table a catalog of single commits that could in theory go upstream.
+   Each row is one commit with a `litestream:` subject, its hash, what it does,
+   and its upstream status (a link, or "Not proposed" with the reason). A row
+   that rests on another patch says so. Don't list merge-resolution commits;
+   note a resolution that changes a patch's behavior or tests in that patch's
+   row.
+3. Land a fix that isn't a patch of ours, such as a test that upstream broke,
+   as its own `litestream:` commit, and add a row for it.
+4. Run the tests that PATCHES.md lists before you push: the root package with
+   and without `-tags vfs`, and the sub-packages.

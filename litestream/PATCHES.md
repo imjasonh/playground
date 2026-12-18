@@ -12,7 +12,7 @@ and make its writes cheaper. Each one is meant for upstream.
 
 | Commit | Change | Upstream |
 |---|---|---|
-| `bb5a2cdc` | Merge #1293: polls compare remote commits with the installed page index, and synced pages stay in an overlay until a poll installs them | [#1293](https://github.com/benbjohnson/litestream/pull/1293), closed ([#1629](https://github.com/benbjohnson/litestream/pull/1629) merged the unsynced-growth poll fix) |
+| `bb5a2cdc` | Merge #1293: polls compare remote commits with the installed page index, and synced pages stay in an overlay until a poll installs them | [#1293](https://github.com/benbjohnson/litestream/pull/1293), closed ([#1629](https://github.com/benbjohnson/litestream/pull/1629) merged the unsynced-growth poll fix; [#1140](https://github.com/benbjohnson/litestream/pull/1140) and [#1549](https://github.com/benbjohnson/litestream/pull/1549) cover the synced TXID, but upstream has no synced-page overlay). `TestVFSFile_HydrationContinuityGapDisablesAndDiscards` sets `pos` directly because `Lock` and `Unlock` here don't copy `lastSyncedTXID` into it |
 | `b4dff65e` | Interleaving tests for the VFS | Not proposed |
 | `f9801067` | Keep written pages cached when the poller installs them | Not proposed |
 | `f9b60a91` | `VFS.ConflictCheckInterval`, which skips the conflict-check LIST while a writer's position is fresh | Not proposed; pairs with conditional L0 uploads below |
@@ -23,6 +23,7 @@ and make its writes cheaper. Each one is meant for upstream.
 | `bdf161ca` | `VFSFile.SetDurableRead`, which serves the previous pages while a local commit is still uploading | Not proposed |
 | `0a2c4c89` | Each `file` replica client LTX write uses its own temporary file, so two replicas that write the same file at once can't publish a mix of both | Not proposed |
 | `c8ea7504` | Rename reserved `"source"` slog key to `"overlay_source"` in `VFSFile.ReadAt` | Not proposed; fixes `bb5a2cdc` |
+| `dcffc975` | Doctor file URL tests expect the `replicas:` deprecation finding, which upstream's [#1725](https://github.com/benbjohnson/litestream/pull/1725) added after [#1724](https://github.com/benbjohnson/litestream/pull/1724)'s tests | Not proposed; upstream's `cmd/litestream` tests fail on `main` at 714f49b until it lands |
 
 To see every change against upstream, diff against the last import:
 
@@ -39,6 +40,8 @@ git diff "$(git log --grep='^git-subtree-dir: litestream$' --format=%H -1):" HEA
   add its row to the table, with the commit's hash, in a follow-up commit.
 - When upstream merges a patch, the next pull brings upstream's version.
   Keep upstream's version and delete the row.
+- Every upstream pull that conflicts also reviews this table. See
+  "Resolving upstream conflicts" in [`AGENTS.md`](AGENTS.md).
 
 ## Updating from upstream
 
@@ -55,7 +58,7 @@ that builds against this directory, opens a pull request from
 when CI passes. When upstream's changes conflict with a patch, it commits the
 merge with the conflict markers, opens the pull request without auto-merge,
 and fails the run. To finish that update, check out the branch, resolve the
-markers, run the tests, and push. The workflow doesn't overwrite a branch
+markers, update the table above, run the tests, and push. The workflow doesn't overwrite a branch
 that someone else has pushed to.
 
 `git subtree` finds the previous import through the merge history, so pull
