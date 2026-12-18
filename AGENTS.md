@@ -44,6 +44,7 @@ playground/
 ├── nethack-agent/         # Cursor SDK harness: learn a terminal game from the screen and its own notes
 ├── life-qr/               # OpenSCAD Life sculpture with a QR-code roof (parametric)
 ├── life-scad/             # OpenSCAD Life sculpture + reverse-history Python tool
+├── kindle-cover/          # OpenSCAD library-bound e-reader cover (parametric, Bambu A1 mini fit)
 ├── life-stl/              # Rust CLI: Game of Life → printable STL (Z = time)
 ├── liquid/                # Go TUI: particle liquid you push and pull with the mouse
 ├── litestream/            # Go: fork of benbjohnson/litestream (git subtree + patches; see PATCHES.md)
@@ -172,6 +173,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `c3-boot-proofs/` | no | Lean project: c3-boot's specification and proofs; no `index.html` |
 | `life-scad/` | no | OpenSCAD + Python reverse-history tool; no `index.html` |
 | `life-qr/` | no | OpenSCAD Life+QR sculpture; no `index.html` |
+| `kindle-cover/` | no | OpenSCAD parametric library-bound e-reader cover; no `index.html` |
 | `ios/` | no | The single "Playground" iOS app (XcodeGen + SwiftUI); no `index.html` |
 | `hello-macos/` | no | Example macOS app (XcodeGen + SwiftUI); no `index.html` |
 | `onramp/` | no | Offline Mac network triage / can’t-get-online playbooks (XcodeGen + SwiftUI + Sparkle); no `index.html` |
@@ -1207,6 +1209,7 @@ auto-discover them. Run their local tests when you change them.
 | `esp32-ble/` | Rust/ESP-IDF firmware: BLE GATT LED control for the iOS ESP32 BLE experiment. USB flash only. Agent guide: [`esp32-ble/AGENTS.md`](esp32-ble/AGENTS.md) | host protocol tests + Xtensa cross-build via the ESP32 jobs in `test.yml` |
 | `life-scad/` | OpenSCAD Life sculpture (Z = time) plus optional Python reverse-history search | `python3 life-scad/reverse_life_test.py` (needs `pip install -r life-scad/requirements.txt`) |
 | `life-qr/` | Parametric OpenSCAD Life sculpture with a QR-code roof for any text/height | `python3 life-qr/life_qr_test.py` (optional `pip install segno`) |
+| `kindle-cover/` | Parametric OpenSCAD library-bound e-reader cover (print-in-place, Bambu A1 mini fit) with presets for recent Kindles | `python3 kindle-cover/library_cover_test.py` |
 | `chrome-extension/` | Chrome extension. The toolbar button closes tabs that share a URL, and the badge shows how many tabs that click will close. Chrome 150 and later show the same action on the tab menu, next to a Copy N tab URLs item that copies the selected tabs' URLs, one per line. Highlighted base64 adds a selection menu item that copies the decoded text. The toolbar button's right-click menu opens a Tab insights side panel, where Chrome's built-in Gemini Nano (the Prompt API) groups tabs by topic and suggests tabs to close, on the device. The panel can turn that into Chrome tab groups, with a collapsed Likely close group, and can undo closes and grouping. The service worker plans that grouping in the background, every 15 minutes and a minute after tabs change, and turns the badge green when an unseen plan is ready. It never groups tabs itself. Not a Pages app. `chrome-extension.yml` publishes the Chrome Web Store item from `main` and keeps `chrome-extension.zip` as a workflow artifact | `cd chrome-extension && npm test` (also `python3 .github/scripts/chrome_web_store_test.py`) |
 
 ## The iOS app
