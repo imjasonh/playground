@@ -21,6 +21,7 @@ func TestDoctorCommand_FileReplicaURL(t *testing.T) {
 		wantStatus     string
 		wantMsgSubstrs []string
 		wantSugSubstrs []string
+		wantDeprecated bool
 	}{
 		{
 			name: "CanonicalAbsoluteFileURL",
@@ -114,6 +115,7 @@ func TestDoctorCommand_FileReplicaURL(t *testing.T) {
 			wantStatus:     "warn",
 			wantMsgSubstrs: []string{"legacy file:// URL layout", "file://var/backups/app", "/var/backups/app"},
 			wantSugSubstrs: []string{"file:///var/backups/app", "path: /var/backups/app"},
+			wantDeprecated: true,
 		},
 		{
 			name: "LegacyReplicasArrayWithCanonicalFileURL",
@@ -121,6 +123,7 @@ func TestDoctorCommand_FileReplicaURL(t *testing.T) {
       - url: file:///var/backups/app`,
 			wantStatus:     "ok",
 			wantMsgSubstrs: []string{"non-S3 replica"},
+			wantDeprecated: true,
 		},
 	}
 
@@ -143,11 +146,18 @@ func TestDoctorCommand_FileReplicaURL(t *testing.T) {
 			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 				t.Fatalf("unmarshal report: %v\noutput: %s", err, stdout.String())
 			}
-			if len(report.Findings) != 1 {
-				t.Fatalf("findings count = %d, want 1: %+v", len(report.Findings), report.Findings)
+			wantFindings := 1
+			if tt.wantDeprecated {
+				wantFindings = 2
+			}
+			if len(report.Findings) != wantFindings {
+				t.Fatalf("findings count = %d, want %d: %+v", len(report.Findings), wantFindings, report.Findings)
 			}
 
-			got := report.Findings[0]
+			got := report.Findings[len(report.Findings)-1]
+			if tt.wantDeprecated && !strings.Contains(report.Findings[0].Message, "deprecated 'replicas' list") {
+				t.Errorf("first finding = %q, want deprecated replicas warning", report.Findings[0].Message)
+			}
 			if got.DBPath != "/tmp/app.db" {
 				t.Errorf("db_path = %q, want %q", got.DBPath, "/tmp/app.db")
 			}
@@ -364,8 +374,8 @@ func TestDoctorCommand_FileReplicaURL_TableAndStdinParity(t *testing.T) {
       url: file://var/backups/legacy
 
   - path: /tmp/canonical.db
-    replicas:
-      - url: file:///var/backups/canonical
+    replica:
+      url: file:///var/backups/canonical
 
   - path: /tmp/plain.db
     replica:
