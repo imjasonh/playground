@@ -1,7 +1,19 @@
 variable "enable_reconciler" {
-  description = "Master toggle for deploying the GitHub event reconciler, CloudEvents broker, workqueue, and networking to GCP. Defaults to false (no-op plan/apply)."
+  description = "Deploy the GitHub event reconciler, CloudEvents broker, workqueue, and VPC networking to GCP."
   type        = bool
-  default     = false
+  default     = true
+}
+
+variable "enable_cluster" {
+  description = "Deploy the GKE Standard cluster with always-on/burst node pools, ci-substrate control plane (cas, cascache, casfs-csi, pool), and Agent Substrate."
+  type        = bool
+  default     = true
+}
+
+variable "install_agent_substrate" {
+  description = "Run scripts/install-substrate-gke.sh after GKE creation to install agent-substrate/substrate, WorkerPools, AccessPolicy, and ActorTemplates (including ci-bazel-driver)."
+  type        = bool
+  default     = true
 }
 
 variable "project_id" {
@@ -10,7 +22,7 @@ variable "project_id" {
 }
 
 variable "regions" {
-  description = "GCP regions to deploy the CloudEvents broker, GitHub webhook ingress, and reconciler into."
+  description = "GCP regions to deploy the CloudEvents broker, GitHub webhook ingress, and reconciler into. The GKE cluster is created in regions[0]."
   type        = list(string)
   default     = ["us-central1"]
 }
@@ -45,8 +57,32 @@ variable "deletion_protection" {
   default     = true
 }
 
+variable "gke_always_on_machine_type" {
+  description = "Machine type for the 1-node always-on GKE pool hosting Substrate control plane, cas, pool, and ci-runner-base."
+  type        = string
+  default     = "e2-standard-8"
+}
+
+variable "gke_burst_machine_type" {
+  description = "Machine type for the autoscaled spot burst GKE pool hosting ci-runner and bazel-driver workers."
+  type        = string
+  default     = "e2-standard-4"
+}
+
+variable "gke_burst_max_nodes" {
+  description = "Maximum node count for the autoscaled burst GKE pool (scales down to 0 when idle)."
+  type        = number
+  default     = 4
+}
+
+variable "substrate_version" {
+  description = "Agent Substrate release tag to install in the GKE cluster (must match go.ate.dev/substrate in go.mod)."
+  type        = string
+  default     = "v1.0.1"
+}
+
 variable "cas_http_addr" {
-  description = "Base HTTP(S) URL of ci-substrate's cas control plane (/graphs and /graphs/cache/{key})."
+  description = "Optional override for cas's HTTP(S) URL. When empty and enable_cluster=true, defaults to the cluster's internal LoadBalancer Service for cas."
   type        = string
   default     = ""
 }
@@ -58,13 +94,13 @@ variable "cas_instance" {
 }
 
 variable "cas_token_secret" {
-  description = "Secret Manager secret ID (in project_id) holding the x-ci-substrate-tenant token used by gh-reconciler."
+  description = "Optional existing Secret Manager secret ID holding the x-ci-substrate-tenant token. When empty and enable_cluster=true, Terraform generates a secret and wires it to both cas and gh-reconciler."
   type        = string
   default     = ""
 }
 
 variable "cas_service_account" {
-  description = "Optional GKE Workload Identity Google Service Account email for cas. When set, grants roles/run.invoker on the CloudEvents broker ingress so cas emits dev.ci-substrate.graph.finished and dev.ci-substrate.bes.invocation.finished with BES_WEBHOOK_AUTH=gcp."
+  description = "Optional GKE Workload Identity Google Service Account email for cas. When empty and enable_cluster=true, uses the service account created by this stack."
   type        = string
   default     = ""
 }
@@ -72,11 +108,11 @@ variable "cas_service_account" {
 variable "github_organizations" {
   description = "Comma-separated list of GitHub organizations allowed by github-events."
   type        = string
-  default     = ""
+  default     = "imjasonh"
 }
 
 variable "github_webhook_secret_adder" {
-  description = "IAM member (e.g. user:you@example.com or group:...) allowed to populate GitHub webhook secret versions."
+  description = "IAM member allowed to populate GitHub webhook secret versions. Defaults to the reconciler service account when empty."
   type        = string
   default     = ""
 }
