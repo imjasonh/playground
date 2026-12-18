@@ -3741,11 +3741,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	hydrator := f.hydrator
 	hydratorActive := hydrator != nil && (hydrator.Complete() || f.hydrationReady)
 	var truncateSize int64
-<<<<<<< HEAD
-	if hydrator != nil && (hydrator.Complete() || f.hydrationReady) && (replaceIndex || shrinkCommit > 0) && targetIsMain && (!f.writeEnabled || commitUpdated) && newCommit > 0 {
-=======
-	if hydratorActive && (replaceIndex || shrinkCommit > 0) && targetIsMain && newCommit > 0 {
->>>>>>> e1f7a34dc4e4edf46bbcea33752391c69ea4edfb
+	if hydratorActive && (replaceIndex || shrinkCommit > 0) && targetIsMain && (!f.writeEnabled || commitUpdated) && newCommit > 0 {
 		truncateSize = int64(newCommit) * int64(f.pageSize)
 	}
 	deferredTruncate := !targetIsMain && (f.pendingReplace || f.pendingShrinkCommit > 0)

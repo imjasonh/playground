@@ -5868,15 +5868,11 @@ func TestVFSFile_HydrationContinuityGapDisablesAndDiscards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A takes SHARED -> RESERVED and unlocks without writing, copying lastSyncedTXID (2) into A.pos.
-	for _, lock := range []sqlite3vfs.LockType{sqlite3vfs.LockShared, sqlite3vfs.LockReserved} {
-		if err := a.Lock(lock); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := a.Unlock(sqlite3vfs.LockNone); err != nil {
-		t.Fatal(err)
-	}
+	// Unlike upstream, Lock and Unlock here don't copy lastSyncedTXID into pos
+	// (a poll installs it instead), so move A's pos ahead of its hydrator directly.
+	a.mu.Lock()
+	a.pos = ltx.Pos{TXID: 2}
+	a.mu.Unlock()
 	if got := a.Pos().TXID; got != 2 {
 		t.Fatalf("A pos = %s, want 2", got)
 	}
