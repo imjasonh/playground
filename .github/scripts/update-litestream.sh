@@ -177,6 +177,11 @@ doesn't build, and auto-merge is off. To finish the update, check out
 \`litestream/PATCHES.md\` lists, and push. The nightly workflow doesn't
 overwrite the branch after someone else pushes to it.
 
+Also bring \`litestream/PATCHES.md\` up to date in this pull request: delete
+the rows for patches that upstream applied, in whole or in concept, and keep
+the rest an accurate catalog of single commits that could go upstream. The
+steps are in \`litestream/AGENTS.md\`, under "Resolving upstream conflicts".
+
 Opened by the [nightly workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
 EOF
 )"
