@@ -1,3 +1,5 @@
+buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20261204210525-474a40234d2e.2 h1:9T4vYNf3ELQigBJinwuONI93AksdDBEA2PxnsjbDCOU=
+buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20261204210525-474a40234d2e.2/go.mod h1:TCt1lluMFnctISJXvkIQ4x3ABrPuUKCWKyjKdkJNBpw=
 cel.dev/expr v0.27.0 h1:wYJSFWPfKIyTPn3HWzUz6yxRH9TQpIQfUuC3SOYWuYM=
 cel.dev/expr v0.27.0/go.mod h1:hrXvqGP6G6gyx8UAHSHJ5RGk//1Oj5nXQ2NI02Nrsg4=
 charm.land/bubbletea/v2 v2.4.1 h1:ffowP0sl4LYVQ4iTi3EcIStTwveDREAunEGcKowMpbo=
@@ -78,6 +80,8 @@ github.com/clipperhouse/uax29/v2 v2.7.0 h1:+gs4oBZ2gPfVrKPthwbMzWZDaAFPGYK72F0NJ
 github.com/clipperhouse/uax29/v2 v2.7.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
 github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 h1:aBangftG7EVZoUb69Os8IaYg++6uMOdKK83QtkkvJik=
 github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2/go.mod h1:qwXFYgsP6T7XnJtbKlf1HP8AjxZZyzxMmc+Lq5GjlU4=
+github.com/cncf/xds/go v0.0.0-20261218164300-4d933fe32d2f h1:RA6ACwFgSNVywMDmM1E+DaX5KiaHEsEYZDGofjQLHmw=
+github.com/cncf/xds/go v0.0.0-20261218164300-4d933fe32d2f/go.mod h1:G3Y5cW/7Jic3nt9uOXjiErDAmnilc6y2ZH883oxO08E=
 github.com/creack/pty v1.1.24 h1:bJrF4RRfyJnbTJqzRLHzcGaZK1NeM5kTC9jGgovnR1s=
 github.com/creack/pty v1.1.24/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
@@ -115,14 +119,22 @@ github.com/go-openapi/jsonreference v1.0.4 h1:JQX4DkuQE12tqha53+oNxQczmHtVWHhd73
 github.com/go-openapi/jsonreference v1.0.4/go.mod h1:ajEi5opRM/RuQ2SnbUeyAdO5GUdpGRudLxinKVrUWG8=
 github.com/go-openapi/swag/conv v0.30.1 h1:jH9/+RgjTbRnQ71gJ2pPC5sun4Kx6m9vDYMHRKNNRE0=
 github.com/go-openapi/swag/conv v0.30.1/go.mod h1:IuUFczvgMTjP0CZAMjlxcpVlKOx8GLOg8kYyTCeA724=
+github.com/go-openapi/swag/conv v0.31.0 h1:QLGtOhf92pJIiKinVcHLiXJlDCxuXM+5tKxzyYmRwCw=
 github.com/go-openapi/swag/jsonutils v0.30.1 h1:BHjGDgUFjfqtMzSBywJHbcix5HRp5/uCC/u1fWH+5b0=
 github.com/go-openapi/swag/jsonutils v0.30.1/go.mod h1:7rFZiCmCM+PPsexZG+Prm7WcxcGu/1C23YUqaoknWmw=
+github.com/go-openapi/swag/jsonutils v0.31.0 h1:i+8GBCo9DEjIYX5pGkrX/jY7uWmGmzog+pZVEmApTe4=
+github.com/go-openapi/swag/jsonutils v0.31.0/go.mod h1:bUeBuRRDf5HjyWP6TJuwOj/KSCEHYEDebOfMtvbtVno=
 github.com/go-openapi/swag/jsonutils/fixtures_test v0.30.1 h1:uelSVOnjd+3PfYaqN+gY+QsM/VikkEi142hiOd/RCiU=
 github.com/go-openapi/swag/jsonutils/fixtures_test v0.30.1/go.mod h1:64ufOYGwztEVx6twHP5vivh76nphAPO3yi91RIYszfY=
+github.com/go-openapi/swag/jsonutils/fixtures_test v0.31.0 h1:hMIzBDv5lhG6WCHp0wjxljCHSD2VIIFKZgoMjTONpvY=
 github.com/go-openapi/swag/pools v0.30.1 h1:00ZEaej3/9N4/srlMFUwYBONKjMXTQ0PmLf5VpU9z0c=
 github.com/go-openapi/swag/pools v0.30.1/go.mod h1:aerMtbNdZjcmPcZpAWMcxbmfGYyUSEoqbXcmzbcBe34=
+github.com/go-openapi/swag/pools v0.31.0 h1:IFWLxMVNZaaqPaZ+hBOFqoGncjVThdssBQ1KMl7cVPc=
+github.com/go-openapi/swag/pools v0.31.0/go.mod h1:aerMtbNdZjcmPcZpAWMcxbmfGYyUSEoqbXcmzbcBe34=
 github.com/go-openapi/swag/typeutils v0.30.1 h1:YL4+4NVyUJeyr+x9B7EpfYRBNJY6CwuwAAECD64X70U=
 github.com/go-openapi/swag/typeutils v0.30.1/go.mod h1:bvqNm9zs6s5+rBSzMm4R9sXri62psmbiMLHngf0wPsY=
+github.com/go-openapi/swag/typeutils v0.31.0 h1:aMX4w/DsI3S//u+j90LKeEKDF0b3tySUOYqIgehv8nM=
+github.com/go-openapi/swag/typeutils v0.31.0/go.mod h1:bvqNm9zs6s5+rBSzMm4R9sXri62psmbiMLHngf0wPsY=
 github.com/go-openapi/testify/v2 v2.9.0 h1:X2gpUXz8bLQdeaXm+SHwbdl5T/YoecPEM3YQYmSXL0A=
 github.com/go-openapi/testify/v2 v2.9.0/go.mod h1:4gUN8jC+RqOE2qjW/vDmfyTvl5BCht4qL7oca0odrak=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
@@ -208,6 +220,8 @@ golang.org/x/exp v0.0.0-20261216152054-b7a3c825e62f h1:W1l8t+UAbZeRk1IneM1rdnoaO
 golang.org/x/exp v0.0.0-20261216152054-b7a3c825e62f/go.mod h1:yQNWZSf4gBbOR5JnOhNe004XISHw2NlzKE9YD4krasM=
 golang.org/x/exp v0.0.0-20261217223541-e6460879a3b2 h1:GXOdt/zVdtsh7vJb9Gh5rNY5pJpQ35XWP22UahUGQYM=
 golang.org/x/exp v0.0.0-20261217223541-e6460879a3b2/go.mod h1:yQNWZSf4gBbOR5JnOhNe004XISHw2NlzKE9YD4krasM=
+golang.org/x/exp v0.0.0-20261218190411-d2ce13eaf1d9 h1:M7FThQeYrYFhL8HklGRRHAxamyWjSOKidYFmgLNOEWw=
+golang.org/x/exp v0.0.0-20261218190411-d2ce13eaf1d9/go.mod h1:yQNWZSf4gBbOR5JnOhNe004XISHw2NlzKE9YD4krasM=
 golang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=
 golang.org/x/net v0.65.0/go.mod h1:ZX1VKpGHFtZWlJzoohc4zR6CQMLvEsAdDFWxAOLWRwQ=
 golang.org/x/oauth2 v0.38.0 h1:uW7XQbcu1eoiQS7uMJvLOjPMl04bTbmY1VeRPxvbspI=
