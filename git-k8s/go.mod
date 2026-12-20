@@ -8,7 +8,7 @@ replace github.com/imjasonh/playground/kube => ../kube
 require (
 	cel.dev/cel-go v0.33.5
 	github.com/chainguard-dev/clog v1.8.1
-	github.com/imjasonh/playground/kube v0.0.0-20261218161447-501809444fb5
+	github.com/imjasonh/playground/kube v0.0.0-20261219044603-17b4e539d0fd
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/sync v0.25.0

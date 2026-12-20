@@ -12,7 +12,7 @@ replace (
 require (
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/imjasonh/playground/git-k8s v0.0.0-00010101000000-000000000000
-	github.com/imjasonh/playground/kube v0.0.0-20261218161447-501809444fb5
+	github.com/imjasonh/playground/kube v0.0.0-20261219044603-17b4e539d0fd
 	github.com/imjasonh/playground/uatu-k8s v0.0.0-00010101000000-000000000000
 	github.com/imjasonh/playground/uatu/go v0.0.0-00010101000000-000000000000
 	k8s.io/api v0.38.0
