@@ -267,52 +267,62 @@ fn render_tile(
         }
     }
 
-    // Draw crisp dihedral crease edges (> 25° divergence) using tiny-skia.
+    // Draw crisp dihedral crease edges (> 25° divergence), depth-tested against
+    // `zbuf` so hidden back edges do not bleed through solid front faces.
+    let s = bounds.size();
+    let diag = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1.0);
+    let z_bias = diag * 0.012;
+    let cos_thresh = 25.0f64.to_radians().cos();
+    for (&(a, b), norms) in &edge_normals {
+        let draw = if norms.len() < 2 {
+            true
+        } else {
+            dot(norms[0], norms[1]) < cos_thresh
+        };
+        if !draw {
+            continue;
+        }
+        let ka = a as usize * np;
+        let kb = b as usize * np;
+        let pa = [
+            gl.vert_properties[ka],
+            gl.vert_properties[ka + 1],
+            gl.vert_properties[ka + 2],
+        ];
+        let pb3 = [
+            gl.vert_properties[kb],
+            gl.vert_properties[kb + 1],
+            gl.vert_properties[kb + 2],
+        ];
+        let sa = project(&cam, pa, width, height);
+        let sb = project(&cam, pb3, width, height);
+        let dx = sb.0 - sa.0;
+        let dy = sb.1 - sa.1;
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let px = (sa.0 + dx * t).round() as isize;
+            let py = (sa.1 + dy * t).round() as isize;
+            if px < 0 || py < 0 || px >= width as isize || py >= height as isize {
+                continue;
+            }
+            let pz = sa.2 + (sb.2 - sa.2) * t;
+            let idx = (py as usize) * width + (px as usize);
+            if pz <= zbuf[idx] + z_bias {
+                let o = idx * 4;
+                rgba[o] = 28;
+                rgba[o + 1] = 36;
+                rgba[o + 2] = 46;
+                rgba[o + 3] = 255;
+            }
+        }
+    }
+
+    // Draw RGB +X/+Y/+Z triad in bottom-left corner using tiny-skia.
     if let Some(mut pixmap) = Pixmap::from_vec(
         rgba,
         tiny_skia::IntSize::from_wh(width as u32, height as u32).unwrap(),
     ) {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(28, 36, 46, 230);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: 1.25,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        let cos_thresh = 25.0f64.to_radians().cos();
-        let mut pb = PathBuilder::new();
-        for (&(a, b), norms) in &edge_normals {
-            let draw = if norms.len() < 2 {
-                true
-            } else {
-                dot(norms[0], norms[1]) < cos_thresh
-            };
-            if !draw {
-                continue;
-            }
-            let ka = a as usize * np;
-            let kb = b as usize * np;
-            let pa = [
-                gl.vert_properties[ka],
-                gl.vert_properties[ka + 1],
-                gl.vert_properties[ka + 2],
-            ];
-            let pb3 = [
-                gl.vert_properties[kb],
-                gl.vert_properties[kb + 1],
-                gl.vert_properties[kb + 2],
-            ];
-            let sa = project(&cam, pa, width, height);
-            let sb = project(&cam, pb3, width, height);
-            pb.move_to(sa.0 as f32, sa.1 as f32);
-            pb.line_to(sb.0 as f32, sb.1 as f32);
-        }
-        if let Some(path) = pb.finish() {
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        }
-
-        // Draw RGB +X/+Y/+Z triad in bottom-left corner.
         let origin_x = 34.0f32;
         let origin_y = (height - 34) as f32;
         let triad_len = 22.0;
@@ -343,7 +353,6 @@ fn render_tile(
                 );
             }
         }
-
         rgba = pixmap.take();
     } else {
         unreachable!("pixmap dimensions are always non-zero");
