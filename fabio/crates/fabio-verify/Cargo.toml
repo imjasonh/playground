@@ -1,0 +1,17 @@
+[package]
+name = "fabio-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fabio-core.workspace = true
+manifold-rust.workspace = true
+parry3d-f64.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
