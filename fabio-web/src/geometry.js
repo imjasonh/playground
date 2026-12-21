@@ -33,6 +33,21 @@ function addPart(group, geom, x, y, z, mat, rx = 0, ry = 0, rz = 0) {
   return mesh;
 }
 
+/** Builds a three.js Group from exact watertight `fabio-wasm` mesh buffers. */
+export function buildThreeGroupFromWasm(verts, indices, options = {}) {
+  const mat = options.failed ? FAIL_MAT : options.selected ? SELECTED_MAT : DEFAULT_MAT;
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+  geom.setIndex(new THREE.BufferAttribute(indices, 1));
+  geom.computeVertexNormals();
+  const group = new THREE.Group();
+  const mesh = new THREE.Mesh(geom, mat);
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geom, 25), EDGE_MAT);
+  mesh.add(edges);
+  group.add(mesh);
+  return group;
+}
+
 export function buildThreeGroup(modelId, params, options = {}) {
   const mat = options.failed ? FAIL_MAT : options.selected ? SELECTED_MAT : DEFAULT_MAT;
   const group = new THREE.Group();

@@ -6,8 +6,9 @@ import {
   highlightRust,
   lookupSymbol,
 } from "./dsl.js";
-import { buildThreeGroup, groupToStl } from "./geometry.js";
+import { buildThreeGroup, buildThreeGroupFromWasm, groupToStl } from "./geometry.js";
 import { MODEL_LIST, MODELS } from "./models.js";
+import { buildWasmModel, initFabioWasm } from "./wasm.js";
 
 const el = {
   modelSelect: document.getElementById("model-select"),
@@ -53,7 +54,46 @@ const state = {
   currentGroup: null,
   acItems: [],
   acIndex: 0,
+  wasmReady: false,
 };
+
+function evaluateVariant(model, seed, options = {}) {
+  if (state.wasmReady) {
+    const out = buildWasmModel(model.id, seed);
+    if (out) {
+      const m = out.meta;
+      const report = {
+        bounds: m.bounds,
+        volume: m.volume_mm3,
+        shells: m.shells,
+        checks: m.checks,
+        passed: m.passed,
+      };
+      const group = buildThreeGroupFromWasm(out.verts, out.indices, {
+        ...options,
+        failed: !m.passed || options.failed,
+      });
+      return {
+        group,
+        report,
+        choiceLabel: m.choice_label,
+        params: model.sample(seed),
+      };
+    }
+  }
+  const params = model.sample(seed);
+  const report = model.validate(params);
+  const group = buildThreeGroup(model.id, params, {
+    ...options,
+    failed: !report.passed || options.failed,
+  });
+  return {
+    group,
+    report,
+    choiceLabel: model.formatChoice(params),
+    params,
+  };
+}
 
 // --- three.js viewport setup ---
 const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -252,22 +292,20 @@ function clearGroup(g) {
 
 function renderSingle() {
   const model = MODELS[state.modelId];
-  const params = model.sample(state.seed);
-  const report = model.validate(params);
   const hasErr = state.diagnostics.some((d) => d.severity === "error");
+  const { group, report, choiceLabel } = evaluateVariant(model, state.seed, { failed: hasErr });
 
   clearGroup(contentRoot);
-  const mesh = buildThreeGroup(model.id, params, { failed: !report.passed || hasErr });
-  contentRoot.add(mesh);
-  state.currentGroup = mesh;
+  contentRoot.add(group);
+  state.currentGroup = group;
 
   bedGrid.visible = true;
   el.glHost.style.display = "block";
   el.contactSheet.style.display = "none";
   el.btnDownloadSheet.style.display = "none";
   el.btnDownloadStl.style.display = "inline-block";
-  el.hudMode.textContent = "Single 3D · Drag: orbit · Wheel: zoom";
-  updateHudAndChecks(model, params, report);
+  el.hudMode.textContent = `${state.wasmReady ? "WASM · manifold-rust" : "JS preview"} · Drag: orbit · Wheel: zoom`;
+  updateHudAndChecks(choiceLabel, report);
   frameContent();
 }
 
@@ -283,21 +321,20 @@ function renderSideBySideGrid() {
   el.contactSheet.style.display = "none";
   el.btnDownloadSheet.style.display = "none";
   el.btnDownloadStl.style.display = "inline-block";
-  el.hudMode.textContent = `Parallel ${n}-up 3D · One camera rotates/zooms all`;
+  el.hudMode.textContent = `${state.wasmReady ? "WASM · " : ""}Parallel ${n}-up 3D · One camera rotates/zooms all`;
 
   // Compute uniform spacing from largest variant.
   let cell = 75;
   const entries = [];
   for (let i = 0; i < n; i++) {
     const s = state.batchStart + i;
-    const p = model.sample(s);
-    const r = model.validate(p);
-    cell = Math.max(cell, Math.max(r.bounds[0], r.bounds[1], r.bounds[2]) * 1.35);
-    entries.push({ seed: s, params: p, report: r });
+    const v = evaluateVariant(model, s, { selected: s === state.seed });
+    cell = Math.max(cell, Math.max(v.report.bounds[0], v.report.bounds[1], v.report.bounds[2]) * 1.35);
+    entries.push({ seed: s, ...v });
   }
 
   for (let i = 0; i < entries.length; i++) {
-    const { seed, params, report } = entries[i];
+    const { seed, group } = entries[i];
     const col = i % cols;
     const row = Math.floor(i / cols);
     const x = (col - (cols - 1) * 0.5) * cell;
@@ -307,17 +344,13 @@ function renderSideBySideGrid() {
     tile.position.set(x, 0, z);
     const pad = new THREE.GridHelper(cell * 0.88, 6, seed === state.seed ? 0x4ea1ff : 0x2c394b, 0x1a222e);
     tile.add(pad);
-    const mesh = buildThreeGroup(model.id, params, {
-      failed: !report.passed,
-      selected: seed === state.seed,
-    });
-    tile.add(mesh);
+    tile.add(group);
     contentRoot.add(tile);
-    if (seed === state.seed) state.currentGroup = mesh;
+    if (seed === state.seed) state.currentGroup = group;
   }
 
-  const activeParams = model.sample(state.seed);
-  updateHudAndChecks(model, activeParams, model.validate(activeParams));
+  const active = evaluateVariant(model, state.seed);
+  updateHudAndChecks(active.choiceLabel, active.report);
   frameContent();
 }
 
@@ -344,15 +377,13 @@ function renderContactSheet() {
   const offCam = new THREE.PerspectiveCamera(34, 1, 0.5, 2000);
   for (let i = 0; i < n; i++) {
     const s = state.batchStart + i;
-    const p = model.sample(s);
-    const r = model.validate(p);
+    const { group: mesh, report: r, choiceLabel } = evaluateVariant(model, s, { selected: s === state.seed });
 
     const offScene = new THREE.Scene();
     offScene.add(new THREE.HemisphereLight(0xf2f6ff, 0x243040, 1.1));
     const dl = new THREE.DirectionalLight(0xffffff, 0.85);
     dl.position.set(120, 180, 140);
     offScene.add(dl);
-    const mesh = buildThreeGroup(model.id, p, { failed: !r.passed, selected: s === state.seed });
     offScene.add(mesh);
 
     const box = new THREE.Box3().setFromObject(mesh);
@@ -378,7 +409,7 @@ function renderContactSheet() {
 
     ctx.font = "11px ui-monospace, monospace";
     ctx.fillStyle = "#c8d4e3";
-    ctx.fillText(model.formatChoice(p), ox + 16, oy + tileSize - 16);
+    ctx.fillText(choiceLabel, ox + 16, oy + tileSize - 16);
   }
   offRenderer.dispose();
 
@@ -386,20 +417,20 @@ function renderContactSheet() {
   el.contactSheet.style.display = "block";
   el.btnDownloadSheet.style.display = "inline-block";
   el.btnDownloadStl.style.display = "none";
-  el.hudMode.textContent = `Contact Sheet (${n} variants)`;
-  const activeParams = model.sample(state.seed);
-  updateHudAndChecks(model, activeParams, model.validate(activeParams));
+  el.hudMode.textContent = `${state.wasmReady ? "WASM · " : ""}Contact Sheet (${n} variants)`;
+  const active = evaluateVariant(model, state.seed);
+  updateHudAndChecks(active.choiceLabel, active.report);
 }
 
-function updateHudAndChecks(model, params, report) {
-  el.choicePill.textContent = model.formatChoice(params);
+function updateHudAndChecks(choiceLabel, report) {
+  el.choicePill.textContent = choiceLabel;
   el.hudDims.textContent = `${report.bounds[0].toFixed(1)}×${report.bounds[1].toFixed(1)}×${report.bounds[2].toFixed(1)} mm`;
   el.hudVol.textContent = `${(report.volume / 1000).toFixed(1)} cm³ · ${report.shells} shell`;
   el.checksBar.innerHTML = report.checks
     .map(
       (c) => `<div class="check-chip ${c.pass ? "pass" : "fail"}">
         <strong>${c.name}</strong>
-        <span>${c.margin >= 0 ? "+" : ""}${c.margin} ${c.unit}</span>
+        <span>${c.margin >= 0 ? "+" : ""}${Number(c.margin).toFixed(2)} ${c.unit}</span>
       </div>`
     )
     .join("");
@@ -516,5 +547,13 @@ el.codeStage.addEventListener("scroll", () => {
   el.gutter.scrollTop = el.codeStage.scrollTop;
 });
 
-// Boot
+// Boot immediately with fallback, then upgrade live to exact fabio-core WASM meshes.
 loadModel("drawer_handle");
+initFabioWasm()
+  .then(() => {
+    state.wasmReady = true;
+    refreshView();
+  })
+  .catch((err) => {
+    console.warn("fabio-wasm unavailable, staying on JS preview:", err);
+  });
