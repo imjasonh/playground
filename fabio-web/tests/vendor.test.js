@@ -18,5 +18,7 @@ test("index.html exists at root of fabio-web", () => {
   const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
   assert.match(html, /Side-by-Side 3D/);
   assert.match(html, /Contact Sheet/);
+  assert.match(html, /type="importmap"/);
+  assert.match(html, /"three"\s*:\s*"\.\/vendor\/three\.module\.min\.js"/);
   assert.match(html, /src="\.\/src\/app\.js"/);
 });
