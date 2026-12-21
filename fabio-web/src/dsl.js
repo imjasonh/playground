@@ -486,3 +486,127 @@ export function pickStep(rng, lo, hi, step) {
 export function pickChoice(rng, items) {
   return items[Math.floor(rng() * items.length)];
 }
+
+/**
+ * Extracts live parameter overrides from edited `fabio` Rust code so changes
+ * made in the browser sidebar immediately drive the 3D preview and checks.
+ *
+ * Returns `{ scalars: Map<string, number>, bools: Map<string, boolean>, ranges: Map<string, object>, lists: Map<string, number[]> }`.
+ */
+export function parseCodeOverrides(code) {
+  const scalars = new Map();
+  const bools = new Map();
+  const ranges = new Map();
+  const lists = new Map();
+
+  for (const rawLine of code.split("\n")) {
+    const line = rawLine.replace(/\/\/.*$/, "").trim();
+    if (!line) continue;
+
+    // let x = rand::choose("label", &[64, 96, 128]);
+    let m = line.match(
+      /^let\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*=\s*rand::choose\s*\(\s*"([^"]+)"\s*,\s*&\[([^\]]+)\]\s*\)/
+    );
+    if (m) {
+      const vals = m[3]
+        .split(",")
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n));
+      if (vals.length > 0) {
+        lists.set(m[1], vals);
+        lists.set(m[2], vals);
+      }
+      continue;
+    }
+
+    // let x = rand::step("label", 24.mm()..=32.mm(), 4.mm());
+    m = line.match(
+      /^let\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*=\s*rand::step\s*\(\s*"([^"]+)"\s*,\s*(-?\d+(?:\.\d+)?)(?:\.mm\(\))?\.\.=(-?\d+(?:\.\d+)?)(?:\.mm\(\))?\s*,\s*(\d+(?:\.\d+)?)(?:\.mm\(\))?\s*\)/
+    );
+    if (m) {
+      const lo = Number(m[3]);
+      const hi = Number(m[4]);
+      const step = Number(m[5]);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && Number.isFinite(step) && step > 0 && hi >= lo) {
+        const entry = { lo, hi, step };
+        ranges.set(m[1], entry);
+        ranges.set(m[2], entry);
+      }
+      continue;
+    }
+
+    // let x = rand::int("label", 1..=3); / rand::walls(...) / rand::layers(...)
+    m = line.match(
+      /^let\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*=\s*rand::(?:int|walls|layers)\s*\(\s*"([^"]+)"\s*,\s*(-?\d+)\.\.=(-?\d+)\s*\)/
+    );
+    if (m) {
+      const lo = Number(m[3]);
+      const hi = Number(m[4]);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) {
+        const entry = { lo, hi, step: 1 };
+        ranges.set(m[1], entry);
+        ranges.set(m[2], entry);
+      }
+      continue;
+    }
+
+    // let x = true; / let x = false;
+    m = line.match(/^let\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*=\s*(true|false)\s*;/);
+    if (m) {
+      bools.set(m[1], m[2] === "true");
+      continue;
+    }
+
+    // let x = 42.mm(); / let x = 42.5;
+    m = line.match(
+      /^let\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*=\s*(-?\d+(?:\.\d+)?)(?:\.(?:mm|cm|um|deg)\(\))?\s*;/
+    );
+    if (m) {
+      const val = Number(m[2]);
+      if (Number.isFinite(val)) {
+        scalars.set(m[1], val);
+      }
+    }
+  }
+
+  return { scalars, bools, ranges, lists };
+}
+
+export function resolveInt(rng, ov, names, lo, hi) {
+  for (const name of names) {
+    if (ov?.scalars?.has(name)) return Math.round(ov.scalars.get(name));
+    if (ov?.ranges?.has(name)) {
+      const r = ov.ranges.get(name);
+      return pickInt(rng, Math.round(r.lo), Math.round(r.hi));
+    }
+  }
+  return pickInt(rng, lo, hi);
+}
+
+export function resolveStep(rng, ov, names, lo, hi, step) {
+  for (const name of names) {
+    if (ov?.scalars?.has(name)) return ov.scalars.get(name);
+    if (ov?.ranges?.has(name)) {
+      const r = ov.ranges.get(name);
+      return pickStep(rng, r.lo, r.hi, r.step);
+    }
+  }
+  return pickStep(rng, lo, hi, step);
+}
+
+export function resolveChoice(rng, ov, names, items) {
+  for (const name of names) {
+    if (ov?.scalars?.has(name)) return ov.scalars.get(name);
+    if (ov?.lists?.has(name) && ov.lists.get(name).length > 0) {
+      return pickChoice(rng, ov.lists.get(name));
+    }
+  }
+  return pickChoice(rng, items);
+}
+
+export function resolveBool(rng, ov, names) {
+  for (const name of names) {
+    if (ov?.bools?.has(name)) return ov.bools.get(name);
+  }
+  return rng() >= 0.5;
+}
