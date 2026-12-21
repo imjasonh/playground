@@ -1,0 +1,17 @@
+[package]
+name = "fabio-solve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fabio-core.workspace = true
+kasuari.workspace = true
+sketch-solver.workspace = true
+manifold-rust.workspace = true
+serde.workspace = true
+thiserror.workspace = true
