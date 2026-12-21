@@ -109,6 +109,37 @@ fn edge_key(a: u32, b: u32) -> (u32, u32) {
     if a < b { (a, b) } else { (b, a) }
 }
 
+/// Clips a triangle against the axis-aligned half-space `p[axis] <= value`,
+/// returning 0, 1, or 2 triangles.
+fn clip_triangle_plane(pts: [[f64; 3]; 3], cp: CutPlane) -> Vec<[[f64; 3]; 3]> {
+    let mut poly: Vec<[f64; 3]> = Vec::with_capacity(4);
+    for i in 0..3 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 3];
+        let a_in = a[cp.axis] <= cp.value;
+        let b_in = b[cp.axis] <= cp.value;
+        if a_in {
+            poly.push(a);
+        }
+        if a_in != b_in {
+            let denom = b[cp.axis] - a[cp.axis];
+            if denom.abs() > 1e-12 {
+                let t = ((cp.value - a[cp.axis]) / denom).clamp(0.0, 1.0);
+                poly.push([
+                    a[0] + t * (b[0] - a[0]),
+                    a[1] + t * (b[1] - a[1]),
+                    a[2] + t * (b[2] - a[2]),
+                ]);
+            }
+        }
+    }
+    match poly.len() {
+        3 => vec![[poly[0], poly[1], poly[2]]],
+        4 => vec![[poly[0], poly[1], poly[2]], [poly[0], poly[2], poly[3]]],
+        _ => Vec::new(),
+    }
+}
+
 fn render_tile(
     out: &BuildOutput,
     failing_tris: &HashSet<u32>,
@@ -155,72 +186,81 @@ fn render_tile(
                     gl.vert_properties[k + 2],
                 ]
             };
-            let p0 = v(i0);
-            let p1 = v(i1);
-            let p2 = v(i2);
+            let raw_p0 = v(i0);
+            let raw_p1 = v(i1);
+            let raw_p2 = v(i2);
 
-            if let Some(cp) = cutaway
-                && p0[cp.axis] > cp.value
-                && p1[cp.axis] > cp.value
-                && p2[cp.axis] > cp.value
-            {
+            let e1 = sub(raw_p1, raw_p0);
+            let e2 = sub(raw_p2, raw_p0);
+            let n = normalize(cross(e1, e2));
+
+            let tris: Vec<[[f64; 3]; 3]> = if let Some(cp) = cutaway {
+                clip_triangle_plane([raw_p0, raw_p1, raw_p2], cp)
+            } else {
+                vec![[raw_p0, raw_p1, raw_p2]]
+            };
+            if tris.is_empty() {
                 continue;
             }
 
-            let e1 = sub(p1, p0);
-            let e2 = sub(p2, p0);
-            let n = normalize(cross(e1, e2));
-
-            edge_normals.entry(edge_key(i0, i1)).or_default().push(n);
-            edge_normals.entry(edge_key(i1, i2)).or_default().push(n);
-            edge_normals.entry(edge_key(i2, i0)).or_default().push(n);
+            if cutaway.is_none()
+                || (raw_p0[cutaway.unwrap().axis] <= cutaway.unwrap().value
+                    && raw_p1[cutaway.unwrap().axis] <= cutaway.unwrap().value
+                    && raw_p2[cutaway.unwrap().axis] <= cutaway.unwrap().value)
+            {
+                edge_normals.entry(edge_key(i0, i1)).or_default().push(n);
+                edge_normals.entry(edge_key(i1, i2)).or_default().push(n);
+                edge_normals.entry(edge_key(i2, i0)).or_default().push(n);
+            }
 
             let is_back = dot(n, cam.forward) > 0.0;
             let is_fail = failing_tris.contains(&(t as u32));
             let ndotl = dot(n, light_dir).abs();
             let shade = 0.42 + 0.58 * ndotl;
 
-            let s0 = project(&cam, p0, width, height);
-            let s1 = project(&cam, p1, width, height);
-            let s2 = project(&cam, p2, width, height);
+            for [p0, p1, p2] in tris {
+                let s0 = project(&cam, p0, width, height);
+                let s1 = project(&cam, p1, width, height);
+                let s2 = project(&cam, p2, width, height);
 
-            let min_x = s0.0.min(s1.0).min(s2.0).floor().max(0.0) as usize;
-            let max_x = s0.0.max(s1.0).max(s2.0).ceil().min((width - 1) as f64) as usize;
-            let min_y = s0.1.min(s1.1).min(s2.1).floor().max(0.0) as usize;
-            let max_y = s0.1.max(s1.1).max(s2.1).ceil().min((height - 1) as f64) as usize;
+                let min_x = s0.0.min(s1.0).min(s2.0).floor().max(0.0) as usize;
+                let max_x = s0.0.max(s1.0).max(s2.0).ceil().min((width - 1) as f64) as usize;
+                let min_y = s0.1.min(s1.1).min(s2.1).floor().max(0.0) as usize;
+                let max_y = s0.1.max(s1.1).max(s2.1).ceil().min((height - 1) as f64) as usize;
 
-            let area = (s1.0 - s0.0) * (s2.1 - s0.1) - (s2.0 - s0.0) * (s1.1 - s0.1);
-            if area.abs() < 1e-6 {
-                continue;
-            }
-            let inv_area = 1.0 / area;
+                let area = (s1.0 - s0.0) * (s2.1 - s0.1) - (s2.0 - s0.0) * (s1.1 - s0.1);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
 
-            for py in min_y..=max_y {
-                let fy = py as f64 + 0.5;
-                for px in min_x..=max_x {
-                    let fx = px as f64 + 0.5;
-                    let w0 = ((s1.0 - fx) * (s2.1 - fy) - (s2.0 - fx) * (s1.1 - fy)) * inv_area;
-                    let w1 = ((s2.0 - fx) * (s0.1 - fy) - (s0.0 - fx) * (s2.1 - fy)) * inv_area;
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                        continue;
-                    }
-                    let z = w0 * s0.2 + w1 * s1.2 + w2 * s2.2;
-                    let idx = py * width + px;
-                    if z < zbuf[idx] {
-                        zbuf[idx] = z;
-                        let col = if is_fail { fail_color } else { base_color };
-                        // Diagonal cross-hatch on cutaway interior back-faces.
-                        let hatch = if cutaway.is_some() && is_back && ((px + py) % 8 < 2) {
-                            0.55
-                        } else {
-                            1.0
-                        };
-                        let o = idx * 4;
-                        rgba[o] = (col[0] * shade * hatch).clamp(0.0, 255.0) as u8;
-                        rgba[o + 1] = (col[1] * shade * hatch).clamp(0.0, 255.0) as u8;
-                        rgba[o + 2] = (col[2] * shade * hatch).clamp(0.0, 255.0) as u8;
-                        rgba[o + 3] = 255;
+                for py in min_y..=max_y {
+                    let fy = py as f64 + 0.5;
+                    for px in min_x..=max_x {
+                        let fx = px as f64 + 0.5;
+                        let w0 = ((s1.0 - fx) * (s2.1 - fy) - (s2.0 - fx) * (s1.1 - fy)) * inv_area;
+                        let w1 = ((s2.0 - fx) * (s0.1 - fy) - (s0.0 - fx) * (s2.1 - fy)) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                            continue;
+                        }
+                        let z = w0 * s0.2 + w1 * s1.2 + w2 * s2.2;
+                        let idx = py * width + px;
+                        if z < zbuf[idx] {
+                            zbuf[idx] = z;
+                            let col = if is_fail { fail_color } else { base_color };
+                            // Diagonal cross-hatch on cutaway interior back-faces.
+                            let hatch = if cutaway.is_some() && is_back && ((px + py) % 8 < 2) {
+                                0.55
+                            } else {
+                                1.0
+                            };
+                            let o = idx * 4;
+                            rgba[o] = (col[0] * shade * hatch).clamp(0.0, 255.0) as u8;
+                            rgba[o + 1] = (col[1] * shade * hatch).clamp(0.0, 255.0) as u8;
+                            rgba[o + 2] = (col[2] * shade * hatch).clamp(0.0, 255.0) as u8;
+                            rgba[o + 3] = 255;
+                        }
                     }
                 }
             }
@@ -472,5 +512,27 @@ mod tests {
         assert_eq!(meta.tile_count, 4);
         assert!(std::fs::metadata(&tmp).unwrap().len() > 200);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn clip_triangle_plane_clips_straddling_triangle() {
+        let tri = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        let clipped = clip_triangle_plane(
+            tri,
+            CutPlane {
+                axis: 0,
+                value: 5.0,
+            },
+        );
+        assert_eq!(
+            clipped.len(),
+            2,
+            "straddling triangle should split into quad (2 tris)"
+        );
+        for t in clipped {
+            for p in t {
+                assert!(p[0] <= 5.0 + 1e-9);
+            }
+        }
     }
 }
