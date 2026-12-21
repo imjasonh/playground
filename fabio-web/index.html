@@ -333,9 +333,9 @@
   <span class="badge pass" id="status-badge">PASS</span>
   <div class="toolbar">
     <select id="model-select" title="Select example model"></select>
-    <button id="mode-single" class="active">Single 3D</button>
-    <button id="mode-grid">Side-by-Side 3D</button>
-    <button id="mode-sheet">Contact Sheet</button>
+    <button type="button" id="mode-single" class="active">Single 3D</button>
+    <button type="button" id="mode-grid">Side-by-Side 3D</button>
+    <button type="button" id="mode-sheet">Contact Sheet</button>
     <select id="batch-count" title="Variants to generate at once">
       <option value="4">N = 4</option>
       <option value="6">N = 6</option>
@@ -350,7 +350,7 @@
     <div class="subbar">
       <strong id="file-label">examples/drawer_handle.rs</strong>
       <span>Rust DSL · live edit</span>
-      <button id="btn-reset-code" style="display:none;padding:3px 8px;font-size:11px">Reset Code</button>
+      <button type="button" id="btn-reset-code" style="display:none;padding:3px 8px;font-size:11px">Reset Code</button>
       <span id="diag-count" style="margin-left:auto">0 issues</span>
     </div>
     <div class="editor-wrap">
@@ -367,12 +367,12 @@
 
   <section class="view-pane">
     <div class="seed-bar">
-      <button id="btn-prev" title="Previous seed">◀ Prev</button>
+      <button type="button" id="btn-prev" title="Previous seed">◀ Prev</button>
       <label style="color:var(--muted);font-size:12px">Seed</label>
       <input type="number" id="seed-input" min="0" value="1" />
-      <button id="btn-next" title="Next seed">Next ▶</button>
-      <button id="btn-rand" class="primary" title="Pick a random seed">🎲 Random</button>
-      <button id="btn-batch" title="Generate N new consecutive seeds">New Batch</button>
+      <button type="button" id="btn-next" title="Next seed">Next ▶</button>
+      <button type="button" id="btn-rand" class="primary" title="Pick a random seed">🎲 Random</button>
+      <button type="button" id="btn-batch" title="Generate N new consecutive seeds">New Batch</button>
       <span class="choice-pill" id="choice-pill"></span>
     </div>
 
@@ -385,9 +385,9 @@
         <span class="badge" id="hud-mode">Orbit: drag · Zoom: wheel</span>
       </div>
       <div class="vp-actions">
-        <button id="btn-reset-cam">Reset View</button>
-        <button id="btn-download-stl">Download STL</button>
-        <button id="btn-download-sheet" style="display:none">Download PNG</button>
+        <button type="button" id="btn-reset-cam">Reset View</button>
+        <button type="button" id="btn-download-stl">Download STL</button>
+        <button type="button" id="btn-download-sheet" style="display:none">Download PNG</button>
       </div>
     </div>
 
@@ -396,5 +396,6 @@
 </main>
 
 <script type="module" src="./src/app.js"></script>
+  <script src="whbiab.js" data-app="fabio-web"></script>
 </body>
 </html>

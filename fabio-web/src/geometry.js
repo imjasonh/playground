@@ -33,9 +33,19 @@ function addPart(group, geom, x, y, z, mat, rx = 0, ry = 0, rz = 0) {
   return mesh;
 }
 
+function pickMaterial(options) {
+  if (options.failed) {
+    return FAIL_MAT;
+  }
+  if (options.selected) {
+    return SELECTED_MAT;
+  }
+  return DEFAULT_MAT;
+}
+
 /** Builds a three.js Group from exact watertight `fabio-wasm` mesh buffers. */
 export function buildThreeGroupFromWasm(verts, indices, options = {}) {
-  const mat = options.failed ? FAIL_MAT : options.selected ? SELECTED_MAT : DEFAULT_MAT;
+  const mat = pickMaterial(options);
   const geom = new THREE.BufferGeometry();
   geom.setAttribute("position", new THREE.BufferAttribute(verts, 3));
   geom.setIndex(new THREE.BufferAttribute(indices, 1));
@@ -49,7 +59,7 @@ export function buildThreeGroupFromWasm(verts, indices, options = {}) {
 }
 
 export function buildThreeGroup(modelId, params, options = {}) {
-  const mat = options.failed ? FAIL_MAT : options.selected ? SELECTED_MAT : DEFAULT_MAT;
+  const mat = pickMaterial(options);
   const group = new THREE.Group();
 
   switch (modelId) {
@@ -256,10 +266,14 @@ export function groupToStl(group) {
   const n = new THREE.Vector3();
 
   group.traverse((obj) => {
-    if (!obj.isMesh || !obj.geometry) return;
+    if (!obj.isMesh || !obj.geometry) {
+      return;
+    }
     const geom = obj.geometry.index ? obj.geometry.toNonIndexed() : obj.geometry;
     const pos = geom.getAttribute("position");
-    if (!pos) return;
+    if (!pos) {
+      return;
+    }
     for (let i = 0; i < pos.count; i += 3) {
       a.fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld);
       b.fromBufferAttribute(pos, i + 1).applyMatrix4(obj.matrixWorld);

@@ -204,13 +204,21 @@ thread_local! {
 /// Runs `f` inside a fresh isolated [`Context`], returning the result and the
 /// populated context.
 pub fn with_context<R>(f: impl FnOnce() -> R) -> (R, Context) {
-    let prev = ACTIVE_CTX.with(|c| c.replace(Context::new()));
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    let ctx = ACTIVE_CTX.with(|c| c.replace(prev));
-    match res {
-        Ok(val) => (val, ctx),
-        Err(payload) => std::panic::resume_unwind(payload),
+    struct CtxGuard(Option<Context>);
+    impl Drop for CtxGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                ACTIVE_CTX.with(|c| c.replace(prev));
+            }
+        }
     }
+
+    let prev = ACTIVE_CTX.with(|c| c.replace(Context::new()));
+    let mut guard = CtxGuard(Some(prev));
+    let val = f();
+    let prev = guard.0.take().unwrap_or_default();
+    let ctx = ACTIVE_CTX.with(|c| c.replace(prev));
+    (val, ctx)
 }
 
 /// Borrows the active thread-local context immutably.
@@ -302,12 +310,17 @@ pub fn part<K: Hash>(name: &str, args: K, f: impl FnOnce() -> Solid) -> Solid {
         return Solid(id);
     }
 
+    struct ScopeGuard;
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            rand::pop_scope();
+        }
+    }
+
     rand::push_pure_scope(name);
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    rand::pop_scope();
-    let solid = match res {
-        Ok(s) => s,
-        Err(p) => std::panic::resume_unwind(p),
+    let solid = {
+        let _guard = ScopeGuard;
+        f()
     };
     let manifold = with_active_ctx(|ctx| Arc::clone(&ctx.node(solid.0).manifold));
     pure_part_cache().insert(key, manifold);
@@ -316,13 +329,16 @@ pub fn part<K: Hash>(name: &str, args: K, f: impl FnOnce() -> Solid) -> Solid {
 
 /// Opens a path-scoped stochastic decision frame managed by `ChoiceTape`.
 pub fn random_part<R>(name: &str, f: impl FnOnce() -> R) -> R {
-    rand::push_random_scope(name);
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    rand::pop_scope();
-    match res {
-        Ok(v) => v,
-        Err(p) => std::panic::resume_unwind(p),
+    struct ScopeGuard;
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            rand::pop_scope();
+        }
     }
+
+    rand::push_random_scope(name);
+    let _guard = ScopeGuard;
+    f()
 }
 
 /// Shared spatial trait implemented by [`Solid`], [`Void`], and [`KeepOut`].

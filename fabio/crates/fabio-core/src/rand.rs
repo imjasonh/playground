@@ -140,13 +140,21 @@ thread_local! {
 /// Runs `f` with a fresh `ChoiceTape` seeded with `replay`, returning the output
 /// and the recorded tape.
 pub fn with_choice_tape<R>(replay: Vec<usize>, f: impl FnOnce() -> R) -> (R, ChoiceTape) {
-    let prev = ACTIVE_TAPE.with(|t| t.replace(ChoiceTape::with_replay(replay)));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    let tape = ACTIVE_TAPE.with(|t| t.replace(prev));
-    match result {
-        Ok(val) => (val, tape),
-        Err(payload) => std::panic::resume_unwind(payload),
+    struct TapeGuard(Option<ChoiceTape>);
+    impl Drop for TapeGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                ACTIVE_TAPE.with(|t| t.replace(prev));
+            }
+        }
     }
+
+    let prev = ACTIVE_TAPE.with(|t| t.replace(ChoiceTape::with_replay(replay)));
+    let mut guard = TapeGuard(Some(prev));
+    let val = f();
+    let prev = guard.0.take().unwrap_or_default();
+    let tape = ACTIVE_TAPE.with(|t| t.replace(prev));
+    (val, tape)
 }
 
 pub(crate) fn push_pure_scope(name: &str) {

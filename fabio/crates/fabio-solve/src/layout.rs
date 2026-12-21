@@ -4,7 +4,7 @@
 //! unsatisfiable cores on conflict via greedy deletion filtering.
 
 use fabio_core::{Aabb3, Length};
-use kasuari::WeightedRelation::*;
+use kasuari::WeightedRelation::{EQ, GE, LE};
 use kasuari::{AddConstraintError, Constraint, Expression, Solver, Strength, Variable};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

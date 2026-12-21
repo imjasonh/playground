@@ -439,7 +439,12 @@ fn build_herb_planter() -> BuildOutput {
       return { sides, baseR, height, drainHoles };
     },
     formatChoice(p) {
-      const shape = p.sides === 6 ? "hex" : p.sides === 8 ? "oct" : "round";
+      let shape = "round";
+      if (p.sides === 6) {
+        shape = "hex";
+      } else if (p.sides === 8) {
+        shape = "oct";
+      }
       return `${shape} r=${p.baseR}mm h=${p.height}mm d=${p.drainHoles}`;
     },
     validate(p) {
