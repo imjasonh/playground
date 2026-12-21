@@ -116,28 +116,31 @@ fn main() {
     }
     assert_eq!(dst.mode, DstMode::Exhaustive);
 
-    let sample = BuildOutput::eval(vec![1, 1, 1], build_phone_stand);
-    let info = inspect_build(&sample, Some(10.0));
-    println!(
-        "sample size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={}",
-        info.size_mm[0],
-        info.size_mm[1],
-        info.size_mm[2],
-        info.volume_mm3,
-        info.shell_count,
-        info.triangle_count
-    );
-
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/examples");
-    let png = out_dir.join("phone_stand_sheet.png");
+    let variants: [(&str, Vec<usize>); 3] = [
+        ("phone_stand_1_compact", vec![0, 0, 0]),
+        ("phone_stand_2_standard", vec![1, 1, 1]),
+        ("phone_stand_3_tall_wide", vec![2, 2, 2]),
+    ];
+    for (stem, choices) in variants {
+        let sample = BuildOutput::eval(choices, build_phone_stand);
+        let info = inspect_build(&sample, Some(10.0));
+        println!(
+            "{stem} size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={}",
+            info.size_mm[0],
+            info.size_mm[1],
+            info.size_mm[2],
+            info.volume_mm3,
+            info.shell_count,
+            info.triangle_count
+        );
+        let png = out_dir.join(format!("{stem}.png"));
+        render_sheet(&sample, None, None, 640, &png).expect("render should succeed");
+    }
+
+    let sample = BuildOutput::eval(vec![1, 1, 1], build_phone_stand);
     let threemf = out_dir.join("phone_stand.3mf");
-    render_sheet(&sample, None, None, 768, &png).expect("render should succeed");
     let exp = export_3mf(&sample.plate, &threemf, ValidationLevel::Paranoid)
         .expect("3MF export should pass Paranoid validation");
-    println!(
-        "wrote {} and {} ({} bytes)",
-        png.display(),
-        threemf.display(),
-        exp.bytes
-    );
+    println!("wrote {} ({} bytes)", threemf.display(), exp.bytes);
 }

@@ -183,25 +183,32 @@ fn main() {
     }
     assert_eq!(dst.mode, DstMode::Exhaustive);
 
-    // Render and export a fully-featured 2x1x4 bin with 2 dividers, magnets, and label tab.
-    let sample = BuildOutput::eval(vec![1, 0, 1, 2, 1, 1], build_gridfinity_bin);
-    let info = inspect_build(&sample, Some(2.0));
-    println!(
-        "sample size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={}",
-        info.size_mm[0],
-        info.size_mm[1],
-        info.size_mm[2],
-        info.volume_mm3,
-        info.shell_count,
-        info.triangle_count
-    );
-
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/examples");
-    let sheet_png = out_dir.join("gridfinity_bin_sheet.png");
+    let variants: [(&str, Vec<usize>); 3] = [
+        ("gridfinity_bin_1_1x1_simple", vec![0, 0, 0, 0, 0, 0]),
+        ("gridfinity_bin_2_2x1_divided", vec![1, 0, 1, 2, 1, 1]),
+        ("gridfinity_bin_3_2x2_large", vec![1, 1, 1, 1, 1, 1]),
+    ];
+    for (stem, choices) in variants {
+        let sample = BuildOutput::eval(choices, build_gridfinity_bin);
+        let info = inspect_build(&sample, Some(2.0));
+        println!(
+            "{stem} size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={}",
+            info.size_mm[0],
+            info.size_mm[1],
+            info.size_mm[2],
+            info.volume_mm3,
+            info.shell_count,
+            info.triangle_count
+        );
+        let sheet_png = out_dir.join(format!("{stem}.png"));
+        render_sheet(&sample, None, None, 640, &sheet_png).expect("sheet render should succeed");
+    }
+
+    // Export cutaway + Paranoid-validated 3MF for the 2x1x4 featured bin.
+    let sample = BuildOutput::eval(vec![1, 0, 1, 2, 1, 1], build_gridfinity_bin);
     let cut_png = out_dir.join("gridfinity_bin_cutaway.png");
     let threemf = out_dir.join("gridfinity_bin.3mf");
-
-    render_sheet(&sample, None, None, 768, &sheet_png).expect("sheet render should succeed");
     render_single(
         &sample,
         None,
@@ -217,8 +224,7 @@ fn main() {
     let exp = export_3mf(&sample.plate, &threemf, ValidationLevel::Paranoid)
         .expect("3MF export should pass Paranoid validation");
     println!(
-        "wrote {}, {}, and {} ({} bytes)",
-        sheet_png.display(),
+        "wrote {} and {} ({} bytes)",
         cut_png.display(),
         threemf.display(),
         exp.bytes

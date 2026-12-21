@@ -104,28 +104,31 @@ fn main() {
     }
     assert_eq!(dst.mode, DstMode::Exhaustive);
 
-    let sample = BuildOutput::eval(vec![2, 2, 1], build_cable_clip);
-    let info = inspect_build(&sample, Some(1.0));
-    println!(
-        "sample size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={}",
-        info.size_mm[0],
-        info.size_mm[1],
-        info.size_mm[2],
-        info.volume_mm3,
-        info.shell_count,
-        info.triangle_count
-    );
-
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/examples");
-    let png = out_dir.join("cable_clip_sheet.png");
+    let variants: [(&str, Vec<usize>); 3] = [
+        ("cable_clip_1_single", vec![0, 0, 0]),
+        ("cable_clip_2_dual", vec![1, 2, 1]),
+        ("cable_clip_3_triple", vec![2, 3, 2]),
+    ];
+    for (stem, choices) in variants {
+        let sample = BuildOutput::eval(choices, build_cable_clip);
+        let info = inspect_build(&sample, Some(1.0));
+        println!(
+            "{stem} size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={}",
+            info.size_mm[0],
+            info.size_mm[1],
+            info.size_mm[2],
+            info.volume_mm3,
+            info.shell_count,
+            info.triangle_count
+        );
+        let png = out_dir.join(format!("{stem}.png"));
+        render_sheet(&sample, None, None, 640, &png).expect("render should succeed");
+    }
+
+    let sample = BuildOutput::eval(vec![2, 2, 1], build_cable_clip);
     let threemf = out_dir.join("cable_clip.3mf");
-    render_sheet(&sample, None, None, 768, &png).expect("render should succeed");
     let exp = export_3mf(&sample.plate, &threemf, ValidationLevel::Paranoid)
         .expect("3MF export should pass Paranoid validation");
-    println!(
-        "wrote {} and {} ({} bytes)",
-        png.display(),
-        threemf.display(),
-        exp.bytes
-    );
+    println!("wrote {} ({} bytes)", threemf.display(), exp.bytes);
 }
