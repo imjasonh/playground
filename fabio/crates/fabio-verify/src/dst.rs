@@ -156,7 +156,10 @@ fn generate_tuples(
     bounded: bool,
     corners_only: bool,
 ) -> Vec<Vec<usize>> {
-    let mut corners = Vec::new();
+    use std::collections::HashSet;
+
+    let mut seen: HashSet<Vec<usize>> = HashSet::new();
+    let mut out = Vec::new();
     let n = domains.len();
     let corner_count = 1usize
         .checked_shl(n as u32)
@@ -174,23 +177,22 @@ fn generate_tuples(
                 }
             })
             .collect();
-        if !corners.contains(&tuple) {
-            corners.push(tuple);
+        if seen.insert(tuple.clone()) {
+            out.push(tuple);
         }
     }
 
     if corners_only {
-        return corners;
+        return out;
     }
 
-    let mut out = corners;
     if !bounded {
         let mut cur = vec![0usize; n];
         loop {
             if out.len() >= budget {
                 break;
             }
-            if !out.contains(&cur) {
+            if seen.insert(cur.clone()) {
                 out.push(cur.clone());
             }
             // Increment odometer.
@@ -208,9 +210,13 @@ fn generate_tuples(
             }
         }
     } else {
-        // Deterministic interior stride sample filling up to budget.
+        // Deterministic interior stride sample filling up to budget with a
+        // retry cap so sparse/dependent domains can never spin indefinitely.
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        while out.len() < budget {
+        let max_attempts = budget.saturating_mul(16).max(64);
+        let mut attempts = 0usize;
+        while out.len() < budget && attempts < max_attempts {
+            attempts += 1;
             let tuple: Vec<usize> = domains
                 .iter()
                 .map(|&len| {
@@ -220,7 +226,7 @@ fn generate_tuples(
                     (state as usize) % len.max(1)
                 })
                 .collect();
-            if !out.contains(&tuple) {
+            if seen.insert(tuple.clone()) {
                 out.push(tuple);
             }
         }

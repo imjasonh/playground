@@ -155,4 +155,52 @@ mod tests {
         assert!(fail.labels.iter().any(|l| l == "h=7"));
         assert!(fail.labels.iter().any(|l| l == "w=12"));
     }
+
+    #[test]
+    fn single_floating_shell_fails_no_hanging_islands() {
+        let out = BuildOutput::eval(vec![], || {
+            let floater = cuboid(10.mm(), 10.mm(), 5.mm()).align(Align::Bottom, 12.mm());
+            check!(floater, [no_hanging_islands()]);
+            BuildOutput::from_plate(
+                Plate::new().place(floater, Placement::Exact(RigidTransform::IDENTITY)),
+            )
+        });
+        let rep = verify_build(&out, &fdm::default_04mm());
+        assert!(!rep.passed);
+        assert!(
+            rep.outcomes
+                .iter()
+                .any(|o| o.check_name == "no_hanging_islands" && o.is_fail())
+        );
+    }
+
+    #[test]
+    fn min_clearance_checks_requested_pair_only() {
+        let out = BuildOutput::eval(vec![], || {
+            let a = cuboid(10.mm(), 10.mm(), 10.mm()).named("a");
+            let b = cuboid(10.mm(), 10.mm(), 10.mm())
+                .translate(20.mm(), 0.mm(), 0.mm())
+                .named("b");
+            // Unrelated colliding pair (c, d) should not fail check!(a, [min_clearance(b, ...)]).
+            let c = cuboid(10.mm(), 10.mm(), 10.mm())
+                .translate(0.mm(), 40.mm(), 0.mm())
+                .named("c");
+            let d = cuboid(10.mm(), 10.mm(), 10.mm())
+                .translate(2.mm(), 40.mm(), 0.mm())
+                .named("d");
+            let asm = Assembly::new()
+                .add_solid(a, RigidTransform::IDENTITY)
+                .add_solid(b, RigidTransform::IDENTITY)
+                .add_solid(c, RigidTransform::IDENTITY)
+                .add_solid(d, RigidTransform::IDENTITY);
+            check!(a, [min_clearance(b, 5.mm())]);
+            BuildOutput::new(asm, Plate::new().place(a, OnBed))
+        });
+        let rep = verify_build(&out, &fdm::default_04mm());
+        assert!(
+            rep.passed,
+            "expected targeted clearance check to pass, got {:?}",
+            rep.outcomes
+        );
+    }
 }
