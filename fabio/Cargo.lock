@@ -402,6 +402,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabio-wasm"
+version = "0.1.0"
+dependencies = [
+ "fabio-core",
+ "manifold-rust",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
