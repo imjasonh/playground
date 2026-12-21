@@ -329,13 +329,19 @@ pub fn check_no_hanging_islands(
 
     let b = Aabb3::from_manifold(m);
     let step = (printer.layer_h.as_mm_f64() * 2.0).max(0.2);
-    let z_start = b.min[2].max(0.0) + printer.layer_h.as_mm_f64() * 0.5;
+    let bed_probe = (printer.layer_h.as_mm_f64() * 0.5).max(0.05);
     let z_end = b.max[2] - printer.layer_h.as_mm_f64() * 0.5;
 
-    let mut prev = m.slice(z_start);
+    let mut prev = m.slice(bed_probe);
     let mut islands = 0usize;
     let mut region: Option<Aabb3> = None;
-    let mut z = z_start + step;
+    let mut z = if b.min[2] > bed_probe + step {
+        // Jump straight to the object's first layer while keeping `prev` empty
+        // so the floating base contour is reported as an island immediately.
+        b.min[2] + printer.layer_h.as_mm_f64() * 0.5
+    } else {
+        bed_probe + step
+    };
 
     while z <= z_end {
         let cur = m.slice(z);
@@ -816,38 +822,56 @@ pub fn verify_build(out: &BuildOutput, printer: &Printer) -> VerifyReport {
                         help: None,
                     })
                 }
-                CheckKind::MinClearance { min, .. } => {
-                    let mut worst: Option<CheckOutcome> = None;
-                    for i in 0..out.assembly.solids.len() {
-                        for j in (i + 1)..out.assembly.solids.len() {
-                            let a = &out.assembly.solids[i];
-                            let b = &out.assembly.solids[j];
-                            let res = check_min_clearance(
-                                &a.manifold,
-                                &b.manifold,
-                                min,
-                                &a.name,
-                                &b.name,
-                                fallback,
-                                &out.provenance,
-                            );
-                            if worst.as_ref().is_none_or(|w| res.margin < w.margin) {
-                                worst = Some(res);
+                CheckKind::MinClearance { other, min } => {
+                    let targeted = out
+                        .assembly
+                        .solids
+                        .iter()
+                        .find(|s| s.node_id == req.target)
+                        .zip(out.assembly.solids.iter().find(|s| s.node_id == other));
+                    if let Some((a, b)) = targeted {
+                        check_min_clearance(
+                            &a.manifold,
+                            &b.manifold,
+                            min,
+                            &a.name,
+                            &b.name,
+                            fallback,
+                            &out.provenance,
+                        )
+                    } else {
+                        let mut worst: Option<CheckOutcome> = None;
+                        for i in 0..out.assembly.solids.len() {
+                            for j in (i + 1)..out.assembly.solids.len() {
+                                let a = &out.assembly.solids[i];
+                                let b = &out.assembly.solids[j];
+                                let res = check_min_clearance(
+                                    &a.manifold,
+                                    &b.manifold,
+                                    min,
+                                    &a.name,
+                                    &b.name,
+                                    fallback,
+                                    &out.provenance,
+                                );
+                                if worst.as_ref().is_none_or(|w| res.margin < w.margin) {
+                                    worst = Some(res);
+                                }
                             }
                         }
+                        worst.unwrap_or(CheckOutcome {
+                            check_name: "min_clearance".to_string(),
+                            status: CheckStatus::Pass,
+                            margin: min.as_mm_f64(),
+                            unit: "mm".to_string(),
+                            region: None,
+                            culprits: vec![],
+                            culprit_spans: vec![],
+                            failing_tris: vec![],
+                            message: "fewer than 2 assembly solids".to_string(),
+                            help: None,
+                        })
                     }
-                    worst.unwrap_or(CheckOutcome {
-                        check_name: "min_clearance".to_string(),
-                        status: CheckStatus::Pass,
-                        margin: min.as_mm_f64(),
-                        unit: "mm".to_string(),
-                        region: None,
-                        culprits: vec![],
-                        culprit_spans: vec![],
-                        failing_tris: vec![],
-                        message: "fewer than 2 assembly solids".to_string(),
-                        help: None,
-                    })
                 }
             };
             outcomes.push(outcome);
