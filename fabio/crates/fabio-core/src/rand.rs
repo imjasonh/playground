@@ -60,12 +60,12 @@ impl ChoiceTape {
     }
 
     pub fn in_pure_scope(&self) -> Option<&str> {
-        // Innermost scope wins: a random_part inside a pure part is forbidden too,
-        // so check if any enclosing scope is pure without an inner random scope.
-        match self.scope_stack.last() {
-            Some(ScopeKind::Pure(name)) => Some(name.as_str()),
-            _ => None,
-        }
+        // Any enclosing pure part forbids stochastic choices, even if nested
+        // inside an inner `random_part`.
+        self.scope_stack.iter().find_map(|s| match s {
+            ScopeKind::Pure(name) => Some(name.as_str()),
+            ScopeKind::Random(_) => None,
+        })
     }
 
     pub fn current_scope_path(&self) -> String {

@@ -111,4 +111,36 @@ mod tests {
         });
         assert!(part_cache_len() > before);
     }
+
+    #[test]
+    #[should_panic(expected = "inside pure part")]
+    fn random_part_nested_inside_pure_part_still_panics() {
+        let _ = BuildOutput::eval(vec![], || {
+            let s = part("outer_pure", 42u64, || {
+                random_part("inner_random", || {
+                    let n = rand::int("n", 1..=3);
+                    cuboid((n * 10).mm(), 10.mm(), 10.mm())
+                })
+            });
+            BuildOutput::from_plate(Plate::new().place(s, OnBed))
+        });
+    }
+
+    #[test]
+    fn slot_through_is_symmetric_across_target_thickness() {
+        let _ = BuildOutput::eval(vec![], || {
+            let panel = cuboid(40.mm(), 6.mm(), 20.mm());
+            let cell = panel.face(FaceDir::Front).inset(4.mm()).grid(1, 1, 2.mm())[0];
+            let slot = cell.slot_through(panel);
+            let pb = panel.bounds();
+            let sb = slot.bounds();
+            let front_overhang = pb.min[1] - sb.min[1];
+            let back_overhang = sb.max[1] - pb.max[1];
+            assert!(
+                (front_overhang - back_overhang).abs() < 1e-3,
+                "expected symmetric slot_through overhang, got front={front_overhang:.3} back={back_overhang:.3}"
+            );
+            BuildOutput::from_plate(Plate::new().place(panel, OnBed))
+        });
+    }
 }
