@@ -1,0 +1,11 @@
+{
+  "name": "fabio-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser-based fabio Rust editor with live syntax/error highlighting, LSP-style hover/completion, three.js 3D validation, random seed flipping, parallel N-up 3D comparison, and contact sheet export",
+  "scripts": {
+    "test": "node --test",
+    "start": "npx serve ."
+  }
+}
