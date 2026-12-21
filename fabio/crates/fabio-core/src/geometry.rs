@@ -286,6 +286,10 @@ pub fn part<K: Hash>(name: &str, args: K, f: impl FnOnce() -> Solid) -> Solid {
                 ctx.provenance
                     .register_original(m.original_id(), site, aabb);
             }
+            for (check_name, reason) in ctx.active_suppressions.clone() {
+                ctx.provenance
+                    .record_suppression(&check_name, &reason, site);
+            }
             let id = NodeId(ctx.nodes.len() as u32);
             ctx.nodes.push(SceneNode {
                 manifold: m,
@@ -721,7 +725,7 @@ impl FaceCell {
         } else {
             self.height
         };
-        let offset_along_n = -0.5 * (depth - pad);
+        let offset_along_n = -0.5 * (depth - 2.0 * pad);
         let cx = self.center[0] + offset_along_n * self.normal[0];
         let cy = self.center[1] + offset_along_n * self.normal[1];
         let cz = self.center[2] + offset_along_n * self.normal[2];
