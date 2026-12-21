@@ -174,18 +174,70 @@ def run_suite():
     return 0 if passed == len(results) else 1
 
 
+def run_severity_suite():
+    os.makedirs("/tmp/scad_sev_test", exist_ok=True)
+    jobs = []
+    for sev in [0.0, 0.5, 1.0]:
+        tag_s = f"sev{int(round(sev * 100)):03d}"
+        jobs.append((f"large_L_{tag_s}",   "large_L_ruin",          "flat_pack", 42, sev, 2, 220.0))
+        jobs.append((f"angled_{tag_s}",    "angled_center_ruin",    "flat_pack", 42, sev, 2, 220.0))
+        jobs.append((f"medium_{tag_s}",    "medium_corner_ruin",    "flat_pack", 42, sev, 1, 220.0))
+        jobs.append((f"long_{tag_s}",      "long_wall_strip",       "flat_pack", 42, sev, 1, 220.0))
+        jobs.append((f"barricade_{tag_s}", "short_light_barricade", "flat_pack", 42, sev, 1, 220.0))
+
+    def worker(j):
+        tag, piece, layout, seed, sev, exp_parts, max_bed = j
+        stl = f"/tmp/scad_sev_test/{tag}.stl"
+        t0 = time.time()
+        subprocess.run([
+            "openscad", "-o", stl,
+            "-D", f'PIECE_TYPE="{piece}"',
+            "-D", f'PRINT_LAYOUT="{layout}"',
+            "-D", f"SEED={seed}",
+            "-D", f"RUIN_SEVERITY={sev}",
+            "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
+            "terrain_generator.scad",
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed)
+        res["tag"] = tag
+        res["dt"] = time.time() - t0
+        return res
+
+    t_all = time.time()
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(worker, jobs))
+
+    passed = 0
+    for r in results:
+        if r["ok"]:
+            passed += 1
+        status = "PASS" if r["ok"] else "FAIL"
+        extra = f" | ISSUES={r['issues']}" if r["issues"] else ""
+        print(f"{status} | {r['tag']:18s} | parts={r['parts']} float={len(r['floating'])} hang={r['hanging_tips']:2d} "
+              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | oh={r['oh_pct']:4.2f}% ({r['dt']:.1f}s){extra}")
+        for c in r["floating"][:3]:
+            sz = c["size"]
+            print(f"       FLOATING: tris={c['tris']} z=[{c['bmin'][2]:.2f},{c['bmax'][2]:.2f}] size={sz[0]:.2f}x{sz[1]:.2f}x{sz[2]:.2f} at=({c['bmin'][0]:.1f},{c['bmin'][1]:.1f})")
+
+    print(f"\nSeverity suite result: {passed}/{len(results)} passed with ZERO floating islands in {time.time() - t_all:.1f}s")
+    return 0 if passed == len(results) else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description="Validate STL meshes for watertightness and zero floating islands")
     ap.add_argument("stl", nargs="?", help="Path to STL file to validate")
     ap.add_argument("--expected-parts", type=int, default=1)
     ap.add_argument("--max-bed", type=float, default=220.0)
     ap.add_argument("--suite", action="store_true", help="Run 20-model OpenSCAD validation suite across all 5 archetypes")
+    ap.add_argument("--severity-suite", action="store_true", help="Run 15-model OpenSCAD sweep across RUIN_SEVERITY 0.0, 0.5, 1.0")
     args = ap.parse_args()
 
     if args.suite:
         sys.exit(run_suite())
+    if args.severity_suite:
+        sys.exit(run_severity_suite())
     if not args.stl:
-        ap.error("Provide an STL path or pass --suite")
+        ap.error("Provide an STL path or pass --suite / --severity-suite")
     r = validate_stl(args.stl, expected_parts=args.expected_parts, max_bed=args.max_bed)
     print(r)
     sys.exit(0 if r["ok"] else 1)

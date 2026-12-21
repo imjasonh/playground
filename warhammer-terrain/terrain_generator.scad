@@ -41,7 +41,7 @@ SEED = 42; // [1:1:9999]
 // Lock a specific Imperial architectural order, or "auto" to randomize per SEED
 STYLE_OVERRIDE = "auto"; // [auto, cathedral, shrine, bastion, cloister]
 
-// Controls fracture amplitude (0.0 = cleaner architecture, 1.0 = heavy battle damage)
+// Controls devastation: 0.0 = mostly intact building, 0.5 = battle-damaged ruin, 1.0 = shattered shell (barely standing!)
 RUIN_SEVERITY = 0.50; // [0.0:0.05:1.0]
 
 // Seal ground-floor windows for 11th Ed tournament Solid LoS (false = realistic open Gothic windows)
@@ -142,7 +142,30 @@ function compute_bay_edges(x0, x_end, seed_off) =
 //   4 = shrine_reliquary    (open Gothic window with silhouetted Imperial Cross)
 //   5 = collapsed_crater    (low blown-out vehicle breach doorway)
 function resolve_bay_role(idx, bw, is_breach, order, seed_off) =
-    let(r = h01(idx * 17.3 + 5.1, seed_off + 91))
+    let(
+        r = h01(idx * 17.3 + 5.1, seed_off + 91),
+        sev = max(0.0, min(1.0, RUIN_SEVERITY))
+    )
+    // Near-zero severity: pure intact Imperial architecture (no blown-out craters or improvised barricades!)
+    (sev <= 0.12) ? (
+        is_breach ? ((order == 2) ? 3 : 0) :
+        (bw < 34.0 && r < 0.60) ? 2 :
+        (order == 2) ? ((r < 0.48) ? 3 : (r < 0.78) ? 2 : 0) :
+        (order == 1) ? ((r < 0.52) ? 0 : (r < 0.86) ? 4 : 2) :
+        (order == 3) ? ((r < 0.62) ? 0 : (r < 0.88) ? 4 : 3) :
+                       ((r < 0.56) ? 0 : (r < 0.76) ? 2 : (r < 0.90) ? 4 : 3)
+    ) :
+    // High severity (>=0.75): heavy artillery breaches & improvised barricades dominate!
+    (sev >= 0.75) ? (
+        is_breach ? ((r < 0.82) ? 5 : 1) :
+        (r < 0.30 * ((sev - 0.5) * 2.0)) ? 5 :
+        (r < 0.58) ? 1 :
+        (bw < 34.0 && r < 0.76) ? 2 :
+        (order == 2) ? ((r < 0.78) ? 3 : 0) :
+        (order == 1) ? ((r < 0.80) ? 4 : 0) :
+                       0
+    ) :
+    // Mid severity (default ~0.5): balanced battle-damaged mix
     is_breach ? ((r < 0.58) ? 5 : 1) :
     (bw < 34.0 && r < 0.65) ? 2 :
     (order == 2) ? ((r < 0.36) ? 3 : (r < 0.62) ? 2 : (r < 0.84) ? 1 : 0) :
@@ -208,13 +231,20 @@ module build_large_L_ruin() {
     //   3: Both Wings Soaring Cathedral Basilica (open upper Gothic windows on BOTH wings!)
     //   4: Crenellated Fortress Keep (low-mid castellated battlements on both wings + towering Belfry Corner Spire!)
     //   5: Twin-Bastion Artillery Saddle (tall corner + huge blasted mid-wing crater + tall end-spire!)
-    h_corner =
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
+    h_corner_mid =
         (macro == 0) ? min(158, CORNER_H + 6)  :
         (macro == 1) ? 100                     :
         (macro == 2) ? min(156, CORNER_H + 4)  :
         (macro == 3) ? min(162, CORNER_H + 10) :
         (macro == 4) ? min(164, CORNER_H + 12) :
                        min(158, CORNER_H + 6);
+    h_corner_intact = min(164, CORNER_H + 10);
+    h_corner = (sev <= 0.5)
+        ? h_corner_intact + (h_corner_mid - h_corner_intact) * (sev / 0.5)
+        : max(FLOOR_Z + 18.0, h_corner_mid - 32.0 * ((sev - 0.5) / 0.5));
+    // At low severity, keep intact corner turret even on macro==1!
+    eff_corner_style = (sev <= 0.18 && corner_style == 3) ? 0 : corner_style;
 
     h_ceil_a =
         (macro == 0) ? min(164, CORNER_H + 12) :
@@ -236,13 +266,18 @@ module build_large_L_ruin() {
     //   0=tapering, 1=blasted-corner mid-tower, 2=intact gallery, 3=shattered fangs, 4=twin saddle, 5=pitched cathedral gable!
     mode_a = (macro == 0) ? 5 : (macro == 1) ? 1 : (macro == 2) ? 3 : (macro == 3) ? 2 : (macro == 4) ? 6 : 4;
     mode_b = (macro == 0) ? 3 : (macro == 1) ? 0 : (macro == 2) ? 5 : (macro == 3) ? 2 : (macro == 4) ? 6 : 3;
-    breach_a = (macro == 2 || macro == 4) ? 142 : (macro == 3) ? 162 : 152;
+    breach_a_mid = (macro == 2 || macro == 4) ? 142 : (macro == 3) ? 162 : 152;
+    breach_a = (sev <= 0.5)
+        ? breach_a_mid + (L_A - 28 - breach_a_mid) * (1.0 - sev / 0.5)
+        : max(deck_a + 6.0, breach_a_mid - 14.0 * ((sev - 0.5) / 0.5));
+    // Keep deck locking pockets (z<=85.4) 100% enclosed even at RUIN_SEVERITY=1.0 (prot_h >= FLOOR_Z + 8.5 = 90.5)
+    prot_h_eff = (sev <= 0.5) ? (FLOOR_Z + 12.0) : max(FLOOR_Z + 8.5, (FLOOR_Z + 12.0) - 3.5 * ((sev - 0.5) / 0.5));
 
     if (PRINT_PART == "all" || PRINT_PART == "walls_only") {
         union() {
             gothic_wall_segment(
-                len_x = L_A, h_start = h_corner, h_ceil = h_ceil_a, h_end = 22,
-                prot_x = deck_a + 4, prot_h = FLOOR_Z + 12,
+                len_x = L_A, h_start = h_corner, h_ceil = h_ceil_a, h_end = (sev <= 0.12 ? 42 : 20),
+                prot_x = deck_a + 4, prot_h = prot_h_eff,
                 breach_x = breach_a, has_deck = true, deck_len = deck_a,
                 tab_xs = tabs_a, pocket_slide = pocket_slide,
                 order = order, profile_mode = mode_a,
@@ -251,15 +286,15 @@ module build_large_L_ruin() {
             );
             rotate([0, 0, 90]) mirror([0, 1, 0])
                 gothic_wall_segment(
-                    len_x = L_B, h_start = h_corner, h_ceil = h_ceil_b, h_end = FLOOR_Z + 12,
-                    prot_x = deck_b + 4, prot_h = FLOOR_Z + 12,
+                    len_x = L_B, h_start = h_corner, h_ceil = h_ceil_b, h_end = prot_h_eff,
+                    prot_x = deck_b + 4, prot_h = prot_h_eff,
                     breach_x = L_B + 10, has_deck = true, deck_len = deck_b,
                     tab_xs = tabs_b, pocket_slide = pocket_slide,
                     order = order, profile_mode = mode_b,
                     crenellated = cren_b, has_pipes = false,
                     seed_off = SEED + 53
                 );
-            corner_pier_90(h_corner, order = order, style = corner_style, seed_off = SEED + 7);
+            corner_pier_90(h_corner, order = order, style = eff_corner_style, seed_off = SEED + 7);
         }
     }
 
@@ -278,18 +313,22 @@ module large_L_deck(deck_a, deck_b, tabs_a, tabs_b, tol, deck_style=0) {
     inner_min = (PRINT_LAYOUT == "flat_pack") ? (WALL_T + tol) : (WALL_T - 0.8);
     d_outer = WALL_T + DECK_DEPTH;
     chamf = 12 + round(h01(41, SEED) * 16);
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
     union() {
         deck_plate_from_2d(SEED + 91, wall_angle = 90, inner_min = inner_min, deck_style = deck_style) {
             jagged_L_deck_2d(inner_min, d_outer, deck_a, deck_b, chamf, SEED + 101);
         }
-        // Exposed structural steel girder stubs anchored 16mm deep inside the lower raw ferrocrete slab
-        for (gy = [inner_min + 15, inner_min + 36, inner_min + 54]) {
-            translate([deck_a - 15.5, gy - 1.9, 0])
-                cube([18.5, 3.8, FLOOR_T - 1.5]);
-        }
-        for (gx = [inner_min + 16, inner_min + 42]) {
-            translate([gx - 1.9, deck_b - 15.5, 0])
-                cube([3.8, 18.5, FLOOR_T - 1.5]);
+        // Exposed broken steel girder stubs only appear when battle-damaged (absent on intact RUIN_SEVERITY<=0.15!)
+        if (sev > 0.15) {
+            g_ext = 17.0 + 3.2 * sev;
+            for (gy = [inner_min + 15, inner_min + 36, inner_min + 54]) {
+                translate([deck_a - 16.5, gy - 1.9, 0])
+                    cube([g_ext, 3.8, FLOOR_T - 1.5]);
+            }
+            for (gx = [inner_min + 16, inner_min + 42]) {
+                translate([gx - 1.9, deck_b - 16.5, 0])
+                    cube([3.8, g_ext, FLOOR_T - 1.5]);
+            }
         }
         if (PRINT_LAYOUT == "flat_pack") {
             for (tx = tabs_a) {
@@ -327,26 +366,36 @@ module build_angled_center_ruin() {
     tol = (PRINT_LAYOUT == "flat_pack") ? FIT_TOL : 0;
     pocket_slide = (PRINT_LAYOUT == "flat_pack") ? 2.6 : 0;
 
-    h_corner =
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
+    h_corner_mid =
         (macro == 0) ? min(158, CORNER_H + 6)  :
         (macro == 1) ? 100                     :
         (macro == 2) ? min(156, CORNER_H + 4)  :
         (macro == 3) ? min(162, CORNER_H + 10) :
         (macro == 4) ? min(164, CORNER_H + 12) :
                        min(156, CORNER_H + 4);
+    h_corner_intact = min(162, CORNER_H + 10);
+    h_corner = (sev <= 0.5)
+        ? h_corner_intact + (h_corner_mid - h_corner_intact) * (sev / 0.5)
+        : max(FLOOR_Z + 18.0, h_corner_mid - 32.0 * ((sev - 0.5) / 0.5));
+    eff_corner_style = (sev <= 0.18 && corner_style == 3) ? 0 : corner_style;
 
     h_ceil_1 = (macro == 0 || macro == 1 || macro == 3) ? min(162, CORNER_H + 10) : (macro == 4) ? 114 : 126;
     h_ceil_2 = (macro == 2 || macro == 3 || macro == 5) ? min(162, CORNER_H + 10) : (macro == 4) ? 114 : 122;
 
     mode_1 = (macro == 0) ? 5 : (macro == 1) ? 1 : (macro == 2) ? 3 : (macro == 3) ? 2 : (macro == 4) ? 6 : 4;
     mode_2 = (macro == 0) ? 3 : (macro == 1) ? 0 : (macro == 2) ? 5 : (macro == 3) ? 2 : (macro == 4) ? 6 : 0;
-    breach_2 = (macro == 3) ? 106 : (macro == 4) ? 92 : 98;
+    breach_2_mid = (macro == 3) ? 106 : (macro == 4) ? 92 : 98;
+    breach_2 = (sev <= 0.5)
+        ? breach_2_mid + (L_2 - 22 - breach_2_mid) * (1.0 - sev / 0.5)
+        : max(deck_2 + 6.0, breach_2_mid - 10.0 * ((sev - 0.5) / 0.5));
+    prot_h_eff = (sev <= 0.5) ? (FLOOR_Z + 12.0) : max(FLOOR_Z + 8.5, (FLOOR_Z + 12.0) - 3.5 * ((sev - 0.5) / 0.5));
 
     if (PRINT_PART == "all" || PRINT_PART == "walls_only") {
         union() {
             gothic_wall_segment(
-                len_x = L_1, h_start = h_corner, h_ceil = h_ceil_1, h_end = FLOOR_Z + 12,
-                prot_x = deck_1 + 4, prot_h = FLOOR_Z + 12,
+                len_x = L_1, h_start = h_corner, h_ceil = h_ceil_1, h_end = prot_h_eff,
+                prot_x = deck_1 + 4, prot_h = prot_h_eff,
                 breach_x = L_1 + 10, has_deck = true, deck_len = deck_1,
                 tab_xs = tabs_1, pocket_slide = pocket_slide,
                 order = order, profile_mode = mode_1,
@@ -355,15 +404,15 @@ module build_angled_center_ruin() {
             );
             rotate([0, 0, ANG]) mirror([0, 1, 0])
                 gothic_wall_segment(
-                    len_x = L_2, h_start = h_corner, h_ceil = h_ceil_2, h_end = 22,
-                    prot_x = deck_2 + 4, prot_h = FLOOR_Z + 12,
+                    len_x = L_2, h_start = h_corner, h_ceil = h_ceil_2, h_end = (sev <= 0.12 ? 42 : 20),
+                    prot_x = deck_2 + 4, prot_h = prot_h_eff,
                     breach_x = breach_2, has_deck = true, deck_len = deck_2,
                     tab_xs = tabs_2, pocket_slide = pocket_slide,
                     order = order, profile_mode = mode_2,
                     crenellated = cren_2, has_pipes = false,
                     seed_off = SEED + 257
                 );
-            corner_pier_angled(h_corner, order = order, style = corner_style, seed_off = SEED + 211);
+            corner_pier_angled(h_corner, order = order, style = eff_corner_style, seed_off = SEED + 211);
         }
     }
 
@@ -381,6 +430,7 @@ module build_angled_center_ruin() {
 module angled_center_deck(ang, deck_1, deck_2, tabs_1, tabs_2, tol, deck_style=0) {
     inner_min = (PRINT_LAYOUT == "flat_pack") ? (WALL_T + tol) : (WALL_T - 0.8);
     d_outer = WALL_T + DECK_DEPTH;
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
     union() {
         deck_plate_from_2d(SEED + 291, wall_angle = ang, inner_min = inner_min, deck_style = deck_style) {
             intersection() {
@@ -394,21 +444,26 @@ module angled_center_deck(ang, deck_1, deck_2, tabs_1, tabs_2, tol, deck_style=0
                             translate([-40, 0]) square([deck_2 + 40, d_outer]);
                         circle(r = d_outer, $fn = 16);
                     }
-                    jagged_deck_trim_2d(deck_1, inner_min, d_outer, SEED + 293);
-                    rotate([0, 0, ang]) mirror([0, 1, 0])
-                        jagged_deck_trim_2d(deck_2, inner_min, d_outer, SEED + 299);
+                    if (sev > 0.06) {
+                        jagged_deck_trim_2d(deck_1, inner_min, d_outer, SEED + 293);
+                        rotate([0, 0, ang]) mirror([0, 1, 0])
+                            jagged_deck_trim_2d(deck_2, inner_min, d_outer, SEED + 299);
+                    }
                 }
             }
         }
-        // Exposed structural steel girder stubs protruding cleanly from the torn concrete slab ends
-        for (gy = [inner_min + 16, inner_min + 44]) {
-            translate([deck_1 - 15.5, gy - 1.9, 0])
-                cube([18.5, 3.8, FLOOR_T - 1.5]);
-        }
-        rotate([0, 0, ang]) mirror([0, 1, 0]) {
+        // Exposed broken steel girder stubs only appear when battle-damaged
+        if (sev > 0.15) {
+            g_ext = 17.0 + 3.2 * sev;
             for (gy = [inner_min + 16, inner_min + 44]) {
-                translate([deck_2 - 15.5, gy - 1.9, 0])
-                    cube([18.5, 3.8, FLOOR_T - 1.5]);
+                translate([deck_1 - 16.5, gy - 1.9, 0])
+                    cube([g_ext, 3.8, FLOOR_T - 1.5]);
+            }
+            rotate([0, 0, ang]) mirror([0, 1, 0]) {
+                for (gy = [inner_min + 16, inner_min + 44]) {
+                    translate([deck_2 - 16.5, gy - 1.9, 0])
+                        cube([g_ext, 3.8, FLOOR_T - 1.5]);
+                }
             }
         }
         if (PRINT_LAYOUT == "flat_pack") {
@@ -438,28 +493,33 @@ module build_medium_corner_ruin() {
         corner_style = (macro == 1) ? 3 : (macro == 4) ? 2 : pick_int(37, 3, SEED);
         has_pipes = (order == 2) || (pick_int(41, 3, SEED) == 0);
         cren = (macro == 4 || (order == 2 && pick_int(45, 2, SEED) == 0));
+        sev = max(0.0, min(1.0, RUIN_SEVERITY));
 
         L_A = 112 + round(h01(53, SEED) * 16);
         L_B = 66 + round(h01(59, SEED) * 12);
 
-        // 6 distinct medium-corner profiles:
-        //   0: Tall corner watchtower (124mm), steep tapering Wing A, medium Wing B
-        //   1: Blasted low corner (82mm), soaring mid-wing gable spire (124mm)
-        //   2: Pitched Cathedral Gable on Wing B + low shattered Wing A spur
-        //   3: High Fortress L-wall (112mm) with late sheer cliff drop (breach=92)
-        //   4: Crenellated Fortress Keep (98mm battlement walls + tall 128mm Belfry Corner Spire!)
-        //   5: Jagged Shattered Fangs (deep concave blast notch right off corner!)
-        h_corner = (macro == 0) ? 124 : (macro == 1) ? 82  : (macro == 2) ? 106 : (macro == 3) ? 112 : (macro == 4) ? 128 : 122;
-        h_ceil_a = (macro == 1) ? 124 : (macro == 4) ? 100 : h_corner;
-        h_ceil_b = (macro == 2) ? 126 : (macro == 4) ? 100 : (macro == 1) ? 112 : h_corner;
-        breach_a = (macro == 0 || macro == 2) ? 72 : (macro == 3) ? 92 : 80;
+        // 6 distinct medium-corner profiles, scaling from intact bastion (sev=0) to barely-standing shell (sev=1):
+        h_corner_mid = (macro == 0) ? 124 : (macro == 1) ? 82  : (macro == 2) ? 106 : (macro == 3) ? 112 : (macro == 4) ? 128 : 122;
+        h_corner = (sev <= 0.5)
+            ? 124 + (h_corner_mid - 124) * (sev / 0.5)
+            : max(84.0, h_corner_mid - 30.0 * ((sev - 0.5) / 0.5));
+        eff_corner_style = (sev <= 0.18 && corner_style == 3) ? 0 : corner_style;
+        h_ceil_a = (macro == 1) ? 124 : (macro == 4) ? 100 : max(h_corner_mid, h_corner);
+        h_ceil_b = (macro == 2) ? 126 : (macro == 4) ? 100 : (macro == 1) ? 112 : max(h_corner_mid, h_corner);
+        breach_a_mid = (macro == 0 || macro == 2) ? 72 : (macro == 3) ? 92 : 80;
+        breach_a = (sev <= 0.5)
+            ? breach_a_mid + (L_A - 18 - breach_a_mid) * (1.0 - sev / 0.5)
+            : max(46.0, breach_a_mid - 26.0 * ((sev - 0.5) / 0.5));
+        // Deckless medium ruin collapses dramatically at high severity while staying >3" Solid at the corner!
+        prot_h_a = (sev <= 0.5) ? 80.0 : (80.0 - 50.0 * ((sev - 0.5) / 0.5));
+        prot_h_b = (sev <= 0.5) ? 78.0 : (78.0 - 44.0 * ((sev - 0.5) / 0.5));
         mode_a   = (macro == 1) ? 1 : (macro == 2) ? 3 : (macro == 3) ? 2 : (macro == 4) ? 6 : (macro == 5) ? 4 : 0;
         mode_b   = (macro == 2) ? 5 : (macro == 3) ? 2 : (macro == 4) ? 6 : (macro == 1) ? 1 : 0;
 
         union() {
             gothic_wall_segment(
-                len_x = L_A, h_start = h_corner, h_ceil = h_ceil_a, h_end = 20,
-                prot_x = 56, prot_h = 80,
+                len_x = L_A, h_start = h_corner, h_ceil = h_ceil_a, h_end = (sev <= 0.12 ? 42 : 20),
+                prot_x = 56, prot_h = prot_h_a,
                 breach_x = breach_a, has_deck = false, deck_len = 0,
                 tab_xs = [], pocket_slide = 0,
                 order = order, profile_mode = mode_a,
@@ -468,15 +528,15 @@ module build_medium_corner_ruin() {
             );
             rotate([0, 0, 90]) mirror([0, 1, 0])
                 gothic_wall_segment(
-                    len_x = L_B, h_start = h_corner, h_ceil = h_ceil_b, h_end = 78,
-                    prot_x = L_B, prot_h = 78,
+                    len_x = L_B, h_start = h_corner, h_ceil = h_ceil_b, h_end = prot_h_b,
+                    prot_x = L_B, prot_h = prot_h_b,
                     breach_x = L_B + 10, has_deck = false, deck_len = 0,
                     tab_xs = [], pocket_slide = 0,
                     order = order, profile_mode = mode_b,
                     crenellated = cren, has_pipes = false,
                     seed_off = SEED + 353
                 );
-            corner_pier_90(h_corner, order = order, style = corner_style, seed_off = SEED + 307);
+            corner_pier_90(h_corner, order = order, style = eff_corner_style, seed_off = SEED + 307);
         }
     }
 }
@@ -1197,27 +1257,30 @@ module wall_vertical_joints_x(len_x, max_h, seed_off, both_sides=true) {
 
 // Sculpted multi-faceted 3D shell-impact craters strictly outside piers (max depth y<=1.1mm so post-cut hardware never traps crater tips!)
 module battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[]) {
-    n_scars = max(4, floor(len_x / 24 * (0.45 + RUIN_SEVERITY)));
-    for (i = [0 : n_scars]) {
-        sx = 16 + h01(i * 4.7, seed_off) * (len_x - 32);
-        sz = 18 + h01(i * 8.3, seed_off + 11) * max(10, max_h - 30);
-        sr = 2.4 + h01(i * 6.1, seed_off + 23) * 3.0 * (0.65 + 0.55 * RUIN_SEVERITY);
-        if (len(pier_xs) == 0 || _dist_to_nearest_pier(sx, pier_xs) > 11.5) {
-            translate([sx, -1.0, sz])
-                rotate([-90, 0, h01(i * 3.3, seed_off) * 360])
-                    cylinder(r1 = sr, r2 = 0.15, h = min(2.1, sr * 0.55 + 0.5), $fn = 5);
-            translate([sx + sr * 0.40, -0.9, sz + sr * 0.24])
-                rotate([-90, 0, h01(i * 5.9, seed_off + 7) * 360])
-                    cylinder(r1 = sr * 0.52, r2 = 0.1, h = min(1.7, sr * 0.40 + 0.45), $fn = 4);
-        }
-        if (both_sides) {
-            sx2 = 16 + h01(i * 5.3, seed_off + 41) * (len_x - 32);
-            sz2 = 18 + h01(i * 9.1, seed_off + 53) * max(10, max_h - 30);
-            sr2 = 2.0 + h01(i * 7.7, seed_off + 67) * 2.4 * (0.65 + 0.55 * RUIN_SEVERITY);
-            if (len(pier_xs) == 0 || _dist_to_nearest_pier(sx2, pier_xs) > 11.5) {
-                translate([sx2, WALL_T + 1.0, sz2])
-                    rotate([90, 0, h01(i * 6.7, seed_off + 19) * 360])
-                        cylinder(r1 = sr2, r2 = 0.15, h = min(2.1, sr2 * 0.55 + 0.5), $fn = 5);
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
+    if (sev > 0.08) {
+        n_scars = max(2, floor(len_x / 20 * (0.20 + 1.85 * sev * sev)));
+        for (i = [0 : n_scars]) {
+            sx = 16 + h01(i * 4.7, seed_off) * (len_x - 32);
+            sz = 18 + h01(i * 8.3, seed_off + 11) * max(10, max_h - 30);
+            sr = (1.8 + h01(i * 6.1, seed_off + 23) * 3.8) * (0.45 + 0.75 * sev);
+            if (len(pier_xs) == 0 || _dist_to_nearest_pier(sx, pier_xs) > 11.5) {
+                translate([sx, -1.0, sz])
+                    rotate([-90, 0, h01(i * 3.3, seed_off) * 360])
+                        cylinder(r1 = sr, r2 = 0.15, h = min(2.1, sr * 0.52 + 0.5), $fn = 5);
+                translate([sx + sr * 0.40, -0.9, sz + sr * 0.24])
+                    rotate([-90, 0, h01(i * 5.9, seed_off + 7) * 360])
+                        cylinder(r1 = sr * 0.52, r2 = 0.1, h = min(1.7, sr * 0.38 + 0.45), $fn = 4);
+            }
+            if (both_sides) {
+                sx2 = 16 + h01(i * 5.3, seed_off + 41) * (len_x - 32);
+                sz2 = 18 + h01(i * 9.1, seed_off + 53) * max(10, max_h - 30);
+                sr2 = (1.6 + h01(i * 7.7, seed_off + 67) * 3.0) * (0.45 + 0.75 * sev);
+                if (len(pier_xs) == 0 || _dist_to_nearest_pier(sx2, pier_xs) > 11.5) {
+                    translate([sx2, WALL_T + 1.0, sz2])
+                        rotate([90, 0, h01(i * 6.7, seed_off + 19) * 360])
+                            cylinder(r1 = sr2, r2 = 0.15, h = min(2.1, sr2 * 0.52 + 0.5), $fn = 5);
+                }
             }
         }
     }
@@ -2093,13 +2156,15 @@ module corner_pier_90(h, order=0, style=0, seed_off=42) {
                             linear_extrude(height = 7.0)
                                 gothic_arch_2d(4.4, 30.0, 10.0);
         }
-        // Fractured jagged crown bevel (skip on intact pointed belfry spire style 2!)
-        if (style != 2) {
-            translate([-10, -10, h - 5.0 - h01(1, seed_off) * 9.5])
+        // Fractured jagged crown bevel (absent on intact buildings RUIN_SEVERITY<=0.12 & intact belfry spires; deep shear at 1.0!)
+        if (style != 2 && RUIN_SEVERITY > 0.12) {
+            sev = max(0.0, min(1.0, RUIN_SEVERITY));
+            bevel_drop = (3.0 + h01(1, seed_off) * 7.0) * (0.4 + 1.45 * sev);
+            translate([-10, -10, h - bevel_drop])
                 rotate([0, 0, -45 + (h01(3, seed_off) - 0.5) * 30])
-                    rotate([36, 0, 0])
+                    rotate([32 + 12 * sev, 0, 0])
                         translate([-12, -12, 0])
-                            cube([24, 24, 24]);
+                            cube([24, 24, 30]);
         }
     }
 }
@@ -2147,12 +2212,14 @@ module corner_pier_angled(h, order=0, style=0, seed_off=211) {
                             linear_extrude(height = 2.8)
                                 gothic_arch_2d(4.4, 30.0, 10.0);
         }
-        if (style != 2) {
-            translate([-2.5, -4.33, h - 5.0 - h01(2, seed_off) * 9.5])
+        if (style != 2 && RUIN_SEVERITY > 0.12) {
+            sev = max(0.0, min(1.0, RUIN_SEVERITY));
+            bevel_drop = (3.0 + h01(2, seed_off) * 7.0) * (0.4 + 1.45 * sev);
+            translate([-2.5, -4.33, h - bevel_drop])
                 rotate([0, 0, -30 + (h01(5, seed_off) - 0.5) * 30])
-                    rotate([36, 0, 0])
+                    rotate([32 + 12 * sev, 0, 0])
                         translate([-12, -12, 0])
-                            cube([24, 24, 24]);
+                            cube([24, 24, 30]);
         }
     }
 }
@@ -2161,48 +2228,60 @@ module corner_pier_angled(h, order=0, style=0, seed_off=211) {
 // CLUSTERED FUSED MASONRY RUBBLE + SHATTERED COLUMN DRUMS (ZERO DETACHED PIECES)
 // =================================================================================
 
-module fused_rubble_clusters(len_x, x_min, seed_off, max_out=8.5, max_h=12.5) {
-    step = 26.0;
-    n = floor((len_x - x_min - 12) / step);
-    for (i = [0 : n]) {
-        if (h01(i * 4.9 + 2.1, seed_off + 3) > 0.22) {
-            cx = x_min + 14 + i * step + (h01(i * 3.1, seed_off) - 0.5) * 8;
-            if (cx > x_min + 4 && cx < len_x - 10) {
-                mw = 11.0 + h01(i * 5.3, seed_off + 7) * 10.0;
-                md = 4.2 + h01(i * 6.7, seed_off + 13) * (max_out - 4.2);
-                mh = min(max_h, 5.2 + h01(i * 7.9, seed_off + 19) * 7.5 * (0.45 + 0.55 * RUIN_SEVERITY));
+module fused_rubble_clusters(len_x, x_min, seed_off, max_out=8.5, max_h=11.0) {
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
+    if (sev > 0.06) {
+        step = 26.0;
+        n = floor((len_x - x_min - 12) / step);
+        for (i = [0 : n]) {
+            if (h01(i * 4.9 + 2.1, seed_off + 3) > (0.68 - 0.58 * sev)) {
+                cx = x_min + 14 + i * step + (h01(i * 3.1, seed_off) - 0.5) * 8;
+                if (cx > x_min + 4 && cx < len_x - 10) {
+                    mw = (9.0 + h01(i * 5.3, seed_off + 7) * 11.0) * (0.55 + 0.55 * sev);
+                    md = 3.2 + h01(i * 6.7, seed_off + 13) * (max_out - 3.2) * (0.45 + 0.65 * sev);
+                    mh = min(min(max_h, 11.0), (3.5 + h01(i * 7.9, seed_off + 19) * 7.2) * (0.40 + 0.72 * sev));
 
-                hull() {
-                    translate([cx - mw*0.50, 0.8, 0]) cube([mw, 1.0, 0.8]);
-                    translate([cx - mw*0.32, 0.8, 0]) cube([mw*0.64, 1.0, mh * 0.58]);
-                    translate([cx - mw*0.44, -md*0.82, 0]) cube([mw*0.88, md*0.82 + 1.0, 0.8]);
-                }
-
-                // Occasional fallen octagonal Gothic column drum half-buried in the rubble pile!
-                if (h01(i * 8.7 + 1.1, seed_off + 77) > 0.68) {
-                    intersection() {
-                        translate([cx, -md * 0.35, 2.2])
-                            rotate([8, 72, (h01(i, seed_off + 83) - 0.5) * 70])
-                                cylinder(r = 3.2, h = 8.5, center = true, $fn = 8);
-                        translate([cx - 12, -14, 0]) cube([24, 16, 18]);
+                    hull() {
+                        translate([cx - mw*0.50, -0.8, 0]) cube([mw, 2.4, 0.8]);
+                        translate([cx - mw*0.32, -0.8, 0]) cube([mw*0.64, 2.4, mh * 0.72]);
+                        translate([cx - mw*0.44, -md*0.84, 0]) cube([mw*0.88, md*0.84 + 1.6, 0.8]);
                     }
-                }
 
-                for (b = [0 : 5]) {
-                    frac = b / 5.0;
-                    bx = cx + (h01(i * 11 + b * 3.7, seed_off + 29) - 0.5) * mw * 0.68;
-                    by = -0.6 - h01(i * 13 + b * 4.1, seed_off + 37) * (md * (0.28 + 0.36 * frac));
-                    bsx = 4.4 + h01(i * 17 + b * 5.1, seed_off + 43) * 4.4;
-                    bsy = 3.4 + h01(i * 19 + b * 6.1, seed_off + 47) * 3.0;
-                    bsz = (1.0 - 0.40 * frac) * (3.4 + h01(i * 23 + b * 7.1, seed_off + 53) * (mh * 0.65));
-                    rot_z = (h01(i * 29 + b * 8.3, seed_off + 59) - 0.5) * 75;
-                    tilt_x = (h01(i * 31 + b * 9.7, seed_off + 61) - 0.5) * 26;
-                    tilt_y = (h01(i * 37 + b * 11.3, seed_off + 67) - 0.5) * 20;
-                    intersection() {
-                        translate([bx, by, bsz * 0.42])
-                            rotate([tilt_x, tilt_y, rot_z])
-                                cube([bsx, bsy, bsz * 1.4], center = true);
-                        translate([bx - 12, by - 12, 0]) cube([24, 24, 24]);
+                    // Fallen octagonal column drum grounded flat to Z=0
+                    if (sev > 0.35 && h01(i * 8.7 + 1.1, seed_off + 77) > (0.85 - 0.45 * sev)) {
+                        rot_d = (h01(i, seed_off + 83) - 0.5) * 70;
+                        hull() {
+                            translate([cx, -md * 0.44, 0.3])
+                                rotate([0, 0, rot_d])
+                                    cube([8.0, 4.6, 0.6], center = true);
+                            intersection() {
+                                translate([cx, -md * 0.44, 2.2])
+                                    rotate([0, 82, rot_d])
+                                        cylinder(r = 2.8, h = 8.2, center = true, $fn = 8);
+                                translate([cx - 12, -14, 0]) cube([24, 15, mh]);
+                            }
+                        }
+                    }
+
+                    n_b = floor(2 + 5 * sev);
+                    for (b = [0 : n_b - 1]) {
+                        frac = b / max(1, n_b - 1);
+                        bx = cx + (h01(i * 11 + b * 3.7, seed_off + 29) - 0.5) * mw * 0.66;
+                        by = -1.8 - h01(i * 13 + b * 4.1, seed_off + 37) * (md * (0.20 + 0.38 * frac));
+                        bsx = 3.8 + h01(i * 17 + b * 5.1, seed_off + 43) * 3.8;
+                        bsy = 2.8 + h01(i * 19 + b * 6.1, seed_off + 47) * 2.6;
+                        bsz = min(mh - 0.4, (1.0 - 0.36 * frac) * (2.8 + h01(i * 23 + b * 7.1, seed_off + 53) * (mh * 0.68)));
+                        rot_z = (h01(i * 29 + b * 8.3, seed_off + 59) - 0.5) * 75;
+                        tx = (h01(i * 31 + b * 9.7, seed_off + 61) - 0.5) * 1.2;
+                        ty = (h01(i * 37 + b * 11.3, seed_off + 67) - 0.5) * 0.9;
+                        hull() {
+                            translate([bx, by, 0.25])
+                                rotate([0, 0, rot_z])
+                                    cube([bsx, bsy, 0.5], center = true);
+                            translate([bx + tx, by + ty, max(1.5, bsz)])
+                                rotate([0, 0, rot_z + 8])
+                                    cube([bsx * 0.70, bsy * 0.68, 0.6], center = true);
+                        }
                     }
                 }
             }
@@ -2214,63 +2293,66 @@ module fused_rubble_clusters(len_x, x_min, seed_off, max_out=8.5, max_h=12.5) {
 // and cracked octagonal Gothic column drums directly beneath the collapse!
 // Strictly capped below z=11.5 (under z=13.0 V-groove) with Z=0-grounded convex stones (ZERO trapped air pockets!).
 module correlated_bay_rubble(bay_edges, heights, h_ceil, len_x, seed_off, max_out=9.5, max_h=11.5) {
-    n_bays = len(bay_edges) - 1;
-    for (i = [0 : n_bays - 1]) {
-        x0 = bay_edges[i];
-        x1 = bay_edges[i + 1];
-        bw = x1 - x0;
-        cx = x0 + bw * (0.34 + h01(i * 4.3, seed_off) * 0.32);
-        bh = height_at_x(heights, len_x, (x0 + x1) / 2.0);
-        collapse_frac = min(1.0, max(0.0, (h_ceil - bh) / max(1.0, h_ceil - 30.0)));
-        intensity = min(1.0, 0.14 + 0.86 * collapse_frac * (0.50 + 0.50 * RUIN_SEVERITY));
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
+    if (sev > 0.06) {
+        n_bays = len(bay_edges) - 1;
+        for (i = [0 : n_bays - 1]) {
+            x0 = bay_edges[i];
+            x1 = bay_edges[i + 1];
+            bw = x1 - x0;
+            cx = x0 + bw * (0.34 + h01(i * 4.3, seed_off) * 0.32);
+            bh = height_at_x(heights, len_x, (x0 + x1) / 2.0);
+            collapse_frac = min(1.0, max(0.0, (h_ceil - bh) / max(1.0, h_ceil - 30.0)));
+            intensity = min(1.0, (0.12 + 0.88 * collapse_frac) * pow(sev, 0.85) * 1.15);
 
-        if (intensity > 0.18 && cx > 12 && cx < len_x - 10) {
-            mw = min(bw * 0.88, 12.0 + 18.0 * intensity);
-            md = min(max_out, 4.0 + (max_out - 4.0) * intensity);
-            mh = min(min(max_h, 11.4), 4.2 + 7.2 * intensity);
+            if (intensity > 0.16 && cx > 12 && cx < len_x - 10) {
+                mw = min(bw * 0.92, 10.0 + 22.0 * intensity);
+                md = min(max_out, 3.6 + (max_out - 3.6) * intensity);
+                mh = min(min(max_h, 11.4), 3.8 + 7.6 * intensity);
 
-            // Solidly embedded talus apron (back inside wall y=1.8, front ridge proud of plinth at y=-1.0)
-            hull() {
-                translate([cx - mw * 0.50, -1.0, 0]) cube([mw, 2.8, 0.8]);
-                translate([cx - mw * 0.34, -1.0, 0]) cube([mw * 0.68, 2.8, mh * 0.78]);
-                translate([cx - mw * 0.44, -md * 0.88, 0]) cube([mw * 0.88, md * 0.88 + 1.8, 0.8]);
-            }
-
-            // Fallen cracked octagonal column drum bedded solidly into talus (grounded to Z=0)
-            if (intensity > 0.46) {
-                rot_d = (h01(i * 6.1, seed_off + 83) - 0.5) * 80;
+                // Solidly embedded talus apron (back inside wall y=1.8, front ridge proud of plinth at y=-1.0)
                 hull() {
-                    translate([cx, -md * 0.46, 0.3])
-                        rotate([0, 0, rot_d])
-                            cube([9.0, 5.2, 0.6], center = true);
-                    intersection() {
-                        translate([cx, -md * 0.46, 2.8])
-                            rotate([0, 82, rot_d])
-                                cylinder(r = 3.2, h = 9.5, center = true, $fn = 8);
-                        translate([cx - 12, -14, 0]) cube([24, 15, mh]);
+                    translate([cx - mw * 0.50, -1.0, 0]) cube([mw, 2.8, 0.8]);
+                    translate([cx - mw * 0.34, -1.0, 0]) cube([mw * 0.68, 2.8, mh * 0.78]);
+                    translate([cx - mw * 0.44, -md * 0.88, 0]) cube([mw * 0.88, md * 0.88 + 1.8, 0.8]);
+                }
+
+                // Fallen cracked octagonal column drum bedded solidly into talus (grounded to Z=0)
+                if (intensity > 0.42) {
+                    rot_d = (h01(i * 6.1, seed_off + 83) - 0.5) * 80;
+                    hull() {
+                        translate([cx, -md * 0.46, 0.3])
+                            rotate([0, 0, rot_d])
+                                cube([9.0, 5.2, 0.6], center = true);
+                        intersection() {
+                            translate([cx, -md * 0.46, 2.8])
+                                rotate([0, 82, rot_d])
+                                    cylinder(r = 3.2, h = 9.5, center = true, $fn = 8);
+                            translate([cx - 12, -14, 0]) cube([24, 15, mh]);
+                        }
                     }
                 }
-            }
 
-            // Convex Z=0-grounded faceted broken stone blocks (zero undercut arches or trapped air bubbles!)
-            n_blk = floor(4 + 5 * intensity);
-            for (b = [0 : n_blk - 1]) {
-                frac = b / max(1, n_blk - 1);
-                bx = cx + (h01(i * 11 + b * 3.7, seed_off + 29) - 0.5) * mw * 0.68;
-                by = -2.2 - h01(i * 13 + b * 4.1, seed_off + 37) * (md * (0.20 + 0.38 * frac));
-                bsx = 4.0 + h01(i * 17 + b * 5.1, seed_off + 43) * 4.0;
-                bsy = 3.0 + h01(i * 19 + b * 6.1, seed_off + 47) * 2.8;
-                bsz = min(mh - 0.5, (1.0 - 0.36 * frac) * (3.2 + h01(i * 23 + b * 7.1, seed_off + 53) * (mh * 0.72)));
-                rot_z = (h01(i * 29 + b * 8.3, seed_off + 59) - 0.5) * 75;
-                tx = (h01(i * 31 + b * 9.7, seed_off + 61) - 0.5) * 1.4;
-                ty = (h01(i * 37 + b * 11.3, seed_off + 67) - 0.5) * 1.0;
-                hull() {
-                    translate([bx, by, 0.25])
-                        rotate([0, 0, rot_z])
-                            cube([bsx, bsy, 0.5], center = true);
-                    translate([bx + tx, by + ty, max(1.6, bsz)])
-                        rotate([0, 0, rot_z + 8])
-                            cube([bsx * 0.70, bsy * 0.68, 0.6], center = true);
+                // Convex Z=0-grounded faceted broken stone blocks (zero undercut arches or trapped air bubbles!)
+                n_blk = floor(3 + 6 * intensity);
+                for (b = [0 : n_blk - 1]) {
+                    frac = b / max(1, n_blk - 1);
+                    bx = cx + (h01(i * 11 + b * 3.7, seed_off + 29) - 0.5) * mw * 0.68;
+                    by = -2.2 - h01(i * 13 + b * 4.1, seed_off + 37) * (md * (0.20 + 0.38 * frac));
+                    bsx = 4.0 + h01(i * 17 + b * 5.1, seed_off + 43) * 4.0;
+                    bsy = 3.0 + h01(i * 19 + b * 6.1, seed_off + 47) * 2.8;
+                    bsz = min(mh - 0.5, (1.0 - 0.36 * frac) * (3.2 + h01(i * 23 + b * 7.1, seed_off + 53) * (mh * 0.72)));
+                    rot_z = (h01(i * 29 + b * 8.3, seed_off + 59) - 0.5) * 75;
+                    tx = (h01(i * 31 + b * 9.7, seed_off + 61) - 0.5) * 1.4;
+                    ty = (h01(i * 37 + b * 11.3, seed_off + 67) - 0.5) * 1.0;
+                    hull() {
+                        translate([bx, by, 0.25])
+                            rotate([0, 0, rot_z])
+                                cube([bsx, bsy, 0.5], center = true);
+                        translate([bx + tx, by + ty, max(1.6, bsz)])
+                            rotate([0, 0, rot_z + 8])
+                                cube([bsx * 0.70, bsy * 0.68, 0.6], center = true);
+                    }
                 }
             }
         }
@@ -2281,15 +2363,20 @@ module correlated_bay_rubble(bay_edges, heights, h_ceil, len_x, seed_off, max_ou
 // SLIDE-IN UPPER DECK BUILDER (MULTI-LAYER FRACTURED SLAB + 3 FLOOR PATTERNS)
 // =================================================================================
 
-// Continuous chunky jagged L-deck 2D polygon (ZERO floating slivers or needle spikes!)
+// Continuous chunky jagged L-deck 2D polygon (crisp intact at 0.0 -> deeply bitten fracture edge at 1.0, strictly simple & non-self-intersecting!)
 module jagged_L_deck_2d(inner_min, d_outer, deck_a, deck_b, chamf, seed_off) {
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
     n_a = 7;
     n_b = 7;
+    // Clamp inward bite so end_a strictly clears (d_outer + chamf + 4) and end_b strictly clears (d_outer + chamf + 4)
+    max_in_a = max(2.0, min(12.0, deck_a - (d_outer + chamf + 4.0)));
+    max_in_b = max(2.0, min(10.0, deck_b - (d_outer + chamf + 4.0)));
     end_a = [
         for (k = [0 : n_a])
         let(
             y = inner_min + (d_outer - inner_min) * (k / n_a),
-            jit = (k > 0 && k < n_a) ? (-7.0 + h01(k * 3.7, seed_off) * 8.5) * (0.45 + 0.55 * RUIN_SEVERITY) : -1.0
+            raw_j = (k > 0 && k < n_a) ? (-max_in_a + h01(k * 3.7, seed_off) * (max_in_a + 1.0)) : -0.8,
+            jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
         )
         [deck_a + jit, y]
     ];
@@ -2297,38 +2384,53 @@ module jagged_L_deck_2d(inner_min, d_outer, deck_a, deck_b, chamf, seed_off) {
         for (k = [0 : n_b])
         let(
             x = d_outer - (d_outer - inner_min) * (k / n_b),
-            jit = (k > 0 && k < n_b) ? (-7.0 + h01(k * 4.3 + 11, seed_off + 7) * 8.5) * (0.45 + 0.55 * RUIN_SEVERITY) : -1.0
+            raw_j = (k > 0 && k < n_b) ? (-max_in_b + h01(k * 4.3 + 11, seed_off + 7) * (max_in_b + 1.0)) : -0.8,
+            jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
         )
         [x, deck_b + jit]
     ];
+    // At high severity (>0.45), bite a clean concave blast notch along the straight courtyard edges (strictly between corners!)
+    mid_a_x = (deck_a - 0.8 + d_outer + chamf) * 0.50;
+    mid_b_y = (deck_b - 0.8 + d_outer + chamf) * 0.50;
+    cy_mid = d_outer - (sev > 0.45 ? (sev - 0.45) * 16.0 * (0.4 + 0.6 * h01(17, seed_off + 31)) : 0.0);
+    cx_mid = d_outer - (sev > 0.45 ? (sev - 0.45) * 14.0 * (0.4 + 0.6 * h01(23, seed_off + 47)) : 0.0);
+    mid_a_pts = (deck_a - (d_outer + chamf) > 16.0 && sev > 0.45) ? [[mid_a_x, cy_mid]] : [];
+    mid_b_pts = (deck_b - (d_outer + chamf) > 16.0 && sev > 0.45) ? [[cx_mid, mid_b_y]] : [];
     pts = concat(
-        [[inner_min, inner_min], [deck_a - 2.0, inner_min]],
+        [[inner_min, inner_min], [deck_a - (sev <= 0.05 ? 0.0 : 2.0), inner_min]],
         end_a,
+        mid_a_pts,
         [[d_outer + chamf, d_outer], [d_outer, d_outer + chamf]],
+        mid_b_pts,
         end_b,
-        [[inner_min, deck_b - 2.0]]
+        [[inner_min, deck_b - (sev <= 0.05 ? 0.0 : 2.0)]]
     );
     polygon(points = pts);
 }
 
 module deck_plate_from_2d(seed_off, wall_angle=90, inner_min=7.35, deck_style=0) {
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
     union() {
         difference() {
-            // Multi-layer structural floor slab: raw ferrocrete lower slab + stepped upper flagstone layer!
-            union() {
-                linear_extrude(height = FLOOR_T - 1.0) children();
-                translate([0, 0, FLOOR_T - 1.3])
-                    linear_extrude(height = 1.3)
-                        intersection() {
-                            children();
-                            union() {
-                                offset(r = -1.2) children();
-                                // Keep wall-facing edges flush to inner_min so deck seals cleanly against walls
-                                translate([-200, -10]) square([450, inner_min + 16.0]);
-                                rotate([0, 0, wall_angle]) mirror([0, 1, 0])
+            // Multi-layer structural floor slab: flush intact at 0.0, peeled-back broken flagstones over raw ferrocrete at 1.0!
+            if (sev <= 0.10) {
+                linear_extrude(height = FLOOR_T) children();
+            } else {
+                union() {
+                    linear_extrude(height = FLOOR_T - 1.0) children();
+                    translate([0, 0, FLOOR_T - 1.3])
+                        linear_extrude(height = 1.3)
+                            intersection() {
+                                children();
+                                union() {
+                                    offset(r = -(0.6 + 1.8 * sev)) children();
+                                    // Keep wall-facing edges flush to inner_min so deck seals cleanly against walls
                                     translate([-200, -10]) square([450, inner_min + 16.0]);
+                                    rotate([0, 0, wall_angle]) mirror([0, 1, 0])
+                                        translate([-200, -10]) square([450, inner_min + 16.0]);
+                                }
                             }
-                        }
+                }
             }
 
             translate([0, 0, FLOOR_T - 0.55]) {
@@ -2373,10 +2475,11 @@ module deck_plate_from_2d(seed_off, wall_angle=90, inner_min=7.35, deck_style=0)
                                         translate([tx + 0.5, ty + 12.7]) square([24.4, 0.55]);
                                     }
                                 }
-                                if (h01(ix * 13.7 + iy * 7.3, seed_off + 19) > 0.72) {
+                                // Floor cracks scale from 0 at sev<=0.10 to heavy cracking at sev=1.0
+                                if (sev > 0.10 && h01(ix * 13.7 + iy * 7.3, seed_off + 19) > (0.95 - 0.65 * sev)) {
                                     translate([tx + 12.7, ty + 12.7])
                                         rotate([0, 0, 30 + h01(ix * 3 + iy, seed_off) * 120])
-                                            square([16.0, 0.5], center = true);
+                                            square([14.0 + 6.0 * sev, 0.5 + 0.25 * sev], center = true);
                                 }
                             }
                         }
@@ -2384,10 +2487,11 @@ module deck_plate_from_2d(seed_off, wall_angle=90, inner_min=7.35, deck_style=0)
             }
         }
 
-        translate([0, 0, FLOOR_T - 0.8])
-            intersection() {
+        // Exposed-edge stone curb seated 0.6mm DEEP into the lower ferrocrete slab (z=FLOOR_T-1.6) so it NEVER floats even with peeled flagstones!
+        translate([0, 0, FLOOR_T - 1.6])
+            if (sev <= 0.12) {
                 union() {
-                    linear_extrude(height = CURB_H * 0.65 + 0.8)
+                    linear_extrude(height = CURB_H * 0.65 + 1.6)
                         difference() {
                             children();
                             offset(r = -2.8) children();
@@ -2395,7 +2499,7 @@ module deck_plate_from_2d(seed_off, wall_angle=90, inner_min=7.35, deck_style=0)
                             rotate([0, 0, wall_angle]) mirror([0, 1, 0])
                                 translate([-200, -10]) square([450, inner_min + 13.5]);
                         }
-                    translate([0, 0, CURB_H * 0.65 + 0.75])
+                    translate([0, 0, CURB_H * 0.65 + 1.55])
                         linear_extrude(height = CURB_H * 0.35 + EPS)
                             difference() {
                                 offset(r = -0.5) children();
@@ -2405,13 +2509,37 @@ module deck_plate_from_2d(seed_off, wall_angle=90, inner_min=7.35, deck_style=0)
                                     translate([-200, -10]) square([450, inner_min + 13.5]);
                             }
                 }
-                union() {
-                    for (i = [0 : 11]) {
-                        cx = -80 + h01(i * 5.1, seed_off) * 260;
-                        cy = 15 + h01(i * 7.3, seed_off + 13) * 140;
-                        translate([cx, cy, -1])
-                            rotate([0, 0, h01(i, seed_off + 29) * 180])
-                                cube([24, 20, CURB_H + 4], center = true);
+            } else {
+                n_curb = max(3, round(15 - 11 * sev));
+                curb_w = max(14, 34 - 18 * sev);
+                intersection() {
+                    union() {
+                        linear_extrude(height = CURB_H * 0.65 + 1.6)
+                            difference() {
+                                children();
+                                offset(r = -2.8) children();
+                                translate([-200, -10]) square([450, inner_min + 13.5]);
+                                rotate([0, 0, wall_angle]) mirror([0, 1, 0])
+                                    translate([-200, -10]) square([450, inner_min + 13.5]);
+                            }
+                        translate([0, 0, CURB_H * 0.65 + 1.55])
+                            linear_extrude(height = CURB_H * 0.35 + EPS)
+                                difference() {
+                                    offset(r = -0.5) children();
+                                    offset(r = -2.3) children();
+                                    translate([-200, -10]) square([450, inner_min + 13.5]);
+                                    rotate([0, 0, wall_angle]) mirror([0, 1, 0])
+                                        translate([-200, -10]) square([450, inner_min + 13.5]);
+                                }
+                    }
+                    union() {
+                        for (i = [0 : n_curb - 1]) {
+                            cx = -80 + h01(i * 5.1, seed_off) * 260;
+                            cy = 15 + h01(i * 7.3, seed_off + 13) * 140;
+                            translate([cx, cy, -1])
+                                rotate([0, 0, h01(i, seed_off + 29) * 180])
+                                    cube([curb_w, 20, CURB_H + 5], center = true);
+                        }
                     }
                 }
             }
@@ -2425,13 +2553,16 @@ module v_groove_x(len_x, w, d) {
 }
 
 module jagged_deck_trim_2d(x_end, y_min, y_max, seed_off) {
-    step = 6.5;
-    for (y = [y_min + 4 : step : y_max - 4]) {
-        depth = (1.2 + h01(y * 1.7, seed_off) * 5.8) * (0.35 + 0.65 * RUIN_SEVERITY);
-        ang = (h01(y * 2.3 + 5, seed_off) - 0.5) * 48;
-        translate([x_end - depth, y])
-            rotate([0, 0, ang])
-                square([depth + 6, step * 0.85]);
+    sev = max(0.0, min(1.0, RUIN_SEVERITY));
+    if (sev > 0.06) {
+        step = 6.5;
+        for (y = [y_min + 4 : step : y_max - 4]) {
+            depth = (1.5 + h01(y * 1.7, seed_off) * 11.0) * pow(sev, 0.9);
+            ang = (h01(y * 2.3 + 5, seed_off) - 0.5) * 48;
+            translate([x_end - depth, y])
+                rotate([0, 0, ang])
+                    square([depth + 6, step * 0.85]);
+        }
     }
 }
 
@@ -2500,22 +2631,48 @@ function _wing_steps(i, n, dx, len_x, h_start, h_ceil, min_tail_h, prot_x, prot_
     let(
         x = i * dx,
         t = (n == 0) ? 1 : i / n,
-        base_h = _wing_base_h(t, x, len_x, h_start, h_ceil, min_tail_h, prot_x, prot_h, breach_x, profile_mode),
+        sev = max(0.0, min(1.0, RUIN_SEVERITY)),
+        ruin_h = _wing_base_h(t, x, len_x, h_start, h_ceil, min_tail_h, prot_x, prot_h, breach_x, profile_mode),
         d_pier = _dist_to_nearest_pier(x, pier_xs),
-        fang_amp = (profile_mode == 3) ? (24.0 + 18.0 * RUIN_SEVERITY)
-                 : (profile_mode == 5 || profile_mode == 6) ? 2.0
-                 : (profile_mode == 2) ? (4.0  + 6.0  * RUIN_SEVERITY)
-                 :                       (10.0 + 14.0 * RUIN_SEVERITY),
-        spire_boost = (d_pier < 7.5 && x < breach_x - 4)
-            ? (1.0 - d_pier / 7.5) * fang_amp
-            : -((d_pier > 10 && x < breach_x - 4 && profile_mode != 2 && profile_mode != 5 && profile_mode != 6) ? (6.0 * RUIN_SEVERITY) : 0),
-        noise_amp = (profile_mode == 5 || profile_mode == 6) ? 0.28 : (profile_mode == 2 ? 0.45 : 1.0),
-        coarse_n = (h01(floor(i / 2) * 3.7 + 1.3, seed_off) - 0.5) * 22.0 * RUIN_SEVERITY * noise_amp,
-        fine_n   = (h01(i * 5.9 + 2.7, seed_off + 31) - 0.5) * 10.0 * RUIN_SEVERITY * noise_amp,
-        raw_h = base_h + spire_boost + coarse_n + fine_n,
-        snapped = round(raw_h / RUIN_STEP_H) * RUIN_STEP_H,
         lower_cap = (x <= prot_x) ? max(min_tail_h, prot_h) : min_tail_h,
         upper_cap = (x >= breach_x) ? min(h_ceil, BREACH_MAX_H) : h_ceil,
+
+        // Stage 0 (sev=0.0): mostly intact full-story architecture (crisp level parapet or intact gable + clean dwarf breach wall)
+        intact_h = (x < breach_x)
+            ? ((profile_mode == 5)
+                ? max(h_ceil * 0.78, h_ceil - abs(x - min(prot_x * 0.50, 62.0)) * 0.50)
+                : (h_ceil - 2.0))
+            : (BREACH_MAX_H - 2.0),
+
+        // Stage 2 (sev=1.0): shattered barely-standing skeletal shell — bays blasted to floor/stump, only jagged pier fangs claw upward!
+        pier_r = h01(round(x / 18.0) * 5.7 + 3.1, seed_off + 113),
+        shatter_bay = lower_cap + h01(floor(i / 2) * 4.3, seed_off + 77) * 9.0,
+        shatter_pier_top = (x < breach_x - 4)
+            ? (lower_cap + (h_ceil - lower_cap) * (0.28 + 0.62 * pier_r))
+            : min(BREACH_MAX_H, 22.0 + 18.0 * pier_r),
+        shatter_h = (d_pier < 7.5)
+            ? (shatter_bay + (shatter_pier_top - shatter_bay) * (1.0 - d_pier / 7.5))
+            : shatter_bay,
+
+        // Smooth 3-stage severity blend: 0.0 (intact) -> 0.5 (battle-damaged ruin) -> 1.0 (barely standing!)
+        base_h = (sev <= 0.5)
+            ? (intact_h + (ruin_h - intact_h) * (sev / 0.5))
+            : (ruin_h + (shatter_h - ruin_h) * ((sev - 0.5) / 0.5)),
+
+        // Zero fangs/jitter at sev=0.0; dramatic skeletal fangs & deep bay collapses at high severity
+        fang_scale = (sev <= 0.5) ? (sev / 0.5) : 1.0,
+        fang_amp = ((profile_mode == 3) ? (22.0 + 16.0 * sev)
+                  : (profile_mode == 5 || profile_mode == 6) ? (2.0 + 10.0 * max(0, sev - 0.5))
+                  : (profile_mode == 2) ? (4.0  + 8.0  * sev)
+                  :                       (10.0 + 14.0 * sev)) * fang_scale,
+        spire_boost = (d_pier < 7.5 && x < breach_x - 4 && sev <= 0.75)
+            ? (1.0 - d_pier / 7.5) * fang_amp * (1.0 - max(0, sev - 0.5) * 1.5)
+            : -((d_pier > 10 && x < breach_x - 4 && profile_mode != 2 && profile_mode != 5 && profile_mode != 6) ? (8.0 * sev) : 0),
+        noise_amp = (profile_mode == 5 || profile_mode == 6) ? (0.25 + 0.55 * max(0, sev - 0.5)) : (profile_mode == 2 ? 0.45 : 1.0),
+        coarse_n = (sev <= 0.05) ? 0 : (h01(floor(i / 2) * 3.7 + 1.3, seed_off) - 0.5) * 24.0 * sev * noise_amp,
+        fine_n   = (sev <= 0.05) ? 0 : (h01(i * 5.9 + 2.7, seed_off + 31) - 0.5) * 11.0 * sev * noise_amp,
+        raw_h = base_h + spire_boost + coarse_n + fine_n,
+        snapped = (sev <= 0.05) ? raw_h : round(raw_h / RUIN_STEP_H) * RUIN_STEP_H,
         clamped = (i == 0) ? min(h_start, h_ceil) : max(lower_cap, min(upper_cap, snapped))
     )
     concat([clamped], _wing_steps(i + 1, n, dx, len_x, h_start, h_ceil, min_tail_h, prot_x, prot_h, breach_x, pier_xs, profile_mode, seed_off));
@@ -2548,25 +2705,52 @@ function _linear_base_h(t, h_ceil, macro) =
         : max(22, h_ceil - abs(t - 0.50) * 2.15 * (h_ceil - 22));
 
 function compute_linear_wall_heights(len_x, h_ceil, macro, pier_xs, seed_off) =
-    let(n = max(16, round(len_x / 5.0)), dx = len_x / n)
+    let(
+        n = max(16, round(len_x / 5.0)),
+        dx = len_x / n,
+        sev = max(0.0, min(1.0, RUIN_SEVERITY))
+    )
     [for (i = [0 : n])
         let(
             x = i * dx,
             t = i / n,
-            base_h = _linear_base_h(t, h_ceil, macro),
+            ruin_h = _linear_base_h(t, h_ceil, macro),
             d_pier = _dist_to_nearest_pier(x, pier_xs),
-            fang_amp = (macro == 5) ? (38.0 + 14.0 * RUIN_SEVERITY)
+            upper_cap = (t < 0.13 || t > 0.87) ? min(h_ceil, BREACH_MAX_H) : h_ceil,
+
+            // Stage 0 (sev=0.0): intact grand 2-story cathedral/fortress wall + tidy 44mm end spurs
+            intact_h = (t < 0.13 || t > 0.87)
+                ? (BREACH_MAX_H - 2.0)
+                : ((macro == 0)
+                    ? max(h_ceil * 0.72, h_ceil - abs(t - 0.50) * 0.95 * (h_ceil - 44))
+                    : (h_ceil - 2.0)),
+
+            // Stage 2 (sev=1.0): skeletal shell — inter-pier bays blown down to 22-36mm rubble, 2-3 pier fangs jutting skyward!
+            pier_r = h01(round(x / 20.0) * 6.3 + 1.7, seed_off + 127),
+            shatter_bay = 22.0 + h01(floor(i / 2) * 5.1, seed_off + 89) * 14.0,
+            shatter_pier_top = (t >= 0.14 && t <= 0.86)
+                ? (56.0 + (h_ceil - 62.0) * (0.25 + 0.72 * pier_r))
+                : min(BREACH_MAX_H, 24.0 + 16.0 * pier_r),
+            shatter_h = (d_pier < 7.5)
+                ? (shatter_bay + (shatter_pier_top - shatter_bay) * (1.0 - d_pier / 7.5))
+                : shatter_bay,
+
+            base_h = (sev <= 0.5)
+                ? (intact_h + (ruin_h - intact_h) * (sev / 0.5))
+                : (ruin_h + (shatter_h - ruin_h) * ((sev - 0.5) / 0.5)),
+
+            fang_scale = (sev <= 0.5) ? (sev / 0.5) : (1.0 - (sev - 0.5) * 1.4),
+            fang_amp = ((macro == 5) ? (38.0 + 14.0 * sev)
                      : (macro == 0 || macro == 4) ? 2.0
-                     : (8.0 + 12.0 * RUIN_SEVERITY),
+                     : (8.0 + 12.0 * sev)) * max(0, fang_scale),
             spire_boost = (d_pier < 7.5 && base_h > 48)
                 ? (1.0 - d_pier / 7.5) * fang_amp
                 : 0,
-            noise_amp = (macro == 0 || macro == 4) ? 0.30 : 1.0,
-            coarse_n = (h01(floor(i / 2) * 3.7 + 1.3, seed_off) - 0.5) * 18.0 * RUIN_SEVERITY * noise_amp,
-            fine_n   = (h01(i * 5.9 + 2.7, seed_off + 31) - 0.5) * 9.0 * RUIN_SEVERITY * noise_amp,
+            noise_amp = (macro == 0 || macro == 4) ? (0.28 + 0.55 * max(0, sev - 0.5)) : 1.0,
+            coarse_n = (sev <= 0.05) ? 0 : (h01(floor(i / 2) * 3.7 + 1.3, seed_off) - 0.5) * 20.0 * sev * noise_amp,
+            fine_n   = (sev <= 0.05) ? 0 : (h01(i * 5.9 + 2.7, seed_off + 31) - 0.5) * 10.0 * sev * noise_amp,
             raw_h = base_h + spire_boost + coarse_n + fine_n,
-            snapped = round(raw_h / RUIN_STEP_H) * RUIN_STEP_H,
-            upper_cap = (t < 0.13 || t > 0.87) ? min(h_ceil, BREACH_MAX_H) : h_ceil
+            snapped = (sev <= 0.05) ? raw_h : round(raw_h / RUIN_STEP_H) * RUIN_STEP_H
         )
         max(20.0, min(upper_cap, snapped))
     ];
@@ -2587,18 +2771,40 @@ function _barricade_base_h(t, h_peak, macro) =
         : 18 + (h_peak - 18) * max(0, 1 - pow(abs(t - 0.50) / 0.54, 1.4));
 
 function compute_barricade_heights(len_x, h_peak, macro, pier_xs, seed_off) =
-    let(n = max(12, round(len_x / 5.0)), dx = len_x / n)
+    let(
+        n = max(12, round(len_x / 5.0)),
+        dx = len_x / n,
+        sev = max(0.0, min(1.0, RUIN_SEVERITY))
+    )
     [for (i = [0 : n])
         let(
             x = i * dx,
             t = i / n,
-            base_h = _barricade_base_h(t, h_peak, macro),
+            ruin_h = _barricade_base_h(t, h_peak, macro),
             d_pier = _dist_to_nearest_pier(x, pier_xs),
-            spire_boost = (d_pier < 6.0 && base_h > 26 && macro != 4) ? (1.0 - d_pier / 6.0) * 4.5 : 0,
-            noise_amp = (macro == 4) ? 0.25 : 1.0,
-            coarse_n = (h01(floor(i / 2) * 3.7 + 1.3, seed_off) - 0.5) * 9.0 * RUIN_SEVERITY * noise_amp,
-            fine_n   = (h01(i * 5.9 + 2.7, seed_off + 31) - 0.5) * 5.0 * RUIN_SEVERITY * noise_amp,
-            snapped = round((base_h + spire_boost + coarse_n + fine_n) / RUIN_STEP_H) * RUIN_STEP_H
+
+            // Stage 0 (sev=0.0): intact level defense wall across full length
+            intact_h = h_peak - 1.5,
+
+            // Stage 2 (sev=1.0): blasted low rubble line (16-22mm bays, jagged 30-42mm pier teeth)
+            pier_r = h01(round(x / 20.0) * 5.1, seed_off + 97),
+            shatter_bay = 16.0 + h01(floor(i / 2) * 3.9, seed_off + 71) * 6.0,
+            shatter_h = (d_pier < 6.0)
+                ? (shatter_bay + ((28.0 + 14.0 * pier_r) - shatter_bay) * (1.0 - d_pier / 6.0))
+                : shatter_bay,
+
+            base_h = (sev <= 0.5)
+                ? (intact_h + (ruin_h - intact_h) * (sev / 0.5))
+                : (ruin_h + (shatter_h - ruin_h) * ((sev - 0.5) / 0.5)),
+
+            spire_boost = (d_pier < 6.0 && base_h > 26 && macro != 4 && sev > 0.10 && sev <= 0.65)
+                ? (1.0 - d_pier / 6.0) * 4.5 * min(1.0, sev / 0.5)
+                : 0,
+            noise_amp = (macro == 4) ? (0.25 + 0.55 * max(0, sev - 0.5)) : 1.0,
+            coarse_n = (sev <= 0.05) ? 0 : (h01(floor(i / 2) * 3.7 + 1.3, seed_off) - 0.5) * 10.0 * sev * noise_amp,
+            fine_n   = (sev <= 0.05) ? 0 : (h01(i * 5.9 + 2.7, seed_off + 31) - 0.5) * 5.5 * sev * noise_amp,
+            raw_h = base_h + spire_boost + coarse_n + fine_n,
+            snapped = (sev <= 0.05) ? raw_h : round(raw_h / RUIN_STEP_H) * RUIN_STEP_H
         )
         max(16.0, min(h_peak, snapped))
     ];
@@ -2607,7 +2813,7 @@ function compute_barricade_heights(len_x, h_peak, macro, pier_xs, seed_off) =
 function _apply_crenellations(heights, seed_off) =
     [for (i = [0 : len(heights) - 1])
         (i == 0 || i == len(heights) - 1) ? heights[i] :
-        (heights[i] > 32 && (i % 3 == 1) && h01(i * 5.1, seed_off + 201) > 0.15)
+        (heights[i] > 32 && (i % 3 == 1) && (RUIN_SEVERITY <= 0.12 || h01(i * 5.1, seed_off + 201) > 0.15))
             ? max(20.0, heights[i] - 7.5)
             : heights[i]
     ];
@@ -2633,11 +2839,19 @@ function _jagged_poly_pts(heights, dx, i=0) =
             : concat([[x0, h0]], _jagged_poly_pts(heights, dx, i + 1));
 
 function _spall_heights(heights, seed_off, amp=3.0) =
+    let(sev = max(0.0, min(1.0, RUIN_SEVERITY)))
+    (sev <= 0.08) ? heights :
     [for (i = [0 : len(heights) - 1])
-        (i == 0) ? heights[i] :
-        max(12.0, heights[i] - (h01(i * 7.1 + 1.9, seed_off) > 0.48
-            ? round(h01(i * 4.3, seed_off + 17) * amp * (0.35 + 0.65 * RUIN_SEVERITY) / 1.5) * 1.5
-            : 0))
+        let(
+            h0 = heights[i],
+            drop = (i == 0) ? 0 :
+                (h01(i * 7.1 + 1.9, seed_off) > (0.62 - 0.24 * sev)
+                    ? round(h01(i * 4.3, seed_off + 17) * amp * (1.35 * sev) / 1.5) * 1.5
+                    : 0),
+            // Never spall deck-bearing spans below FLOOR_Z + 5.8 (87.8mm > 85.4mm deck locking pocket roof!)
+            safe_floor = (h0 >= FLOOR_Z + 8.0) ? (FLOOR_Z + 5.8) : 14.0
+        )
+        max(safe_floor, h0 - drop)
     ];
 
 module ruin_mask_2d(heights, len_x, extend_left=true) {
