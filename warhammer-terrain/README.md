@@ -10,6 +10,7 @@ Procedural, support-free FDM (≤45° overhangs), watertight Gothic terrain gene
   - Pier-mounted riveted steel access ladder (`ADD_ACCESS_LADDER`), tiered Gothic corbels, and multi-layer fractured upper deck with exposed structural steel girder stubs (≤220×220 mm `flat_pack`)
   - Physically correlated rubble spills + fallen octagonal column drums, plus OpenSCAD-native ashlar stone block relief & multi-faceted shell craters
 - **`generate_terrain.py`** — Experimental Python (`manifold3d` + `numpy` + `trimesh`) prototype that adds post-boolean triangle refinement and organic per-vertex ferrocrete stone displacement/edge-chipping.
+- **`validate_stl.py`** — Automated STL mesh validator that checks 2-manifold watertightness, exact connected-component count (catching both floating islands and sealed internal cavities), `Z = 0` bed seating, ≤220×220 mm flat-pack envelope, and >48° FDM overhang area across all 5 archetypes.
 
 ## Usage
 
@@ -23,6 +24,15 @@ openscad -o large_L_42.stl \
   -D 'SEED=42' \
   -D 'INCLUDE_FOOTPRINT_PREVIEW=false' \
   terrain_generator.scad
+```
+
+### Automated Zero-Floating-Island Validation
+```bash
+# Validate a single STL (expected-parts=2 for flat_pack ruins with slide-in deck, 1 otherwise)
+python3 validate_stl.py --expected-parts 2 large_L_42.stl
+
+# Export & validate all 5 OpenSCAD archetypes across 4 seeds (20 STLs)
+python3 validate_stl.py --suite
 ```
 
 ### Python Prototype (with Mesh-Level Organic Weathering)

@@ -122,11 +122,13 @@ def cs_diamond(w: float, h: float, cx: float = 0.0, cy: float = 0.0) -> m3d.Cros
 
 
 def cs_rose(w: float, h: float, cx: float = 0.0, cy: float = 0.0) -> m3d.CrossSection:
-    """4-pointed Gothic star/quatrefoil rose with central carved stone boss (all slopes >= 48 deg)."""
+    """4-pointed Gothic star/quatrefoil rose with 45-deg stone X-spokes anchoring central boss (zero floating islands!)."""
     a = cs_diamond(w * 0.62, h, cx, cy)
     b = cs_diamond(w, h * 0.64, cx, cy)
     boss = cs_diamond(w * 0.28, h * 0.28, cx, cy)
-    return (a + b) - boss
+    s1 = cs_rect(w * 1.4, 2.0, -w * 0.7, -1.0).rotate(45.0).translate([cx, cy])
+    s2 = cs_rect(w * 1.4, 2.0, -w * 0.7, -1.0).rotate(-45.0).translate([cx, cy])
+    return (a + b) - (boss + s1 + s2)
 
 
 def extrude_xz(cs: m3d.CrossSection, depth_y: float, y_front: float = 0.0) -> m3d.Manifold:
@@ -607,10 +609,10 @@ def build_bay_details(
             g_apex = h_sp + h_pt + 8.4
             gab = cs_poly([(-gw / 2, 0), (gw / 2, 0), (gw / 2, g_base), (0, g_apex), (-gw / 2, g_base)]) - cs_gothic_arch(bw + 1.8, h_sp + 0.8, h_pt + 1.2).translate([0, -0.8])
             adds.append(extrude_xz(gab, 2.6, -2.2).translate([cx, 0, sill_z]))
-            # Raised 45-deg self-supporting Imperial Gothic Cross inside the arch!
+            # Raised 45-deg self-supporting Imperial Gothic Cross anchored solidly into sill & arch apex!
             cz = h_sp * 0.62
             cw = bw * 0.62
-            cross_v = cs_rect(3.6, h_sp + h_pt * 0.60 - 1.0, -1.8, 0.0)
+            cross_v = cs_rect(3.6, h_sp + h_pt + 4.0, -1.8, -1.5)
             cross_h = cs_poly([
                 (-1.8, cz - cw * 0.42), (1.8, cz - cw * 0.42),
                 (cw / 2 + 1.5, cz), (cw / 2 + 1.5, cz + 3.4),
@@ -723,13 +725,13 @@ def build_interior_access_ladder(x_pos: float, top_z: float) -> m3d.Manifold:
     Solves the 'how do soldiers reach the 2nd floor?' conceptual gap while staying 100% support-free!
     """
     parts = []
-    # Two vertical steel ladder rails embedded into interior wall (protruding 3.0mm)
+    # Two vertical steel ladder rails embedded 1.2mm into interior wall (protruding 3.0mm)
     for rx in [-5.4, 5.4]:
-        parts.append(box(2.0, 4.0, top_z - 10.0, x_pos + rx - 1.0, WALL_T - 1.0, 4.0))
-    # 45-deg self-supporting trapezoidal steel ladder rungs every 11mm (zero horizontal overhangs!)
+        parts.append(box(2.0, 4.2, top_z - 10.0, x_pos + rx - 1.0, WALL_T - 1.2, 4.0))
+    # 45-deg self-supporting trapezoidal steel ladder rungs embedded 1.2mm into wall (zero V-groove cavities!)
     for rz in np.arange(10.0, top_z - 12.0, 11.0):
-        rung_cs = cs_poly([(0.0, -3.0), (3.0, 0.0), (3.0, 1.5), (0.0, 1.5)])
-        parts.append(extrude_yz(rung_cs, 10.8, x_pos - 5.4).translate([0, WALL_T - 0.2, rz]))
+        rung_cs = cs_poly([(0.0, -3.0), (1.2, -3.0), (4.0, 0.0), (4.0, 1.5), (0.0, 1.5)])
+        parts.append(extrude_yz(rung_cs, 10.8, x_pos - 5.4).translate([0, WALL_T - 1.2, rz]))
     return union_all(parts)
 
 
@@ -1079,8 +1081,9 @@ def build_corner_pier_90(h: float, style: int, rng: RNG) -> m3d.Manifold:
         parts.append(m3d.Manifold.extrude(sq(9.0, 1.8), max(2.0, h * 0.50 - 4.0)).translate([-5.4, -5.4, h * 0.50 + 4.0]))
 
     solid = union_all(parts)
-    # Recessed Gothic lancet niche on outer 45-deg diagonal
-    niche = extrude_xz(cs_gothic_arch(4.4, 28.0, 10.0), 3.6, -1.8).rotate([0, 0, -45]).translate([-6.4, -6.4, 13.0])
+    # Recessed Gothic lancet niche cleanly breaking outer 45-deg diagonal face (never buried inside turret!)
+    niche_pos = -8.4 if style in (1, 2) else -7.6
+    niche = extrude_xz(cs_gothic_arch(4.4, 28.0, 10.0), 7.0, -3.5).rotate([0, 0, -45]).translate([niche_pos, niche_pos, 13.0])
     cuts = [niche]
     if style != 2:
         # Angled battle-fractured crown bevel
