@@ -1,7 +1,13 @@
 // All 9 canonical fabio procedural models with Rust source, deterministic
 // seeded sampling, signed-margin FDM checks, and live parameter extraction.
 
-import { makeRng, pickChoice, pickInt, pickStep } from "./dsl.js";
+import {
+  makeRng,
+  resolveBool,
+  resolveChoice,
+  resolveInt,
+  resolveStep,
+} from "./dsl.js";
 
 function outcome(name, pass, margin, unit, message) {
   return { name, pass, margin: Number(margin.toFixed(3)), unit, message };
@@ -49,12 +55,12 @@ fn build_drawer_handle() -> BuildOutput {
         BuildOutput::new(asm, Plate::new().place(body, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const spacing = pickChoice(rng, [64, 96, 128]);
-      const standoff = pickStep(rng, 24, 32, 4);
-      const gripT = pickStep(rng, 8, 12, 2);
-      const screw = pickChoice(rng, [3.4, 4.2]);
+      const spacing = resolveChoice(rng, ov, ["spacing_mm", "hole_spacing"], [64, 96, 128]);
+      const standoff = resolveStep(rng, ov, ["standoff", "standoff_h"], 24, 32, 4);
+      const gripT = resolveStep(rng, ov, ["grip_t"], 8, 12, 2);
+      const screw = resolveChoice(rng, ov, ["screw_dia", "screw"], [3.4, 4.2]);
       const legR = screw * 0.5 + 3.8;
       return { spacing, standoff, gripT, screw, legR };
     },
@@ -121,14 +127,14 @@ fn build_gridfinity_bin() -> BuildOutput {
         BuildOutput::new(asm, Plate::new().place(bin, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const ux = pickInt(rng, 1, 2);
-      const uy = pickInt(rng, 1, 2);
-      const uz = pickInt(rng, 3, 4);
-      const divX = pickInt(rng, 0, 2);
-      const magnets = rng() >= 0.5;
-      const labelTab = rng() >= 0.5;
+      const ux = resolveInt(rng, ov, ["units_x"], 1, 2);
+      const uy = resolveInt(rng, ov, ["units_y"], 1, 2);
+      const uz = resolveInt(rng, ov, ["units_z"], 3, 4);
+      const divX = resolveInt(rng, ov, ["dividers_x"], 0, 2);
+      const magnets = resolveBool(rng, ov, ["magnets"]);
+      const labelTab = resolveBool(rng, ov, ["label_tab"]);
       return { ux, uy, uz, divX, magnets, labelTab };
     },
     formatChoice(p) {
@@ -189,11 +195,11 @@ fn build_cable_clip() -> BuildOutput {
         BuildOutput::new(asm, Plate::new().place(body, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const slots = pickInt(rng, 1, 3);
-      const cableDia = pickStep(rng, 4, 7, 1);
-      const walls = pickInt(rng, 5, 7);
+      const slots = resolveInt(rng, ov, ["slots"], 1, 3);
+      const cableDia = resolveStep(rng, ov, ["cable_dia"], 4, 7, 1);
+      const walls = resolveInt(rng, ov, ["wall", "wall_layers"], 5, 7);
       const wall = Number((walls * 0.4).toFixed(2));
       return { slots, cableDia, walls, wall };
     },
@@ -254,11 +260,11 @@ fn build_phone_stand() -> BuildOutput {
         BuildOutput::from_plate(Plate::new().place(body, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const backH = pickChoice(rng, [60, 72, 84]);
-      const phoneT = pickStep(rng, 10, 14, 2);
-      const width = pickStep(rng, 56, 76, 10);
+      const backH = resolveChoice(rng, ov, ["back_h"], [60, 72, 84]);
+      const phoneT = resolveStep(rng, ov, ["phone_t"], 10, 14, 2);
+      const width = resolveStep(rng, ov, ["width"], 56, 76, 10);
       return { backH, phoneT, width, depth: 70 };
     },
     formatChoice(p) {
@@ -310,12 +316,12 @@ fn build_wall_hook() -> BuildOutput {
         BuildOutput::from_plate(Plate::new().place(hook, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const width = pickStep(rng, 14, 26, 6);
-      const reach = pickStep(rng, 28, 44, 8);
-      const lipH = pickStep(rng, 14, 22, 4);
-      const walls = pickInt(rng, 12, 15);
+      const width = resolveStep(rng, ov, ["width"], 14, 26, 6);
+      const reach = resolveStep(rng, ov, ["reach"], 28, 44, 8);
+      const lipH = resolveStep(rng, ov, ["lip_h"], 14, 22, 4);
+      const walls = resolveInt(rng, ov, ["wall", "wall_layers"], 12, 15);
       const wall = Number((walls * 0.4).toFixed(2));
       return { width, reach, lipH, wall };
     },
@@ -366,11 +372,11 @@ fn build_sd_card_holder() -> BuildOutput {
         BuildOutput::from_plate(Plate::new().place(body, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const sdSlots = pickInt(rng, 0, 6);
-      const microSlots = pickInt(rng, 2, 6);
-      const height = pickStep(rng, 10, 14, 2);
+      const sdSlots = resolveInt(rng, ov, ["sd_slots"], 0, 6);
+      const microSlots = resolveInt(rng, ov, ["micro_slots"], 2, 6);
+      const height = resolveStep(rng, ov, ["height"], 10, 14, 2);
       return { sdSlots, microSlots, height };
     },
     formatChoice(p) {
@@ -424,12 +430,12 @@ fn build_herb_planter() -> BuildOutput {
         BuildOutput::from_plate(Plate::new().place(pot, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const sides = pickChoice(rng, [6, 8, 32]);
-      const baseR = pickStep(rng, 24, 36, 6);
-      const height = pickStep(rng, 44, 68, 12);
-      const drainHoles = pickInt(rng, 1, 3);
+      const sides = resolveChoice(rng, ov, ["sides"], [6, 8, 32]);
+      const baseR = resolveStep(rng, ov, ["base_r"], 24, 36, 6);
+      const height = resolveStep(rng, ov, ["height"], 44, 68, 12);
+      const drainHoles = resolveInt(rng, ov, ["drain_holes"], 1, 3);
       return { sides, baseR, height, drainHoles };
     },
     formatChoice(p) {
@@ -481,11 +487,11 @@ fn build_headphone_hook() -> BuildOutput {
         BuildOutput::from_plate(Plate::new().place(body, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const cradleW = pickStep(rng, 34, 50, 8);
-      const dropH = pickStep(rng, 26, 42, 8);
-      const bandD = pickStep(rng, 24, 36, 6);
+      const cradleW = resolveStep(rng, ov, ["cradle_w"], 34, 50, 8);
+      const dropH = resolveStep(rng, ov, ["drop_h"], 26, 42, 8);
+      const bandD = resolveStep(rng, ov, ["band_d"], 24, 36, 6);
       return { cradleW, dropH, bandD, thick: 5.6 };
     },
     formatChoice(p) {
@@ -537,13 +543,13 @@ fn build_pen_cup() -> BuildOutput {
         BuildOutput::from_plate(Plate::new().place(cup, OnBed))
     })
 }`,
-    sample(seed) {
+    sample(seed, ov = null) {
       const rng = makeRng(seed);
-      const sides = pickChoice(rng, [8, 32]);
-      const radius = pickStep(rng, 26, 34, 4);
-      const height = pickStep(rng, 64, 88, 12);
-      const fluted = rng() >= 0.5;
-      const divided = rng() >= 0.5;
+      const sides = resolveChoice(rng, ov, ["sides"], [8, 32]);
+      const radius = resolveStep(rng, ov, ["radius"], 26, 34, 4);
+      const height = resolveStep(rng, ov, ["height"], 64, 88, 12);
+      const fluted = resolveBool(rng, ov, ["fluted"]);
+      const divided = resolveBool(rng, ov, ["divided"]);
       return { sides, radius, height, fluted, divided };
     },
     formatChoice(p) {
