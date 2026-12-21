@@ -145,29 +145,32 @@ fn main() {
     }
     assert_eq!(dst.mode, DstMode::Exhaustive);
 
-    // Render and export the representative 96 mm configuration (index 1, 1, 1, 0).
-    let sample = BuildOutput::eval(vec![1, 1, 1, 0], build_drawer_handle);
-    let info = inspect_build(&sample, Some(4.0));
-    println!(
-        "sample size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={}",
-        info.size_mm[0],
-        info.size_mm[1],
-        info.size_mm[2],
-        info.volume_mm3,
-        info.shell_count,
-        info.triangle_count
-    );
-
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/examples");
-    let png = out_dir.join("drawer_handle_sheet.png");
+    let variants: [(&str, Vec<usize>); 3] = [
+        ("drawer_handle_1_compact", vec![0, 0, 0, 0]),
+        ("drawer_handle_2_standard", vec![1, 1, 1, 0]),
+        ("drawer_handle_3_wide", vec![2, 2, 2, 1]),
+    ];
+    for (stem, choices) in variants {
+        let sample = BuildOutput::eval(choices, build_drawer_handle);
+        let info = inspect_build(&sample, Some(4.0));
+        println!(
+            "{stem} size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={}",
+            info.size_mm[0],
+            info.size_mm[1],
+            info.size_mm[2],
+            info.volume_mm3,
+            info.shell_count,
+            info.triangle_count
+        );
+        let png = out_dir.join(format!("{stem}.png"));
+        render_sheet(&sample, None, None, 640, &png).expect("render should succeed");
+    }
+
+    // Export the representative 96 mm configuration as Paranoid-validated 3MF.
+    let sample = BuildOutput::eval(vec![1, 1, 1, 0], build_drawer_handle);
     let threemf = out_dir.join("drawer_handle.3mf");
-    render_sheet(&sample, None, None, 768, &png).expect("render should succeed");
     let exp = export_3mf(&sample.plate, &threemf, ValidationLevel::Paranoid)
         .expect("3MF export should pass Paranoid validation");
-    println!(
-        "wrote {} and {} ({} bytes)",
-        png.display(),
-        threemf.display(),
-        exp.bytes
-    );
+    println!("wrote {} ({} bytes)", threemf.display(), exp.bytes);
 }
