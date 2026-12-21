@@ -4,13 +4,17 @@ Procedural, support-free FDM (≤45° overhangs), watertight Gothic terrain gene
 
 ## Files
 
-- **`terrain_generator.scad`** — Self-contained OpenSCAD generator compatible with OpenSCAD Customizer and MakerWorld's Parametric Model Maker. Covers all 5 footprint archetypes (`large_L_ruin`, `angled_center_ruin`, `medium_corner_ruin`, `long_wall_strip`, `short_light_barricade`) and split/unsplit `footprint_template`, with 4 architectural orders, 6 macro silhouette profiles, and 220×220 mm flat-pack deck nesting.
-- **`generate_terrain.py`** — Experimental v6 Python prototype (`manifold3d` + `numpy` + `trimesh`) exploring a variable-width Structural Bay Graph (Vaulted Cathedral, Half-Barricaded Breach, Sector Mechanicus Conduit, Fortress Casemate, Shrine Reliquary, Collapsed Crater), open ground-floor Gothic tracery windows (optional `--solid-ground`), pier-mounted access ladders, multi-layer fractured decks with exposed girders, correlated rubble spills, and mesh-level organic stone weathering.
+- **`terrain_generator.scad` (v6 MakerWorld Edition)** — Single self-contained OpenSCAD file ready for OpenSCAD Customizer and MakerWorld's Parametric Model Maker. Covers all 5 footprint archetypes (`large_L_ruin`, `angled_center_ruin`, `medium_corner_ruin`, `long_wall_strip`, `short_light_barricade`) and split/unsplit `footprint_template`, with:
+  - Variable-width Structural Bay Graph (`32–46 mm` bays) with per-bay architectural roles (open Gothic tracery windows, half-barricaded portals with X-braced steel blast plates & tumbled blocks, Sector Mechanicus conduit bays with twin collared pipes/louvres/valve manifold, Fortress Casemates, and open Shrine Cross windows)
+  - Open ground-floor & upper-floor Gothic windows by default (`SOLID_GROUND_WINDOWS = false`; toggle `true` for tournament Solid LoS blocking)
+  - Pier-mounted riveted steel access ladder (`ADD_ACCESS_LADDER`), tiered Gothic corbels, and multi-layer fractured upper deck with exposed structural steel girder stubs (≤220×220 mm `flat_pack`)
+  - Physically correlated rubble spills + fallen octagonal column drums, plus OpenSCAD-native ashlar stone block relief & multi-faceted shell craters
+- **`generate_terrain.py`** — Experimental Python (`manifold3d` + `numpy` + `trimesh`) prototype that adds post-boolean triangle refinement and organic per-vertex ferrocrete stone displacement/edge-chipping.
 
 ## Usage
 
 ### OpenSCAD / MakerWorld
-Open `terrain_generator.scad` in OpenSCAD (or upload to MakerWorld's Parametric Model Maker), pick `PIECE_TYPE`, `SEED`, `RUIN_SEVERITY`, and `PRINT_LAYOUT`, and export STL.
+Upload `terrain_generator.scad` directly to MakerWorld's Parametric Model Maker (or open in OpenSCAD), pick `PIECE_TYPE`, `SEED`, `RUIN_SEVERITY`, `SOLID_GROUND_WINDOWS`, and `PRINT_LAYOUT`, and export STL.
 
 ```bash
 openscad -o large_L_42.stl \
@@ -21,7 +25,7 @@ openscad -o large_L_42.stl \
   terrain_generator.scad
 ```
 
-### Python v6 Prototype
+### Python Prototype (with Mesh-Level Organic Weathering)
 ```bash
 pip install manifold3d numpy trimesh
 python3 generate_terrain.py --piece large_L_ruin --seed 42 --layout flat_pack -o large_L_42.stl
