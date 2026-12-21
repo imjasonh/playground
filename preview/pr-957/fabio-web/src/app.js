@@ -137,7 +137,9 @@ scene.add(contentRoot);
 
 function resizeViewport() {
   const rect = el.glHost.getBoundingClientRect();
-  if (rect.width < 10 || rect.height < 10) return;
+  if (rect.width < 10 || rect.height < 10) {
+    return;
+  }
   renderer.setSize(rect.width, rect.height, false);
   renderer.domElement.style.width = `${rect.width}px`;
   renderer.domElement.style.height = `${rect.height}px`;
@@ -147,7 +149,9 @@ function resizeViewport() {
 
 function frameContent() {
   const box = new THREE.Box3().setFromObject(contentRoot);
-  if (box.isEmpty()) return;
+  if (box.isEmpty()) {
+    return;
+  }
   const size = new THREE.Vector3();
   const center = new THREE.Vector3();
   box.getSize(size);
@@ -176,10 +180,40 @@ for (const m of MODEL_LIST) {
   el.modelSelect.appendChild(opt);
 }
 
+function decodeHtmlEntities(s) {
+  return s
+    .replaceAll("&quot;", '"')
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+function renderHighlightedCode(target, html) {
+  const frag = document.createDocumentFragment();
+  const re = /<span class="(tok-[a-z]+)">([^<]*)<\/span>/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    if (m.index > last) {
+      frag.append(document.createTextNode(decodeHtmlEntities(html.slice(last, m.index))));
+    }
+    const span = document.createElement("span");
+    span.className = m[1];
+    span.textContent = decodeHtmlEntities(m[2]);
+    frag.append(span);
+    last = re.lastIndex;
+  }
+  if (last < html.length) {
+    frag.append(document.createTextNode(decodeHtmlEntities(html.slice(last))));
+  }
+  frag.append(document.createTextNode("\n"));
+  target.replaceChildren(frag);
+}
+
 // --- Editor rendering & live diagnostics ---
 function updateEditor() {
   const code = el.codeInput.value;
-  el.codeHighlight.innerHTML = highlightRust(code) + "\n";
+  renderHighlightedCode(el.codeHighlight, highlightRust(code));
 
   const { diagnostics } = analyzeCode(code);
   state.diagnostics = diagnostics;
@@ -188,41 +222,66 @@ function updateEditor() {
   const lineSeverity = new Map();
   for (const d of diagnostics) {
     const prev = lineSeverity.get(d.line);
-    if (d.severity === "error" || !prev) lineSeverity.set(d.line, d.severity);
+    if (d.severity === "error" || !prev) {
+      lineSeverity.set(d.line, d.severity);
+    }
   }
-  let gutterHtml = "";
+  const gutterNodes = [];
   for (let i = 1; i <= lineCount; i++) {
     const sev = lineSeverity.get(i);
-    gutterHtml += `<div class="gline ${sev === "error" ? "err" : sev === "warning" ? "warn" : ""}">${i}</div>`;
+    let cls = "gline";
+    if (sev === "error") {
+      cls = "gline err";
+    } else if (sev === "warning") {
+      cls = "gline warn";
+    }
+    const div = document.createElement("div");
+    div.className = cls;
+    div.textContent = String(i);
+    gutterNodes.push(div);
   }
-  el.gutter.innerHTML = gutterHtml;
+  el.gutter.replaceChildren(...gutterNodes);
 
   const errs = diagnostics.filter((d) => d.severity === "error").length;
   const warns = diagnostics.length - errs;
   el.diagCount.textContent = `${errs} error(s), ${warns} warning(s)`;
-  el.diagCount.style.color = errs > 0 ? "var(--bad)" : warns > 0 ? "var(--warn)" : "var(--good)";
+  let countColor = "var(--good)";
+  if (errs > 0) {
+    countColor = "var(--bad)";
+  } else if (warns > 0) {
+    countColor = "var(--warn)";
+  }
+  el.diagCount.style.color = countColor;
 
   if (diagnostics.length === 0) {
-    el.diagPanel.innerHTML = `<div class="diag-ok">✓ No syntax or fabio DSL diagnostics</div>`;
+    const okDiv = document.createElement("div");
+    okDiv.className = "diag-ok";
+    okDiv.textContent = "✓ No syntax or fabio DSL diagnostics";
+    el.diagPanel.replaceChildren(okDiv);
   } else {
-    el.diagPanel.innerHTML = diagnostics
-      .map(
-        (d) => `<div class="diag-item" data-line="${d.line}">
-          <span class="diag-sev ${d.severity}">${d.code}</span>
-          <span>L${d.line}:${d.col} ${d.message}</span>
-        </div>`
-      )
-      .join("");
-    for (const row of el.diagPanel.querySelectorAll(".diag-item")) {
+    const diagNodes = diagnostics.map((d) => {
+      const row = document.createElement("div");
+      row.className = "diag-item";
+      row.dataset.line = String(d.line);
+      const sev = document.createElement("span");
+      sev.className = `diag-sev ${d.severity}`;
+      sev.textContent = d.code;
+      const msg = document.createElement("span");
+      msg.textContent = `L${d.line}:${d.col} ${d.message}`;
+      row.append(sev, msg);
       row.addEventListener("click", () => {
-        const line = Number(row.dataset.line);
+        const line = d.line;
         const lines = el.codeInput.value.split("\n");
         let pos = 0;
-        for (let i = 0; i < line - 1 && i < lines.length; i++) pos += lines[i].length + 1;
+        for (let i = 0; i < line - 1 && i < lines.length; i++) {
+          pos += lines[i].length + 1;
+        }
         el.codeInput.focus();
         el.codeInput.setSelectionRange(pos, pos);
       });
-    }
+      return row;
+    });
+    el.diagPanel.replaceChildren(...diagNodes);
   }
   const model = MODELS[state.modelId];
   state.codeDirty = code.trim() !== model.code.trim();
@@ -238,12 +297,18 @@ function updateHoverTip() {
   const text = el.codeInput.value;
   let start = pos;
   let end = pos;
-  while (start > 0 && /[A-Za-z0-9_:]/.test(text[start - 1])) start--;
-  while (end < text.length && /[A-Za-z0-9_!]/.test(text[end])) end++;
+  while (start > 0 && /[A-Za-z0-9_:]/.test(text[start - 1])) {
+    start--;
+  }
+  while (end < text.length && /[A-Za-z0-9_!]/.test(text[end])) {
+    end++;
+  }
   const word = text.slice(start, end);
   const sym = lookupSymbol(word);
   if (sym) {
-    el.hoverTip.innerHTML = `<code>${sym.sig}</code> — ${sym.doc}`;
+    const sig = document.createElement("code");
+    sig.textContent = sym.sig;
+    el.hoverTip.replaceChildren(sig, document.createTextNode(` — ${sym.doc}`));
   }
 }
 
@@ -251,7 +316,9 @@ function openAutocomplete() {
   const pos = el.codeInput.selectionStart || 0;
   const text = el.codeInput.value;
   let start = pos;
-  while (start > 0 && /[A-Za-z0-9_:]/.test(text[start - 1])) start--;
+  while (start > 0 && /[A-Za-z0-9_:]/.test(text[start - 1])) {
+    start--;
+  }
   const prefix = text.slice(start, pos);
   const items = completePrefix(prefix);
   if (!items.length) {
@@ -260,23 +327,30 @@ function openAutocomplete() {
   }
   state.acItems = items;
   state.acIndex = 0;
-  el.autocomplete.innerHTML = items
-    .map(
-      (s, i) => `<div class="ac-item ${i === 0 ? "selected" : ""}" data-idx="${i}">
-        <code>${s.name}</code> <span style="color:var(--muted);font-size:10.5px">${s.kind}</span>
-        <div class="ac-doc">${s.doc}</div>
-      </div>`
-    )
-    .join("");
+  const acNodes = items.map((s, i) => {
+    const item = document.createElement("div");
+    item.className = `ac-item ${i === 0 ? "selected" : ""}`;
+    item.dataset.idx = String(i);
+    const nameEl = document.createElement("code");
+    nameEl.textContent = s.name;
+    const kindEl = document.createElement("span");
+    kindEl.style.color = "var(--muted)";
+    kindEl.style.fontSize = "10.5px";
+    kindEl.textContent = s.kind;
+    const docEl = document.createElement("div");
+    docEl.className = "ac-doc";
+    docEl.textContent = s.doc;
+    item.append(nameEl, document.createTextNode(" "), kindEl, docEl);
+    item.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      applyAutocomplete(s, start, pos);
+    });
+    return item;
+  });
+  el.autocomplete.replaceChildren(...acNodes);
   el.autocomplete.style.left = "56px";
   el.autocomplete.style.top = "40px";
   el.autocomplete.style.display = "block";
-  for (const node of el.autocomplete.querySelectorAll(".ac-item")) {
-    node.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      applyAutocomplete(items[Number(node.dataset.idx)], start, pos);
-    });
-  }
 }
 
 function applyAutocomplete(sym, start, pos) {
@@ -295,7 +369,13 @@ function updateStatusBadge() {
   const report = model.validate(params);
   const hasCodeErrors = state.diagnostics.some((d) => d.severity === "error");
   const ok = report.passed && !hasCodeErrors;
-  el.statusBadge.textContent = ok ? "PASS" : hasCodeErrors ? "CODE ERROR" : "CHECK FAIL";
+  let label = "CHECK FAIL";
+  if (ok) {
+    label = "PASS";
+  } else if (hasCodeErrors) {
+    label = "CODE ERROR";
+  }
+  el.statusBadge.textContent = label;
   el.statusBadge.className = `badge ${ok ? "pass" : "fail"}`;
 }
 
@@ -362,7 +442,9 @@ function renderSideBySideGrid() {
     tile.add(pad);
     tile.add(group);
     contentRoot.add(tile);
-    if (seed === state.seed) state.currentGroup = group;
+    if (seed === state.seed) {
+      state.currentGroup = group;
+    }
   }
 
   const active = evaluateVariant(model, state.seed);
@@ -442,21 +524,28 @@ function updateHudAndChecks(choiceLabel, report) {
   el.choicePill.textContent = choiceLabel;
   el.hudDims.textContent = `${report.bounds[0].toFixed(1)}×${report.bounds[1].toFixed(1)}×${report.bounds[2].toFixed(1)} mm`;
   el.hudVol.textContent = `${(report.volume / 1000).toFixed(1)} cm³ · ${report.shells} shell`;
-  el.checksBar.innerHTML = report.checks
-    .map(
-      (c) => `<div class="check-chip ${c.pass ? "pass" : "fail"}">
-        <strong>${c.name}</strong>
-        <span>${c.margin >= 0 ? "+" : ""}${Number(c.margin).toFixed(2)} ${c.unit}</span>
-      </div>`
-    )
-    .join("");
+  const chips = report.checks.map((c) => {
+    const chip = document.createElement("div");
+    chip.className = `check-chip ${c.pass ? "pass" : "fail"}`;
+    const title = document.createElement("strong");
+    title.textContent = c.name;
+    const span = document.createElement("span");
+    span.textContent = `${c.margin >= 0 ? "+" : ""}${Number(c.margin).toFixed(2)} ${c.unit}`;
+    chip.append(title, span);
+    return chip;
+  });
+  el.checksBar.replaceChildren(...chips);
   updateStatusBadge();
 }
 
 function refreshView() {
-  if (state.viewMode === "single") renderSingle();
-  else if (state.viewMode === "grid") renderSideBySideGrid();
-  else renderContactSheet();
+  if (state.viewMode === "single") {
+    renderSingle();
+  } else if (state.viewMode === "grid") {
+    renderSideBySideGrid();
+  } else {
+    renderContactSheet();
+  }
 }
 
 function loadModel(id) {
@@ -500,15 +589,20 @@ el.btnNext.addEventListener("click", () => {
 el.btnRand.addEventListener("click", () => {
   state.seed = Math.floor(Math.random() * 10000);
   el.seedInput.value = state.seed;
-  if (state.viewMode !== "single") state.batchStart = state.seed;
+  if (state.viewMode !== "single") {
+    state.batchStart = state.seed;
+  }
   refreshView();
 });
 el.btnBatch.addEventListener("click", () => {
   state.batchStart += state.batchN;
   state.seed = state.batchStart;
   el.seedInput.value = state.seed;
-  if (state.viewMode === "single") setMode("grid");
-  else refreshView();
+  if (state.viewMode === "single") {
+    setMode("grid");
+  } else {
+    refreshView();
+  }
 });
 el.seedInput.addEventListener("change", () => {
   state.seed = Math.max(0, Number(el.seedInput.value) || 0);
@@ -518,7 +612,9 @@ el.seedInput.addEventListener("change", () => {
 
 el.btnResetCam.addEventListener("click", frameContent);
 el.btnDownloadStl.addEventListener("click", () => {
-  if (!state.currentGroup) return;
+  if (!state.currentGroup) {
+    return;
+  }
   const stl = groupToStl(state.currentGroup);
   const blob = new Blob([stl], { type: "model/stl" });
   const a = document.createElement("a");
@@ -548,7 +644,9 @@ el.btnResetCode.addEventListener("click", () => {
 });
 el.codeInput.addEventListener("click", updateHoverTip);
 el.codeInput.addEventListener("keyup", (e) => {
-  if (e.key === "Escape") el.autocomplete.style.display = "none";
+  if (e.key === "Escape") {
+    el.autocomplete.style.display = "none";
+  }
   updateHoverTip();
 });
 el.codeInput.addEventListener("keydown", (e) => {
