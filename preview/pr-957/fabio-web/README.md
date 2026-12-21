@@ -15,6 +15,12 @@ npm test
 npm start
 ```
 
-## Note on WASM compilation
+## WebAssembly Kernel (`fabio-wasm`)
 
-The editor currently runs a zero-dependency client-side `fabio` DSL analyzer & deterministic seeded geometry evaluator (no external CDN required, works offline on GitHub Pages) while keeping the exact Rust syntax, check semantics, and parameter ranges of all 9 examples in `../fabio/crates/fabio/examples/`. Wiring `fabio-core` compiled to `wasm32-unknown-unknown` via `wasm-bindgen` is a planned follow-up once the `wasm32` toolchain target is added to `fabio`.
+`vendor/fabio_wasm.wasm` is compiled straight from `../fabio/crates/fabio-wasm` (`fabio-core` + `manifold-rust` v3.5.4) with plain C-ABI exports over linear memory (no `wasm-bindgen-cli` required). All 9 procedural models evaluate exact watertight CSG meshes and FDM checks in-browser with zero external CDN dependencies.
+
+Rebuild after editing `fabio-core` or `fabio-wasm`:
+
+```bash
+./build-wasm.sh
+```
