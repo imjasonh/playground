@@ -6,6 +6,7 @@ import {
   highlightRust,
   lookupSymbol,
   makeRng,
+  parseCodeOverrides,
 } from "../src/dsl.js";
 
 test("highlightRust highlights keywords, macros, rand draws, and units", () => {
@@ -53,4 +54,25 @@ test("makeRng is deterministic per seed", () => {
   const c = makeRng(43);
   assert.equal(a(), b());
   assert.notEqual(makeRng(42)(), c());
+});
+
+test("parseCodeOverrides extracts literals, booleans, rand ranges, and lists while ignoring comments", () => {
+  const code = `
+    // let ignored = 999.mm();
+    let spacing_mm = 110.mm();
+    let magnets = false;
+    let units_x = rand::int("units_x", 3..=4);
+    let standoff = rand::step("standoff", 20.mm()..=40.mm(), 5.mm());
+    let screw_dia = rand::choose("screw", &[3.0, 5.0]);
+    let wall = rand::walls("wall", 4..=6);
+  `;
+  const ov = parseCodeOverrides(code);
+  assert.equal(ov.scalars.has("ignored"), false);
+  assert.equal(ov.scalars.get("spacing_mm"), 110);
+  assert.equal(ov.bools.get("magnets"), false);
+  assert.deepEqual(ov.ranges.get("units_x"), { lo: 3, hi: 4, step: 1 });
+  assert.deepEqual(ov.ranges.get("standoff"), { lo: 20, hi: 40, step: 5 });
+  assert.deepEqual(ov.lists.get("screw_dia"), [3.0, 5.0]);
+  assert.deepEqual(ov.lists.get("screw"), [3.0, 5.0]);
+  assert.deepEqual(ov.ranges.get("wall"), { lo: 4, hi: 6, step: 1 });
 });

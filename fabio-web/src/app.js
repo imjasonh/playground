@@ -5,6 +5,7 @@ import {
   completePrefix,
   highlightRust,
   lookupSymbol,
+  parseCodeOverrides,
 } from "./dsl.js";
 import { buildThreeGroup, buildThreeGroupFromWasm, groupToStl } from "./geometry.js";
 import { MODEL_LIST, MODELS } from "./models.js";
@@ -15,6 +16,7 @@ const el = {
   modelStates: document.getElementById("model-states"),
   statusBadge: document.getElementById("status-badge"),
   fileLabel: document.getElementById("file-label"),
+  btnResetCode: document.getElementById("btn-reset-code"),
   diagCount: document.getElementById("diag-count"),
   gutter: document.getElementById("gutter"),
   codeStage: document.getElementById("code-stage"),
@@ -55,10 +57,14 @@ const state = {
   acItems: [],
   acIndex: 0,
   wasmReady: false,
+  codeDirty: false,
+  overrides: null,
 };
 
 function evaluateVariant(model, seed, options = {}) {
-  if (state.wasmReady) {
+  // When the user edits code in the sidebar, evaluate live overrides immediately
+  // so every change updates geometry, bounds, volume, and checks right away.
+  if (!state.codeDirty && state.wasmReady) {
     const out = buildWasmModel(model.id, seed);
     if (out) {
       const m = out.meta;
@@ -78,10 +84,11 @@ function evaluateVariant(model, seed, options = {}) {
         report,
         choiceLabel: m.choice_label,
         params: model.sample(seed),
+        engineLabel: "WASM · manifold-rust",
       };
     }
   }
-  const params = model.sample(seed);
+  const params = model.sample(seed, state.codeDirty ? state.overrides : null);
   const report = model.validate(params);
   const group = buildThreeGroup(model.id, params, {
     ...options,
@@ -92,6 +99,7 @@ function evaluateVariant(model, seed, options = {}) {
     report,
     choiceLabel: model.formatChoice(params),
     params,
+    engineLabel: state.codeDirty ? "LIVE EDIT" : "JS preview",
   };
 }
 
@@ -216,6 +224,11 @@ function updateEditor() {
       });
     }
   }
+  const model = MODELS[state.modelId];
+  state.codeDirty = code.trim() !== model.code.trim();
+  state.overrides = state.codeDirty ? parseCodeOverrides(code) : null;
+  el.btnResetCode.style.display = state.codeDirty ? "inline-block" : "none";
+
   updateHoverTip();
   updateStatusBadge();
 }
@@ -273,11 +286,12 @@ function applyAutocomplete(sym, start, pos) {
   el.codeInput.setSelectionRange(next, next);
   el.autocomplete.style.display = "none";
   updateEditor();
+  refreshView();
 }
 
 function updateStatusBadge() {
   const model = MODELS[state.modelId];
-  const params = model.sample(state.seed);
+  const params = model.sample(state.seed, state.codeDirty ? state.overrides : null);
   const report = model.validate(params);
   const hasCodeErrors = state.diagnostics.some((d) => d.severity === "error");
   const ok = report.passed && !hasCodeErrors;
@@ -293,7 +307,9 @@ function clearGroup(g) {
 function renderSingle() {
   const model = MODELS[state.modelId];
   const hasErr = state.diagnostics.some((d) => d.severity === "error");
-  const { group, report, choiceLabel } = evaluateVariant(model, state.seed, { failed: hasErr });
+  const { group, report, choiceLabel, engineLabel } = evaluateVariant(model, state.seed, {
+    failed: hasErr,
+  });
 
   clearGroup(contentRoot);
   contentRoot.add(group);
@@ -304,7 +320,7 @@ function renderSingle() {
   el.contactSheet.style.display = "none";
   el.btnDownloadSheet.style.display = "none";
   el.btnDownloadStl.style.display = "inline-block";
-  el.hudMode.textContent = `${state.wasmReady ? "WASM · manifold-rust" : "JS preview"} · Drag: orbit · Wheel: zoom`;
+  el.hudMode.textContent = `${engineLabel} · Drag: orbit · Wheel: zoom`;
   updateHudAndChecks(choiceLabel, report);
   frameContent();
 }
@@ -522,8 +538,13 @@ el.codeInput.addEventListener("input", () => {
   clearTimeout(editTimer);
   editTimer = setTimeout(() => {
     updateEditor();
-    if (state.viewMode === "single") renderSingle();
-  }, 50);
+    refreshView();
+  }, 60);
+});
+el.btnResetCode.addEventListener("click", () => {
+  el.codeInput.value = MODELS[state.modelId].code;
+  updateEditor();
+  refreshView();
 });
 el.codeInput.addEventListener("click", updateHoverTip);
 el.codeInput.addEventListener("keyup", (e) => {
