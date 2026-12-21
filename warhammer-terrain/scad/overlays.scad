@@ -73,22 +73,22 @@ module overlay_tyranid_wall(len_x, bay_edges, heights, intensity, seed_off) {
         cx = 22.0 + (len_x - 44.0) * ((k + 0.5) / n_sites) + (h01(k * 7.1, seed_off) - 0.5) * 14.0;
         h_loc = height_at_x(heights, len_x, cx);
         if (cx > 16 && cx < len_x - 16 && h_loc > 20) {
-            // 1) Localized BOSL2 metaballs() biomass creep mound seated flat on Z=0 & embedded 1.8mm into wall!
-            rm = 4.2 + 2.4 * inten;
+            // 1) Localized BOSL2 metaballs() biomass creep mound seated flat on Z=0 & tightly fused (ZERO detached voxel specks!)
+            rm = 4.2 + 2.2 * inten;
             intersection() {
                 union() {
-                    // Solid grounding core ensures 100% single connected component (no detached micro-droplets!)
-                    translate([cx, -1.6, 0]) cuboid([16.0 + 6.0 * inten, 7.6, 4.4], chamfer = 1.0, anchor = BOTTOM);
-                    translate([cx, -2.0, 2.8])
+                    // Solid grounding core with 1mm bottom chamfer (zero detached micro-droplets!)
+                    translate([cx, -1.6, 0]) cuboid([16.0 + 6.0 * inten, 7.6, 4.8], chamfer = 1.0, edges = [BOTTOM, TOP, "Z"], anchor = BOTTOM);
+                    translate([cx, -1.8, 2.8])
                         metaballs([
-                            move([0, 2.0, 0.5]),                  mb_sphere(rm * 1.08),
-                            move([-rm * 1.02, 0.8, -0.5]),        mb_sphere(rm * 0.88),
-                            move([ rm * 1.02, 0.6, -0.4]),        mb_sphere(rm * 0.85),
-                            move([0, -1.0, -0.7]),                mb_capsule(h = rm * 1.4, r = rm * 0.60),
-                            move([0, 1.6, rm * 0.65]),            mb_sphere(rm * 0.72)
-                        ], bounding_box = [[-14, -10, -4], [14, 6, 13]], voxel_size = vox, isovalue = 1.0);
+                            move([0, 1.8, 0.3]),                  mb_sphere(rm * 1.12),
+                            move([-rm * 0.88, 0.9, -0.3]),        mb_sphere(rm * 0.90),
+                            move([ rm * 0.88, 0.8, -0.3]),        mb_sphere(rm * 0.88),
+                            move([0, -0.6, -0.5]),                mb_capsule(h = rm * 1.3, r = rm * 0.62),
+                            move([0, 1.6, rm * 0.48]),            mb_sphere(rm * 0.74)
+                        ], bounding_box = [[-13, -9, -3.5], [13, 6, 12.5]], voxel_size = vox, isovalue = 1.0);
                 }
-                translate([cx - 16, -11.0, 0]) cube([32, 13.5, min(19.0, h_loc - 3.0)]);
+                translate([cx - 15, -10.5, 0]) cube([30, 13.0, min(18.5, h_loc - 3.0)]);
             }
 
             // 2) Ribbed chitin spore chimney rising cleanly out of biomass mound
@@ -103,14 +103,14 @@ module overlay_tyranid_wall(len_x, bay_edges, heights, intensity, seed_off) {
                 th = min(h_loc - 10.0, 26.0 + 38.0 * inten);
                 sw = (k % 2 == 0 ? 1 : -1) * (3.6 + 3.2 * inten);
                 p = bezpath_curve([
-                    [cx,            1.0, 0.0],
+                    [cx,            1.0, 1.0],
                     [cx + sw * 0.5, 0.8, th * 0.35],
                     [cx - sw * 0.4, 0.8, th * 0.72],
                     [cx + sw * 0.2, 1.2, th]
                 ], splinesteps = is_final() ? 10 : 6);
                 intersection() {
                     path_sweep(circle(r = 1.9 + 0.5 * inten, $fn = 8), p, scale = [1.0, 0.95]);
-                    translate([cx - 18, -6.0, 0]) cube([36, 8.6, h_loc - 6.0]);
+                    translate([cx - 18, -6.0, 0.8]) cube([36, 8.6, h_loc - 6.8]);
                 }
             }
         }
@@ -118,9 +118,10 @@ module overlay_tyranid_wall(len_x, bay_edges, heights, intensity, seed_off) {
 }
 
 module overlay_tyranid_chimney(h, r0=4.0) {
-    // Self-supporting 45-deg ribbed chitin stack (zero overhangs >45 deg!)
+    // Self-supporting 45-deg ribbed chitin stack with 1mm bottom chamfer!
     union() {
-        cylinder(r1 = r0, r2 = r0 * 0.58, h = h, $fn = 8);
+        cylinder(r1 = max(1.2, r0 - 1.0), r2 = r0, h = 1.05, $fn = 8);
+        translate([0, 0, 1.0]) cylinder(r1 = r0, r2 = r0 * 0.58, h = max(2.0, h - 1.0), $fn = 8);
         for (rz = [4.0 : 5.5 : h - 4.0]) {
             frac = rz / h;
             rr = r0 * (1.0 - 0.42 * frac);
@@ -148,14 +149,14 @@ module overlay_jungle_wall(len_x, bay_edges, heights, intensity, seed_off) {
             dir = (i % 2 == 0) ? 1 : -1;
             amp = min(6.5, vh * 0.16);
             p = bezpath_curve([
-                [vx,            1.0, 0.0],
+                [vx,            1.0, 1.0],
                 [vx + dir*amp,  0.0, vh * 0.34],
                 [vx - dir*amp,  0.1, vh * 0.68],
                 [vx + dir*2.0,  1.2, vh]
             ], splinesteps = is_final() ? 10 : 6);
             intersection() {
                 path_sweep(circle(r = 1.5 + 0.6 * inten, $fn = 8), p, scale = [1.0, 0.72]);
-                translate([vx - 16, -6.0, 0]) cube([32, 8.2, h_loc - 5.0]);
+                translate([vx - 16, -6.0, 0.8]) cube([32, 8.2, h_loc - 5.8]);
             }
 
             // 2) Spreading ground roots gripping exterior plinth (clipped cleanly to Z>=0!)
@@ -172,19 +173,22 @@ module overlay_jungle_wall(len_x, bay_edges, heights, intensity, seed_off) {
                 translate([vx - 14, -10.5, 0]) cube([28, 12.5, 16.0]);
             }
 
-            // 3) Terraced organic moss cushion mounds at plinth base (Z=0 grounded, ZERO floating noise peaks!)
+            // 3) Terraced organic moss cushion mounds at plinth base (1mm bottom chamfer!)
             if (inten > 0.30) {
                 mw = 10.0 + 8.0 * inten;
                 md = 4.0 + 3.2 * inten;
                 mh = 3.2 + 2.8 * inten;
                 translate([vx, -md * 0.35, 0])
-                    prismoid([mw, md + 2.6], [mw * 0.68, md * 0.65 + 2.0], h = mh, anchor = BOTTOM);
+                    prismoid([mw - 2.0, md + 0.6], [mw, md + 2.6], h = 1.05, anchor = BOTTOM);
+                translate([vx, -md * 0.35, 1.0])
+                    prismoid([mw, md + 2.6], [mw * 0.68, md * 0.65 + 2.0], h = max(1.2, mh - 1.0), anchor = BOTTOM);
                 if (is_final()) {
                     for (m = [-1, 0, 1]) {
                         mx = vx + m * (mw * 0.24);
                         my = -md * (0.35 + 0.22 * abs(m));
                         mr = 2.0 + 1.4 * inten;
-                        translate([mx, my, 0]) cylinder(r1 = mr * 1.15, r2 = mr * 0.72, h = mh * (0.78 + 0.22 * (1 - abs(m))), $fn = 8);
+                        translate([mx, my, 0]) cylinder(r1 = max(0.8, mr * 1.15 - 1.0), r2 = mr * 1.15, h = 1.05, $fn = 8);
+                        translate([mx, my, 1.0]) cylinder(r1 = mr * 1.15, r2 = mr * 0.72, h = max(1.0, mh * (0.78 + 0.22 * (1 - abs(m))) - 1.0), $fn = 8);
                     }
                 }
             }
@@ -210,16 +214,17 @@ module overlay_chaos_wall(len_x, bay_edges, heights, intensity, seed_off) {
     for (i = [0 : n_bays - 1]) {
         wx = (bay_edges[i] + bay_edges[i + 1]) / 2.0;
         h_loc = height_at_x(heights, len_x, wx);
-        // Raised 8-pointed Chaos Star medallion mounted on solid octagonal backing plaque (zero slivers!)
+        // Raised 8-pointed Chaos Star medallion mounted on oversized beveled octagonal plaque (zero slivers & zero overhang!)
         if (h_loc > 76 && h01(i * 9.3, seed_off) < (0.35 + 0.65 * inten)) {
-            translate([wx, 2.0, 67.5]) rotate([90, 0, 0]) linear_extrude(height = 3.2)
-                circle(r = 5.2 + 1.2 * inten, $fn = 8);
-            translate([wx, 1.8, 67.5]) rotate([90, 0, 0]) linear_extrude(height = 4.2)
-                chaos_eight_star_2d(r_out = 5.4 + 1.4 * inten, r_in = 2.2);
+            translate([wx, 1.6, 67.5]) rotate([90, 0, 0]) rotate([0, 0, 22.5])
+                cylinder(r1 = 6.8 + 1.4 * inten, r2 = 5.4 + 1.2 * inten, h = 3.2, $fn = 8);
+            translate([wx, 1.6, 67.5]) rotate([90, 0, 0]) linear_extrude(height = 3.8)
+                chaos_eight_star_2d(r_out = 4.6 + 1.1 * inten, r_in = 2.0);
         }
-        // Heavy chamfered desecration armor chevron near base plinth (Z=0 grounded, embedded 1.8mm!)
+        // Heavy chamfered desecration armor chevron near base plinth (1mm bottom chamfer!)
         if (inten > 0.35 && h_loc > 20) {
-            translate([wx, -1.2, 0]) prismoid([12.0 + 4.0 * inten, 6.2], [7.0, 3.8], h = 7.5 + 3.0 * inten, anchor = BOTTOM);
+            translate([wx, -1.2, 0]) prismoid([10.0 + 4.0 * inten, 4.2], [12.0 + 4.0 * inten, 6.2], h = 1.05, anchor = BOTTOM);
+            translate([wx, -1.2, 1.0]) prismoid([12.0 + 4.0 * inten, 6.2], [7.0, 3.8], h = 6.5 + 3.0 * inten, anchor = BOTTOM);
         }
     }
 }
@@ -265,20 +270,21 @@ module overlay_ork_wall(len_x, bay_edges, heights, breach_x, intensity, seed_off
                     translate([wx - pw/2, -4.5, 0]) cube([pw, 6.4, ph]);
                 }
             } else {
-                translate([wx, -0.8, 0]) cuboid([pw, 3.8, ph], chamfer = 0.6, anchor = BOTTOM);
+                translate([wx, -0.8, 0]) cuboid([pw, 3.8, ph], chamfer = 0.6, edges = [TOP, "Z"], anchor = BOTTOM);
             }
 
-            // 2) Crooked bolted scrap armor patch higher on exterior wall (embedded 1.8mm, rivets deeply seated!)
+            // 2) Crooked bolted scrap armor patch higher on exterior wall with 41-deg chamfered underside (ZERO overhang!)
             if (max_z > 38.0 && inten > 0.25) {
                 pz = min(max_z - 10.0, 22.0 + h01(i * 5.3, seed_off + 7) * 26.0);
                 sw = min(bw * 0.66, 15.0 + 8.0 * inten);
                 sh = 9.0 + 5.0 * inten;
-                tilt = (h01(i * 8.1, seed_off + 13) - 0.5) * 14.0;
-                translate([wx, 0.2, pz]) rotate([0, tilt, 0]) {
-                    cuboid([sw, 3.8, sh], chamfer = 0.7, anchor = CENTER);
-                    // Proud corner bolt rivets embedded 0.8mm into plate front face (zero floating heads!)
-                    for (rx = [-sw*0.36, sw*0.36], rz = [-sh*0.30, sh*0.30]) {
-                        translate([rx, -1.2, rz]) rotate([90, 0, 0]) cylinder(r1 = 1.1, r2 = 0.7, h = 1.8, $fn = 6);
+                tilt = (h01(i * 8.1, seed_off + 13) - 0.5) * 12.0;
+                translate([wx, 0, pz]) rotate([0, tilt, 0]) {
+                    translate([-sw/2, 0, -sh/2]) rotate([90, 0, 90]) linear_extrude(height = sw)
+                        polygon([[1.6, -2.0], [-1.7, 0.8], [-1.7, sh], [1.6, sh + 1.2]]);
+                    // Proud 45-deg tapered corner bolt rivets embedded into plate front face (zero floating heads!)
+                    for (rx = [-sw*0.36, sw*0.36], rz = [-sh*0.26, sh*0.26]) {
+                        translate([rx, -1.2, rz]) rotate([90, 0, 0]) cylinder(r1 = 1.2, r2 = 0.5, h = 1.1, $fn = 6);
                     }
                 }
             }

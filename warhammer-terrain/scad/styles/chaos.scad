@@ -31,14 +31,19 @@ module chaos_wall_skin(len_x, max_h, bay_edges, double_sided=false, seed_off=42)
 }
 
 module chaos_ground_bay_add(wx, inner_w, bw_bay, h_min, h_ceil, cornice_z, is_br, bay_idx, double_sided=false, seed_off=42) {
-    // Heavy spiked/chamfered Chaos cornice trim
+    // Heavy spiked/chamfered Chaos cornice trim with full-depth 41-deg underside bevel (ZERO flat overhang!)
     if (h_ceil > FLOOR_Z && h_min > cornice_z + 12.0) {
-        translate([wx, double_sided ? WALL_T/2 : -0.4, cornice_z + 3.5])
-            prismoid([bw_bay + 1.2, double_sided ? (WALL_T + 5.2) : 5.2],
-                     [bw_bay + 1.2, double_sided ? (WALL_T + 2.4) : 2.8], h = 6.6, anchor = BOTTOM);
-        // Raised 8-pointed Chaos Star medallion right above ground bay!
-        translate([wx, 1.4, cornice_z + 3.2]) rotate([90, 0, 0]) linear_extrude(height = 3.2)
-            chaos_eight_star_2d(r_out = 5.2, r_in = 2.0);
+        d_out = 2.8;
+        pts = double_sided
+            ? [[0,-3.2],[WALL_T,-3.2],[WALL_T+d_out,0],[WALL_T+d_out,2.2],[WALL_T+1.0,6.6],[0,6.6],[-1.0,6.6],[-d_out,2.2],[-d_out,0]]
+            : [[0,-3.2],[WALL_T*0.4,-3.2],[WALL_T*0.4,6.6],[-1.0,6.6],[-d_out,2.2],[-d_out,0]];
+        translate([wx - (bw_bay + 1.2)/2, 0, cornice_z + 2.8])
+            rotate([90, 0, 90]) linear_extrude(height = bw_bay + 1.2) polygon(pts);
+        // Raised 8-pointed Chaos Star medallion mounted on 42-deg chamfered octagonal plaque (ZERO flat underside!)
+        translate([wx, 0.8, cornice_z + 3.2]) rotate([90, 0, 0]) rotate([0, 0, 22.5])
+            cylinder(r1 = 6.2, r2 = 4.4, h = 2.2, $fn = 8);
+        translate([wx, 1.4, cornice_z + 3.2]) rotate([90, 0, 0]) linear_extrude(height = 2.4)
+            chaos_eight_star_2d(r_out = 4.6, r_in = 1.9);
     }
     if (h_min > 24) {
         core_sill_x(wx, inner_w + 6.0, 10.2, both_sides = double_sided || !SOLID_GROUND_WINDOWS);
@@ -53,15 +58,15 @@ module chaos_ground_bay_cut(wx, inner_w, bw_bay, h_min, h_ceil, is_br, bay_idx, 
             translate([wx, 2.8, sill_z]) rotate([90, 0, 0]) linear_extrude(height = 4.2)
                 chaos_chevron_arch_2d(inner_w * 0.86, min(ah, h_min - sill_z - 8.0));
         } else if (h_min >= sill_z + ah + 6.5) {
-            // Open barbed Chaos arch with anchored central spiked iron bar!
+            // Open barbed Chaos arch with stout 3.2mm spine + 45-deg X-braces!
             difference() {
                 translate([wx, WALL_T + 3.0, sill_z]) rotate([90, 0, 0]) linear_extrude(height = WALL_T + 6.0)
                     chaos_chevron_arch_2d(inner_w * 0.88, ah);
-                translate([wx - 1.5, -2.0, sill_z - 1.0]) cube([3.0, WALL_T + 4.0, ah + 2.0]);
+                translate([wx - 1.6, -2.0, sill_z - 1.0]) cube([3.2, WALL_T + 4.0, ah + 2.0]);
                 translate([wx, WALL_T/2, sill_z + ah * 0.48]) rotate([0, 45, 0])
-                    cube([inner_w * 0.65, WALL_T - 2.2, 2.6], center = true);
+                    cube([inner_w * 0.65, WALL_T - 2.2, 2.8], center = true);
                 translate([wx, WALL_T/2, sill_z + ah * 0.48]) rotate([0, -45, 0])
-                    cube([inner_w * 0.65, WALL_T - 2.2, 2.6], center = true);
+                    cube([inner_w * 0.65, WALL_T - 2.2, 2.8], center = true);
             }
         } else {
             translate([wx - inner_w * 0.42, -3.0, sill_z]) cube([inner_w * 0.84, WALL_T + 6.0, h_ceil + 10.0]);
@@ -70,10 +75,11 @@ module chaos_ground_bay_cut(wx, inner_w, bw_bay, h_min, h_ceil, is_br, bay_idx, 
 }
 
 module chaos_ground_bay_post(wx, inner_w, bw_bay, h_min, h_ceil, is_br, bay_idx, seed_off=42) {
-    // Low blunted Chaos iron barricades at breach bases (Z=0 grounded!)
+    // Low blunted Chaos iron barricades at breach bases (1mm bottom chamfer!)
     if (is_br && h_min > 20) {
         for (sx = [-inner_w * 0.24, 0, inner_w * 0.24]) {
-            translate([wx + sx, -2.2, 0]) prismoid([4.6, 4.6], [2.4, 2.4], h = 10.5, anchor = BOTTOM);
+            translate([wx + sx, -2.2, 0]) prismoid([2.6, 2.6], [4.6, 4.6], h = 1.05, anchor = BOTTOM);
+            translate([wx + sx, -2.2, 1.0]) prismoid([4.6, 4.6], [2.4, 2.4], h = 9.5, anchor = BOTTOM);
         }
     }
 }
@@ -100,22 +106,28 @@ module chaos_barricade_bay_cut(bx, h_loc, seed_off=42) {
     }
 }
 
-// Harsh heavy-beveled Chaos fortress buttress with blunted shoulder horn!
+// Harsh heavy-beveled Chaos fortress buttress (1mm bottom chamfer + matched hull collar + blunted horn!)
 module chaos_buttress(max_h, compact=false, cap_z=-1, seed_off=42) {
     w0 = compact ? 10.4 : 13.6;
     d0 = compact ? 7.8  : 11.0;
     w1 = w0 - 2.6; d1 = d0 - 3.0;
     union() {
-        translate([0, -(d0 - 1.8)/2, 0]) prismoid([w0 + 2.2, d0 + 2.8], [w0 + 0.4, d0 + 2.2], h = 6.5, anchor = BOTTOM);
-        translate([0, -(d0 - 1.8)/2, 5.0]) cuboid([w0, d0 + 1.8, min(max_h, 52.0) - 5.0], chamfer = 2.0, edges = "Z", anchor = BOTTOM);
+        translate([0, -(d0 - 1.8)/2, 0]) cuboid([w0 + 2.2, d0 + 2.8, 6.5], chamfer = 1.0, edges = [BOTTOM, TOP, "Z"], anchor = BOTTOM);
+        translate([0, -(d0 - 1.8)/2, 1.0]) cuboid([w0, d0 + 1.8, min(max_h, 52.0) - 1.0], chamfer = 2.0, edges = "Z", anchor = BOTTOM);
         if (max_h > 52) {
-            translate([0, -(d0 - 1.8)/2, 49.5])
-                prismoid([w0 + 1.6, d0 + 2.6], [w1 + 0.6, d1 + 2.4], shift = [0, (d0 - d1)/2], h = 6.5, anchor = BOTTOM);
+            hull() {
+                translate([0, -(d0 - 1.8)/2, 47.4]) cuboid([w0, d0 + 1.8, 0.4], chamfer = 2.0, edges = "Z", anchor = BOTTOM);
+                translate([0, -(d0 - 1.8)/2, 49.6]) cuboid([w0 + 1.6, d0 + 2.6, 0.6], chamfer = 2.0, edges = "Z", anchor = BOTTOM);
+            }
+            hull() {
+                translate([0, -(d0 - 1.8)/2, 49.8]) cuboid([w0 + 1.6, d0 + 2.6, 0.6], chamfer = 2.0, edges = "Z", anchor = BOTTOM);
+                translate([0, -(d1 - 1.8)/2, 54.0]) cuboid([w1, d1 + 1.8, 0.6], chamfer = 1.6, edges = "Z", anchor = BOTTOM);
+            }
             // Blunted trophy spike rising from shoulder step (>=2.4mm wide tip!)
             if (!compact && max_h > 64) {
                 translate([0, -(d0 - 1.0), 53.0]) prismoid([4.8, 4.4], [2.4, 2.4], h = 11.0, anchor = BOTTOM);
             }
-            translate([0, -(d1 - 1.8)/2, 53.5]) cuboid([w1, d1 + 1.8, max_h - 53.5], chamfer = 1.6, edges = "Z", anchor = BOTTOM);
+            translate([0, -(d1 - 1.8)/2, 53.6]) cuboid([w1, d1 + 1.8, max_h - 53.6], chamfer = 1.6, edges = "Z", anchor = BOTTOM);
         }
     }
 }
@@ -125,9 +137,9 @@ module chaos_corner_pier(h, angle_deg=90, style_idx=0, seed_off=42) {
     difference() {
         union() {
             if (angle_deg == 90) {
-                translate([WALL_T/2 - 2.2, WALL_T/2 - 2.2, 0]) cuboid([WALL_T + 3.2, WALL_T + 3.2, h], chamfer = 1.8, edges = "Z", anchor = BOTTOM);
+                translate([WALL_T/2 - 2.2, WALL_T/2 - 2.2, 0]) cuboid([WALL_T + 3.2, WALL_T + 3.2, h], chamfer = 1.0, edges = [BOTTOM, "Z"], anchor = BOTTOM);
                 if (style_idx != 3) {
-                    translate([-3.8, -3.8, 0]) cuboid([13.6, 13.6, h * 0.52], chamfer = 2.4, edges = "Z", anchor = BOTTOM);
+                    translate([-3.8, -3.8, 0]) cuboid([13.6, 13.6, h * 0.52], chamfer = 1.0, edges = [BOTTOM, "Z"], anchor = BOTTOM);
                     translate([-2.4, -2.4, h * 0.50]) cuboid([10.0, 10.0, max(4.0, h * 0.50)], chamfer = 1.8, edges = "Z", anchor = BOTTOM);
                     // Blunted corner chaos spire pinnacle (>=2.4mm flat tip!)
                     if (h > 85) {
@@ -135,9 +147,13 @@ module chaos_corner_pier(h, angle_deg=90, style_idx=0, seed_off=42) {
                     }
                 }
             } else {
-                rotate([0, 0, 22.5]) cylinder(r = WALL_T - 0.65, h = h, $fn = 8);
+                rotate([0, 0, 22.5]) {
+                    cylinder(r1 = WALL_T - 1.65, r2 = WALL_T - 0.65, h = 1.05, $fn = 8);
+                    translate([0, 0, 1.0]) cylinder(r = WALL_T - 0.65, h = h - 1.0, $fn = 8);
+                }
                 if (style_idx != 3) {
-                    translate([-2.6, -4.5, 0]) cylinder(r1 = 9.0, r2 = 7.4, h = h * 0.52, $fn = 8);
+                    translate([-2.6, -4.5, 0]) cylinder(r1 = 8.0, r2 = 9.0, h = 1.05, $fn = 8);
+                    translate([-2.6, -4.5, 1.0]) cylinder(r1 = 9.0, r2 = 7.4, h = h * 0.52 - 1.0, $fn = 8);
                     translate([-1.5, -2.6, h * 0.50]) cylinder(r = 6.0, h = max(4.0, h * 0.50), $fn = 8);
                     if (h > 85) translate([-1.5, -2.6, h - 2.0]) cylinder(r1 = 5.8, r2 = 1.4, h = 14.0, $fn = 8);
                 }

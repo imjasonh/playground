@@ -46,11 +46,14 @@ module necron_wall_skin(len_x, max_h, bay_edges, double_sided=false, seed_off=42
 }
 
 module necron_ground_bay_add(wx, inner_w, bw_bay, h_min, h_ceil, cornice_z, is_br, bay_idx, double_sided=false, seed_off=42) {
-    // Stepped angular monolith string-course band
+    // Stepped angular monolith string-course band with full-depth 41-deg underside bevel (ZERO flat overhang!)
     if (h_ceil > FLOOR_Z && h_min > cornice_z + 12.0) {
-        translate([wx, double_sided ? WALL_T/2 : -0.4, cornice_z + 3.0])
-            prismoid([bw_bay + 1.2, double_sided ? (WALL_T + 4.4) : 4.6],
-                     [bw_bay + 1.2, double_sided ? (WALL_T + 2.0) : 2.6], h = 6.0, anchor = BOTTOM);
+        d_out = 2.4;
+        pts = double_sided
+            ? [[0,-2.8],[WALL_T,-2.8],[WALL_T+d_out,0],[WALL_T+d_out,2.2],[WALL_T+0.8,6.2],[0,6.2],[-0.8,6.2],[-d_out,2.2],[-d_out,0]]
+            : [[0,-2.8],[WALL_T*0.4,-2.8],[WALL_T*0.4,6.2],[-0.8,6.2],[-d_out,2.2],[-d_out,0]];
+        translate([wx - (bw_bay + 1.2)/2, 0, cornice_z + 2.5])
+            rotate([90, 0, 90]) linear_extrude(height = bw_bay + 1.2) polygon(pts);
     }
 }
 
@@ -62,14 +65,16 @@ module necron_ground_bay_cut(wx, inner_w, bw_bay, h_min, h_ceil, is_br, bay_idx,
             translate([wx, 2.5, sill_z]) rotate([90, 0, 0]) linear_extrude(height = 4.0)
                 necron_obelisk_port_2d(inner_w * 0.72, min(port_h, h_min - sill_z - 8.0));
         } else if (h_min >= sill_z + port_h + 6.5) {
-            // Open diamond-obelisk Tomb portal with anchored central triarch spine!
+            // Open diamond-obelisk Tomb portal with stout 3.2mm triarch spine + 42-deg chevron brace!
             difference() {
                 translate([wx, WALL_T + 3.0, sill_z]) rotate([90, 0, 0]) linear_extrude(height = WALL_T + 6.0)
                     necron_obelisk_port_2d(inner_w * 0.80, port_h);
-                // Anchored vertical blackstone spine + central orb boss (zero floating pieces!)
-                translate([wx - 1.3, -2.0, sill_z - 1.0]) cube([2.6, WALL_T + 4.0, port_h + 2.0]);
+                translate([wx - 1.6, -2.0, sill_z - 1.0]) cube([3.2, WALL_T + 4.0, port_h + 2.0]);
                 translate([wx, WALL_T/2, sill_z + port_h * 0.50]) rotate([90, 0, 0])
-                    cylinder(r = 3.2, h = WALL_T + 2.0, center = true, $fn = 8);
+                    cylinder(r = 3.4, h = WALL_T + 2.0, center = true, $fn = 8);
+                // 42-deg Triarch chevron transom brace (zero slender column!)
+                translate([wx, WALL_T + 2.0, sill_z + port_h * 0.50]) rotate([90, 0, 0]) linear_extrude(height = WALL_T + 4.0)
+                    polygon([[-inner_w * 0.44, -5.0], [0, 0], [inner_w * 0.44, -5.0], [inner_w * 0.44, -1.8], [0, 3.2], [-inner_w * 0.44, -1.8]]);
             }
         } else {
             bw_c = min(inner_w * 0.68, 15.0);
@@ -83,9 +88,7 @@ module necron_ground_bay_post(wx, inner_w, bw_bay, h_min, h_ceil, is_br, bay_idx
 }
 
 module necron_upper_bay_add(wx, uw, bw_bay, h_min, h_ceil, sill_z, bay_idx, double_sided=false, seed_off=42) {
-    // Crisp stepped blackstone sill
-    translate([wx, double_sided ? WALL_T/2 : 0.0, sill_z - 1.8])
-        prismoid([uw + 4.0, double_sided ? (WALL_T + 3.0) : 3.2], [uw + 2.6, double_sided ? (WALL_T + 1.6) : 2.0], h = 2.8, anchor = BOTTOM);
+    core_sill_x(wx, uw + 4.0, sill_z - 1.5, both_sides = true);
 }
 
 module necron_upper_bay_cut(wx, uw, bw_bay, h_min, h_ceil, sill_z, bay_idx, double_sided=false, seed_off=42) {
@@ -106,7 +109,7 @@ module necron_barricade_bay_cut(bx, h_loc, seed_off=42) {
     }
 }
 
-// 60-deg/45-deg tapered blackstone Tomb Pylon buttress with recessed vertical glowing slit!
+// 60-deg/45-deg tapered blackstone Tomb Pylon buttress with 1mm bottom chamfer & recessed glowing slit!
 module necron_buttress(max_h, compact=false, cap_z=-1, seed_off=42) {
     w0 = compact ? 9.8 : 13.4;
     d0 = compact ? 7.4 : 11.2;
@@ -114,7 +117,9 @@ module necron_buttress(max_h, compact=false, cap_z=-1, seed_off=42) {
     difference() {
         union() {
             translate([0, -(d0 - 2.1)/2, 0])
-                prismoid([w0 + 1.6, d0 + 2.5], [w1 + 0.4, d1 + 2.3], shift = [0, (d0 - d1)/2], h = min(max_h, 58.0), anchor = BOTTOM);
+                prismoid([w0 - 0.4, d0 + 0.5], [w0 + 1.6, d0 + 2.5], h = 1.05, anchor = BOTTOM);
+            translate([0, -(d0 - 2.1)/2, 1.0])
+                prismoid([w0 + 1.6, d0 + 2.5], [w1 + 0.4, d1 + 2.3], shift = [0, (d0 - d1)/2], h = min(max_h, 58.0) - 1.0, anchor = BOTTOM);
             if (max_h > 58) {
                 translate([0, -(d1 - 2.1)/2, 55.0])
                     prismoid([w1 + 0.4, d1 + 2.3], [w0 * 0.56, d0 * 0.52 + 2.1], shift = [0, (d1 - d0*0.52)/2], h = max_h - 55.0, anchor = BOTTOM);
@@ -133,16 +138,21 @@ module necron_corner_pier(h, angle_deg=90, style_idx=0, seed_off=42) {
     difference() {
         union() {
             if (angle_deg == 90) {
-                translate([WALL_T/2 - 2.2, WALL_T/2 - 2.2, 0]) cuboid([WALL_T + 3.2, WALL_T + 3.2, h], anchor = BOTTOM);
+                translate([WALL_T/2 - 2.2, WALL_T/2 - 2.2, 0]) cuboid([WALL_T + 3.2, WALL_T + 3.2, h], chamfer = 1.0, edges = BOTTOM, anchor = BOTTOM);
                 if (style_idx != 3) {
-                    // Stepped Necron Monolith Obelisk Corner!
-                    translate([-3.6, -3.6, 0]) prismoid([14.4, 14.4], [10.6, 10.6], h = h * 0.54, anchor = BOTTOM);
+                    // Stepped Necron Monolith Obelisk Corner with 1mm bottom chamfer!
+                    translate([-3.6, -3.6, 0]) prismoid([12.4, 12.4], [14.4, 14.4], h = 1.05, anchor = BOTTOM);
+                    translate([-3.6, -3.6, 1.0]) prismoid([14.4, 14.4], [10.6, 10.6], h = h * 0.54 - 1.0, anchor = BOTTOM);
                     translate([-2.4, -2.4, h * 0.52]) prismoid([10.6, 10.6], [6.6, 6.6], h = max(4.0, h * 0.48), anchor = BOTTOM);
                 }
             } else {
-                rotate([0, 0, 22.5]) cylinder(r = WALL_T - 0.65, h = h, $fn = 4);
+                rotate([0, 0, 22.5]) {
+                    cylinder(r1 = WALL_T - 1.65, r2 = WALL_T - 0.65, h = 1.05, $fn = 4);
+                    translate([0, 0, 1.0]) cylinder(r = WALL_T - 0.65, h = h - 1.0, $fn = 4);
+                }
                 if (style_idx != 3) {
-                    translate([-2.6, -4.5, 0]) cylinder(r1 = 9.4, r2 = 6.8, h = h * 0.52, $fn = 4);
+                    translate([-2.6, -4.5, 0]) cylinder(r1 = 8.4, r2 = 9.4, h = 1.05, $fn = 4);
+                    translate([-2.6, -4.5, 1.0]) cylinder(r1 = 9.4, r2 = 6.8, h = h * 0.52 - 1.0, $fn = 4);
                     translate([-1.5, -2.6, h * 0.50]) cylinder(r1 = 6.8, r2 = 4.4, h = max(4.0, h * 0.50), $fn = 4);
                 }
             }

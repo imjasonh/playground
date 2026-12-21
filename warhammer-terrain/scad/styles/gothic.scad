@@ -67,35 +67,58 @@ module gothic_shrine_cross_cutout_2d(w, h_spring, h_point) {
     }
 }
 
+module _lancet_with_transom_2d(sw, h_sp, h_pt) {
+    // Tall ground lancets get a classic Perpendicular Gothic mid-height transom bar (cuts mullion slenderness from 15x -> <4.5x, 100% support-free!)
+    if (h_sp >= 16.0) {
+        lo_pt = min(sw * 1.15, h_sp * 0.45);
+        lo_sp = max(2.0, h_sp * 0.52 - lo_pt);
+        transom_z = lo_sp + lo_pt + 3.2;
+        gothic_arch_2d(sw, lo_sp, lo_pt);
+        if (h_sp - transom_z > 1.5) {
+            translate([0, transom_z]) gothic_arch_2d(sw, h_sp - transom_z, h_pt);
+        } else {
+            translate([0, transom_z]) gothic_arch_2d(sw, 1.5, h_pt);
+        }
+    } else {
+        gothic_arch_2d(sw, h_sp, h_pt);
+    }
+}
+
 module gothic_tracery_2d(w, h_spring, h_point, order=0, compact=false) {
-    mull = compact ? 1.8 : 2.3;
+    mull = compact ? 2.4 : 3.2;
     if (order == 2 && !compact) {
-        // Bastion armored slits
-        rib = 2.6;
+        // Bastion armored slits with sturdy 3.2mm ribs and mid-height transom brace
+        rib = 3.2;
         sw = (w - 2 * rib) / 3;
         tot_h = h_spring + h_point * 0.85;
         for (k = [0 : 2]) {
             sx = -w/2 + sw/2 + k * (sw + rib);
             hl = tot_h - (k != 1 ? 4.5 : 0);
-            ch = sw * 0.55;
-            translate([sx, 0]) polygon([[-sw/2, 0], [sw/2, 0], [sw/2, max(4, hl - ch)], [0, hl], [-sw/2, max(4, hl - ch)]]);
+            ch = sw * 0.60;
+            if (hl > 24.0) {
+                lo_h = hl * 0.44;
+                translate([sx, 0]) polygon([[-sw/2, 0], [sw/2, 0], [sw/2, max(2, lo_h - ch)], [0, lo_h], [-sw/2, max(2, lo_h - ch)]]);
+                translate([sx, lo_h + 3.2]) polygon([[-sw/2, 0], [sw/2, 0], [sw/2, max(2, (hl - lo_h - 3.2) - ch)], [0, hl - lo_h - 3.2], [-sw/2, max(2, (hl - lo_h - 3.2) - ch)]]);
+            } else {
+                translate([sx, 0]) polygon([[-sw/2, 0], [sw/2, 0], [sw/2, max(4, hl - ch)], [0, hl], [-sw/2, max(4, hl - ch)]]);
+            }
         }
     } else if (order == 1 && !compact) {
-        // Triple lancets
+        // Triple lancets with sturdy 3.2mm mullions + Perpendicular Gothic transom
         sw = (w - 2 * mull) / 3;
         sh_pt = sw * 1.30;
         c_sp = max(4.0, h_spring + h_point - sh_pt - 1.5);
         s_sp = max(3.5, c_sp - max(6.0, h_point * 0.34));
-        gothic_arch_2d(sw, c_sp, sh_pt);
-        translate([-(sw + mull), 0]) gothic_arch_2d(sw, s_sp, sh_pt);
-        translate([+(sw + mull), 0]) gothic_arch_2d(sw, s_sp, sh_pt);
+        _lancet_with_transom_2d(sw, c_sp, sh_pt);
+        translate([-(sw + mull), 0]) _lancet_with_transom_2d(sw, s_sp, sh_pt);
+        translate([+(sw + mull), 0]) _lancet_with_transom_2d(sw, s_sp, sh_pt);
     } else {
         // Twin lancets + spoked rose/oculus
         sw = (w - mull) / 2;
         sh_pt = sw * 1.28;
         sh_sp = max(2.0, h_spring - 1.2);
-        translate([-(sw/2 + mull/2), 0]) gothic_arch_2d(sw, sh_sp, sh_pt);
-        translate([+(sw/2 + mull/2), 0]) gothic_arch_2d(sw, sh_sp, sh_pt);
+        translate([-(sw/2 + mull/2), 0]) _lancet_with_transom_2d(sw, sh_sp, sh_pt);
+        translate([+(sw/2 + mull/2), 0]) _lancet_with_transom_2d(sw, sh_sp, sh_pt);
         oc_z = sh_sp + sh_pt + 2.4;
         oc_h = max(0, (h_spring + h_point) - oc_z - 1.4);
         if (oc_h > 4.2) {
@@ -109,16 +132,16 @@ module gothic_tracery_2d(w, h_spring, h_point, order=0, compact=false) {
 module gothic_wall_skin(len_x, max_h, bay_edges, double_sided=false, seed_off=42) {
     union() {
         core_wall_plinth_core_x(len_x, max_h, double_sided = double_sided, horizontal_grooves = !is_final());
-        // BOSL2 "bricks" surface heightfield relief on exterior (and interior on double-sided walls) in final mode!
+        // BOSL2 "bricks" surface heightfield relief deeply embedded into wall core (zero coplanar grazes!)
         if (is_final()) {
             h_tex = max(14.0, max_h - 10.0);
-            translate([len_x / 2, 0.35, 9.0 + h_tex / 2])
+            translate([len_x / 2, 0.85, 9.0 + h_tex / 2])
                 rotate([90, 0, 0])
-                    textured_tile("bricks", [len_x - 2.0, h_tex, 0.95], tex_size = [15.0, 7.5], tex_depth = 0.65, anchor = BOTTOM);
+                    textured_tile("bricks", [len_x - 2.0, h_tex, 1.45], tex_size = [15.0, 7.5], tex_depth = 0.55, anchor = BOTTOM);
             if (double_sided) {
-                translate([len_x / 2, WALL_T - 0.35, 9.0 + h_tex / 2])
+                translate([len_x / 2, WALL_T - 0.85, 9.0 + h_tex / 2])
                     rotate([-90, 0, 0])
-                        textured_tile("bricks", [len_x - 2.0, h_tex, 0.95], tex_size = [15.0, 7.5], tex_depth = 0.65, anchor = BOTTOM);
+                        textured_tile("bricks", [len_x - 2.0, h_tex, 1.45], tex_size = [15.0, 7.5], tex_depth = 0.55, anchor = BOTTOM);
             }
         }
     }
@@ -127,10 +150,10 @@ module gothic_wall_skin(len_x, max_h, bay_edges, double_sided=false, seed_off=42
 module gothic_cornice_band(len_x, both_sides=false) {
     y_out = 3.2;
     pts = both_sides
-        ? [[0,-1.4],[WALL_T,-1.4],[WALL_T+1.4,0],[WALL_T+1.4,1.3],[WALL_T+0.6,2.1],[WALL_T+0.6,4.0],
-           [WALL_T+y_out,6.6],[WALL_T+y_out,8.2],[WALL_T+1.6,9.6],[0,9.6],[-1.6,9.6],[-y_out,8.2],[-y_out,6.6],
+        ? [[0,-1.8],[WALL_T,-1.8],[WALL_T+1.4,0],[WALL_T+1.4,1.3],[WALL_T+0.6,2.1],[WALL_T+0.6,4.0],
+           [WALL_T+y_out,7.0],[WALL_T+y_out,8.4],[WALL_T+1.6,9.8],[0,9.8],[-1.6,9.8],[-y_out,8.4],[-y_out,7.0],
            [-0.6,4.0],[-0.6,2.1],[-1.4,1.3],[-1.4,0]]
-        : [[0,-1.4],[WALL_T*0.5,-1.4],[WALL_T*0.5,9.6],[-1.6,9.6],[-y_out,8.2],[-y_out,6.6],
+        : [[0,-1.8],[WALL_T*0.5,-1.8],[WALL_T*0.5,9.8],[-1.6,9.8],[-y_out,8.4],[-y_out,7.0],
            [-0.6,4.0],[-0.6,2.1],[-1.4,1.3],[-1.4,0]];
     rotate([90, 0, 90]) linear_extrude(height = len_x) polygon(pts);
 }
@@ -148,18 +171,19 @@ module gothic_ground_bay_add(wx, inner_w, bw_bay, h_min, h_ceil, cornice_z, is_b
     if (role != 2 && h_min > 24) {
         sz = (role == 1 || role == 5) ? 8.4 : 11.5;
         if (role != 1) core_sill_x(wx, inner_w + 5.6, sz - 1.8, both_sides = double_sided || !SOLID_GROUND_WINDOWS);
-        // Guarded pointed hood molding strictly below h_min (zero floating apexes!)
+        // Guarded pointed hood molding grounded down into plinth/sill (ZERO floating feet or overhangs!)
         if (role != 5 && h_min >= sz + h_sp + h_pt + 8.5) {
-            translate([wx, 1.2, sz]) rotate([90, 0, 0]) linear_extrude(height = 3.2)
+            foot_drop = (role == 1) ? 4.8 : 1.6;
+            translate([wx, 1.2, sz - foot_drop]) rotate([90, 0, 0]) linear_extrude(height = 3.2)
                 difference() {
-                    gothic_arch_2d(inner_w + 6.4, h_sp, h_pt + 4.4);
-                    translate([0, -1]) gothic_arch_2d(inner_w + 2.4, h_sp + 1.0, h_pt + 1.6);
+                    gothic_arch_2d(inner_w + 6.4, h_sp + foot_drop, h_pt + 4.4);
+                    translate([0, -1]) gothic_arch_2d(inner_w + 2.4, h_sp + foot_drop + 1.0, h_pt + 1.6);
                 }
             if (double_sided) {
-                translate([wx, WALL_T - 1.2, sz]) mirror([0, 1, 0]) rotate([90, 0, 0]) linear_extrude(height = 3.2)
+                translate([wx, WALL_T - 1.2, sz - foot_drop]) mirror([0, 1, 0]) rotate([90, 0, 0]) linear_extrude(height = 3.2)
                     difference() {
-                        gothic_arch_2d(inner_w + 6.4, h_sp, h_pt + 4.4);
-                        translate([0, -1]) gothic_arch_2d(inner_w + 2.4, h_sp + 1.0, h_pt + 1.6);
+                        gothic_arch_2d(inner_w + 6.4, h_sp + foot_drop, h_pt + 4.4);
+                        translate([0, -1]) gothic_arch_2d(inner_w + 2.4, h_sp + foot_drop + 1.0, h_pt + 1.6);
                     }
             }
         }
@@ -174,7 +198,14 @@ module gothic_ground_bay_cut(wx, inner_w, bw_bay, h_min, h_ceil, is_br, bay_idx,
     sill_z = 11.5;
 
     if (role == 2) {
-        if (h_min > 30) translate([wx - (inner_w + 1)/2, -1.2, 12.0]) cube([inner_w + 1.0, 2.2, min(50.0, h_min - 14.0)]);
+        if (h_min > 30) {
+            rw = inner_w + 1.0;
+            rh = min(50.0, h_min - 14.0);
+            r_pt = min(rw * 0.60, rh * 0.40);
+            // 45-deg pitched gable recess header (ZERO flat horizontal ceiling overhang!)
+            translate([wx, 1.0, 12.0]) rotate([90, 0, 0]) linear_extrude(height = 2.2)
+                polygon([[-rw/2, 0], [rw/2, 0], [rw/2, max(4, rh - r_pt)], [0, rh], [-rw/2, max(4, rh - r_pt)]]);
+        }
     } else if (role == 1 && h_min > 24) {
         if (SOLID_GROUND_WINDOWS) {
             translate([wx, 3.8, 8.4]) rotate([90, 0, 0]) linear_extrude(height = 5.0) gothic_arch_2d(inner_w, h_sp, h_pt);
@@ -271,10 +302,10 @@ module gothic_barricade_fill(cx, w, h_spring, h_point, h_min, seed_off) {
 module gothic_upper_bay_add(wx, uw, bw_bay, h_min, h_ceil, sill_z, bay_idx, double_sided=false, seed_off=42) {
     core_sill_x(wx, uw + 5.0, sill_z - 1.5, both_sides = true);
     if (h_min >= sill_z + 15 + uw * 1.24 + 8.5) {
-        translate([wx, 1.2, sill_z]) rotate([90, 0, 0]) linear_extrude(height = 3.0)
+        translate([wx, 1.2, sill_z - 1.6]) rotate([90, 0, 0]) linear_extrude(height = 3.0)
             difference() {
-                gothic_arch_2d(uw + 5.6, 15, uw * 1.24 + 4.0);
-                translate([0, -1]) gothic_arch_2d(uw + 2.0, 16, uw * 1.24 + 1.4);
+                gothic_arch_2d(uw + 5.6, 16.6, uw * 1.24 + 4.0);
+                translate([0, -1]) gothic_arch_2d(uw + 2.0, 17.6, uw * 1.24 + 1.4);
             }
     }
 }
@@ -292,7 +323,7 @@ module gothic_upper_bay_cut(wx, uw, bw_bay, h_min, h_ceil, sill_z, bay_idx, doub
             if (h_min > sill_z + 13.0) {
                 sh = 6.5 + h01(wx, seed_off) * 9.0;
                 translate([wx, WALL_T/2, sill_z - EPS]) rotate([90, 0, 0]) linear_extrude(height = WALL_T - 1.8, center = true)
-                    polygon([[-1.5, 0], [1.5, 0], [1.5, sh - 1.6], [0, sh], [-1.5, sh - 2.6]]);
+                    polygon([[-1.6, 0], [1.6, 0], [1.6, sh - 1.6], [0, sh], [-1.6, sh - 2.6]]);
             }
         }
     }
@@ -309,7 +340,7 @@ module gothic_barricade_bay_cut(bx, h_loc, seed_off=42) {
     }
 }
 
-// BOSL2-chamfered tiered Gothic buttress pier (45-deg self-supporting collars & clear ground niche)
+// BOSL2-chamfered tiered Gothic buttress pier (1mm bottom chamfer + matched chamfered hull collars = ZERO flat overhangs!)
 module gothic_buttress(max_h, compact=false, cap_z=-1, seed_off=42) {
     w0 = compact ? 10.0 : 12.2;
     d0 = compact ? 7.6  : 10.2;
@@ -317,18 +348,31 @@ module gothic_buttress(max_h, compact=false, cap_z=-1, seed_off=42) {
     w2 = w0 - 3.6; d2 = d0 - 4.6;
     difference() {
         union() {
-            // Plinth foot + lower shaft (embedded 1.8mm into wall, heights clear of plinth z=4.9 crease!)
-            translate([0, -(d0 - 2.1)/2, 0]) cuboid([w0 + 2.0, d0 + 2.7, 5.8], chamfer = 1.2, edges = [TOP, "Z"], anchor = BOTTOM);
-            translate([0, -(d0 - 2.1)/2, 0]) cuboid([w0, d0 + 2.1, min(max_h, 49.0)], chamfer = 1.6, edges = "Z", anchor = BOTTOM);
+            // Plinth foot with 1.0mm 45-deg bottom elephant's-foot chamfer + lower shaft
+            translate([0, -(d0 - 2.1)/2, 0]) cuboid([w0 + 2.0, d0 + 2.7, 5.8], chamfer = 1.0, edges = [BOTTOM, TOP, "Z"], anchor = BOTTOM);
+            translate([0, -(d0 - 2.1)/2, 1.0]) cuboid([w0, d0 + 2.1, min(max_h, 49.0) - 1.0], chamfer = 1.6, edges = "Z", anchor = BOTTOM);
             if (max_h > 50) {
-                translate([0, -(d0 - 2.1)/2, 46.2])
-                    prismoid([w0 + 1.4, d0 + 2.7], [w1 + 0.6, d1 + 2.7], shift = [0, (d0 - d1)/2], h = 5.6, anchor = BOTTOM);
-                translate([0, -(d1 - 2.1)/2, 49.8]) cuboid([w1, d1 + 2.1, min(max_h, 100.0) - 49.8], chamfer = 1.4, edges = "Z", anchor = BOTTOM);
+                // Matched Z-chamfered hull flare + taper collar (ZERO flat corner lips!)
+                hull() {
+                    translate([0, -(d0 - 2.1)/2, 44.4]) cuboid([w0, d0 + 2.1, 0.4], chamfer = 1.6, edges = "Z", anchor = BOTTOM);
+                    translate([0, -(d0 - 2.1)/2, 46.2]) cuboid([w0 + 1.4, d0 + 2.7, 0.6], chamfer = 1.6, edges = "Z", anchor = BOTTOM);
+                }
+                hull() {
+                    translate([0, -(d0 - 2.1)/2, 46.4]) cuboid([w0 + 1.4, d0 + 2.7, 0.6], chamfer = 1.6, edges = "Z", anchor = BOTTOM);
+                    translate([0, -(d1 - 2.1)/2, 51.0]) cuboid([w1, d1 + 2.1, 0.6], chamfer = 1.4, edges = "Z", anchor = BOTTOM);
+                }
+                translate([0, -(d1 - 2.1)/2, 50.6]) cuboid([w1, d1 + 2.1, min(max_h, 100.0) - 50.6], chamfer = 1.4, edges = "Z", anchor = BOTTOM);
             }
             if (max_h > 100) {
-                translate([0, -(d1 - 2.1)/2, 97.2])
-                    prismoid([w1 + 1.4, d1 + 2.5], [w2 + 0.6, d2 + 2.7], shift = [0, (d1 - d2)/2], h = 5.6, anchor = BOTTOM);
-                translate([0, -(d2 - 2.1)/2, 100.8]) cuboid([w2, d2 + 2.1, max_h - 100.8], chamfer = 1.1, edges = "Z", anchor = BOTTOM);
+                hull() {
+                    translate([0, -(d1 - 2.1)/2, 95.4]) cuboid([w1, d1 + 2.1, 0.4], chamfer = 1.4, edges = "Z", anchor = BOTTOM);
+                    translate([0, -(d1 - 2.1)/2, 97.2]) cuboid([w1 + 1.4, d1 + 2.5, 0.6], chamfer = 1.4, edges = "Z", anchor = BOTTOM);
+                }
+                hull() {
+                    translate([0, -(d1 - 2.1)/2, 97.4]) cuboid([w1 + 1.4, d1 + 2.5, 0.6], chamfer = 1.4, edges = "Z", anchor = BOTTOM);
+                    translate([0, -(d2 - 2.1)/2, 101.8]) cuboid([w2, d2 + 2.1, 0.6], chamfer = 1.1, edges = "Z", anchor = BOTTOM);
+                }
+                translate([0, -(d2 - 2.1)/2, 101.4]) cuboid([w2, d2 + 2.1, max_h - 101.4], chamfer = 1.1, edges = "Z", anchor = BOTTOM);
             }
         }
         // Clean exterior lancet niche (strictly outside wall face)
@@ -345,24 +389,39 @@ module gothic_corner_pier(h, angle_deg=90, style_idx=0, seed_off=42) {
         union() {
             if (angle_deg == 90) {
                 translate([WALL_T/2 - 2.2, WALL_T/2 - 2.2, 0])
-                    cuboid([WALL_T + 3.0, WALL_T + 3.0, h], chamfer = 1.4, edges = "Z", anchor = BOTTOM);
+                    cuboid([WALL_T + 3.0, WALL_T + 3.0, h], chamfer = 1.0, edges = [BOTTOM, "Z"], anchor = BOTTOM);
                 if (style_idx != 3) {
-                    translate([-3.4, -3.4, 0]) cylinder(r = 8.4, h = h * 0.52, $fn = 8);
-                    translate([-3.4, -3.4, h * 0.50]) cylinder(r1 = 9.0, r2 = 6.2, h = 4.8, $fn = 8);
+                    translate([-3.4, -3.4, 0]) cylinder(r1 = 7.4, r2 = 8.4, h = 1.05, $fn = 8);
+                    translate([-3.4, -3.4, 1.0]) cylinder(r = 8.4, h = h * 0.50 - 0.8, $fn = 8);
+                    translate([-3.4, -3.4, h * 0.50 - 1.0]) cylinder(r1 = 8.4, r2 = 9.0, h = 1.2, $fn = 8);
+                    hull() {
+                        translate([-3.4, -3.4, h * 0.50]) cylinder(r = 9.0, h = 0.8, $fn = 8);
+                        translate([-2.0, -2.0, h * 0.52 + 4.4]) cylinder(r = 6.2, h = 0.8, $fn = 8);
+                    }
                     shaft_top = (style_idx == 2) ? (h - 14.0) : h;
                     translate([-2.0, -2.0, h * 0.52 + 4.0]) cylinder(r = 6.2, h = max(2.0, shaft_top - (h * 0.52 + 4.0)), $fn = 8);
                     if (style_idx == 2 && h > 90) {
+                        translate([-2.0, -2.0, shaft_top - 1.1]) cylinder(r1 = 6.2, r2 = 7.0, h = 1.2, $fn = 8);
                         translate([-2.0, -2.0, shaft_top]) cylinder(r1 = 7.0, r2 = 1.6, h = 19.0, $fn = 8);
                     }
                 }
             } else {
-                rotate([0, 0, 22.5]) cylinder(r = WALL_T - 0.65, h = h, $fn = 8);
+                rotate([0, 0, 22.5]) {
+                    cylinder(r1 = WALL_T - 1.65, r2 = WALL_T - 0.65, h = 1.05, $fn = 8);
+                    translate([0, 0, 1.0]) cylinder(r = WALL_T - 0.65, h = h - 1.0, $fn = 8);
+                }
                 if (style_idx != 3) {
-                    translate([-2.5, -4.33, 0]) cylinder(r = 8.0, h = h * 0.48, $fn = 8);
-                    translate([-2.5, -4.33, h * 0.46]) cylinder(r1 = 8.6, r2 = 5.8, h = 4.8, $fn = 8);
+                    translate([-2.5, -4.33, 0]) cylinder(r1 = 7.0, r2 = 8.0, h = 1.05, $fn = 8);
+                    translate([-2.5, -4.33, 1.0]) cylinder(r = 8.0, h = h * 0.46 - 0.8, $fn = 8);
+                    translate([-2.5, -4.33, h * 0.46 - 1.0]) cylinder(r1 = 8.0, r2 = 8.6, h = 1.2, $fn = 8);
+                    hull() {
+                        translate([-2.5, -4.33, h * 0.46]) cylinder(r = 8.6, h = 0.8, $fn = 8);
+                        translate([-1.3, -2.25, h * 0.48 + 4.4]) cylinder(r = 5.8, h = 0.8, $fn = 8);
+                    }
                     shaft_top = (style_idx == 2) ? (h - 14.0) : h;
                     translate([-1.3, -2.25, h * 0.48 + 4.0]) cylinder(r = 5.8, h = max(2.0, shaft_top - (h * 0.48 + 4.0)), $fn = 8);
                     if (style_idx == 2 && h > 90) {
+                        translate([-1.3, -2.25, shaft_top - 1.2]) cylinder(r1 = 5.8, r2 = 6.8, h = 1.3, $fn = 8);
                         translate([-1.3, -2.25, shaft_top]) cylinder(r1 = 6.8, r2 = 1.6, h = 19.0, $fn = 8);
                     }
                 }

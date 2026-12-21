@@ -90,6 +90,19 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
     nz = fn[:, 2] / np.maximum(2.0 * areas, 1e-12)
     zmin_tri = np.minimum(np.minimum(v0[:, 2], v1[:, 2]), v2[:, 2])
     oh_pct = 100.0 * float(areas[(zmin_tri > 0.35) & (nz < -0.743)].sum()) / max(1e-6, float(areas.sum()))
+    flat_oh_mm2 = float(areas[(zmin_tri > 0.25) & (nz < -0.92)].sum())
+
+    # Bottom chamfer check: % of bed-touching non-bottom area that meets the bed vertically
+    touch_bed = (zmin_tri <= 0.05) & (nz > -0.95)
+    bed_vert = touch_bed & (nz > -0.25)
+    bed_vert_pct = 100.0 * float(areas[bed_vert].sum()) / max(1e-6, float(areas[touch_bed].sum()))
+
+    # Non-manifold edges shared by >2 or <2 faces
+    edges_sorted = np.sort(tm.edges, axis=1)
+    view = np.ascontiguousarray(edges_sorted).view(np.dtype((np.void, edges_sorted.dtype.itemsize * 2)))
+    _, _, counts = np.unique(view, return_index=True, return_counts=True)
+    nm_gt2 = int((counts > 2).sum())
+    nm_lt2 = int((counts < 2).sum())
 
     comps = connected_components_uf(tm)
     floating = [c for c in comps if c["bmin"][2] > 0.05]
@@ -99,7 +112,7 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
 
     issues = []
     if not tm.is_watertight:
-        issues.append("not_watertight")
+        issues.append(f"not_watertight(gt2={nm_gt2},lt2={nm_lt2})")
     if len(floating) > 0:
         issues.append(f"{len(floating)}_floating_islands")
     if len(comps) != expected_parts:
@@ -115,18 +128,30 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
         "ok": len(issues) == 0,
         "issues": issues,
         "watertight": bool(tm.is_watertight),
+        "nm_gt2": nm_gt2,
+        "nm_lt2": nm_lt2,
         "parts": len(comps),
         "floating": floating,
         "hanging_tips": hanging_tips,
         "dx": float(dx), "dy": float(dy), "dz": float(dz),
         "z0": z0,
         "oh_pct": oh_pct,
+        "flat_oh_mm2": flat_oh_mm2,
+        "bed_vert_pct": bed_vert_pct,
         "tris": len(f),
     }
 
 
+def _scad_env():
+    env = os.environ.copy()
+    env["OPENSCADPATH"] = os.path.expanduser("~/.local/share/OpenSCAD/libraries")
+    return env
+
+
 def run_suite():
     os.makedirs("/tmp/scad_validate", exist_ok=True)
+    env = _scad_env()
+    cmd_base = openscad_cmd()
     # Test all 5 archetypes across 4 diverse seeds (covering all 4 orders: Cathedral, Shrine, Bastion, Rose Cloister!)
     jobs = []
     for seed in [11, 42, 77, 109]:
@@ -140,15 +165,15 @@ def run_suite():
         tag, piece, layout, seed, exp_parts, max_bed = j
         stl = f"/tmp/scad_validate/{tag}.stl"
         t0 = time.time()
-        subprocess.run([
-            "openscad", "-o", stl,
+        subprocess.run(cmd_base + [
+            "-o", stl,
             "-D", f'PIECE_TYPE="{piece}"',
             "-D", f'PRINT_LAYOUT="{layout}"',
             "-D", f"SEED={seed}",
             "-D", "RUIN_SEVERITY=0.55",
             "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
             "terrain_generator.scad",
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed)
         res["tag"] = tag
         res["dt"] = time.time() - t0
@@ -165,7 +190,7 @@ def run_suite():
         status = "PASS" if r["ok"] else "FAIL"
         extra = f" | ISSUES={r['issues']}" if r["issues"] else ""
         print(f"{status} | {r['tag']:16s} | parts={r['parts']} float={len(r['floating'])} hang={r['hanging_tips']:2d} "
-              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | oh={r['oh_pct']:4.2f}% ({r['dt']:.1f}s){extra}")
+              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | flat={r['flat_oh_mm2']:5.1f}mm2 | bedV={r['bed_vert_pct']:4.1f}% ({r['dt']:.1f}s){extra}")
         for c in r["floating"][:3]:
             sz = c["size"]
             print(f"       FLOATING: tris={c['tris']} z=[{c['bmin'][2]:.2f},{c['bmax'][2]:.2f}] size={sz[0]:.1f}x{sz[1]:.1f}x{sz[2]:.1f} at=({c['bmin'][0]:.1f},{c['bmin'][1]:.1f})")
@@ -176,6 +201,8 @@ def run_suite():
 
 def run_severity_suite():
     os.makedirs("/tmp/scad_sev_test", exist_ok=True)
+    env = _scad_env()
+    cmd_base = openscad_cmd()
     jobs = []
     for sev in [0.0, 0.5, 1.0]:
         tag_s = f"sev{int(round(sev * 100)):03d}"
@@ -189,15 +216,15 @@ def run_severity_suite():
         tag, piece, layout, seed, sev, exp_parts, max_bed = j
         stl = f"/tmp/scad_sev_test/{tag}.stl"
         t0 = time.time()
-        subprocess.run([
-            "openscad", "-o", stl,
+        subprocess.run(cmd_base + [
+            "-o", stl,
             "-D", f'PIECE_TYPE="{piece}"',
             "-D", f'PRINT_LAYOUT="{layout}"',
             "-D", f"SEED={seed}",
             "-D", f"RUIN_SEVERITY={sev}",
             "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
             "terrain_generator.scad",
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed)
         res["tag"] = tag
         res["dt"] = time.time() - t0
@@ -214,7 +241,7 @@ def run_severity_suite():
         status = "PASS" if r["ok"] else "FAIL"
         extra = f" | ISSUES={r['issues']}" if r["issues"] else ""
         print(f"{status} | {r['tag']:18s} | parts={r['parts']} float={len(r['floating'])} hang={r['hanging_tips']:2d} "
-              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | oh={r['oh_pct']:4.2f}% ({r['dt']:.1f}s){extra}")
+              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | flat={r['flat_oh_mm2']:5.1f}mm2 | bedV={r['bed_vert_pct']:4.1f}% ({r['dt']:.1f}s){extra}")
         for c in r["floating"][:3]:
             sz = c["size"]
             print(f"       FLOATING: tris={c['tris']} z=[{c['bmin'][2]:.2f},{c['bmax'][2]:.2f}] size={sz[0]:.2f}x{sz[1]:.2f}x{sz[2]:.2f} at=({c['bmin'][0]:.1f},{c['bmin'][1]:.1f})")
@@ -296,7 +323,7 @@ def run_v7_audit():
         status = "PASS" if r["ok"] else "FAIL"
         extra = f" | ISSUES={r['issues']}" if r["issues"] else ""
         print(f"{status} | {r['tag']:16s} | parts={r['parts']} float={len(r['floating'])} hang={r['hanging_tips']:2d} "
-              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | oh={r['oh_pct']:4.2f}% ({r['dt']:4.1f}s){extra}")
+              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | flat={r['flat_oh_mm2']:5.1f}mm2 | bedV={r['bed_vert_pct']:4.1f}% ({r['dt']:4.1f}s){extra}")
         for c in r["floating"][:2]:
             sz = c["size"]
             print(f"       FLOATING: tris={c['tris']} z=[{c['bmin'][2]:.2f},{c['bmax'][2]:.2f}] size={sz[0]:.2f}x{sz[1]:.2f}x{sz[2]:.2f} at=({c['bmin'][0]:.1f},{c['bmin'][1]:.1f})")

@@ -376,8 +376,8 @@ module styled_wall_segment(len_x, h_start, h_ceil, h_end, prot_x, prot_h, breach
                         }
                     }
 
-                    // Battle scars + Chaos corruption craters (strictly y<=1.1mm & clear of piers!)
-                    core_battle_scars_x(len_x, h_ceil, seed_off + 43, both_sides = false, pier_xs = bay_edges);
+                    // Battle scars + Chaos corruption craters (strictly below local roofline & clear of piers!)
+                    core_battle_scars_x(len_x, h_ceil, seed_off + 43, both_sides = false, pier_xs = bay_edges, heights = heights);
 
                     // Standardized recessed kitbash plaque socket cut
                     if (ADD_PLAQUE_SOCKETS && n_bays >= 1) {
@@ -482,7 +482,7 @@ module styled_linear_wall(len_x, max_h, bay_edges, heights, crenellated=false, s
                         }
                     }
 
-                    core_battle_scars_x(len_x, max_h, seed_off + 37, both_sides = true, pier_xs = bay_edges);
+                    core_battle_scars_x(len_x, max_h, seed_off + 37, both_sides = true, pier_xs = bay_edges, heights = heights);
 
                     for (i = [0 : n_bays - 1]) {
                         x0 = bay_edges[i];
@@ -552,7 +552,7 @@ module styled_barricade_wall(len_x, h_peak, bay_edges, heights, crenellated=fals
                         core_sill_x(bx, 31.0, 8.2, both_sides = true);
                     }
                 }
-                core_battle_scars_x(len_x, h_peak, seed_off + 17, both_sides = true, pier_xs = bay_edges);
+                core_battle_scars_x(len_x, h_peak, seed_off + 17, both_sides = true, pier_xs = bay_edges, heights = heights);
                 for (k = [-1 : 0]) {
                     bx = peak_x + (k + 0.5) * 42.0;
                     h_loc = min(
@@ -585,28 +585,25 @@ module styled_barricade_wall(len_x, h_peak, bay_edges, heights, crenellated=fals
 
 module wobble_free_wall_support(deck_len, bay_edges, h_ceil, slide_angle=45, add_ladder=false) {
     z_ledg = FLOOR_Z - FLOOR_T;
-    // 1) Continuous 45-deg ledger beam along deck span (embedded 1.4mm into interior wall)
+    // 1) Continuous <=41-deg ledger beam along deck span (tapers all the way into interior wall, ZERO flat bottom lip!)
     translate([0, WALL_T - 1.4, z_ledg])
         rotate([90, 0, 90])
             linear_extrude(height = deck_len)
                 polygon([
-                    [0, 0], [LEDGE_W + 1.4, 0], [LEDGE_W + 1.4, -2.0],
-                    [LEDGE_W - 0.6, -4.0], [LEDGE_W - 1.8, -5.0],
-                    [2.4, -(LEDGE_W + 2.4)], [0, -(LEDGE_W + 2.4)]
+                    [0, 0], [LEDGE_W + 1.4, 0], [LEDGE_W + 1.4, -1.8],
+                    [LEDGE_W - 0.2, -3.6], [0, -(LEDGE_W + 5.6)]
                 ]);
 
-    // 2) Deep 16mm corbel brackets + tapered horizontal guide ridges on corbel tops
+    // 2) Deep 16mm corbel brackets (strictly <=41-deg underside!) + tapered horizontal guide ridges
     for (px = bay_edges) {
         if (px <= deck_len - 8) {
             translate([px, WALL_T - 1.4, z_ledg]) {
-                // Sculpted 45-deg self-supporting corbel bracket (16mm projection)
                 translate([-6.0, 0, 0])
                     rotate([90, 0, 90])
                         linear_extrude(height = 12.0)
                             polygon([
-                                [0, 0], [CORBEL_D + 1.4, 0], [CORBEL_D + 1.4, -2.4],
-                                [CORBEL_D - 1.6, -5.4], [CORBEL_D - 4.4, -7.8],
-                                [6.5, -14.8], [0, -21.2]
+                                [0, 0], [CORBEL_D + 1.4, 0], [CORBEL_D + 1.4, -2.0],
+                                [CORBEL_D - 1.0, -4.8], [0, -(CORBEL_D + 6.4)]
                             ]);
                 // Tapered anti-wobble guide ridge on top of corbel (45-deg trapezoidal cross-section, prints 100% support-free!)
                 if (PRINT_LAYOUT == "flat_pack") {
@@ -616,25 +613,27 @@ module wobble_free_wall_support(deck_len, bay_edges, h_ceil, slide_angle=45, add
                 }
             }
         }
-        // Flush interior pilaster rib framing each bay (zero staging interference!)
+        // Flush interior pilaster rib framing each bay (1mm bottom chamfer + 42-deg upper corbel!)
         if (px < deck_len + 20) {
-            translate([px - 4.2, WALL_T - 1.4, 0])
-                cube([8.4, 3.0, z_ledg]);
+            translate([px, WALL_T + 0.1, 0])
+                cuboid([8.4, 3.0, z_ledg], chamfer = 1.0, edges = BOTTOM, anchor = BOTTOM);
             if (h_ceil > FLOOR_Z + 8) {
+                uh = max(1.0, h_ceil - FLOOR_Z - 3.5);
                 translate([px - 3.6, WALL_T - 1.4, FLOOR_Z + 3.5])
-                    cube([7.2, 2.6, max(1.0, h_ceil - FLOOR_Z - 3.5)]);
+                    rotate([90, 0, 90])
+                        linear_extrude(height = 7.2)
+                            polygon([[0, -1.8], [1.4, -1.8], [2.6, 0], [2.6, uh], [0, uh]]);
             }
         }
     }
 
-    // 3) Zero-play 45-deg anti-lift retaining wedge rail along interior wall (only 0.25mm vertical play!)
-    //    Starts at z = FLOOR_Z + 0.25 and slopes up-and-out at 45 deg (100% support-free FDM!)
+    // 3) Zero-play 42-deg anti-lift retaining wedge rail along interior wall (only 0.25mm vertical play, strictly <=42 deg!)
     if (PRINT_LAYOUT == "flat_pack") {
         translate([10.0, WALL_T - 1.4, FLOOR_Z + 0.25])
             rotate([90, 0, 90])
                 linear_extrude(height = max(10.0, deck_len - 14.0))
                     polygon([
-                        [0, 0], [1.4, 0], [5.0, 3.6], [5.0, 5.2], [1.4, 5.2], [0, 5.2]
+                        [0, 0], [1.4, 0], [4.8, 3.8], [4.8, 5.4], [1.4, 5.4], [0, 5.4]
                     ]);
     }
 
@@ -647,14 +646,14 @@ module wobble_free_wall_support(deck_len, bay_edges, h_ceil, slide_angle=45, add
 
 module core_access_ladder(top_z) {
     for (rx = [-5.4, 5.4]) {
-        translate([rx - 1.0, -2.6, 0])
-            cube([2.0, 5.6, top_z - 6.0]);
+        translate([rx, 0.2, 0])
+            cuboid([2.6, 5.6, top_z - 6.0], chamfer = 1.0, edges = BOTTOM, anchor = BOTTOM);
     }
     for (rz = [10.0 : 11.0 : top_z - 12.0]) {
         translate([-5.4, -0.2, rz])
             rotate([90, 0, 90])
                 linear_extrude(height = 10.8)
-                    polygon([[0, -3.0], [3.0, 0], [3.0, 1.5], [0, 1.5]]);
+                    polygon([[0, -3.4], [3.0, 0], [3.0, 1.5], [0, 1.5]]);
     }
 }
 
@@ -662,45 +661,123 @@ module core_access_ladder(top_z) {
 // WOBBLE-FREE SLIDE-IN UPPER DECKS (L-RUIN & ANGLED CENTER RUIN)
 // =================================================================================
 
+function jagged_L_deck_pts(inner_min, d_outer, deck_a, deck_b, chamf, seed_off) =
+    let(
+        sev = sev_clamped(),
+        n_a = 7, n_b = 7,
+        max_in_a = max(2.0, min(12.0, deck_a - (d_outer + chamf + 4.0))),
+        max_in_b = max(2.0, min(10.0, deck_b - (d_outer + chamf + 4.0))),
+        end_a = [
+            for (k = [0 : n_a])
+            let(
+                y = inner_min + (d_outer - inner_min) * (k / n_a),
+                raw_j = (k > 0 && k < n_a) ? (-max_in_a + h01(k * 3.7, seed_off) * (max_in_a + 1.0)) : -0.8,
+                jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
+            )
+            [deck_a + jit, y]
+        ],
+        end_b = [
+            for (k = [0 : n_b])
+            let(
+                x = d_outer - (d_outer - inner_min) * (k / n_b),
+                raw_j = (k > 0 && k < n_b) ? (-max_in_b + h01(k * 4.3 + 11, seed_off + 7) * (max_in_b + 1.0)) : -0.8,
+                jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
+            )
+            [x, deck_b + jit]
+        ],
+        mid_a_x = (deck_a - 0.8 + d_outer + chamf) * 0.50,
+        mid_b_y = (deck_b - 0.8 + d_outer + chamf) * 0.50,
+        cy_mid = d_outer - (sev > 0.45 ? (sev - 0.45) * 16.0 * (0.4 + 0.6 * h01(17, seed_off + 31)) : 0.0),
+        cx_mid = d_outer - (sev > 0.45 ? (sev - 0.45) * 14.0 * (0.4 + 0.6 * h01(23, seed_off + 47)) : 0.0),
+        mid_a_pts = (deck_a - (d_outer + chamf) > 16.0 && sev > 0.45) ? [[mid_a_x, cy_mid]] : [],
+        mid_b_pts = (deck_b - (d_outer + chamf) > 16.0 && sev > 0.45) ? [[cx_mid, mid_b_y]] : []
+    )
+    concat(
+        [[inner_min, inner_min], [deck_a - (sev <= 0.05 ? 0.0 : 2.0), inner_min]],
+        end_a,
+        mid_a_pts,
+        [[d_outer + chamf, d_outer], [d_outer, d_outer + chamf]],
+        mid_b_pts,
+        end_b,
+        [[inner_min, deck_b - (sev <= 0.05 ? 0.0 : 2.0)]]
+    );
+
+function _rot_mirror_pt(p, ang) =
+    let(mx = p[0], my = -p[1])
+    [mx * cos(ang) - my * sin(ang), mx * sin(ang) + my * cos(ang)];
+
+function angled_deck_pts(ang, deck_1, deck_2, inner_min, d_outer, seed_off) =
+    let(
+        sev = sev_clamped(),
+        // Inner apex intersection of y = inner_min and Wing 2 interior line (ang = 120 deg -> x = -inner_min / tan(60) = -inner_min * 0.57735)
+        apex_x = inner_min * (cos(ang) - 1.0) / sin(ang),
+        apex_pt = [apex_x, inner_min],
+        n_e = 6,
+        end_1 = [
+            for (k = [0 : n_e])
+            let(
+                y = inner_min + (d_outer - inner_min) * (k / n_e),
+                raw_j = (k > 0 && k < n_e) ? (-8.0 + h01(k * 3.9, seed_off) * 9.0) : -0.6,
+                jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
+            )
+            [deck_1 + jit, y]
+        ],
+        // Smooth obtuse courtyard arc between Wing 1 outer corner and Wing 2 outer corner
+        arc_pts = [
+            for (k = [1 : 5])
+            let(a = 90.0 - (90.0 - (ang - 90.0)) * (1.0 - k / 6.0))
+            // Sweep smoothly from Wing 1 (+X, y=d_outer) to Wing 2 (ang, y_loc=d_outer)
+            let(ang_deg = 25.0 + (k - 1) * (65.0 / 4.0))
+            [d_outer * cos(ang_deg), d_outer * sin(ang_deg)]
+        ],
+        end_2 = [
+            for (k = [0 : n_e])
+            let(
+                y = d_outer - (d_outer - inner_min) * (k / n_e),
+                raw_j = (k > 0 && k < n_e) ? (-8.0 + h01(k * 4.7 + 9, seed_off + 11) * 9.0) : -0.6,
+                jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
+            )
+            _rot_mirror_pt([deck_2 + jit, y], ang)
+        ]
+    )
+    concat([apex_pt], end_1, [[d_outer * 0.88, d_outer], [0.0, d_outer]], end_2);
+
 module styled_deck_L(deck_a, deck_b, tol, seed_off=91) {
     inner_min = (PRINT_LAYOUT == "flat_pack") ? (WALL_T + tol) : (WALL_T - 0.8);
     d_outer = WALL_T + DECK_DEPTH;
     chamf = 12 + round(h01(41, SEED) * 16);
     sev = sev_clamped();
+    pts = jagged_L_deck_pts(inner_min, d_outer, deck_a, deck_b, chamf, seed_off + 10);
 
     difference() {
         union() {
-            deck_plate_from_2d(seed_off, wall_angle = 90, inner_min = inner_min) {
-                jagged_L_deck_2d(inner_min, d_outer, deck_a, deck_b, chamf, seed_off + 10);
-            }
-            // Matching 45-deg beveled anti-lift wedge flanges along BOTH wall-facing edges (slides diagonally under wall rail!)
+            deck_plate_from_pts(pts, seed_off, wall_angle = 90, inner_min = inner_min);
+            // Matching 42-deg beveled anti-lift wedge flanges with blunt 1.0mm flat top & >=4.5mm solid thickness (ZERO <0.5mm knife-edges!)
             if (PRINT_LAYOUT == "flat_pack") {
-                // Along Wing A (+X) wall edge
-                translate([12.0, inner_min, FLOOR_T - 0.4])
+                translate([12.0, inner_min, FLOOR_T - 1.0])
                     rotate([90, 0, 90])
                         linear_extrude(height = deck_a - 20.0)
-                            polygon([[0, 0], [3.4, 0], [3.4, 3.4], [0, 0.05]]);
-                // Along Wing B (+Y) wall edge
+                            polygon([[0, 0], [4.2, 0], [4.2, 4.4], [3.1, 4.4], [0, 1.0]]);
                 rotate([0, 0, 90]) mirror([0, 1, 0])
-                    translate([12.0, inner_min, FLOOR_T - 0.4])
+                    translate([12.0, inner_min, FLOOR_T - 1.0])
                         rotate([90, 0, 90])
                             linear_extrude(height = deck_b - 20.0)
-                                polygon([[0, 0], [3.4, 0], [3.4, 3.4], [0, 0.05]]);
+                                polygon([[0, 0], [4.2, 0], [4.2, 4.4], [3.1, 4.4], [0, 1.0]]);
             }
-            // Exposed broken steel girder stubs when battle-damaged (sev > 0.15)
+            // Exposed broken steel girder stubs when battle-damaged (1mm bottom chamfer!)
             if (sev > 0.15) {
                 g_ext = 17.0 + 3.0 * sev;
                 for (gy = [inner_min + 15, inner_min + 36, inner_min + 54]) {
-                    translate([deck_a - 16.5, gy - 1.9, 0])
-                        cube([g_ext, 3.8, FLOOR_T - 1.5]);
+                    translate([deck_a - 16.5 + g_ext/2, gy, 0])
+                        cuboid([g_ext, 4.4, FLOOR_T - 1.2], chamfer = 1.0, edges = BOTTOM, anchor = BOTTOM);
                 }
                 for (gx = [inner_min + 16, inner_min + 42]) {
-                    translate([gx - 1.9, deck_b - 16.5, 0])
-                        cube([3.8, g_ext, FLOOR_T - 1.5]);
+                    translate([gx, deck_b - 16.5 + g_ext/2, 0])
+                        cuboid([4.4, g_ext, FLOOR_T - 1.2], chamfer = 1.0, edges = BOTTOM, anchor = BOTTOM);
                 }
             }
         }
-        // Underside beveled slide-in guide channels mating over the 16mm corbel ridges (45-deg slide axis!)
+        // Underside pointed 42-deg slide-in guide channels mating over the 16mm corbel ridges (ZERO flat ceiling!)
         if (PRINT_LAYOUT == "flat_pack") {
             deck_corbel_guide_grooves(deck_a, deck_b, wall_angle = 90, slide_angle = 45, seed_off = SEED + 11);
         }
@@ -711,51 +788,33 @@ module styled_deck_angled(ang, deck_1, deck_2, tol, seed_off=291) {
     inner_min = (PRINT_LAYOUT == "flat_pack") ? (WALL_T + tol) : (WALL_T - 0.8);
     d_outer = WALL_T + DECK_DEPTH;
     sev = sev_clamped();
+    pts = angled_deck_pts(ang, deck_1, deck_2, inner_min, d_outer, seed_off + 2);
 
     difference() {
         union() {
-            deck_plate_from_2d(seed_off, wall_angle = ang, inner_min = inner_min) {
-                intersection() {
-                    translate([-200, inner_min]) square([400, 300]);
-                    rotate([0, 0, ang]) mirror([0, 1, 0])
-                        translate([-200, inner_min]) square([400, 300]);
-                    difference() {
-                        union() {
-                            translate([-40, 0]) square([deck_1 + 40, d_outer]);
-                            rotate([0, 0, ang]) mirror([0, 1, 0])
-                                translate([-40, 0]) square([deck_2 + 40, d_outer]);
-                            circle(r = d_outer, $fn = 16);
-                        }
-                        if (sev > 0.06) {
-                            jagged_deck_trim_2d(deck_1, inner_min, d_outer, seed_off + 2);
-                            rotate([0, 0, ang]) mirror([0, 1, 0])
-                                jagged_deck_trim_2d(deck_2, inner_min, d_outer, seed_off + 8);
-                        }
-                    }
-                }
-            }
-            // Matching 45-deg anti-lift wedge flanges along both 120-deg walls
+            deck_plate_from_pts(pts, seed_off, wall_angle = ang, inner_min = inner_min);
+            // Matching 42-deg blunt-top anti-lift wedge flanges along both 120-deg walls (ZERO <0.5mm knife-edges!)
             if (PRINT_LAYOUT == "flat_pack") {
-                translate([12.0, inner_min, FLOOR_T - 0.4])
+                translate([12.0, inner_min, FLOOR_T - 1.0])
                     rotate([90, 0, 90])
                         linear_extrude(height = deck_1 - 20.0)
-                            polygon([[0, 0], [3.4, 0], [3.4, 3.4], [0, 0.05]]);
+                            polygon([[0, 0], [4.2, 0], [4.2, 4.4], [3.1, 4.4], [0, 1.0]]);
                 rotate([0, 0, ang]) mirror([0, 1, 0])
-                    translate([12.0, inner_min, FLOOR_T - 0.4])
+                    translate([12.0, inner_min, FLOOR_T - 1.0])
                         rotate([90, 0, 90])
                             linear_extrude(height = deck_2 - 20.0)
-                                polygon([[0, 0], [3.4, 0], [3.4, 3.4], [0, 0.05]]);
+                                polygon([[0, 0], [4.2, 0], [4.2, 4.4], [3.1, 4.4], [0, 1.0]]);
             }
             if (sev > 0.15) {
                 g_ext = 17.0 + 3.0 * sev;
                 for (gy = [inner_min + 16, inner_min + 44]) {
-                    translate([deck_1 - 16.5, gy - 1.9, 0])
-                        cube([g_ext, 3.8, FLOOR_T - 1.5]);
+                    translate([deck_1 - 16.5 + g_ext/2, gy, 0])
+                        cuboid([g_ext, 4.4, FLOOR_T - 1.2], chamfer = 1.0, edges = BOTTOM, anchor = BOTTOM);
                 }
                 rotate([0, 0, ang]) mirror([0, 1, 0]) {
                     for (gy = [inner_min + 16, inner_min + 44]) {
-                        translate([deck_2 - 16.5, gy - 1.9, 0])
-                            cube([g_ext, 3.8, FLOOR_T - 1.5]);
+                        translate([deck_2 - 16.5 + g_ext/2, gy, 0])
+                            cuboid([g_ext, 4.4, FLOOR_T - 1.2], chamfer = 1.0, edges = BOTTOM, anchor = BOTTOM);
                     }
                 }
             }
@@ -767,7 +826,7 @@ module styled_deck_angled(ang, deck_1, deck_2, tol, seed_off=291) {
 }
 
 module deck_corbel_guide_grooves(deck_a, deck_b, wall_angle=90, slide_angle=45, seed_off=53) {
-    // 45-deg self-supporting underside bevel channels along the bisector slide axis (0.40mm clearance over corbel ridges!)
+    // Pointed <=43-deg self-supporting underside V-gable channels (ZERO flat ceiling overhang!)
     L_A_approx = (wall_angle == 90) ? 196 : 128;
     L_B_approx = (wall_angle == 90) ? 136 : 138;
     edges_a = compute_bay_edges(13.5, L_A_approx - 8.0, seed_off + 5);
@@ -777,7 +836,7 @@ module deck_corbel_guide_grooves(deck_a, deck_b, wall_angle=90, slide_angle=45, 
             translate([px, WALL_T + CORBEL_D - 6.6, -0.05])
                 rotate([0, 0, slide_angle])
                     translate([-3.0, 0, 0])
-                        prismoid(size1=[15.0, 5.2], size2=[10.2, 1.0], h=2.5, anchor=BOTTOM);
+                        prismoid(size1=[14.6, 5.0], size2=[9.8, 0.02], h=2.75, anchor=BOTTOM);
         }
     }
     rotate([0, 0, wall_angle]) mirror([0, 1, 0]) {
@@ -786,96 +845,39 @@ module deck_corbel_guide_grooves(deck_a, deck_b, wall_angle=90, slide_angle=45, 
                 translate([px, WALL_T + CORBEL_D - 6.6, -0.05])
                     rotate([0, 0, slide_angle])
                         translate([-3.0, 0, 0])
-                            prismoid(size1=[15.0, 5.2], size2=[10.2, 1.0], h=2.5, anchor=BOTTOM);
+                            prismoid(size1=[14.6, 5.0], size2=[9.8, 0.02], h=2.75, anchor=BOTTOM);
             }
         }
     }
 }
 
-module jagged_L_deck_2d(inner_min, d_outer, deck_a, deck_b, chamf, seed_off) {
-    sev = sev_clamped();
-    n_a = 7;
-    n_b = 7;
-    max_in_a = max(2.0, min(12.0, deck_a - (d_outer + chamf + 4.0)));
-    max_in_b = max(2.0, min(10.0, deck_b - (d_outer + chamf + 4.0)));
-    end_a = [
-        for (k = [0 : n_a])
-        let(
-            y = inner_min + (d_outer - inner_min) * (k / n_a),
-            raw_j = (k > 0 && k < n_a) ? (-max_in_a + h01(k * 3.7, seed_off) * (max_in_a + 1.0)) : -0.8,
-            jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
-        )
-        [deck_a + jit, y]
-    ];
-    end_b = [
-        for (k = [0 : n_b])
-        let(
-            x = d_outer - (d_outer - inner_min) * (k / n_b),
-            raw_j = (k > 0 && k < n_b) ? (-max_in_b + h01(k * 4.3 + 11, seed_off + 7) * (max_in_b + 1.0)) : -0.8,
-            jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
-        )
-        [x, deck_b + jit]
-    ];
-    mid_a_x = (deck_a - 0.8 + d_outer + chamf) * 0.50;
-    mid_b_y = (deck_b - 0.8 + d_outer + chamf) * 0.50;
-    cy_mid = d_outer - (sev > 0.45 ? (sev - 0.45) * 16.0 * (0.4 + 0.6 * h01(17, seed_off + 31)) : 0.0);
-    cx_mid = d_outer - (sev > 0.45 ? (sev - 0.45) * 14.0 * (0.4 + 0.6 * h01(23, seed_off + 47)) : 0.0);
-    mid_a_pts = (deck_a - (d_outer + chamf) > 16.0 && sev > 0.45) ? [[mid_a_x, cy_mid]] : [];
-    mid_b_pts = (deck_b - (d_outer + chamf) > 16.0 && sev > 0.45) ? [[cx_mid, mid_b_y]] : [];
-    pts = concat(
-        [[inner_min, inner_min], [deck_a - (sev <= 0.05 ? 0.0 : 2.0), inner_min]],
-        end_a,
-        mid_a_pts,
-        [[d_outer + chamf, d_outer], [d_outer, d_outer + chamf]],
-        mid_b_pts,
-        end_b,
-        [[inner_min, deck_b - (sev <= 0.05 ? 0.0 : 2.0)]]
-    );
-    polygon(points = pts);
-}
-
-module jagged_deck_trim_2d(x_end, y_min, y_max, seed_off) {
-    sev = sev_clamped();
-    if (sev > 0.06) {
-        step = 6.5;
-        for (y = [y_min + 4 : step : y_max - 4]) {
-            depth = (1.5 + h01(y * 1.7, seed_off) * 11.0) * pow(sev, 0.9);
-            ang = (h01(y * 2.3 + 5, seed_off) - 0.5) * 48;
-            translate([x_end - depth, y])
-                rotate([0, 0, ang])
-                    square([depth + 6, step * 0.85]);
-        }
-    }
-}
-
-module deck_plate_from_2d(seed_off, wall_angle=90, inner_min=7.35) {
+module deck_plate_from_pts(pts, seed_off, wall_angle=90, inner_min=7.35) {
     sev = sev_clamped();
     union() {
         difference() {
             union() {
-                if (sev <= 0.10) {
-                    linear_extrude(height = FLOOR_T) children();
-                } else {
-                    linear_extrude(height = FLOOR_T - 1.0) children();
-                    translate([0, 0, FLOOR_T - 1.3])
-                        linear_extrude(height = 1.3)
-                            intersection() {
-                                children();
-                                union() {
-                                    offset(r = -(0.6 + 1.8 * sev)) children();
-                                    translate([-200, -10]) square([450, inner_min + 16.0]);
-                                    rotate([0, 0, wall_angle]) mirror([0, 1, 0])
-                                        translate([-200, -10]) square([450, inner_min + 16.0]);
-                                }
-                            }
-                }
+                // Analytical BOSL2 offset_sweep with 1.0mm 45-deg bottom elephant's-foot chamfer (0% vertical bed edge, 1ms!)
+                offset_sweep(pts, height = FLOOR_T, bottom = os_chamfer(width = 1.0));
                 // Faction-specific BOSL2 top deck texture (hex_grid, diamonds, wave_ribs, etc.)
                 if (is_final()) {
                     intersection() {
-                        linear_extrude(height = FLOOR_T + 0.8) offset(r = -1.6) children();
+                        linear_extrude(height = FLOOR_T + 0.8) offset(r = -1.6) polygon(pts);
                         style_deck_surface_add(inner_min, wall_angle, seed_off);
                     }
                 }
+            }
+
+            // Battle-damaged stepped spall cut cleanly from outer courtyard top edge (offset from curb base z=2.9!)
+            if (sev > 0.10) {
+                translate([0, 0, FLOOR_T - 0.85])
+                    linear_extrude(height = 1.6)
+                        difference() {
+                            offset(r = 2.0) polygon(pts);
+                            offset(r = -(0.6 + 1.8 * sev)) polygon(pts);
+                            translate([-200, -10]) square([450, inner_min + 16.0]);
+                            rotate([0, 0, wall_angle]) mirror([0, 1, 0])
+                                translate([-200, -10]) square([450, inner_min + 16.0]);
+                        }
             }
 
             // 1-inch (25.4mm) tactical reference V-grooves offset 0.08mm in Z (zero crossing pinch-edge non-manifoldness!)
@@ -892,15 +894,15 @@ module deck_plate_from_2d(seed_off, wall_angle=90, inner_min=7.35) {
             style_deck_surface_cut(inner_min, wall_angle, seed_off);
         }
 
-        // Exposed courtyard-only stone/armor curb seated 0.6mm DEEP into lower slab (zero floating curbs!)
-        translate([0, 0, FLOOR_T - 1.6])
+        // Exposed courtyard-only stone/armor curb seated 0.75mm DEEP into slab (zero floating curbs or coplanar seam!)
+        translate([0, 0, FLOOR_T - 1.75])
             if (sev <= 0.12) {
-                deck_curb_shell(wall_angle, inner_min) children();
+                deck_curb_shell(wall_angle, inner_min) polygon(pts);
             } else {
                 n_curb = max(3, round(15 - 11 * sev));
                 curb_w = max(14, 34 - 18 * sev);
                 intersection() {
-                    deck_curb_shell(wall_angle, inner_min) children();
+                    deck_curb_shell(wall_angle, inner_min) polygon(pts);
                     union() {
                         for (i = [0 : n_curb - 1]) {
                             cx = -80 + h01(i * 5.1, seed_off) * 260;
@@ -917,19 +919,19 @@ module deck_plate_from_2d(seed_off, wall_angle=90, inner_min=7.35) {
 
 module deck_curb_shell(wall_angle, inner_min) {
     union() {
-        linear_extrude(height = CURB_H * 0.65 + 1.6)
+        linear_extrude(height = CURB_H * 0.65 + 1.75)
             difference() {
-                children();
-                offset(r = -2.8) children();
+                offset(r = -0.08) children();
+                offset(r = -2.65) children();
                 translate([-200, -10]) square([450, inner_min + 13.5]);
                 rotate([0, 0, wall_angle]) mirror([0, 1, 0])
                     translate([-200, -10]) square([450, inner_min + 13.5]);
             }
-        translate([0, 0, CURB_H * 0.65 + 1.55])
-            linear_extrude(height = CURB_H * 0.35 + EPS)
+        translate([0, 0, CURB_H * 0.65 + 1.65])
+            linear_extrude(height = CURB_H * 0.35 + 0.1)
                 difference() {
-                    offset(r = -0.5) children();
-                    offset(r = -2.3) children();
+                    offset(r = -0.55) children();
+                    offset(r = -2.25) children();
                     translate([-200, -10]) square([450, inner_min + 13.5]);
                     rotate([0, 0, wall_angle]) mirror([0, 1, 0])
                         translate([-200, -10]) square([450, inner_min + 13.5]);
@@ -956,8 +958,9 @@ module core_wall_plinth_core_x(len_x, max_h, double_sided=false, horizontal_groo
     int_pts = (horizontal_grooves && is_final())
         ? _rev_list(_ashlar_side_pts(WALL_T, 13.0, max_h, 1))
         : [[WALL_T, max_h]];
-    base_left = [[-plinth_out, 0], [-plinth_out, 3.8], [-0.9, 4.9], [-0.9, 7.2], [0, 8.1]];
-    base_right = [[WALL_T, 8.1], [WALL_T + 0.9, 7.2], [WALL_T + 0.9, 4.9], [WALL_T + plinth_in, 3.8], [WALL_T + plinth_in, 0]];
+    // Analytical 1.0mm 45-deg bottom elephant's-foot chamfer along both plinth faces!
+    base_left = [[-plinth_out + 1.0, 0], [-plinth_out, 1.0], [-plinth_out, 3.8], [-0.9, 4.9], [-0.9, 7.2], [0, 8.1]];
+    base_right = [[WALL_T, 8.1], [WALL_T + 0.9, 7.2], [WALL_T + 0.9, 4.9], [WALL_T + plinth_in, 3.8], [WALL_T + plinth_in, 1.0], [WALL_T + plinth_in - 1.0, 0]];
     rotate([90, 0, 90])
         linear_extrude(height = len_x)
             polygon(concat(base_left, ext_pts, int_pts, base_right));
@@ -973,31 +976,40 @@ function _rev_list(lst) = [for (i = [len(lst) - 1 : -1 : 0]) lst[i]];
 
 module core_sill_x(cx, sw, sz, both_sides=false) {
     depth = 1.35;
+    drop  = 1.42; // Strictly <=43.5 deg underside bevel AND clears z=8.1 plinth crease!
     pts = both_sides
-        ? [[0, -depth], [WALL_T, -depth], [WALL_T + depth, 0], [WALL_T + depth, 1.5], [WALL_T, 2.7], [0, 2.7], [-depth, 1.5], [-depth, 0]]
-        : [[0, -depth], [WALL_T * 0.4, -depth], [WALL_T * 0.4, 2.7], [0, 2.7], [-depth, 1.5], [-depth, 0]];
+        ? [[0, -drop], [WALL_T, -drop], [WALL_T + depth, 0], [WALL_T + depth, 1.5], [WALL_T, 2.7], [0, 2.7], [-depth, 1.5], [-depth, 0]]
+        : [[0, -drop], [WALL_T * 0.4, -drop], [WALL_T * 0.4, 2.7], [0, 2.7], [-depth, 1.5], [-depth, 0]];
     translate([cx - sw/2, 0, sz])
         rotate([90, 0, 90])
             linear_extrude(height = sw)
                 polygon(pts);
 }
 
-// Standardized recessed 12x12mm kitbash plaque socket (accepts glued plastic skulls, glyphs, runes, or STL emblems!)
+// Standardized recessed 12x12mm kitbash plaque socket (41-deg pointed shield-hex bezel & pocket = ZERO overhang!)
+module _plaque_shield_2d(w=12.4, h=15.0) {
+    pt = w * 0.56; // Roof slope = 48.2 deg from horizontal (strictly <=41.8 deg overhang!)
+    polygon([[0, -h/2], [w/2, -h/2 + pt], [w/2, h/2 - pt], [0, h/2], [-w/2, h/2 - pt], [-w/2, -h/2 + pt]]);
+}
+
 module kitbash_plaque_frame_add(cx, cz, y_face=0, dir=-1) {
-    translate([cx, y_face + dir * 0.5, cz])
-        cuboid([15.2, 3.4, 15.2], chamfer = 1.0);
+    hull() {
+        translate([cx, y_face - dir * 0.6, cz]) rotate([-dir * 90, 0, 0])
+            linear_extrude(height = 0.2) _plaque_shield_2d(16.8, 20.6);
+        translate([cx, y_face + dir * 2.0, cz]) rotate([-dir * 90, 0, 0])
+            linear_extrude(height = 0.2) _plaque_shield_2d(12.8, 16.0);
+    }
 }
 
 module kitbash_plaque_socket_cut(cx, cz, y_face=0, dir=-1) {
-    // 45-deg self-supporting recessed octagonal/chamfered mounting pocket
     translate([cx, y_face + dir * 2.1, cz])
         rotate([90, 0, 0])
-            linear_extrude(height = 2.6, center = true)
-                octagon(id = 11.4);
+            linear_extrude(height = 2.4, center = true)
+                _plaque_shield_2d(10.6, 13.6);
 }
 
-// Sculpted battle scars + Chaos corruption craters (strictly y<=1.1mm & clear of piers!)
-module core_battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[]) {
+// Sculpted battle scars + Chaos corruption craters (strictly below local roofline & clear of piers!)
+module core_battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[], heights=[]) {
     sev = max(sev_clamped(), CHAOS_CORRUPTION * 0.85);
     if (sev > 0.08) {
         n_scars = max(2, floor(len_x / 20 * (0.20 + 1.85 * sev * sev)));
@@ -1005,8 +1017,9 @@ module core_battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[])
             sx = 16 + h01(i * 4.7, seed_off) * (len_x - 32);
             sz = 18 + h01(i * 8.3, seed_off + 11) * max(10, max_h - 30);
             sr = (1.8 + h01(i * 6.1, seed_off + 23) * 3.8) * (0.45 + 0.75 * sev);
-            // Keep clear of piers, plaque sockets, and deck anti-lift rail zone!
-            if ((len(pier_xs) == 0 || _dist_to_nearest_pier(sx, pier_xs) > 11.5) && abs(sz - FLOOR_Z) > 9.0) {
+            h_loc = (len(heights) > 0) ? height_at_x(heights, len_x, sx) : max_h;
+            // Keep strictly below local roofline (prevents roofline tetrahedron slivers!), clear of piers & deck rail!
+            if (sz + sr < h_loc - 10.0 && (len(pier_xs) == 0 || _dist_to_nearest_pier(sx, pier_xs) > 11.5) && abs(sz - FLOOR_Z) > 9.0) {
                 translate([sx, -1.0, sz])
                     rotate([-90, 0, h01(i * 3.3, seed_off) * 360])
                         cylinder(r1 = sr, r2 = 0.15, h = min(2.1, sr * 0.52 + 0.5), $fn = 5);
@@ -1015,7 +1028,8 @@ module core_battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[])
                 sx2 = 16 + h01(i * 5.3, seed_off + 41) * (len_x - 32);
                 sz2 = 18 + h01(i * 9.1, seed_off + 53) * max(10, max_h - 30);
                 sr2 = (1.6 + h01(i * 7.7, seed_off + 67) * 3.0) * (0.45 + 0.75 * sev);
-                if (len(pier_xs) == 0 || _dist_to_nearest_pier(sx2, pier_xs) > 11.5) {
+                h_loc2 = (len(heights) > 0) ? height_at_x(heights, len_x, sx2) : max_h;
+                if (sz2 + sr2 < h_loc2 - 10.0 && (len(pier_xs) == 0 || _dist_to_nearest_pier(sx2, pier_xs) > 11.5)) {
                     translate([sx2, WALL_T + 1.0, sz2])
                         rotate([90, 0, h01(i * 6.7, seed_off + 19) * 360])
                             cylinder(r1 = sr2, r2 = 0.15, h = min(2.1, sr2 * 0.52 + 0.5), $fn = 5);
@@ -1025,7 +1039,7 @@ module core_battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[])
     }
 }
 
-// Z=0-grounded convex correlated rubble heaps (strictly <=11.4mm under z=13.0 groove, zero air pockets!)
+// Z=0-grounded convex correlated rubble heaps with 1.0mm bottom elephant's-foot chamfer!
 module core_correlated_rubble(bay_edges, heights, h_ceil, len_x, seed_off, max_out=9.5, max_h=11.4) {
     sev = sev_clamped();
     if (sev > 0.06) {
@@ -1045,9 +1059,11 @@ module core_correlated_rubble(bay_edges, heights, h_ceil, len_x, seed_off, max_o
                 mh = min(min(max_h, 11.4), 3.8 + 7.6 * intensity);
 
                 hull() {
-                    translate([cx - mw * 0.50, -1.0, 0]) cube([mw, 2.8, 0.8]);
-                    translate([cx - mw * 0.34, -1.0, 0]) cube([mw * 0.68, 2.8, mh * 0.78]);
-                    translate([cx - mw * 0.44, -md * 0.88, 0]) cube([mw * 0.88, md * 0.88 + 1.8, 0.8]);
+                    // 1.0mm inset base at z=0 -> full footprint at z=1.0 (exact 45-deg bottom chamfer!)
+                    translate([cx - (mw - 2.0) * 0.50, -max(1.2, md * 0.88 - 1.0), 0]) cube([mw - 2.0, max(1.2, md * 0.88 - 1.0) + 1.8, 0.1]);
+                    translate([cx - mw * 0.50, -1.0, 1.0]) cube([mw, 2.8, 0.4]);
+                    translate([cx - mw * 0.34, -1.0, 1.0]) cube([mw * 0.68, 2.8, max(0.8, mh * 0.78 - 1.0)]);
+                    translate([cx - mw * 0.44, -md * 0.88, 1.0]) cube([mw * 0.88, md * 0.88 + 1.8, 0.4]);
                 }
 
                 n_blk = floor(3 + 5 * intensity);
@@ -1055,13 +1071,14 @@ module core_correlated_rubble(bay_edges, heights, h_ceil, len_x, seed_off, max_o
                     frac = b / max(1, n_blk - 1);
                     bx = cx + (h01(i * 11 + b * 3.7, seed_off + 29) - 0.5) * mw * 0.68;
                     by = -2.2 - h01(i * 13 + b * 4.1, seed_off + 37) * (md * (0.20 + 0.38 * frac));
-                    bsx = 4.0 + h01(i * 17 + b * 5.1, seed_off + 43) * 4.0;
-                    bsy = 3.0 + h01(i * 19 + b * 6.1, seed_off + 47) * 2.8;
+                    bsx = 4.2 + h01(i * 17 + b * 5.1, seed_off + 43) * 4.0;
+                    bsy = 3.2 + h01(i * 19 + b * 6.1, seed_off + 47) * 2.8;
                     bsz = min(mh - 0.5, (1.0 - 0.36 * frac) * (3.2 + h01(i * 23 + b * 7.1, seed_off + 53) * (mh * 0.72)));
                     rot_z = (h01(i * 29 + b * 8.3, seed_off + 59) - 0.5) * 75;
                     hull() {
-                        translate([bx, by, 0.25]) rotate([0, 0, rot_z]) cube([bsx, bsy, 0.5], center = true);
-                        translate([bx, by, max(1.6, bsz)]) rotate([0, 0, rot_z + 8]) cube([bsx * 0.70, bsy * 0.68, 0.6], center = true);
+                        translate([bx, by, 0.05]) rotate([0, 0, rot_z]) cube([bsx - 1.8, bsy - 1.8, 0.1], center = true);
+                        translate([bx, by, 1.0])  rotate([0, 0, rot_z]) cube([bsx, bsy, 0.3], center = true);
+                        translate([bx, by, max(1.8, bsz)]) rotate([0, 0, rot_z + 8]) cube([bsx * 0.70, bsy * 0.68, 0.6], center = true);
                     }
                 }
             }
@@ -1082,22 +1099,24 @@ module core_fused_rubble(len_x, x_min, seed_off, max_out=6.5, max_h=10.5) {
                     md = 3.0 + h01(i * 6.7, seed_off + 13) * (max_out - 3.0) * (0.45 + 0.65 * sev);
                     mh = min(min(max_h, 10.5), (3.4 + h01(i * 7.9, seed_off + 19) * 6.8) * (0.40 + 0.72 * sev));
                     hull() {
-                        translate([cx - mw*0.50, -0.8, 0]) cube([mw, 2.4, 0.8]);
-                        translate([cx - mw*0.32, -0.8, 0]) cube([mw*0.64, 2.4, mh * 0.72]);
-                        translate([cx - mw*0.44, -md*0.84, 0]) cube([mw*0.88, md*0.84 + 1.6, 0.8]);
+                        translate([cx - (mw - 2.0)*0.50, -max(1.0, md*0.84 - 1.0), 0]) cube([mw - 2.0, max(1.0, md*0.84 - 1.0) + 1.6, 0.1]);
+                        translate([cx - mw*0.50, -0.8, 1.0]) cube([mw, 2.4, 0.4]);
+                        translate([cx - mw*0.32, -0.8, 1.0]) cube([mw*0.64, 2.4, max(0.8, mh * 0.72 - 1.0)]);
+                        translate([cx - mw*0.44, -md*0.84, 1.0]) cube([mw*0.88, md*0.84 + 1.6, 0.4]);
                     }
                     n_b = floor(2 + 4 * sev);
                     for (b = [0 : n_b - 1]) {
                         frac = b / max(1, n_b - 1);
                         bx = cx + (h01(i * 11 + b * 3.7, seed_off + 29) - 0.5) * mw * 0.66;
                         by = -1.8 - h01(i * 13 + b * 4.1, seed_off + 37) * (md * (0.20 + 0.38 * frac));
-                        bsx = 3.6 + h01(i * 17 + b * 5.1, seed_off + 43) * 3.4;
-                        bsy = 2.6 + h01(i * 19 + b * 6.1, seed_off + 47) * 2.4;
+                        bsx = 4.0 + h01(i * 17 + b * 5.1, seed_off + 43) * 3.4;
+                        bsy = 3.0 + h01(i * 19 + b * 6.1, seed_off + 47) * 2.4;
                         bsz = min(mh - 0.4, (1.0 - 0.36 * frac) * (2.6 + h01(i * 23 + b * 7.1, seed_off + 53) * (mh * 0.68)));
                         rot_z = (h01(i * 29 + b * 8.3, seed_off + 59) - 0.5) * 75;
                         hull() {
-                            translate([bx, by, 0.25]) rotate([0, 0, rot_z]) cube([bsx, bsy, 0.5], center = true);
-                            translate([bx, by, max(1.5, bsz)]) rotate([0, 0, rot_z + 8]) cube([bsx * 0.70, bsy * 0.68, 0.6], center = true);
+                            translate([bx, by, 0.05]) rotate([0, 0, rot_z]) cube([bsx - 1.8, bsy - 1.8, 0.1], center = true);
+                            translate([bx, by, 1.0])  rotate([0, 0, rot_z]) cube([bsx, bsy, 0.3], center = true);
+                            translate([bx, by, max(1.8, bsz)]) rotate([0, 0, rot_z + 8]) cube([bsx * 0.70, bsy * 0.68, 0.6], center = true);
                         }
                     }
                 }
@@ -1293,8 +1312,11 @@ module core_ruin_mask_2d(heights, len_x, extend_left=true) {
     n = len(heights) - 1;
     dx = len_x / n;
     top_pts = _jagged_poly_pts(heights, dx);
-    x_l = extend_left ? -22 : -EPS;
-    polygon(points = concat([[x_l, -2], [x_l, heights[0]]], top_pts, [[len_x + 4, heights[n]], [len_x + 4, -2]]));
+    left_base = extend_left
+        ? [[-22, -2], [-22, heights[0]]]
+        : [[1.0, 0], [0, 1.0], [0, heights[0]]];
+    right_base = [[len_x, heights[n]], [len_x, 1.0], [len_x - 1.0, 0]];
+    polygon(points = concat(left_base, top_pts, right_base));
 }
 
 module core_spalled_mask_3d(heights, len_x, seed_off, extend_left=true, spall_amp=3.0, crenellated=false) {
