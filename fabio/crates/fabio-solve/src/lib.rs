@@ -71,4 +71,31 @@ mod tests {
         let cs = sol.to_cross_section(&[0, 1, 2]);
         assert!((cs.area() - 600.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn layout_solver_reports_unconstrained_axes() {
+        let mut layout = LayoutSolver::new();
+        let b = layout.add_box("floating", None);
+        layout.fix_min(b, Axis::Z, 0.mm());
+        let sol = layout.solve().expect("should solve");
+        assert!(
+            sol.free_warnings
+                .iter()
+                .any(|w| w.contains("floating.x_min")),
+            "expected unconstrained warning for floating.x_min, got {:?}",
+            sol.free_warnings
+        );
+    }
+
+    #[test]
+    fn layout_solver_ignores_duplicate_constraint() {
+        let mut layout = LayoutSolver::new();
+        let b = layout.add_box("dup", Some([10.mm(), 10.mm(), 10.mm()]));
+        layout.fix_min(b, Axis::Z, 0.mm());
+        layout.fix_min(b, Axis::Z, 0.mm());
+        let sol = layout
+            .solve()
+            .expect("duplicate constraint should not conflict");
+        assert!((sol.boxes["dup"].min[2] - 0.0).abs() < 1e-6);
+    }
 }

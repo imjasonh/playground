@@ -5,7 +5,7 @@
 
 use fabio_core::{Aabb3, Length};
 use kasuari::WeightedRelation::*;
-use kasuari::{Constraint, Expression, Solver, Strength, Variable};
+use kasuari::{AddConstraintError, Constraint, Expression, Solver, Strength, Variable};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::panic::Location;
@@ -137,23 +137,21 @@ impl LayoutSolver {
         self.names.push(name.clone());
         self.boxes.push(b);
 
-        // Enforce non-negative extents on every box.
-        self.push_rule(
+        // Enforce non-negative extents on every box (without marking the axes
+        // as user-constrained for under-constrained DOF warnings).
+        self.push_implicit_rule(
             (b.x_max - b.x_min) | GE(Strength::REQUIRED) | 0.0,
             format!("{name}.width >= 0"),
-            true,
             Location::caller(),
         );
-        self.push_rule(
+        self.push_implicit_rule(
             (b.y_max - b.y_min) | GE(Strength::REQUIRED) | 0.0,
             format!("{name}.depth >= 0"),
-            true,
             Location::caller(),
         );
-        self.push_rule(
+        self.push_implicit_rule(
             (b.z_max - b.z_min) | GE(Strength::REQUIRED) | 0.0,
             format!("{name}.height >= 0"),
-            true,
             Location::caller(),
         );
 
@@ -285,6 +283,22 @@ impl LayoutSolver {
         }
     }
 
+    fn push_implicit_rule(
+        &mut self,
+        constraint: Constraint,
+        label: String,
+        loc: &'static Location<'static>,
+    ) {
+        self.rules.push(TrackedRule {
+            constraint,
+            label,
+            file: loc.file().to_string(),
+            line: loc.line(),
+            column: loc.column(),
+            required: true,
+        });
+    }
+
     fn push_rule(
         &mut self,
         constraint: Constraint,
@@ -312,24 +326,33 @@ impl LayoutSolver {
         let mut active_required: Vec<usize> = Vec::new();
 
         for (idx, rule) in self.rules.iter().enumerate() {
-            if let Err(_err) = solver.add_constraint(rule.constraint.clone()) {
-                if rule.required {
-                    let mut candidate = active_required.clone();
-                    candidate.push(idx);
-                    let core_indices = self.extract_minimal_core(&candidate);
-                    let core = core_indices
-                        .into_iter()
-                        .map(|i| ConflictRule {
-                            label: self.rules[i].label.clone(),
-                            file: self.rules[i].file.clone(),
-                            line: self.rules[i].line,
-                            column: self.rules[i].column,
-                        })
-                        .collect();
-                    return Err(LayoutConflict { core });
+            match solver.add_constraint(rule.constraint.clone()) {
+                Ok(()) => {
+                    if rule.required {
+                        active_required.push(idx);
+                    }
                 }
-            } else if rule.required {
-                active_required.push(idx);
+                Err(AddConstraintError::DuplicateConstraint) => {
+                    // Identical constraint is already active; not a conflict.
+                }
+                Err(AddConstraintError::UnsatisfiableConstraint)
+                | Err(AddConstraintError::InternalSolverError(_)) => {
+                    if rule.required {
+                        let mut candidate = active_required.clone();
+                        candidate.push(idx);
+                        let core_indices = self.extract_minimal_core(&candidate);
+                        let core = core_indices
+                            .into_iter()
+                            .map(|i| ConflictRule {
+                                label: self.rules[i].label.clone(),
+                                file: self.rules[i].file.clone(),
+                                line: self.rules[i].line,
+                                column: self.rules[i].column,
+                            })
+                            .collect();
+                        return Err(LayoutConflict { core });
+                    }
+                }
             }
         }
 
