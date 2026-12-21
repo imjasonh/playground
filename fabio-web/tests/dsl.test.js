@@ -29,14 +29,14 @@ test("analyzeCode catches rand inside pure part() scope", () => {
 });
 
 test("analyzeCode catches inverted rand range and unmatched delimiter", () => {
-  const bad = `let x = rand::int("cols", 8..=2);\nlet b = cuboid(10.mm(), 10.mm(), 10.mm()`;
+  const bad = 'let x = rand::int("cols", 8..=2);\nlet b = cuboid(10.mm(), 10.mm(), 10.mm()';
   const { diagnostics } = analyzeCode(bad);
   assert.ok(diagnostics.some((d) => d.code === "FAB002"));
   assert.ok(diagnostics.some((d) => d.code === "E0002"));
 });
 
 test("analyzeCode surfaces allow_check as warning", () => {
-  const code = `allow_check("max_overhang", "bridge", || { cuboid(10.mm(), 10.mm(), 4.mm()) });`;
+  const code = 'allow_check("max_overhang", "bridge", || { cuboid(10.mm(), 10.mm(), 4.mm()) });';
   const { diagnostics } = analyzeCode(code);
   assert.ok(diagnostics.some((d) => d.code === "FAB003" && d.severity === "warning"));
 });

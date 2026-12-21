@@ -16,7 +16,12 @@ pub use inspect::{InspectReport, SliceSummary, inspect_build};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabio_core::*;
+    use fabio_core::{
+        Align, Assembly, Bed, BuildOutput, OnBed, Placement, Plate, RigidTransform, Shape, UnitExt,
+        check, cuboid, fdm, keepout_box, keepout_disjoint, max_overhang, min_clearance,
+        min_wall_thickness, no_floating_shells, no_hanging_islands, rand, random_part,
+        single_shell,
+    };
 
     /// Golden fixture 1: detached floating shell fails `no_floating_shells`.
     #[test]

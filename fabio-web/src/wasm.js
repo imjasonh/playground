@@ -18,7 +18,9 @@ let loadPromise = null;
 
 /** Instantiates `vendor/fabio_wasm.wasm` in the browser and caches exports. */
 export async function initFabioWasm(url = "./vendor/fabio_wasm.wasm") {
-  if (wasmExports) return wasmExports;
+  if (wasmExports) {
+    return wasmExports;
+  }
   if (!loadPromise) {
     loadPromise = (async () => {
       const resp = await fetch(url);
@@ -47,9 +49,13 @@ export async function initFabioWasmFromBytes(bytes) {
  */
 export function buildWasmModel(modelKey, seed, exportsOverride = null) {
   const ex = exportsOverride || wasmExports;
-  if (!ex) return null;
+  if (!ex) {
+    return null;
+  }
   const id = typeof modelKey === "number" ? modelKey : MODEL_ID_MAP[modelKey];
-  if (id === undefined) return null;
+  if (id === undefined) {
+    return null;
+  }
 
   ex.fabio_build_model(id >>> 0, seed >>> 0);
   const mem = ex.memory.buffer;

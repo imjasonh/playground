@@ -4,7 +4,10 @@
 //! Zero `wasm-bindgen` CLI dependency: builds directly with
 //! `cargo build --release --target wasm32-unknown-unknown -p fabio-wasm`.
 
-use fabio_core::*;
+use fabio_core::{
+    Aabb3, Align, Bed, BuildOutput, OnBed, Plate, Shape, Solid, UnitExt, cuboid, cuboid_void,
+    cylinder, cylinder_tapered, extrude, hole,
+};
 use serde::Serialize;
 use std::cell::RefCell;
 

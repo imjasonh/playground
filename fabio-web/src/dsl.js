@@ -285,12 +285,16 @@ export function analyzeCode(code) {
     const line = lines[li];
     for (let ci = 0; ci < line.length; ci++) {
       const ch = line[ci];
-      if (!inStr && ch === "/" && line[ci + 1] === "/") break;
+      if (!inStr && ch === "/" && line[ci + 1] === "/") {
+        break;
+      }
       if (ch === '"' && line[ci - 1] !== "\\") {
         inStr = !inStr;
         continue;
       }
-      if (inStr) continue;
+      if (inStr) {
+        continue;
+      }
       if (pairs[ch]) {
         stack.push({ ch, line: li + 1, col: ci + 1 });
       } else if (closers[ch]) {
@@ -330,10 +334,14 @@ export function analyzeCode(code) {
   for (let li = 0; li < lines.length; li++) {
     const raw = lines[li];
     const trimmed = raw.trim();
-    if (trimmed.startsWith("//")) continue;
+    if (trimmed.startsWith("//")) {
+      continue;
+    }
 
     if (/\bpart\s*\(/.test(raw) && !/\brandom_part\s*\(/.test(raw)) {
-      if (pureDepth === 0) pureStartDepth = braceDepth;
+      if (pureDepth === 0) {
+        pureStartDepth = braceDepth;
+      }
       pureDepth++;
     }
 
@@ -430,12 +438,15 @@ export function analyzeCode(code) {
     }
 
     for (const ch of raw) {
-      if (ch === "{") braceDepth++;
-      else if (ch === "}") {
+      if (ch === "{") {
+        braceDepth++;
+      } else if (ch === "}") {
         braceDepth = Math.max(0, braceDepth - 1);
         if (pureDepth > 0 && braceDepth <= pureStartDepth) {
           pureDepth--;
-          if (pureDepth === 0) pureStartDepth = -1;
+          if (pureDepth === 0) {
+            pureStartDepth = -1;
+          }
         }
       }
     }
@@ -446,7 +457,9 @@ export function analyzeCode(code) {
 
 /** Finds LSP-style hover documentation for the symbol under cursor. */
 export function lookupSymbol(word) {
-  if (!word) return null;
+  if (!word) {
+    return null;
+  }
   return (
     FABIO_SYMBOLS.find((s) => s.name === word) ||
     FABIO_SYMBOLS.find((s) => s.name.endsWith(`::${word}`)) ||
@@ -456,7 +469,9 @@ export function lookupSymbol(word) {
 
 /** Returns autocomplete candidates matching the current prefix. */
 export function completePrefix(prefix) {
-  if (!prefix) return FABIO_SYMBOLS.slice(0, 12);
+  if (!prefix) {
+    return FABIO_SYMBOLS.slice(0, 12);
+  }
   const low = prefix.toLowerCase();
   return FABIO_SYMBOLS.filter(
     (s) => s.name.toLowerCase().startsWith(low) || s.name.toLowerCase().includes(low)
@@ -501,7 +516,9 @@ export function parseCodeOverrides(code) {
 
   for (const rawLine of code.split("\n")) {
     const line = rawLine.replace(/\/\/.*$/, "").trim();
-    if (!line) continue;
+    if (!line) {
+      continue;
+    }
 
     // let x = rand::choose("label", &[64, 96, 128]);
     let m = line.match(
@@ -574,7 +591,9 @@ export function parseCodeOverrides(code) {
 
 export function resolveInt(rng, ov, names, lo, hi) {
   for (const name of names) {
-    if (ov?.scalars?.has(name)) return Math.round(ov.scalars.get(name));
+    if (ov?.scalars?.has(name)) {
+      return Math.round(ov.scalars.get(name));
+    }
     if (ov?.ranges?.has(name)) {
       const r = ov.ranges.get(name);
       return pickInt(rng, Math.round(r.lo), Math.round(r.hi));
@@ -585,7 +604,9 @@ export function resolveInt(rng, ov, names, lo, hi) {
 
 export function resolveStep(rng, ov, names, lo, hi, step) {
   for (const name of names) {
-    if (ov?.scalars?.has(name)) return ov.scalars.get(name);
+    if (ov?.scalars?.has(name)) {
+      return ov.scalars.get(name);
+    }
     if (ov?.ranges?.has(name)) {
       const r = ov.ranges.get(name);
       return pickStep(rng, r.lo, r.hi, r.step);
@@ -596,7 +617,9 @@ export function resolveStep(rng, ov, names, lo, hi, step) {
 
 export function resolveChoice(rng, ov, names, items) {
   for (const name of names) {
-    if (ov?.scalars?.has(name)) return ov.scalars.get(name);
+    if (ov?.scalars?.has(name)) {
+      return ov.scalars.get(name);
+    }
     if (ov?.lists?.has(name) && ov.lists.get(name).length > 0) {
       return pickChoice(rng, ov.lists.get(name));
     }
@@ -606,7 +629,9 @@ export function resolveChoice(rng, ov, names, items) {
 
 export function resolveBool(rng, ov, names) {
   for (const name of names) {
-    if (ov?.bools?.has(name)) return ov.bools.get(name);
+    if (ov?.bools?.has(name)) {
+      return ov.bools.get(name);
+    }
   }
   return rng() >= 0.5;
 }

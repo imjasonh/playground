@@ -506,7 +506,7 @@ pub fn render_single(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabio_core::*;
+    use fabio_core::{BuildOutput, OnBed, Plate, UnitExt, cuboid, hole};
 
     #[test]
     fn renders_deterministic_4view_sheet_png() {

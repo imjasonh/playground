@@ -304,7 +304,7 @@ pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabio_core::*;
+    use fabio_core::{BuildOutput, OnBed, Placement, Plate, Shape, UnitExt, cuboid};
 
     #[test]
     fn exports_valid_strict_and_paranoid_3mf_for_two_part_plate() {
