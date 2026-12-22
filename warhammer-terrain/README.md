@@ -1,76 +1,43 @@
-# Warhammer 40,000 (11th Edition) Multi-Faction BOSL2 Terrain Generator
+# Warhammer 40,000 (11th Edition) Procedural Gothic Terrain
 
-Procedural, support-free FDM (≤45° overhangs), watertight Warhammer 40,000 11th Edition terrain generators supporting all 5 Event Companion footprint archetypes, 7 faction base styles, 4 stackable overlays, and wobble-free unglued slide-in decks.
+Procedural, support-free FDM (≤45° overhangs), watertight Gothic terrain generators matching the 5 Warhammer 40,000 11th Edition Event Companion footprint archetypes (plus printable dovetail footprint templates).
 
-## Architecture (v7 — BOSL2 + Manifold Backend)
+## Files
 
-```text
-warhammer-terrain/
-├── scad/
-│   ├── terrain_main.scad       # Customizer entry point & CLI parameters
-│   ├── core_11e.scad           # Footprints, 3-stage RUIN_SEVERITY, flat-pack nesting, wobble-free deck joint
-│   ├── overlays.scad           # Stackable Tyranid, Jungle, Chaos, and Ork overlays
-│   └── styles/
-│       ├── gothic.scad         # BOSL2 "bricks" masonry, chamfered buttresses, open tracery & anchored crosses
-│       ├── tau.scad            # Chamfered armor panels, louvers, teardrop/pill ports, hex_grid decks
-│       ├── admech.scad         # Bulkhead ribs, flanged twin pipes, octagonal bays, diamond-plate decks
-│       ├── necron.scad         # Stepped blackstone monoliths, tapered pylons, Gauss circuit channels
-│       ├── ork.scad            # Bolted scrap plates, wave_ribs cladding, sawtooth "dag" trim
-│       ├── chaos.scad          # Rough stonework, barbed chevron arches, 8-pointed stars, blunted spikes
-│       └── aeldari.scad        # Bezier ogee arches, curved wraithbone fins, spirit-stone sockets
-├── terrain_generator.scad      # Auto-generated single-file MakerWorld bundle (via bundle_makerworld.py)
-├── bundle_makerworld.py        # Flattens scad/ into single-file terrain_generator.scad (preserves BOSL2 includes)
-├── validate_stl.py             # Automated watertight, connected-component, overhang & bed-fit validator
-├── render_audit.sh             # Rebuilds MakerWorld bundle and runs full v7 + RUIN_SEVERITY audits
-└── generate_terrain.py         # Earlier Python (manifold3d) prototype
-```
-
-## Key Features
-
-- **5 official 11th Ed archetypes + dovetail templates:** `large_L_ruin`, `angled_center_ruin`, `medium_corner_ruin`, `long_wall_strip`, `short_light_barricade`, and `footprint_template` (with `MIRROR_PIECE` and `SPLIT_TEMPLATE`).
-- **7 mix-and-match `BASE_STYLE` presets:** `gothic`, `tau`, `admech`, `necron`, `ork`, `chaos`, `aeldari`.
-- **4 stackable overlays (`0.0`–`1.0` sliders):**
-  - `TYRANID_INFESTATION` — localized BOSL2 `metaballs()` creep mounds, ribbed chitin chimneys, and `path_sweep()` tendrils
-  - `JUNGLE_OVERGROWTH` — gnarled bezier roots, ≥45° climbing vines, and rough moss cushions
-  - `CHAOS_CORRUPTION` — shell craters, 8-pointed star medallions, and blunted roofline spikes (≥2.4 mm tips, breach-clamped)
-  - `ORK_LOOTING` — crooked bolted scrap plates, `wave_ribs` lean-tos, and sawtooth "dag" trim
-- **Wobble-free unglued upper deck:** Continuous 45° interior ledger + 16 mm corbel brackets + tapered horizontal guide ridges + a 45° anti-lift wall wedge rail (0.25 mm vertical play) so unglued decks sit dead-flat for transport.
-- **3-stage `RUIN_SEVERITY` (`0.0` → `1.0`):** `0.0` = mostly intact full-height architecture, `0.5` = battle-damaged ruin, `1.0` = shattered skeletal shell (while keeping deck retention and ≤46 mm breach zones intact).
-- **`DETAIL_MODE = "draft" | "final"`:** Toggle off BOSL2 wall heightfield textures for fast interactive previews (`< 3 s`), or enable full relief for STL export.
-- **Standardized kitbash plaque sockets (`ADD_PLAQUE_SOCKETS`):** Recessed 12×12 mm octagonal mounting frames on exterior spandrels for glued plastic bits or STL emblems.
-
-## Requirements
-
-- **OpenSCAD 2026+ with Manifold backend** (`--backend=Manifold`) — required for fast `textured_tile()` and `metaballs()` evaluation.
-- **[BOSL2](https://github.com/BelfrySCAD/BOSL2/)** (tested against commit `e3d3317`) installed in OpenSCAD's `libraries/BOSL2/` directory.
+- **`terrain_generator.scad` (v6 MakerWorld Edition)** — Single self-contained OpenSCAD file ready for OpenSCAD Customizer and MakerWorld's Parametric Model Maker. Covers all 5 footprint archetypes (`large_L_ruin`, `angled_center_ruin`, `medium_corner_ruin`, `long_wall_strip`, `short_light_barricade`) and split/unsplit `footprint_template`, with:
+  - Variable-width Structural Bay Graph (`32–46 mm` bays) with per-bay architectural roles (open Gothic tracery windows, half-barricaded portals with X-braced steel blast plates & tumbled blocks, Sector Mechanicus conduit bays with twin collared pipes/louvres/valve manifold, Fortress Casemates, and open Shrine Cross windows)
+  - Open ground-floor & upper-floor Gothic windows by default (`SOLID_GROUND_WINDOWS = false`; toggle `true` for tournament Solid LoS blocking)
+  - Pier-mounted riveted steel access ladder (`ADD_ACCESS_LADDER`), tiered Gothic corbels, and multi-layer fractured upper deck with exposed structural steel girder stubs (≤220×220 mm `flat_pack`)
+  - Physically correlated rubble spills + fallen octagonal column drums, plus OpenSCAD-native ashlar stone block relief & multi-faceted shell craters
+- **`generate_terrain.py`** — Experimental Python (`manifold3d` + `numpy` + `trimesh`) prototype that adds post-boolean triangle refinement and organic per-vertex ferrocrete stone displacement/edge-chipping.
+- **`validate_stl.py`** — Automated STL mesh validator that checks 2-manifold watertightness, exact connected-component count (catching both floating islands and sealed internal cavities), `Z = 0` bed seating, ≤220×220 mm flat-pack envelope, and >48° FDM overhang area across all 5 archetypes.
 
 ## Usage
 
-### Modular Entry Point (`scad/terrain_main.scad`)
+### OpenSCAD / MakerWorld
+Upload `terrain_generator.scad` directly to MakerWorld's Parametric Model Maker (or open in OpenSCAD), pick `PIECE_TYPE`, `SEED`, `RUIN_SEVERITY`, `SOLID_GROUND_WINDOWS`, and `PRINT_LAYOUT`, and export STL.
+
 ```bash
-openscad --backend=Manifold -o jungle_tau.stl \
+openscad -o large_L_42.stl \
   -D 'PIECE_TYPE="large_L_ruin"' \
-  -D 'BASE_STYLE="tau"' \
-  -D 'JUNGLE_OVERGROWTH=0.8' \
-  -D 'DETAIL_MODE="final"' \
   -D 'PRINT_LAYOUT="flat_pack"' \
+  -D 'SEED=42' \
   -D 'INCLUDE_FOOTPRINT_PREVIEW=false' \
-  scad/terrain_main.scad
+  terrain_generator.scad
 ```
 
-### Single-File MakerWorld Bundle
-After editing files under `scad/`, regenerate the single-file bundle:
+### Automated Zero-Floating-Island Validation
 ```bash
-python3 bundle_makerworld.py
+# Validate a single STL (expected-parts=2 for flat_pack ruins with slide-in deck, 1 otherwise)
+python3 validate_stl.py --expected-parts 2 large_L_42.stl
+
+# Export & validate all 5 OpenSCAD archetypes across 4 seeds (20 STLs)
+python3 validate_stl.py --suite
 ```
 
-### Automated Validation & Audits
+### Python Prototype (with Mesh-Level Organic Weathering)
 ```bash
-# Run full rebuild + 16-model multi-faction/overlay audit + 15-model RUIN_SEVERITY sweep
-./render_audit.sh
-
-# Or run individual checks:
-python3 validate_stl.py --v7-audit
-python3 validate_stl.py --severity-suite
-python3 validate_stl.py --expected-parts 2 my_model.stl
+pip install manifold3d numpy trimesh
+python3 generate_terrain.py --piece large_L_ruin --seed 42 --layout flat_pack -o large_L_42.stl
+# Add --solid-ground to seal ground-floor windows for competitive LoS blocking
 ```

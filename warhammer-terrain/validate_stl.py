@@ -90,19 +90,6 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
     nz = fn[:, 2] / np.maximum(2.0 * areas, 1e-12)
     zmin_tri = np.minimum(np.minimum(v0[:, 2], v1[:, 2]), v2[:, 2])
     oh_pct = 100.0 * float(areas[(zmin_tri > 0.35) & (nz < -0.743)].sum()) / max(1e-6, float(areas.sum()))
-    flat_oh_mm2 = float(areas[(zmin_tri > 0.25) & (nz < -0.92)].sum())
-
-    # Bottom chamfer check: % of bed-touching non-bottom area that meets the bed vertically
-    touch_bed = (zmin_tri <= 0.05) & (nz > -0.95)
-    bed_vert = touch_bed & (nz > -0.25)
-    bed_vert_pct = 100.0 * float(areas[bed_vert].sum()) / max(1e-6, float(areas[touch_bed].sum()))
-
-    # Non-manifold edges shared by >2 or <2 faces
-    edges_sorted = np.sort(tm.edges, axis=1)
-    view = np.ascontiguousarray(edges_sorted).view(np.dtype((np.void, edges_sorted.dtype.itemsize * 2)))
-    _, _, counts = np.unique(view, return_index=True, return_counts=True)
-    nm_gt2 = int((counts > 2).sum())
-    nm_lt2 = int((counts < 2).sum())
 
     comps = connected_components_uf(tm)
     floating = [c for c in comps if c["bmin"][2] > 0.05]
@@ -112,7 +99,7 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
 
     issues = []
     if not tm.is_watertight:
-        issues.append(f"not_watertight(gt2={nm_gt2},lt2={nm_lt2})")
+        issues.append("not_watertight")
     if len(floating) > 0:
         issues.append(f"{len(floating)}_floating_islands")
     if len(comps) != expected_parts:
@@ -128,30 +115,18 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
         "ok": len(issues) == 0,
         "issues": issues,
         "watertight": bool(tm.is_watertight),
-        "nm_gt2": nm_gt2,
-        "nm_lt2": nm_lt2,
         "parts": len(comps),
         "floating": floating,
         "hanging_tips": hanging_tips,
         "dx": float(dx), "dy": float(dy), "dz": float(dz),
         "z0": z0,
         "oh_pct": oh_pct,
-        "flat_oh_mm2": flat_oh_mm2,
-        "bed_vert_pct": bed_vert_pct,
         "tris": len(f),
     }
 
 
-def _scad_env():
-    env = os.environ.copy()
-    env["OPENSCADPATH"] = os.path.expanduser("~/.local/share/OpenSCAD/libraries")
-    return env
-
-
 def run_suite():
     os.makedirs("/tmp/scad_validate", exist_ok=True)
-    env = _scad_env()
-    cmd_base = openscad_cmd()
     # Test all 5 archetypes across 4 diverse seeds (covering all 4 orders: Cathedral, Shrine, Bastion, Rose Cloister!)
     jobs = []
     for seed in [11, 42, 77, 109]:
@@ -165,15 +140,15 @@ def run_suite():
         tag, piece, layout, seed, exp_parts, max_bed = j
         stl = f"/tmp/scad_validate/{tag}.stl"
         t0 = time.time()
-        subprocess.run(cmd_base + [
-            "-o", stl,
+        subprocess.run([
+            "openscad", "-o", stl,
             "-D", f'PIECE_TYPE="{piece}"',
             "-D", f'PRINT_LAYOUT="{layout}"',
             "-D", f"SEED={seed}",
             "-D", "RUIN_SEVERITY=0.55",
             "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
             "terrain_generator.scad",
-        ], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed)
         res["tag"] = tag
         res["dt"] = time.time() - t0
@@ -190,7 +165,7 @@ def run_suite():
         status = "PASS" if r["ok"] else "FAIL"
         extra = f" | ISSUES={r['issues']}" if r["issues"] else ""
         print(f"{status} | {r['tag']:16s} | parts={r['parts']} float={len(r['floating'])} hang={r['hanging_tips']:2d} "
-              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | flat={r['flat_oh_mm2']:5.1f}mm2 | bedV={r['bed_vert_pct']:4.1f}% ({r['dt']:.1f}s){extra}")
+              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | oh={r['oh_pct']:4.2f}% ({r['dt']:.1f}s){extra}")
         for c in r["floating"][:3]:
             sz = c["size"]
             print(f"       FLOATING: tris={c['tris']} z=[{c['bmin'][2]:.2f},{c['bmax'][2]:.2f}] size={sz[0]:.1f}x{sz[1]:.1f}x{sz[2]:.1f} at=({c['bmin'][0]:.1f},{c['bmin'][1]:.1f})")
@@ -201,8 +176,6 @@ def run_suite():
 
 def run_severity_suite():
     os.makedirs("/tmp/scad_sev_test", exist_ok=True)
-    env = _scad_env()
-    cmd_base = openscad_cmd()
     jobs = []
     for sev in [0.0, 0.5, 1.0]:
         tag_s = f"sev{int(round(sev * 100)):03d}"
@@ -216,15 +189,15 @@ def run_severity_suite():
         tag, piece, layout, seed, sev, exp_parts, max_bed = j
         stl = f"/tmp/scad_sev_test/{tag}.stl"
         t0 = time.time()
-        subprocess.run(cmd_base + [
-            "-o", stl,
+        subprocess.run([
+            "openscad", "-o", stl,
             "-D", f'PIECE_TYPE="{piece}"',
             "-D", f'PRINT_LAYOUT="{layout}"',
             "-D", f"SEED={seed}",
             "-D", f"RUIN_SEVERITY={sev}",
             "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
             "terrain_generator.scad",
-        ], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed)
         res["tag"] = tag
         res["dt"] = time.time() - t0
@@ -241,94 +214,12 @@ def run_severity_suite():
         status = "PASS" if r["ok"] else "FAIL"
         extra = f" | ISSUES={r['issues']}" if r["issues"] else ""
         print(f"{status} | {r['tag']:18s} | parts={r['parts']} float={len(r['floating'])} hang={r['hanging_tips']:2d} "
-              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | flat={r['flat_oh_mm2']:5.1f}mm2 | bedV={r['bed_vert_pct']:4.1f}% ({r['dt']:.1f}s){extra}")
+              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | oh={r['oh_pct']:4.2f}% ({r['dt']:.1f}s){extra}")
         for c in r["floating"][:3]:
             sz = c["size"]
             print(f"       FLOATING: tris={c['tris']} z=[{c['bmin'][2]:.2f},{c['bmax'][2]:.2f}] size={sz[0]:.2f}x{sz[1]:.2f}x{sz[2]:.2f} at=({c['bmin'][0]:.1f},{c['bmin'][1]:.1f})")
 
     print(f"\nSeverity suite result: {passed}/{len(results)} passed with ZERO floating islands in {time.time() - t_all:.1f}s")
-    return 0 if passed == len(results) else 1
-
-
-def openscad_cmd():
-    """Prefer OpenSCAD 2026 (Manifold backend) when available, else fallback to system openscad."""
-    app_run = "/tmp/openscad-2026/squashfs-root/AppRun"
-    if os.path.exists(app_run):
-        return [app_run, "--backend=Manifold"]
-    return ["openscad"]
-
-
-def run_v7_audit():
-    os.makedirs("/tmp/scad_v7_audit", exist_ok=True)
-    env = os.environ.copy()
-    env["OPENSCADPATH"] = os.path.expanduser("~/.local/share/OpenSCAD/libraries")
-    cmd_base = openscad_cmd()
-    scad_file = "scad/terrain_main.scad"
-
-    # Sweep: all 7 BASE_STYLEs + all 5 PIECE_TYPEs + draft mode + all 4 stackable overlays & mix-and-match combos!
-    jobs = [
-        # (tag, piece, style, detail, seed, sev, ov_dict, exp_parts, max_bed)
-        ("style_gothic",   "large_L_ruin",          "gothic",  "final", 42, 0.5, {}, 2, 220.0),
-        ("style_tau",      "large_L_ruin",          "tau",     "final", 42, 0.5, {}, 2, 220.0),
-        ("style_admech",   "large_L_ruin",          "admech",  "final", 42, 0.5, {}, 2, 220.0),
-        ("style_necron",   "large_L_ruin",          "necron",  "final", 42, 0.5, {}, 2, 220.0),
-        ("style_ork",      "large_L_ruin",          "ork",     "final", 42, 0.5, {}, 2, 220.0),
-        ("style_chaos",    "large_L_ruin",          "chaos",   "final", 42, 0.5, {}, 2, 220.0),
-        ("style_aeldari",  "large_L_ruin",          "aeldari", "final", 42, 0.5, {}, 2, 220.0),
-        # All other archetypes
-        ("piece_angled",   "angled_center_ruin",    "gothic",  "final", 42, 0.5, {}, 2, 220.0),
-        ("piece_medium",   "medium_corner_ruin",    "tau",     "final", 42, 0.5, {}, 1, 220.0),
-        ("piece_long",     "long_wall_strip",       "necron",  "final", 42, 0.5, {}, 1, 220.0),
-        ("piece_barricade","short_light_barricade", "ork",     "final", 42, 0.5, {}, 1, 220.0),
-        # Draft mode speed check
-        ("draft_gothic",   "large_L_ruin",          "gothic",  "draft", 42, 0.5, {}, 2, 220.0),
-        # Stackable overlays & mix-and-match combos (PR #955 comment examples!)
-        ("ov_jungle_tau",  "large_L_ruin",          "tau",     "final", 42, 0.5, {"JUNGLE_OVERGROWTH": 0.9},   2, 220.0),
-        ("ov_ork_gothic",  "large_L_ruin",          "gothic",  "final", 42, 0.5, {"ORK_LOOTING": 0.9},         2, 220.0),
-        ("ov_tyr_admech",  "large_L_ruin",          "admech",  "final", 42, 0.5, {"TYRANID_INFESTATION": 0.9}, 2, 220.0),
-        ("ov_chaos_goth",  "large_L_ruin",          "gothic",  "final", 42, 0.5, {"CHAOS_CORRUPTION": 0.9},    2, 220.0),
-    ]
-
-    def worker(j):
-        tag, piece, style, detail, seed, sev, ovs, exp_parts, max_bed = j
-        stl = f"/tmp/scad_v7_audit/{tag}.stl"
-        args = cmd_base + [
-            "-o", stl,
-            "-D", f'PIECE_TYPE="{piece}"',
-            "-D", f'BASE_STYLE="{style}"',
-            "-D", f'DETAIL_MODE="{detail}"',
-            "-D", 'PRINT_LAYOUT="flat_pack"',
-            "-D", f"SEED={seed}",
-            "-D", f"RUIN_SEVERITY={sev}",
-            "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
-        ]
-        for k, v in ovs.items():
-            args += ["-D", f"{k}={v}"]
-        args.append(scad_file)
-        t0 = time.time()
-        subprocess.run(args, check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed, max_oh_pct=3.5)
-        res["tag"] = tag
-        res["dt"] = time.time() - t0
-        return res
-
-    t_all = time.time()
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        results = list(ex.map(worker, jobs))
-
-    passed = 0
-    for r in results:
-        if r["ok"]:
-            passed += 1
-        status = "PASS" if r["ok"] else "FAIL"
-        extra = f" | ISSUES={r['issues']}" if r["issues"] else ""
-        print(f"{status} | {r['tag']:16s} | parts={r['parts']} float={len(r['floating'])} hang={r['hanging_tips']:2d} "
-              f"| wt={r['watertight']} | {r['dx']:5.1f}x{r['dy']:5.1f}x{r['dz']:5.1f} | flat={r['flat_oh_mm2']:5.1f}mm2 | bedV={r['bed_vert_pct']:4.1f}% ({r['dt']:4.1f}s){extra}")
-        for c in r["floating"][:2]:
-            sz = c["size"]
-            print(f"       FLOATING: tris={c['tris']} z=[{c['bmin'][2]:.2f},{c['bmax'][2]:.2f}] size={sz[0]:.2f}x{sz[1]:.2f}x{sz[2]:.2f} at=({c['bmin'][0]:.1f},{c['bmin'][1]:.1f})")
-
-    print(f"\nv7 Multi-Faction Audit: {passed}/{len(results)} passed in {time.time() - t_all:.1f}s")
     return 0 if passed == len(results) else 1
 
 
@@ -339,17 +230,14 @@ def main():
     ap.add_argument("--max-bed", type=float, default=220.0)
     ap.add_argument("--suite", action="store_true", help="Run 20-model OpenSCAD validation suite across all 5 archetypes")
     ap.add_argument("--severity-suite", action="store_true", help="Run 15-model OpenSCAD sweep across RUIN_SEVERITY 0.0, 0.5, 1.0")
-    ap.add_argument("--v7-audit", action="store_true", help="Run 16-model BOSL2 multi-faction + stackable overlay audit")
     args = ap.parse_args()
 
     if args.suite:
         sys.exit(run_suite())
     if args.severity_suite:
         sys.exit(run_severity_suite())
-    if args.v7_audit:
-        sys.exit(run_v7_audit())
     if not args.stl:
-        ap.error("Provide an STL path or pass --suite / --severity-suite / --v7-audit")
+        ap.error("Provide an STL path or pass --suite / --severity-suite")
     r = validate_stl(args.stl, expected_parts=args.expected_parts, max_bed=args.max_bed)
     print(r)
     sys.exit(0 if r["ok"] else 1)
