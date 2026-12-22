@@ -140,10 +140,10 @@ module chamfered_cube_bot(sz, ch=BOT_CH) {
         [0,         sz[1],     sz[2]]
     ];
     faces = [
-        [3, 2, 1, 0],
-        [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7],
-        [4, 5, 9, 8], [5, 6, 10, 9], [6, 7, 11, 10], [7, 4, 8, 11],
-        [8, 9, 10, 11]
+        [3, 2, 1], [3, 1, 0],
+        [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+        [4, 5, 9], [4, 9, 8], [5, 6, 10], [5, 10, 9], [6, 7, 11], [6, 11, 10], [7, 4, 8], [7, 8, 11],
+        [8, 9, 10], [8, 10, 11]
     ];
     polyhedron(points = pts, faces = faces, convexity = 4);
 }
@@ -188,6 +188,7 @@ function _inset_poly_ccw(pts, d) =
     ];
 
 // Watertight 3D extrusion of any simple CCW 2D polygon with exact 1.0mm 45-deg bottom chamfer!
+// Every chamfer and side quad is explicitly triangulated for 100% CGAL & Manifold compatibility!
 module chamfered_poly_extrude(pts_raw, h, ch=BOT_CH) {
     pts = _clean_poly_2d(pts_raw);
     n = len(pts);
@@ -199,13 +200,13 @@ module chamfered_poly_extrude(pts_raw, h, ch=BOT_CH) {
     all_v = concat(v_bot, v_mid, v_top);
     f_bot = [[for (i = [n - 1 : -1 : 0]) i]];
     f_top = [[for (i = [0 : n - 1]) 2 * n + i]];
-    f_ch  = [for (i = [0 : n - 1])
+    f_ch  = [for (i = [0 : n - 1]) each
         let(j = (i + 1) % n)
-        [i, j, n + j, n + i]
+        [[i, j, n + j], [i, n + j, n + i]]
     ];
-    f_side = [for (i = [0 : n - 1])
+    f_side = [for (i = [0 : n - 1]) each
         let(j = (i + 1) % n)
-        [n + i, n + j, 2 * n + j, 2 * n + i]
+        [[n + i, n + j, 2 * n + j], [n + i, 2 * n + j, 2 * n + i]]
     ];
     polyhedron(points = all_v, faces = concat(f_bot, f_ch, f_side, f_top), convexity = 10);
 }
@@ -1437,8 +1438,8 @@ module gothic_transom_brace_2d(w, z_mid, bar_h=3.0) {
 }
 
 module gothic_triple_lancet_2d(w, h_spring, h_point) {
-    mull = 2.5;
-    sw = (w - 2 * mull) / 3;
+    mull = 3.4;
+    sw = max(3.2, (w - 2 * mull) / 3);
     sh_pt = sw * 1.32;
     total_h = h_spring + h_point;
     c_spring = max(4.0, total_h - sh_pt - 1.5);
@@ -1449,15 +1450,15 @@ module gothic_triple_lancet_2d(w, h_spring, h_point) {
             translate([-(sw + mull), 0]) gothic_arch_2d(sw, s_spring, sh_pt);
             translate([+(sw + mull), 0]) gothic_arch_2d(sw, s_spring, sh_pt);
         }
-        if (s_spring >= 13.0) {
-            gothic_transom_brace_2d(w, s_spring * 0.62 + 3.0, bar_h = 3.0);
+        if (s_spring >= 10.0) {
+            gothic_transom_brace_2d(w, s_spring * 0.62 + 3.0, bar_h = 3.6);
         }
     }
 }
 
 module gothic_bastion_slits_2d(w, total_h, n_slits=3) {
-    rib = 2.8;
-    sw = (w - (n_slits - 1) * rib) / n_slits;
+    rib = 3.6;
+    sw = max(3.0, (w - (n_slits - 1) * rib) / n_slits);
     difference() {
         union() {
             for (k = [0 : n_slits - 1]) {
@@ -1474,8 +1475,8 @@ module gothic_bastion_slits_2d(w, total_h, n_slits=3) {
                     ]);
             }
         }
-        if (total_h >= 24.0) {
-            gothic_transom_brace_2d(w, total_h * 0.48, bar_h = 3.0);
+        if (total_h >= 20.0) {
+            gothic_transom_brace_2d(w, total_h * 0.48, bar_h = 3.6);
         }
     }
 }
@@ -1487,15 +1488,15 @@ module gothic_shrine_cross_cutout_2d(w, h_spring, h_point) {
         cross_z = h_spring * 0.62;
         cw = w * 0.62;
         // Full-height central stone stem anchored into bottom sill (y=-1.5) & arch apex!
-        translate([-1.8, -1.5]) square([3.6, h_spring + h_point + 3.0]);
+        translate([-1.9, -1.5]) square([3.8, h_spring + h_point + 3.0]);
         // 41-deg self-supporting flared cross arms extending from central stem
         polygon([
-            [-1.8, cross_z - cw * 0.48],
-            [ 1.8, cross_z - cw * 0.48],
+            [-1.9, cross_z - cw * 0.48],
+            [ 1.9, cross_z - cw * 0.48],
             [ cw/2, cross_z],
             [ cw/2, cross_z + 3.2],
-            [ 1.8, cross_z + 4.8],
-            [-1.8, cross_z + 4.8],
+            [ 1.9, cross_z + 4.8],
+            [-1.9, cross_z + 4.8],
             [-cw/2, cross_z + 3.2],
             [-cw/2, cross_z]
         ]);
@@ -1507,11 +1508,11 @@ module gothic_blast_door_cutout_2d(w, h_spring, h_point) {
     difference() {
         gothic_arch_2d(w * 0.94, h_spring + 5.0, h_point);
         // Central vertical twin-door seam frame + 45-deg X-bracing bars + diamond lock boss!
-        translate([-1.5, 0]) square([3.0, h_spring + h_point]);
+        translate([-1.8, 0]) square([3.6, h_spring + h_point]);
         for (ang = [45, -45]) {
             translate([0, h_spring * 0.65])
                 rotate([0, 0, ang])
-                    square([w * 1.4, 2.8], center = true);
+                    square([w * 1.4, 3.0], center = true);
         }
         // Central armored imperial lock medallion
         translate([0, h_spring * 0.65])
@@ -1521,7 +1522,7 @@ module gothic_blast_door_cutout_2d(w, h_spring, h_point) {
 
 module gothic_tracery_cutout_2d(w, h_spring, h_point, order=0, compact=false) {
     if (compact) {
-        mullion_w = 2.4;
+        mullion_w = 2.8;
         sub_w = (w - mullion_w) / 2;
         sub_h_pt = sub_w * 1.28;
         sub_spring = max(3.0, h_spring);
@@ -1534,7 +1535,7 @@ module gothic_tracery_cutout_2d(w, h_spring, h_point, order=0, compact=false) {
     } else if (order == 2) {
         gothic_bastion_slits_2d(w, h_spring + h_point * 0.88, n_slits = 3);
     } else if (order == 3) {
-        mullion_w = 3.0;
+        mullion_w = 3.6;
         sub_w = (w - mullion_w) / 2;
         sub_h_pt = sub_w * 1.28;
         total_h = h_spring + h_point;
@@ -1547,8 +1548,8 @@ module gothic_tracery_cutout_2d(w, h_spring, h_point, order=0, compact=false) {
                 translate([(sub_w + mullion_w) / 2, 0])
                     gothic_arch_2d(sub_w, sub_spring, sub_h_pt);
             }
-            if (sub_spring >= 11.0) {
-                gothic_transom_brace_2d(w, sub_spring * 0.65 + 2.5, bar_h = 3.0);
+            if (sub_spring >= 10.0) {
+                gothic_transom_brace_2d(w, sub_spring * 0.65 + 2.5, bar_h = 3.6);
             }
         }
         oc_bot = sub_spring + sub_h_pt + 1.8;
@@ -1560,7 +1561,7 @@ module gothic_tracery_cutout_2d(w, h_spring, h_point, order=0, compact=false) {
                 gothic_rose_2d(oc_w, oc_h);
         }
     } else {
-        mullion_w = 3.2;
+        mullion_w = 3.6;
         sub_w = (w - mullion_w) / 2;
         sub_h_pt = sub_w * 1.28;
         total_h = h_spring + h_point;
@@ -1573,8 +1574,8 @@ module gothic_tracery_cutout_2d(w, h_spring, h_point, order=0, compact=false) {
                 translate([(sub_w + mullion_w) / 2, 0])
                     gothic_arch_2d(sub_w, sub_spring, sub_h_pt);
             }
-            if (sub_spring >= 11.0) {
-                gothic_transom_brace_2d(w, sub_spring * 0.65 + 2.5, bar_h = 3.0);
+            if (sub_spring >= 10.0) {
+                gothic_transom_brace_2d(w, sub_spring * 0.65 + 2.5, bar_h = 3.6);
             }
         }
         oc_bot = sub_spring + sub_h_pt + 2.0;
@@ -1634,7 +1635,7 @@ module gothic_bay_trim_ordered(cx, w, h_spring, h_point, sill_z=11.5, order=0, s
                                     [-gw/2, g_base]
                                 ]);
                                 translate([0, -1])
-                                    gothic_arch_2d(w + 2.8, h_spring + 1.35, h_point + 1.8);
+                                    gothic_arch_2d(w + 3.6, h_spring + 1.35, h_point + 1.8);
                             }
                             if (h_min >= sill_z + g_apex + 6.5) {
                                 translate([0, g_apex - 1.5])
@@ -1649,9 +1650,9 @@ module gothic_bay_trim_ordered(cx, w, h_spring, h_point, sill_z=11.5, order=0, s
                     linear_extrude(height = hood_out + 1.0)
                         union() {
                             difference() {
-                                gothic_arch_2d(w + 6.8, h_spring + 0.35, h_point + 4.8);
+                                gothic_arch_2d(w + 7.6, h_spring + 0.35, h_point + 4.8);
                                 translate([0, -1])
-                                    gothic_arch_2d(w + 2.8, h_spring + 1.35, h_point + 1.8);
+                                    gothic_arch_2d(w + 3.6, h_spring + 1.35, h_point + 1.8);
                             }
                             if (h_min >= sill_z + h_spring + h_point + 11.0) {
                                 translate([0, h_spring + h_point + 3.75])
@@ -1728,11 +1729,11 @@ module ground_bay_cutout(cx, w, h_spring, h_point, h_min, max_h, order=0, role=0
                 translate([cx, 1.1, 8.4])
                     rotate([90, 0, 0])
                         linear_extrude(height = 2.0)
-                            gothic_arch_2d(w + 2.2, h_spring, h_point + 1.4);
+                            gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
                 translate([cx, WALL_T + 0.8, 8.4])
                     rotate([90, 0, 0])
                         linear_extrude(height = 1.9)
-                            gothic_arch_2d(w + 2.2, h_spring, h_point + 1.4);
+                            gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
                 translate([cx, WALL_T + 3.0, 8.4])
                     rotate([90, 0, 0])
                         linear_extrude(height = WALL_T + 6.0)
@@ -1781,11 +1782,11 @@ module ground_bay_cutout(cx, w, h_spring, h_point, h_min, max_h, order=0, role=0
                 translate([cx, 1.1, sill_z])
                     rotate([90, 0, 0])
                         linear_extrude(height = 2.0)
-                            gothic_arch_2d(w + 2.2, h_spring, h_point + 1.4);
+                            gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
                 translate([cx, WALL_T + 0.8, sill_z])
                     rotate([90, 0, 0])
                         linear_extrude(height = 1.9)
-                            gothic_arch_2d(w + 2.2, h_spring, h_point + 1.4);
+                            gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
                 translate([cx, WALL_T + 3.0, sill_z + 0.5])
                     rotate([90, 0, 0])
                         linear_extrude(height = WALL_T + 6.0)
@@ -1846,11 +1847,11 @@ module ground_bay_cutout(cx, w, h_spring, h_point, h_min, max_h, order=0, role=0
                 translate([cx, 1.1, sill_z])
                     rotate([90, 0, 0])
                         linear_extrude(height = 2.0)
-                            gothic_arch_2d(w + 2.4, h_spring, h_point + 1.4);
+                            gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
                 translate([cx, WALL_T + 0.8, sill_z])
                     rotate([90, 0, 0])
                         linear_extrude(height = 1.9)
-                            gothic_arch_2d(w + 2.4, h_spring, h_point + 1.4);
+                            gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
             }
             translate([cx, WALL_T + 3.0, sill_z + 0.6])
                 rotate([90, 0, 0])
@@ -1880,11 +1881,11 @@ module upper_window_smart(cx, w, h_spring, h_point, sill_z, h_min, max_h, order=
             translate([cx, 1.0, sill_z])
                 rotate([90, 0, 0])
                     linear_extrude(height = 1.2)
-                        gothic_arch_2d(w + 3.2, h_spring, h_point + 2.0);
+                        gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
             translate([cx, WALL_T + 0.2, sill_z])
                 rotate([90, 0, 0])
                     linear_extrude(height = 1.2)
-                        gothic_arch_2d(w + 3.2, h_spring, h_point + 2.0);
+                        gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
         }
         translate([cx, WALL_T + 2, sill_z])
             rotate([90, 0, 0])
