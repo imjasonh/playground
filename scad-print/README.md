@@ -138,3 +138,25 @@ OpenSCAD's loader.
 
 OpenSCAD and the Liberation fonts are GPL-3.0-or-later and OFL-1.1; their
 license texts are in `vendor/openscad/LICENSES/` after a build.
+
+### uatu
+
+[`uatu/`](uatu/) fuzzes the pure JavaScript (`public/lib/` and
+`summarizeOrder`) with [Uatu](../uatu/README.md). The build bundles
+`uatu/guest/main.js` with the app's modules and compiles the bundle to
+WebAssembly with Javy. Each run turns random bytes into projects, zip files,
+GitHub URLs, or orders, and checks properties of the results, many of them
+against a second implementation in `uatu/guest/model.js`. QuickJS has no
+`crypto.subtle` or `DecompressionStream`, so the guest brings its own SHA-256
+and builds only stored zip entries.
+
+```sh
+cd uatu
+cargo test --release
+cargo run --release -- explore --seed 1 --branches 40 --steps 200 --workers 3
+```
+
+`KNOWN_BUGS` in `uatu/src/target.rs` lists the properties that the app breaks
+today. They don't fail a run unless `SCAD_PRINT_UATU_STRICT=1` is set, which
+replaying one of their recipes needs. When you fix one, remove it from the
+list, or `known_bugs_still_reproduce` fails.

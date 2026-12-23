@@ -245,7 +245,9 @@ Rust apps that depend on it with a path dependency (`path =
 
 Any top-level directory can also hold a [Uatu](uatu/README.md) harness crate
 in its `uatu/` subdirectory. `git-server/uatu` and `rails-server/uatu` are
-two. Rust discovery skips them. A Go app writes its uatu tests in Go instead,
+two. `scad-print/uatu` tests JavaScript: its `build.rs` bundles the app's
+modules with esbuild and compiles them to a WASI command with Javy, both
+pinned by digest. Rust discovery skips them. A Go app writes its uatu tests in Go instead,
 with the SDK in `uatu/go` — either directly in the app's module (`liquid`
 does) or in a nested `uatu/` Go module (`kube/uatu` does, so `kube/go.mod`
 stays free of `k8s.io/*` test dependencies). A Rust app can write them as
