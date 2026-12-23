@@ -99,6 +99,7 @@ pub struct DetEngine {
     abi: GuestAbi,
     asyncify: bool,
     args: Arc<[Vec<u8>]>,
+    env: Arc<[Vec<u8>]>,
     pub num_cov_sites: u32,
     pub cov_funcs: Arc<Vec<FuncCovInfo>>,
 }
@@ -214,6 +215,7 @@ impl DetEngine {
             abi,
             asyncify,
             args: Arc::new([]),
+            env: Arc::new([]),
             num_cov_sites: num_sites,
             cov_funcs: Arc::new(funcs),
         })
@@ -226,16 +228,26 @@ impl DetEngine {
     /// Sets the command-line arguments that guests see. The first is the
     /// program name; with none, guests see the name `guest` alone.
     pub fn with_args(mut self, args: &[String]) -> Self {
-        self.args = args
-            .iter()
-            .map(|a| {
-                let mut arg = a.as_bytes().to_vec();
-                arg.push(0);
-                arg
-            })
-            .collect();
+        self.args = nul_terminated(args);
         self
     }
+
+    /// Sets the environment that guests see, as `NAME=VALUE` entries.
+    pub fn with_env(mut self, env: &[String]) -> Self {
+        self.env = nul_terminated(env);
+        self
+    }
+}
+
+fn nul_terminated(strings: &[String]) -> Arc<[Vec<u8>]> {
+    strings
+        .iter()
+        .map(|s| {
+            let mut b = s.as_bytes().to_vec();
+            b.push(0);
+            b
+        })
+        .collect()
 }
 
 /// Where a command guest is in its one operation.
@@ -575,6 +587,7 @@ impl GuestVm {
             VmStoreData::new(now_ms, engine.num_cov_sites),
         );
         store.data_mut().wasi.args = engine.args.clone();
+        store.data_mut().wasi.env = engine.env.clone();
         store
             .set_fuel(DEFAULT_STEP_FUEL)
             .map_err(|e| format!("set_fuel: {e}"))?;

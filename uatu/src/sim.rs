@@ -143,6 +143,10 @@ pub struct ReplayRecipe {
     /// the guest's memory, so they change the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv: Option<Vec<String>>,
+    /// The guest's environment in a `uatu exec` run, as `NAME=VALUE`
+    /// entries. A replay uses these, not the replaying process's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
     /// The Go test a `uatu exec` run ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test: Option<String>,
@@ -390,6 +394,7 @@ impl<T: Target> Universe<T> {
             drain_from_step: self.drain_from_step,
             total_steps: self.step,
             argv: None,
+            env: Vec::new(),
             test: None,
         }
     }

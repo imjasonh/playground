@@ -41,7 +41,12 @@
 //!   recipes there for the same program and test, and a test whose saved
 //!   recipe still fails fails without a search.
 //! - `UATU_REPLAY`: a recipe to replay instead of searching. The replay
-//!   uses the arguments the recipe saved.
+//!   uses the arguments and environment the recipe saved.
+//! - `UATU_GUEST_ENV`: a comma-separated list of variable names to copy
+//!   into the program's environment, which is otherwise empty. A name that
+//!   isn't set is left out. Every run gets them, including the one that
+//!   lists the tests, and recipes save them, so a replay sees the values
+//!   of the run it replays, not the values set when it replays.
 //!
 //! A relative path in `UATU_DB` or `UATU_REPLAY` is resolved from the
 //! package's directory, where `go test` and `cargo test` run the binary.
@@ -69,6 +74,28 @@ struct Settings {
     shrink_runs: usize,
     db: Option<PathBuf>,
     replay: Option<PathBuf>,
+    /// The guest's environment, as `NAME=VALUE` entries.
+    env: Vec<String>,
+}
+
+/// Reads the variables that `spec`, a comma-separated list of names,
+/// names, as `NAME=VALUE` entries. A name that isn't set is left out.
+fn guest_env(
+    spec: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Vec<String>, String> {
+    let mut env = Vec::new();
+    for name in spec.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if name.contains('=') {
+            return Err(format!("UATU_GUEST_ENV: {name:?} is not a variable name"));
+        }
+        let Some(value) = lookup(name) else { continue };
+        let value = value
+            .into_string()
+            .map_err(|_| format!("UATU_GUEST_ENV: the value of {name} is not UTF-8"))?;
+        env.push(format!("{name}={value}"));
+    }
+    Ok(env)
 }
 
 /// The largest whole number that an `f64` holds below `u64::MAX`.
@@ -114,6 +141,10 @@ impl Settings {
             replay: std::env::var_os("UATU_REPLAY")
                 .filter(|p| !p.is_empty())
                 .map(|p| absolute(PathBuf::from(p))),
+            env: guest_env(
+                &std::env::var("UATU_GUEST_ENV").unwrap_or_default(),
+                |name| std::env::var_os(name),
+            )?,
         })
     }
 
@@ -303,8 +334,17 @@ impl Runner {
         argv
     }
 
+    /// An engine that runs the program with `args` and the environment
+    /// from `UATU_GUEST_ENV`.
     fn engine(&self, args: &[String]) -> DetEngine {
-        self.compiled.clone().with_args(&self.argv(args))
+        self.engine_with_env(args, &self.settings.env)
+    }
+
+    fn engine_with_env(&self, args: &[String], env: &[String]) -> DetEngine {
+        self.compiled
+            .clone()
+            .with_args(&self.argv(args))
+            .with_env(env)
     }
 
     fn judge(universe: Universe<CommandTarget>) -> RunResult {
@@ -523,6 +563,7 @@ impl Runner {
         }
         self.print_output(output.as_ref(), test, true);
         recipe.argv = Some(self.argv(args));
+        recipe.env = self.settings.env.clone();
         recipe.test = test.map(str::to_string);
         let path = db::save(&self.settings.save_dir(), &violation.property, &recipe)?;
         self.print_violation(test, &violation, &path);
@@ -548,7 +589,7 @@ impl Runner {
             }
             let args: Vec<String> = argv.iter().skip(1).cloned().collect();
             let result = Self::judge(Universe::replay(
-                self.engine(&args),
+                self.engine_with_env(&args, &recipe.env),
                 CommandTarget::new(Mode::Exec),
                 &recipe,
             )?);
@@ -576,7 +617,7 @@ impl Runner {
             (None, Some(t)) => with_flag(args, "run", &format!("^{}$", quote_meta(t))),
             (None, None) => args.to_vec(),
         };
-        let engine = self.engine(&args);
+        let engine = self.engine_with_env(&args, &recipe.env);
         let result = Self::judge(Universe::replay(
             engine,
             CommandTarget::new(Mode::Exec),
@@ -909,6 +950,32 @@ mod tests {
         )
     }
 
+    /// A program that writes its environment block to stdout, draws a
+    /// value, and asserts that it is below 600 when the environment is not
+    /// empty.
+    fn env_wat() -> String {
+        format!(
+            r#"(module
+  (import "uatu" "draw" (func $draw (param i64) (result i64)))
+  (import "uatu" "assert" (func $assert (param i32 i32 i32 i32 i32 i32)))
+  (import "{WASI}" "environ_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "{WASI}" "environ_get" (func $get (param i32 i32) (result i32)))
+  (import "{WASI}" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 400) "below_limit")
+  (func (export "_start")
+    (drop (call $sizes (i32.const 100) (i32.const 104)))
+    (drop (call $get (i32.const 1000) (i32.const 2000)))
+    (i32.store (i32.const 0) (i32.const 2000))
+    (i32.store (i32.const 4) (i32.load (i32.const 104)))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $assert (i32.const 0) (i32.const 400) (i32.const 11)
+      (i32.or (i32.eqz (i32.load (i32.const 100)))
+        (i64.lt_u (call $draw (i64.const 0)) (i64.const 600)))
+      (i32.const 0) (i32.const 0))))"#
+        )
+    }
+
     fn runner(wat_src: &str, db: PathBuf) -> Runner {
         let raw = wat::parse_str(wat_src).unwrap();
         Runner {
@@ -923,6 +990,7 @@ mod tests {
                 shrink_runs: 300,
                 db: Some(db),
                 replay: None,
+                env: Vec::new(),
             },
             deadline: None,
         }
@@ -974,6 +1042,61 @@ mod tests {
             "the saved recipe still fails"
         );
         assert!(r.replay_saved(Some("TestOther")).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_the_guest_env() {
+        let lookup = |name: &str| match name {
+            "A" => Some("1".into()),
+            "B" => Some("x=y".into()),
+            _ => None,
+        };
+        assert_eq!(
+            guest_env(" A, MISSING,,B ", lookup).unwrap(),
+            vec!["A=1", "B=x=y"]
+        );
+        assert!(guest_env("", lookup).unwrap().is_empty());
+        assert!(guest_env("A=1", lookup).is_err());
+    }
+
+    #[test]
+    fn exec_passes_the_guest_env_and_replays_it_from_the_recipe() {
+        let dir = std::env::temp_dir().join(format!("uatu-exec-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let plain = runner(&env_wat(), dir.join("plain"));
+        let out = plain
+            .search(None, &[])
+            .unwrap()
+            .expect("no env, no failure");
+        assert!(out.stdout.is_empty(), "empty environment: {:?}", out.stdout);
+
+        let mut r = runner(&env_wat(), dir.join("db"));
+        r.settings.env = vec!["TRACE=1".to_string()];
+        assert!(r.search(None, &[]).unwrap().is_none());
+        let saved = db::load(&dir.join("db")).unwrap();
+        assert_eq!(saved.len(), 1);
+        let (path, recipe) = &saved[0];
+        assert_eq!(recipe.env, vec!["TRACE=1"]);
+
+        // A runner without the variable still replays the recipe with it.
+        let bare = runner(&env_wat(), dir.join("db"));
+        let u = Universe::replay(
+            bare.engine_with_env(&[], &recipe.env),
+            CommandTarget::new(Mode::Exec),
+            recipe,
+        )
+        .unwrap();
+        assert_eq!(u.target.last.as_ref().unwrap().stdout, b"TRACE=1\0");
+        assert!(!bare.replay(path, &[]).unwrap());
+        assert!(!bare.replay_saved(None).unwrap());
+
+        // A recipe without `env` still loads, with an empty environment.
+        let mut old: serde_json::Value = serde_json::to_value(recipe).unwrap();
+        old.as_object_mut().unwrap().remove("env");
+        let old: ReplayRecipe = serde_json::from_value(old).unwrap();
+        assert!(old.env.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

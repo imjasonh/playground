@@ -9,7 +9,8 @@
 //!   guest has slept.
 //! - `random_get` draws from a per-VM generator saved in snapshots.
 //! - The arguments are the engine's ([`crate::vm::DetEngine::with_args`]).
-//!   There are no files, preopens, or environment variables.
+//!   There are no files or preopens. The environment is the engine's ([`crate::vm::DetEngine::with_env`]),
+//!   empty by default.
 //! - `poll_oneoff` on clocks alone moves the guest's clock to the earliest
 //!   deadline and returns at once, so a sleep takes no real time. With any
 //!   file descriptor subscribed, it reports every subscription ready, with

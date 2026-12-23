@@ -46,7 +46,8 @@ The WASI shim (`src/wasi.rs`) is deterministic. The clocks read the
 virtual clock, `random_get` draws from a generator saved in snapshots, and
 `poll_oneoff` on clocks alone moves the guest's clock to the earliest
 deadline and returns at once. Single-guest `uatu exec` runs start with no
-files or environment variables; multi-process [`Cluster`](#multi-process-clusters)
+files, and with only the environment variables that `UATU_GUEST_ENV`
+names; multi-process [`Cluster`](#multi-process-clusters)
 runs attach an in-memory `Vfs` (`src/vfs.rs`) and per-process environment
 variables. Other WASI calls return `ENOSYS`.
 
@@ -164,6 +165,13 @@ run the binary.
 | `UATU_SHRINK_RUNS` | 300 | Replays the shrinker may spend |
 | `UATU_DB` | `uatu` in the temporary directory | The failure database: where recipes of failing runs go, and, when set, which run first |
 | `UATU_REPLAY` | none | A recipe to replay instead of searching |
+| `UATU_GUEST_ENV` | none | Comma-separated names of variables to copy into the program's environment; names that aren't set are left out |
+
+The program's environment is empty unless `UATU_GUEST_ENV` names
+variables, as in `UATU_GUEST_ENV=TRACE,RUST_BACKTRACE`. Every run gets
+them, including the run that lists the tests. A recipe saves them, and a
+replay, of `UATU_REPLAY` or of a recipe in `UATU_DB`, uses the saved
+values, not the ones set when it replays.
 
 `uatu exec` runs any WASI program, not only test binaries. A program
 without `-test.` flags or libtest's usage text runs as one test.
@@ -172,8 +180,9 @@ These limits apply:
 
 - Each run starts over. `uatu exec` doesn't fork runs or steer them by
   coverage, so it compiles the binary without coverage instrumentation.
-- The program sees no files and an empty environment, so tests can't
-  read `testdata/` or a fuzz corpus.
+- The program sees no files, so tests can't read `testdata/` or a fuzz
+  corpus. Its environment holds only the variables that `UATU_GUEST_ENV`
+  names.
 - Go on `wasip1` has one thread and no preemption, so a goroutine that
   spins without yielding blocks the others.
 - A `wasip1` binary that imports the SDK needs uatu to run, because other

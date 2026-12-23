@@ -71,7 +71,9 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="$PWD/../uatu/target/release/uatu exec" \
 one on its own, as it does a Go test binary. It prints a line for each
 test and a summary in libtest's format. The
 [uatu README](../README.md#rust-tests) lists the environment variables
-that set the number of runs, the seed, and the fuel. A failing run prints
+that set the number of runs, the seed, the fuel, and the variables the
+test can read with `std::env::var`. The test sees none unless
+`UATU_GUEST_ENV` names them. A failing run prints
 a `UATU_REPLAY=...` command that replays it.
 
 On `wasm32-wasip1`, a panic aborts. The crate installs a panic hook at the
