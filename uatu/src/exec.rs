@@ -719,7 +719,7 @@ impl Runner {
                     shrunk.violation.detail
                 );
                 eprintln!("uatu:      recipe: {}", path.display());
-                eprintln!("uatu:      replay: {}", self.replay_hint(test, &path));
+                eprintln!("uatu:      replay: {}", self.replay_hint(test, &path, None));
             }
             if !f.unshrunk.is_empty() {
                 eprintln!(
@@ -800,7 +800,7 @@ impl Runner {
                         report.draws
                     );
                     for note in report.limit_notes() {
-                        eprintln!("uatu: {label}: {note}");
+                        eprintln!("uatu: {}: {note}", test.unwrap_or(&self.program));
                     }
                     recipe = report.recipe;
                     violation = report.violation;
