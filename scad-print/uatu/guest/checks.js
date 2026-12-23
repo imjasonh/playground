@@ -411,10 +411,7 @@ function checkGitHub(ent, report) {
   } catch (err) {
     got = describe(err);
   }
-  const property = written === path
-    ? 'parseGitHubInput reads GitHub URLs'
-    : 'parseGitHubInput decodes a percent-encoded path';
-  report.equal(property, got, { owner, repo, ref, path }, input);
+  report.equal('parseGitHubInput reads GitHub URLs', got, { owner, repo, ref, path }, input);
   report.saw('GitHub URL with a path', path !== '');
 }
 

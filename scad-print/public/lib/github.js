@@ -7,18 +7,32 @@
 
 import { MAX_FILES, MAX_FILE_BYTES, candidatePaths, findReferences, isScadPath, normalizePath, pickTargets } from './scad.js';
 
+// decodeURIComponent throws on a stray "%", such as in a typed path.
+function decodeSegment(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 // Accepts "owner/repo", "github.com/owner/repo", and GitHub URLs, including
 // .../tree/<ref>/<path> and .../blob/<ref>/<path> (a single-segment ref).
+// A URL from the address bar is percent-encoded. Text typed as owner/repo
+// is taken as written.
 export function parseGitHubInput(input) {
-  const s = input.trim().replace(/^https?:\/\//, '').replace(/^(www\.)?github\.com\//, '').replace(/\.git$/, '');
+  const trimmed = input.trim().replace(/^https?:\/\//, '');
+  const fromUrl = /^(www\.)?github\.com\//.test(trimmed);
+  const s = trimmed.replace(/^(www\.)?github\.com\//, '').replace(/\.git$/, '');
   const parts = s.split('/').filter(Boolean);
   if (parts.length < 2 || !/^[\w.-]+$/.test(parts[0]) || !/^[\w.-]+$/.test(parts[1])) {
     throw new Error('expected owner/repo or a github.com URL');
   }
   const out = { owner: parts[0], repo: parts[1], ref: '', path: '' };
   if ((parts[2] === 'tree' || parts[2] === 'blob') && parts[3]) {
-    out.ref = parts[3];
-    out.path = parts.slice(4).join('/');
+    const rest = fromUrl ? parts.slice(3).map(decodeSegment) : parts.slice(3);
+    out.ref = rest[0];
+    out.path = rest.slice(1).join('/');
   }
   return out;
 }

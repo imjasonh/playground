@@ -11,6 +11,12 @@ test('parseGitHubInput accepts owner/repo and GitHub URLs', () => {
   assert.throws(() => parseGitHubInput('nope'), /owner\/repo/);
 });
 
+test('parseGitHubInput decodes a URL path but keeps typed text as written', () => {
+  assert.deepEqual(parseGitHubInput('https://github.com/o/r/tree/main/my%20dir/b%23.scad'), { owner: 'o', repo: 'r', ref: 'main', path: 'my dir/b#.scad' });
+  assert.deepEqual(parseGitHubInput('o/r/tree/main/50%'), { owner: 'o', repo: 'r', ref: 'main', path: '50%' });
+  assert.deepEqual(parseGitHubInput('https://github.com/o/r/tree/main/50%'), { owner: 'o', repo: 'r', ref: 'main', path: '50%' });
+});
+
 function fakeGitHub(repoFiles, { truncated = false } = {}) {
   const calls = [];
   const fetchFn = async (url) => {

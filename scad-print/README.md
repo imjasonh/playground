@@ -157,6 +157,6 @@ cargo run --release -- explore --seed 1 --branches 40 --steps 200 --workers 3
 ```
 
 `KNOWN_BUGS` in `uatu/src/target.rs` lists the properties that the app breaks
-today. They don't fail a run unless `SCAD_PRINT_UATU_STRICT=1` is set, which
-replaying one of their recipes needs. When you fix one, remove it from the
-list, or `known_bugs_still_reproduce` fails.
+today, and is empty. They don't fail a run unless `SCAD_PRINT_UATU_STRICT=1`
+is set, which replaying one of their recipes needs. When you fix one, remove
+it from the list, or `known_bugs_still_reproduce` fails.

@@ -36,7 +36,7 @@ const MAX_ENTROPY: usize = 512;
 /// Properties that scad-print is known to break. A failure of one counts as
 /// a `sometimes` hit, unless the target is strict. When a bug is fixed,
 /// remove its property, or `known_bugs_still_reproduce` fails.
-pub const KNOWN_BUGS: [&str; 1] = ["parseGitHubInput decodes a percent-encoded path"];
+pub const KNOWN_BUGS: [&str; 0] = [];
 
 /// Every run that starts must finish. Uatu counts a run that uses up its
 /// fuel as an injected fault, so without this an endless loop would pass.
