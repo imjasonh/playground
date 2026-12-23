@@ -61,9 +61,9 @@ passing, and says how many replays did.
 
 ## Run the tests
 
-Add the crate as a dev-dependency named `uatu`, as
-[`life-stl/Cargo.toml`](../../life-stl/Cargo.toml) does, and add
-`wasm32-wasip1` to the targets in `rust-toolchain.toml`:
+The crate needs Rust 1.82 or later. Add it as a dev-dependency named
+`uatu`, as [`life-stl/Cargo.toml`](../../life-stl/Cargo.toml) does, and
+add `wasm32-wasip1` to the targets in `rust-toolchain.toml`:
 
 ```toml
 [dev-dependencies]
@@ -178,5 +178,5 @@ cd uatu/rust
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-bash scripts/ci.sh  # the tokio feature, natively and for wasm32-wasip1
+bash scripts/ci.sh  # the tokio feature, and the wasm32-wasip1 build with Rust 1.82
 ```

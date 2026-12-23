@@ -1,4 +1,0 @@
-# Toolchain pin for uatu-cf (matches uatu's channel).
-[toolchain]
-channel = "1.100.1"
-components = ["clippy", "rustfmt"]
