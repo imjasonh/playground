@@ -31,5 +31,6 @@ An American Mahjong (152-tile NMJL / 160-tile retail) tile set built from the or
   - `png_600dpi_30x23mm/` — 45 transparent 600 DPI PNGs (`543 × 709 px`, exact `12×` integer scaling)
   - `taipei_option_a_152_tiles_1to1_letter.pdf` — 3-page US Letter PDF at 1:1 physical scale (print at 100% / Actual Size)
   - `PRINT_MANIFEST.csv` & `README.txt` — tile quantities and UV print-shop instructions
+- `print_uvdtf/` — single-page **UV-DTF gang sheet** (`22 × 12 in`, 6600 × 3600 px transparent 300 DPI PNG) with 19 mm art on a 1 in grid: the 152-tile set, the 8 retail extras, and 104 spares. See [`print_uvdtf/README.md`](print_uvdtf/README.md).
 
 ![Physical 30x23mm Tile Layout Mockups](print_layout_mockups.png)
