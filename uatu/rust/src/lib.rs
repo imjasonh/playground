@@ -23,6 +23,11 @@ mod host;
 #[path = "host_native.rs"]
 mod host;
 
+#[cfg(feature = "tokio")]
+mod blocking;
+#[cfg(feature = "tokio")]
+pub use blocking::spawn_blocking;
+
 const KIND_ALWAYS: u32 = 0;
 const KIND_SOMETIMES: u32 = 1;
 
