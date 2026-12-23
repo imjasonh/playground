@@ -12,7 +12,8 @@ Uatu knows nothing about any one application. It runs any Wasm module that
 speaks one of its two ABIs, built from any language. A harness crate
 supplies the simulated environment and the properties. The Cloudflare
 models (R2, KV, and Durable Object faults) live in
-[`uatu-cf`](../uatu-cf/README.md).
+[`uatu-cf`](../uatu-cf/README.md). An S3 model for tests that use the
+[Rust SDK](rust/README.md) lives in [`uatu-s3`](../uatu-s3/README.md).
 
 ## Guests
 
