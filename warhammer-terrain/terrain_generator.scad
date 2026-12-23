@@ -90,6 +90,10 @@ TEMPLATE_THICKNESS = 1.4; // [1.0:0.2:2.4]
 // Split long templates (254mm / 292mm) with dovetail joints to fit 220x220mm beds
 SPLIT_TEMPLATE = false;
 
+/* [Hidden] */
+// "installed" puts a flat_pack deck where it sits in the walls, for fit checks (check_fit.py).
+DECK_POSE = "print"; // [print, installed]
+
 // --- INTERNAL CONSTANTS ---
 EPS = 0.05;
 COURSE_H = 6.5;        // Primary ashlar masonry course height
@@ -436,6 +440,9 @@ module build_large_L_ruin() {
         if (PRINT_LAYOUT == "assembled") {
             translate([0, 0, FLOOR_Z - FLOOR_T - 0.25])
                 large_L_deck(deck_a, deck_b, tabs_a, tabs_b, tol, deck_style);
+        } else if (DECK_POSE == "installed") {
+            translate([0, 0, FLOOR_Z - FLOOR_T])
+                large_L_deck(deck_a, deck_b, tabs_a, tabs_b, tol, deck_style);
         } else {
             translate([186, 190, 0]) rotate([0, 0, 180])
                 large_L_deck(deck_a, deck_b, tabs_a, tabs_b, tol, deck_style);
@@ -451,22 +458,18 @@ module large_L_deck(deck_a, deck_b, tabs_a, tabs_b, tol, deck_style=0) {
     pts = jagged_L_deck_pts(inner_min, d_outer, deck_a, deck_b, chamf, SEED + 101);
     union() {
         deck_plate_from_pts(pts, SEED + 91, wall_angle = 90, inner_min = inner_min, deck_style = deck_style);
-        // Snapped steel girder stubs anchored directly onto broken concrete teeth (z=1.05..3.85, 38-deg underside -> zero z=0 seams!)
+        // Snapped steel I-beams sticking out of the broken ends.
         if (sev > 0.15) {
             for (idx = [4, 6, 8]) {
                 p = pts[idx];
                 translate([p[0], p[1], 0])
-                    rotate([90, 0, 0])
-                        linear_extrude(height = 4.2, center = true)
-                            polygon([[-8.0, 1.05], [0.0, 1.05], [2.2, 3.85], [-8.0, 3.85]]);
+                    girder_stub();
             }
             nb_base = len(pts) - 9;
             for (idx = [nb_base + 2, nb_base + 5]) {
                 p = pts[idx];
                 translate([p[0], p[1], 0])
-                    rotate([90, 0, 90])
-                        linear_extrude(height = 4.2, center = true)
-                            polygon([[-8.0, 1.05], [0.0, 1.05], [2.2, 3.85], [-8.0, 3.85]]);
+                    rotate([0, 0, 90]) girder_stub();
             }
         }
         if (PRINT_LAYOUT == "flat_pack") {
@@ -560,6 +563,9 @@ module build_angled_center_ruin() {
         if (PRINT_LAYOUT == "assembled") {
             translate([0, 0, FLOOR_Z - FLOOR_T - 0.25])
                 angled_center_deck(ANG, deck_1, deck_2, tabs_1, tabs_2, tol, deck_style);
+        } else if (DECK_POSE == "installed") {
+            translate([0, 0, FLOOR_Z - FLOOR_T])
+                angled_center_deck(ANG, deck_1, deck_2, tabs_1, tabs_2, tol, deck_style);
         } else {
             translate([96, 178, 0]) rotate([0, 0, 180])
                 angled_center_deck(ANG, deck_1, deck_2, tabs_1, tabs_2, tol, deck_style);
@@ -574,23 +580,19 @@ module angled_center_deck(ang, deck_1, deck_2, tabs_1, tabs_2, tol, deck_style=0
     pts = angled_deck_pts(ang, deck_1, deck_2, inner_min, d_outer, SEED + 293);
     union() {
         deck_plate_from_pts(pts, SEED + 291, wall_angle = ang, inner_min = inner_min, deck_style = deck_style);
-        // Snapped steel girder stubs anchored directly onto broken concrete teeth (z=1.05..3.85, 38-deg underside -> zero z=0 seams!)
+        // Snapped steel I-beams sticking out of the broken ends.
         if (sev > 0.15) {
             for (idx = [3, 5]) {
                 p = pts[idx];
                 translate([p[0], p[1], 0])
-                    rotate([90, 0, 0])
-                        linear_extrude(height = 4.2, center = true)
-                            polygon([[-8.0, 1.05], [0.0, 1.05], [2.2, 3.85], [-8.0, 3.85]]);
+                    girder_stub();
             }
             rotate([0, 0, ang]) mirror([0, 1, 0]) {
                 for (k = [2, 4]) {
                     gy = d_outer - (d_outer - inner_min) * (k / 6);
                     jit = (-8.0 + h01(k * 4.7 + 9, SEED + 304) * 9.0) * pow(sev, 0.9);
                     translate([deck_2 + jit, gy, 0])
-                        rotate([90, 0, 0])
-                            linear_extrude(height = 4.2, center = true)
-                                polygon([[-8.0, 1.05], [0.0, 1.05], [2.2, 3.85], [-8.0, 3.85]]);
+                        girder_stub();
                 }
             }
         }
@@ -2075,11 +2077,15 @@ module gothic_cornice_ordered(len_x, order=0, both_sides=false) {
 }
 
 module deck_lock_pocket_x(tx, tab_w, depth, slide_extra) {
-    // 38-deg self-supporting pocket roof; +0.45 interior clearance & 0.43 X-offset avoids pilaster coplanar grazes!
+    // The roof is flat over the tab tip, so the installed deck lifts at most FIT_TOL before
+    // the tab catches, then rises at 39 deg from vertical toward the wall face so the
+    // upright wall prints without supports. The flat part is a short bridge across pw.
+    // +0.45 interior clearance & 0.43 X-offset avoids pilaster coplanar grazes.
     pw = tab_w + slide_extra + 0.86;
     z0 = FLOOR_Z - FLOOR_T - 0.25;
     ph = FLOOR_T + 0.6;
-    roof_rise = (depth + 0.45) * 1.24;
+    flat = min(depth, depth - (TAB_DEPTH - FIT_TOL) + 1.0);
+    roof_rise = (depth - flat + 0.45) * 1.24;
     translate([tx - 0.43, WALL_T, z0])
         rotate([90, 0, 90])
             linear_extrude(height = pw)
@@ -2087,6 +2093,7 @@ module deck_lock_pocket_x(tx, tab_w, depth, slide_extra) {
                     [-depth, 0],
                     [0.45, 0],
                     [0.45, ph + roof_rise],
+                    [-depth + flat, ph],
                     [-depth, ph]
                 ]);
 }
@@ -2700,11 +2707,17 @@ function _rot_mirror_pt(p, ang) =
     let(mx = p[0], my = -p[1])
     [mx * cos(ang) - my * sin(ang), mx * sin(ang) + my * cos(ang)];
 
+// Chevron deck inside the 120-deg corner: one strip along each wall, meeting on the
+// bisector. The room-side corner is cut back by a short chamfer, and the free ends
+// break off in jagged steps that deepen with RUIN_SEVERITY.
 function angled_deck_pts(ang, deck_1, deck_2, inner_min, d_outer, seed_off) =
     let(
         sev = max(0.0, min(1.0, RUIN_SEVERITY)),
-        apex_x = inner_min * (cos(ang) - 1.0) / sin(ang),
-        apex_pt = [apex_x, inner_min],
+        // Distance along a wall from the corner to where two offset lines meet.
+        miter = (1.0 + cos(ang)) / sin(ang),
+        apex_pt = [inner_min * miter, inner_min],
+        corner_x = d_outer * miter,
+        chamf = 8 + round(h01(13, seed_off) * 8),
         n_e = 6,
         end_1 = [
             for (k = [0 : n_e])
@@ -2723,9 +2736,110 @@ function angled_deck_pts(ang, deck_1, deck_2, inner_min, d_outer, seed_off) =
                 jit = (sev <= 0.05) ? 0.0 : raw_j * pow(sev, 0.9)
             )
             _rot_mirror_pt([deck_2 + jit, y], ang)
-        ]
+        ],
+        // A shallow crack bites into each room-side edge once the ruin is badly damaged.
+        bite_1 = (sev > 0.45) ? (sev - 0.45) * 12.0 * (0.4 + 0.6 * h01(17, seed_off + 31)) : 0.0,
+        bite_2 = (sev > 0.45) ? (sev - 0.45) * 12.0 * (0.4 + 0.6 * h01(23, seed_off + 47)) : 0.0,
+        mid_1 = (sev > 0.45) ? [[(deck_1 - 8.0 + corner_x + chamf) * 0.5, d_outer - bite_1]] : [],
+        mid_2 = (sev > 0.45) ? [_rot_mirror_pt([(deck_2 - 8.0 + corner_x + chamf) * 0.5, d_outer - bite_2], ang)] : []
     )
-    concat([apex_pt], end_1, [[d_outer * 0.88, d_outer], [0.0, d_outer]], end_2);
+    concat(
+        [apex_pt],
+        end_1,
+        mid_1,
+        [[corner_x + chamf, d_outer], _rot_mirror_pt([corner_x + chamf, d_outer], ang)],
+        mid_2,
+        end_2
+    );
+
+// Snapped steel I-beam lying along +X: embedded `back` mm in the slab, sticking out `out` mm.
+// The bottom flange sits on the bed and the top flange flares at 45 deg, so it prints unsupported.
+module girder_stub(out = 4.0, back = 7.0) {
+    translate([-back, 0, 0])
+        rotate([90, 0, 90])
+            linear_extrude(height = back + out)
+                polygon([
+                    [-1.7, 0], [1.7, 0], [1.7, 0.8], [0.6, 0.8], [0.6, 2.4], [1.7, 3.5],
+                    [1.7, 4.0], [-1.7, 4.0], [-1.7, 3.5], [-0.6, 2.4], [-0.6, 0.8], [-1.7, 0.8]
+                ]);
+}
+
+// Flagstone grooves and surface engraving in one wing's frame (the wall runs along +X).
+module deck_surface_cuts(seed_off, deck_style, sev) {
+    // Offset X vs Y V-grooves by 0.04mm with flat-bottom trapezoid (ZERO crossing knife-edge non-manifold seams!)
+    translate([0, 0, FLOOR_T - 0.56]) {
+        for (x = [-76.2 : 25.4 : 152.4]) {
+            translate([x, -10, 0])
+                rotate([0, 0, 90])
+                    v_groove_x(165, 0.9, 0.56);
+        }
+    }
+    translate([0, 0, FLOOR_T - 0.52]) {
+        for (y = [0 : 25.4 : 152.4]) {
+            translate([-85, y, 0])
+                v_groove_x(245, 0.9, 0.52);
+        }
+    }
+
+    if (SURFACE_DETAIL) {
+        translate([0, 0, FLOOR_T - 0.34])
+            linear_extrude(height = 0.6) {
+                for (ix = [-3 : 5]) {
+                    for (iy = [0 : 5]) {
+                        tx = ix * 25.4;
+                        ty = iy * 25.4;
+                        if (deck_style == 1) {
+                            translate([tx + 12.7, ty + 12.7])
+                                difference() {
+                                    rotate([0, 0, 45]) square([16.0, 16.0], center = true);
+                                    rotate([0, 0, 45]) square([14.7, 14.7], center = true);
+                                }
+                        } else if (deck_style == 2) {
+                            translate([tx + 12.7, ty + 12.7])
+                                difference() {
+                                    square([21.0, 21.0], center = true);
+                                    square([19.7, 19.7], center = true);
+                                }
+                            if ((ix + iy) % 2 == 0) {
+                                translate([tx + 12.7, ty + 12.7])
+                                    for (oy = [-5, 0, 5]) translate([0, oy]) square([12.0, 0.7], center = true);
+                            }
+                        } else {
+                            if ((ix + iy) % 2 == 0) {
+                                translate([tx + 12.7, ty + 1.4]) square([0.55, 22.6]);
+                            } else {
+                                translate([tx + 1.4, ty + 12.7]) square([22.6, 0.55]);
+                            }
+                        }
+                        if (sev > 0.10 && h01(ix * 13.7 + iy * 7.3, seed_off + 19) > (0.95 - 0.65 * sev)) {
+                            translate([tx + 12.7, ty + 12.7])
+                                rotate([0, 0, 30 + h01(ix * 3 + iy, seed_off) * 120])
+                                    square([14.0 + 4.0 * sev, 0.5 + 0.25 * sev], center = true);
+                        }
+                    }
+                }
+            }
+    }
+}
+
+// Surface cuts for a deck in a corner of angle wall_angle. Past 90 deg, each wing gets its
+// own grid, mitred on the corner bisector with a seam groove.
+module deck_surface_cuts_mitred(seed_off, deck_style, sev, wall_angle) {
+    if (wall_angle == 90) {
+        deck_surface_cuts(seed_off, deck_style, sev);
+    } else {
+        intersection() {
+            deck_surface_cuts(seed_off, deck_style, sev);
+            rotate([0, 0, wall_angle / 2]) translate([-300, -300, -1]) cube([600, 300, FLOOR_T + 2]);
+        }
+        intersection() {
+            rotate([0, 0, wall_angle]) mirror([0, 1, 0])
+                deck_surface_cuts(seed_off + 7, deck_style, sev);
+            rotate([0, 0, wall_angle / 2]) translate([-300, 0, -1]) cube([600, 300, FLOOR_T + 2]);
+        }
+        translate([0, 0, FLOOR_T - 0.56]) rotate([0, 0, wall_angle / 2]) v_groove_x(300, 0.9, 0.56);
+    }
+}
 
 module deck_plate_from_pts(pts, seed_off, wall_angle=90, inner_min=7.35, deck_style=0) {
     sev = max(0.0, min(1.0, RUIN_SEVERITY));
@@ -2747,60 +2861,7 @@ module deck_plate_from_pts(pts, seed_off, wall_angle=90, inner_min=7.35, deck_st
                         }
             }
 
-            // Offset X vs Y V-grooves by 0.04mm with flat-bottom trapezoid (ZERO crossing knife-edge non-manifold seams!)
-            translate([0, 0, FLOOR_T - 0.56]) {
-                for (x = [-76.2 : 25.4 : 152.4]) {
-                    translate([x, -10, 0])
-                        rotate([0, 0, 90])
-                            v_groove_x(165, 0.9, 0.56);
-                }
-            }
-            translate([0, 0, FLOOR_T - 0.52]) {
-                for (y = [0 : 25.4 : 152.4]) {
-                    translate([-85, y, 0])
-                        v_groove_x(245, 0.9, 0.52);
-                }
-            }
-
-            if (SURFACE_DETAIL) {
-                translate([0, 0, FLOOR_T - 0.34])
-                    linear_extrude(height = 0.6) {
-                        for (ix = [-3 : 5]) {
-                            for (iy = [0 : 5]) {
-                                tx = ix * 25.4;
-                                ty = iy * 25.4;
-                                if (deck_style == 1) {
-                                    translate([tx + 12.7, ty + 12.7])
-                                        difference() {
-                                            rotate([0, 0, 45]) square([16.0, 16.0], center = true);
-                                            rotate([0, 0, 45]) square([14.7, 14.7], center = true);
-                                        }
-                                } else if (deck_style == 2) {
-                                    translate([tx + 12.7, ty + 12.7])
-                                        difference() {
-                                            square([21.0, 21.0], center = true);
-                                            square([19.7, 19.7], center = true);
-                                        }
-                                    if ((ix + iy) % 2 == 0) {
-                                        translate([tx + 12.7, ty + 12.7])
-                                            for (oy = [-5, 0, 5]) translate([0, oy]) square([12.0, 0.7], center = true);
-                                    }
-                                } else {
-                                    if ((ix + iy) % 2 == 0) {
-                                        translate([tx + 12.7, ty + 1.4]) square([0.55, 22.6]);
-                                    } else {
-                                        translate([tx + 1.4, ty + 12.7]) square([22.6, 0.55]);
-                                    }
-                                }
-                                if (sev > 0.10 && h01(ix * 13.7 + iy * 7.3, seed_off + 19) > (0.95 - 0.65 * sev)) {
-                                    translate([tx + 12.7, ty + 12.7])
-                                        rotate([0, 0, 30 + h01(ix * 3 + iy, seed_off) * 120])
-                                            square([14.0 + 4.0 * sev, 0.5 + 0.25 * sev], center = true);
-                                }
-                            }
-                        }
-                    }
-            }
+            deck_surface_cuts_mitred(seed_off, deck_style, sev, wall_angle);
         }
 
         // Exposed-edge stone curb inset 0.15mm from deck outer edge & seated deep into slab (ZERO coplanar side seams!)
