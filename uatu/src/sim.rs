@@ -148,6 +148,23 @@ pub struct ReplayRecipe {
     pub test: Option<String>,
 }
 
+/// Caps on one replay, so that a replay whose guest loops ends early
+/// instead of running until it spends a poll's fuel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayLimits {
+    /// Most `uatu.draw` calls across the run's guests.
+    pub draws: Option<u64>,
+    /// Most fuel across the run's guests.
+    pub fuel: Option<u64>,
+}
+
+/// The [`ReplayLimits`] cap that ended a replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitHit {
+    Draws,
+    Fuel,
+}
+
 /// Per-tick output used by the explorer for coverage-guided scheduling.
 pub struct TickReport {
     /// AFL-style `(edge_id, hit_count)` pairs observed during this tick.
@@ -196,6 +213,9 @@ pub struct UniverseSnapshot<T: Target> {
     idle: Vec<GuestSnapshot>,
     tick_starts: Vec<usize>,
     guest_draws: u64,
+    guest_fuel: u64,
+    limits: ReplayLimits,
+    limit_hit: Option<LimitHit>,
     target: T,
     ledger: PropertyLedger,
     trace: Vec<String>,
@@ -238,6 +258,12 @@ pub struct Universe<T: Target> {
     pub tick_starts: Vec<usize>,
     /// How many values guests have drawn with `uatu.draw`.
     pub guest_draws: u64,
+    /// How much fuel guests have used.
+    pub guest_fuel: u64,
+    /// Caps on the run's draws and fuel.
+    pub limits: ReplayLimits,
+    /// The cap in [`Self::limits`] that a guest reached, which ends a replay.
+    pub limit_hit: Option<LimitHit>,
     pub target: T,
     pub ledger: PropertyLedger,
     /// The last [`TRACE_CAP`] events.
@@ -282,6 +308,9 @@ impl<T: Target> Universe<T> {
             idle: Vec::new(),
             tick_starts: Vec::new(),
             guest_draws: 0,
+            guest_fuel: 0,
+            limits: ReplayLimits::default(),
+            limit_hit: None,
             target,
             ledger,
             trace: Vec::new(),
@@ -322,6 +351,9 @@ impl<T: Target> Universe<T> {
             idle: self.idle.iter_mut().map(GuestVm::snapshot).collect(),
             tick_starts: self.tick_starts.clone(),
             guest_draws: self.guest_draws,
+            guest_fuel: self.guest_fuel,
+            limits: self.limits,
+            limit_hit: self.limit_hit,
             target: self.target.clone(),
             ledger: self.ledger.clone(),
             trace: self.trace.clone(),
@@ -370,6 +402,9 @@ impl<T: Target> Universe<T> {
             idle,
             tick_starts: snap.tick_starts.clone(),
             guest_draws: snap.guest_draws,
+            guest_fuel: snap.guest_fuel,
+            limits: snap.limits,
+            limit_hit: snap.limit_hit,
             target: snap.target.clone(),
             ledger: snap.ledger.clone(),
             trace: snap.trace.clone(),
@@ -405,6 +440,18 @@ impl<T: Target> Universe<T> {
         engine: DetEngine,
         target: T,
         recipe: &ReplayRecipe,
+        stop: impl FnMut(&Self) -> bool,
+    ) -> Result<Self, String> {
+        Self::replay_limited(engine, target, recipe, ReplayLimits::default(), stop)
+    }
+
+    /// Replays `recipe` under `limits`, stopping early after any tick for
+    /// which `stop` returns true or in which a guest reached a limit.
+    pub fn replay_limited(
+        engine: DetEngine,
+        target: T,
+        recipe: &ReplayRecipe,
+        limits: ReplayLimits,
         mut stop: impl FnMut(&Self) -> bool,
     ) -> Result<Self, String> {
         let (mut u, forks) = match &recipe.choices {
@@ -423,6 +470,7 @@ impl<T: Target> Universe<T> {
             ),
         };
         u.root_seed = recipe.root_seed;
+        u.limits = limits;
         let mut fork_idx = 0;
         while u.step < recipe.total_steps {
             while fork_idx < forks.len() && forks[fork_idx].0 == u.step {
@@ -438,7 +486,7 @@ impl<T: Target> Universe<T> {
                 u.begin_drain();
             }
             u.tick()?;
-            if stop(&u) {
+            if stop(&u) || u.limit_hit.is_some() {
                 break;
             }
         }
@@ -654,21 +702,40 @@ impl<T: Target> Universe<T> {
         let op_id = inst.op.id;
         let who = op_key(op_id);
         let now = (self.now_ms + inst.skew_ms) as f64;
-        let fuel = self.sim.schedule.poll_fuel;
+        let fuel_left = self
+            .limits
+            .fuel
+            .map_or(u64::MAX, |f| f.saturating_sub(self.guest_fuel));
+        let capped = |fuel: u64| (fuel.min(fuel_left), fuel > fuel_left);
+        let fuel_before = inst.vm.fuel_used;
+        inst.vm.set_draw_limit(
+            self.limits
+                .draws
+                .map_or(u64::MAX, |d| d.saturating_sub(self.guest_draws)),
+        );
         inst.vm.lend_choices(std::mem::replace(
             &mut self.choices,
             Choices::replay(Vec::new()),
         ));
-        let result = match run {
-            Run::Start(bytes) => inst
-                .vm
-                .start(&bytes, now, fuel)
-                .and_then(|()| inst.vm.poll(now, fuel)),
-            Run::Deliver(d, fuel) => inst
-                .vm
-                .deliver(&d, now)
-                .and_then(|()| inst.vm.poll(now, fuel)),
+        let (result, fuel_capped) = match run {
+            Run::Start(bytes) => {
+                let (fuel, capped) = capped(self.sim.schedule.poll_fuel);
+                let r = inst
+                    .vm
+                    .start(&bytes, now, fuel)
+                    .and_then(|()| inst.vm.poll(now, fuel));
+                (r, capped)
+            }
+            Run::Deliver(d, fuel) => {
+                let (fuel, capped) = capped(fuel);
+                let r = inst
+                    .vm
+                    .deliver(&d, now)
+                    .and_then(|()| inst.vm.poll(now, fuel));
+                (r, capped)
+            }
         };
+        self.guest_fuel += inst.vm.fuel_used - fuel_before;
         self.choices = inst
             .vm
             .take_choices()
@@ -708,7 +775,22 @@ impl<T: Target> Universe<T> {
                 Outcome::Completed
             }
             Err(trap) => {
-                self.handle_trap(op_id, &inst.op.label, trap);
+                let hit = match trap {
+                    VmTrap::DrawLimit => Some(LimitHit::Draws),
+                    VmTrap::OutOfFuel if fuel_capped => Some(LimitHit::Fuel),
+                    _ => None,
+                };
+                match hit {
+                    Some(hit) => {
+                        let what = match hit {
+                            LimitHit::Draws => "draw",
+                            LimitHit::Fuel => "fuel",
+                        };
+                        self.log_event(format!("{who} passed the replay's {what} limit"));
+                        self.limit_hit = Some(hit);
+                    }
+                    None => self.handle_trap(op_id, &inst.op.label, trap),
+                }
                 self.ledger.discharge(OP_COMPLETES, &who);
                 out.check = true;
                 Outcome::Died
@@ -753,6 +835,9 @@ impl<T: Target> Universe<T> {
             VmTrap::OutOfFuel => {
                 self.log_event(format!("{who} OUT_OF_FUEL ({lbl})"));
                 self.ledger.sometimes("worker_out_of_fuel", true);
+            }
+            VmTrap::DrawLimit => {
+                self.log_event(format!("{who} DRAW_LIMIT ({lbl})"));
             }
             VmTrap::Trap(msg) => {
                 self.log_event(format!("{who} PANIC ({lbl}): {msg}"));

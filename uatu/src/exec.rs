@@ -35,6 +35,10 @@
 //! - `UATU_FUEL`: Wasm fuel for one run of the program (default 1e11,
 //!   about half a minute). A run that uses it all fails as a hang.
 //! - `UATU_SHRINK_RUNS`: replays the shrinker may spend (default 300).
+//!   Each replay may make 10 times the failing run's draws and use 10
+//!   times its fuel, or 1000 draws and 1e9 fuel if more. A replay that
+//!   passes either limit counts as not failing, and uatu reports how many
+//!   did, since a generator that loops on draws is the usual cause.
 //! - `UATU_DB`: the failure database, a directory of recipes (default
 //!   `uatu` in the temporary directory). uatu writes the recipe of each
 //!   failing run there. When the variable is set, uatu first replays the
@@ -487,8 +491,8 @@ impl Runner {
         let label = test.unwrap_or(&self.program);
         let engine = &self.engine(args);
         eprintln!(
-            "uatu: {label} failed {} on run {runs} (seed {seed})",
-            violation.property
+            "uatu: {label} failed {} on run {runs} (seed {seed}) after {} draws",
+            violation.property, universe.guest_draws
         );
         let finished = universe.target.last.is_some();
         let mut recipe = universe.recipe();
@@ -504,11 +508,15 @@ impl Runner {
             ) {
                 Ok(report) => {
                     eprintln!(
-                        "uatu: shrank {} choices to {} in {} replays",
+                        "uatu: shrank {} choices to {} in {} replays; the shrunk run made {} draws",
                         report.original_choices,
                         report.recipe.choices.as_ref().map_or(0, Vec::len),
-                        report.runs
+                        report.runs,
+                        report.draws
                     );
+                    for note in report.limit_notes() {
+                        eprintln!("uatu: {label}: {note}");
+                    }
                     recipe = report.recipe;
                     violation = report.violation;
                     output =
@@ -887,6 +895,31 @@ mod tests {
         )
     }
 
+    /// A program that draws values below 1000 until one is nonzero, as a
+    /// generator that filters its draws does, writes it, and asserts that
+    /// it is below `limit`. Replayed with no choices left, it loops.
+    fn rejection_wat(limit: i64) -> String {
+        format!(
+            r#"(module
+  (import "uatu" "draw" (func $draw (param i64) (result i64)))
+  (import "uatu" "assert" (func $assert (param i32 i32 i32 i32 i32 i32)))
+  (import "{WASI}" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 400) "below_limit")
+  (func (export "_start")
+    (local $v i64)
+    (loop $again
+      (local.set $v (call $draw (i64.const 1000)))
+      (br_if $again (i64.eqz (local.get $v))))
+    (i64.store (i32.const 200) (local.get $v))
+    (i32.store (i32.const 0) (i32.const 200))
+    (i32.store (i32.const 4) (i32.const 4))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $assert (i32.const 0) (i32.const 400) (i32.const 11)
+      (i64.lt_u (local.get $v) (i64.const {limit})) (i32.const 0) (i32.const 0))))"#
+        )
+    }
+
     /// A program that holds libtest's usage text, lists one test named `t`
     /// whatever its arguments, and asserts that a drawn `u64` is below
     /// `limit` read as unsigned, so a limit of -1 almost never fails.
@@ -974,6 +1007,50 @@ mod tests {
             "the saved recipe still fails"
         );
         assert!(r.replay_saved(Some("TestOther")).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exec_shrinks_a_generator_that_loops_on_draws() {
+        let dir = std::env::temp_dir().join(format!("uatu-exec-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = runner(&rejection_wat(600), dir.clone());
+        assert!(r.search(None, &[]).unwrap().is_none());
+
+        let entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1, "one recipe: {entries:?}");
+        let recipe: ReplayRecipe =
+            serde_json::from_str(&std::fs::read_to_string(&entries[0]).unwrap()).unwrap();
+        let u = Universe::replay(r.engine(&[]), CommandTarget::new(Mode::Exec), &recipe).unwrap();
+        assert_eq!(drawn(u.target.last.as_ref().unwrap()), 600);
+        assert_eq!(u.guest_draws, 1);
+
+        let report = shrink(
+            &r.engine(&[]),
+            &CommandTarget::new(Mode::Exec),
+            &recipe,
+            Some("below_limit"),
+            50,
+        )
+        .unwrap();
+        assert!(report.draw_limit_hits > 0, "{report:?}");
+        assert_eq!(report.draws, 1);
+        let mut zeroed = recipe;
+        zeroed.choices = Some(Vec::new());
+        let looped = Universe::replay_limited(
+            r.engine(&[]),
+            CommandTarget::new(Mode::Exec),
+            &zeroed,
+            report.limits,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(looped.limit_hit, Some(crate::sim::LimitHit::Draws));
+        assert_eq!(looped.guest_draws, report.limits.draws.unwrap());
+        assert!(looped.ledger.violations.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

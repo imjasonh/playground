@@ -116,6 +116,13 @@ the choices of whole ticks, deletes and zeroes blocks of choices, and
 lowers single choices. A smaller run takes fewer ticks, then fewer choices,
 then smaller values.
 
+Lowering choices can send a guest into a loop, such as a generator that
+draws until a value passes a filter, which draws zeros forever once its
+choices run out. So each replay after the first may make 10 times the
+failing run's `uatu.draw` calls and use 10 times its fuel, and at least
+1000 draws and 1e9 fuel. A replay that passes either limit counts as not
+failing, and the shrinker reports how many did.
+
 `explore --db DIR` saves each failure in `DIR` as
 `<property>-<hash>.json`, once per distinct recipe. A later `explore` with
 the same `--db` replays the saved failures first, and it exits with an
@@ -161,7 +168,7 @@ run the binary.
 | `UATU_RUNS` | 100 | Runs for each test that draws |
 | `UATU_SEED` | random | The first run's seed; run `i` uses the seed plus `i` |
 | `UATU_FUEL` | 1e11 (about 30 seconds) | Wasm fuel for one run; a run that uses it all fails |
-| `UATU_SHRINK_RUNS` | 300 | Replays the shrinker may spend |
+| `UATU_SHRINK_RUNS` | 300 | Replays the shrinker may spend. Each may make 10 times the failing run's draws and use 10 times its fuel, at least 1000 draws and 1e9 fuel |
 | `UATU_DB` | `uatu` in the temporary directory | The failure database: where recipes of failing runs go, and, when set, which run first |
 | `UATU_REPLAY` | none | A recipe to replay instead of searching |
 
