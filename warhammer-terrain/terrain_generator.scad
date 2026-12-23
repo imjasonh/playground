@@ -283,7 +283,8 @@ LIGHT_OUTWARD_REACH = 9.0;
 WEDGE_RUIN_X = 207.5;
 WEDGE_LIGHT_X = 56;
 
-// Places a piece on its terrain area when assembled. Flat-pack keeps the print-bed offset.
+// Places a piece on its terrain area when assembled. Flat-pack centers the piece on the
+// origin, which slicers and MakerWorld treat as the middle of the plate.
 module place(assembled_xy, flat_pack_xy, rot=0) {
     if (PRINT_LAYOUT == "assembled") {
         translate([assembled_xy[0], assembled_xy[1], 0]) rotate([0, 0, rot]) children();
@@ -301,29 +302,29 @@ corner_inset = FOOTPRINT_EDGE_CLEARANCE + OUTWARD_REACH;
 mirror([MIRROR_PIECE ? 1 : 0, 0, 0]) {
     if (PIECE_TYPE == "large_L_ruin") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("large_rect");
-        place([corner_inset, corner_inset], [16, 16]) build_large_L_ruin();
+        place([corner_inset, corner_inset], [-84, -86]) build_large_L_ruin();
     } else if (PIECE_TYPE == "angled_center_ruin") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("angled_poly");
         // Corner in the wedge's tall end, both wings angled away from the sloped edge.
-        place([WEDGE_RUIN_X, 28.5], [88, 18], rot = 60) build_angled_center_ruin();
+        place([WEDGE_RUIN_X, 28.5], [-27, -80], rot = 60) build_angled_center_ruin();
     } else if (PIECE_TYPE == "medium_corner_ruin") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("medium_rect");
-        place([corner_inset, corner_inset], [14, 14]) build_medium_corner_ruin();
+        place([corner_inset, corner_inset], [-45, -22]) build_medium_corner_ruin();
     } else if (PIECE_TYPE == "long_wall_strip") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("long_strip");
-        place([(254.0 - long_wall_len(SEED)) / 2, 28], [21, 28]) build_long_wall_strip();
+        place([(254.0 - long_wall_len(SEED)) / 2, 28], [-long_wall_len(SEED) / 2, -2.4]) build_long_wall_strip();
     } else if (PIECE_TYPE == "short_light_barricade") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("short_strip");
-        place([(152.4 - barricade_len(SEED)) / 2, 22], [9, 22]) build_short_light_barricade();
+        place([(152.4 - barricade_len(SEED)) / 2, 22], [-barricade_len(SEED) / 2, -3.6]) build_short_light_barricade();
     } else if (PIECE_TYPE == "light_corner_wall") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview(LIGHT_WALL_AREA);
         light_inset = FOOTPRINT_EDGE_CLEARANCE + LIGHT_OUTWARD_REACH;
         if (LIGHT_WALL_AREA == "angled_poly") {
             // Wedge: the narrow end, arms along the bottom edge and up toward the slope.
-            place([WEDGE_LIGHT_X, light_inset], [14, 14], rot = 90) build_light_corner_wall();
+            place([WEDGE_LIGHT_X, light_inset], [-15, -15], rot = 90) build_light_corner_wall();
         } else {
             // Large area: the corner diagonally opposite the dense L-ruin.
-            place([292.1 - light_inset, 177.8 - light_inset], [14, 14], rot = 180) build_light_corner_wall();
+            place([292.1 - light_inset, 177.8 - light_inset], [-34.5, -18], rot = 180) build_light_corner_wall();
         }
     } else if (PIECE_TYPE == "footprint_template") {
         build_footprint_template(FOOTPRINT_SHAPE);
