@@ -48,7 +48,8 @@ virtual clock, `random_get` draws from a generator saved in snapshots, and
 deadline and returns at once. Single-guest `uatu exec` runs start with no
 files or environment variables; multi-process [`Cluster`](#multi-process-clusters)
 runs attach an in-memory `Vfs` (`src/vfs.rs`) and per-process environment
-variables. Other WASI calls return `ENOSYS`.
+variables. Other WASI calls return `ENOSYS`. `uatu check guest.wasm` lists
+the ones a guest imports, so they show up before a run.
 
 A command guest can also draw values and report properties without
 Asyncify. `uatu.draw(bound: i64) -> i64` returns a recorded choice below
@@ -202,6 +203,11 @@ with the same variables and limits. It prints libtest's `test ... ok`
 lines and summary itself, and it shows a test's output only when the test
 fails.
 
+Code that runs natively can still panic on `wasm32-wasip1`: for example,
+`std::process::id()`, `std::thread::spawn`, and tokio's `spawn_blocking`
+all panic there. The Rust SDK's README lists these and their fixes in
+[Port a crate to wasm32-wasip1](rust/README.md#port-a-crate-to-wasm32-wasip1).
+
 ## Usage
 
 Run these from the repository root.
@@ -210,6 +216,10 @@ Run these from the repository root.
 # Fuzz any WASI program with generated stdin. uatu.call echoes the request.
 cargo run --manifest-path uatu/Cargo.toml -- fuzz guest.wasm explore --branches 200 --shrink --db /tmp/uatu-db
 cargo run --manifest-path uatu/Cargo.toml -- fuzz guest.wasm replay /tmp/uatu-db/no_guest_panic-<hash>.json
+
+# List the imports uatu doesn't implement: WASI calls that return ENOSYS,
+# and unknown functions, which trap. Exits 1 when there are any.
+cargo run --manifest-path uatu/Cargo.toml -- check guest.wasm
 
 # Instrument a guest once, ahead of time.
 cargo run --manifest-path uatu/Cargo.toml -- instrument guest.wasm guest.inst.wasm
@@ -300,6 +310,7 @@ and a shared virtual TCP/Unix socket switchboard (`src/net.rs`):
 | `src/vfs.rs` | Deterministic in-memory WASI filesystem for `Cluster` |
 | `src/net.rs` | `VirtualNet`: deterministic in-memory TCP/Unix socket switchboard + partitions |
 | `src/cluster.rs` | `Cluster`: multi-process cooperative Wasm runner with restarts and faults |
+| `src/check.rs` | `uatu check`: the imports a guest VM doesn't implement |
 | `src/instrument.rs` | Coverage instrumentation and the `uatu.cov` section |
 | `src/choices.rs` | Recorded and replayed choice streams |
 | `src/target.rs` | The `Target` trait and VM fault settings |
