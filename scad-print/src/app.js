@@ -200,13 +200,13 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
 
   // The Slant file for an STL, uploading it the first time. Slant allows 100
   // uploads a day per platform, so the file id is remembered in R2.
-  async function slantFileId(env, slant, digest, name) {
+  async function slantFileId(env, slant, digest, name, { fresh = false } = {}) {
     if (!DIGEST_RE.test(digest ?? '')) {
       throw new HttpError(400, 'digest must be a sha256 hex string');
     }
     const platformId = await slant.platformId();
     const recKey = `slant/${digest}.json`;
-    const rec = await env.STL.get(recKey);
+    const rec = fresh ? null : await env.STL.get(recKey);
     if (rec) {
       const saved = await rec.json();
       if (saved.platformId === platformId) {
@@ -233,13 +233,28 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     return quantity;
   }
 
+  // Runs `use` with the Slant file for an STL. A remembered file that Slant
+  // no longer has is uploaded again, once.
+  async function withSlantFile(env, slant, digest, name, use) {
+    try {
+      return await use(await slantFileId(env, slant, digest, name));
+    } catch (err) {
+      if (!(err instanceof SlantError && err.status === 404)) {
+        throw err;
+      }
+      return use(await slantFileId(env, slant, digest, name, { fresh: true }));
+    }
+  }
+
   async function handleEstimate(request, env) {
     const body = await readJson(request);
     const slant = slantFor(env);
     const quantity = checkQuantity(body.quantity);
-    const fileId = await slantFileId(env, slant, body.digest, body.name);
-    const file = await slant.waitForAnalysis(fileId);
-    const estimate = await slant.estimate(fileId, { filamentId: body.filamentId || undefined, quantity });
+    const { fileId, file, estimate } = await withSlantFile(env, slant, body.digest, body.name, async (fileId) => ({
+      fileId,
+      file: await slant.waitForAnalysis(fileId),
+      estimate: await slant.estimate(fileId, { filamentId: body.filamentId || undefined, quantity }),
+    }));
     const m = file?.metrics ?? {};
     return json({
       fileId,
@@ -286,7 +301,10 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
         throw new HttpError(400, `pick a filament for ${item.name ?? item.digest}`);
       }
       items.push({
-        fileId: await slantFileId(env, slant, item.digest, item.name),
+        fileId: await withSlantFile(env, slant, item.digest, item.name, async (fileId) => {
+          await slant.waitForAnalysis(fileId);
+          return fileId;
+        }),
         filamentId: String(item.filamentId),
         quantity: checkQuantity(item.quantity),
         name: String(item.name ?? '').slice(0, 100),
@@ -358,6 +376,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       slantTotal: record.slantCents / 100,
       total: record.chargeCents === null ? null : record.chargeCents / 100,
       serviceFee: record.chargeCents === null ? null : (record.chargeCents - record.slantCents) / 100,
+      shipTo: { email: record.customer.email, ...record.customer.address },
       error: record.error ?? null,
       placedAt: record.placedAt ?? null,
     };

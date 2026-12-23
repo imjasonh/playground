@@ -188,6 +188,24 @@ test('estimate uploads an STL to Slant 3D once, then prices it', async () => {
   assert.equal(slant.calls.filter((c) => c.url.startsWith('https://s3.example')).length, 1);
 });
 
+test('an STL that Slant 3D no longer has is uploaded again', async () => {
+  const { call, post, slant } = setup({ secrets: { SLANT_API_KEY: 'sl-test' } });
+  const src = 'cube(8);';
+  await call('/api/stl', { method: 'POST', body: src });
+  const body = { digest: sha256(src), name: 'eight.stl', filamentId: 'fil-black' };
+  assert.equal((await (await post('/api/slant/estimate', body)).json()).fileId, 'file-1');
+  slant.files.clear();
+  const again = await post('/api/slant/estimate', body);
+  assert.equal(again.status, 200, await again.clone().text());
+  assert.equal((await again.json()).fileId, 'file-1');
+  assert.equal(slant.calls.filter((c) => c.url.endsWith('/files/direct-upload')).length, 2);
+
+  slant.files.clear();
+  const draft = await post('/api/slant/orders', { customer: CUSTOMER, items: [{ ...body, quantity: 1 }] });
+  assert.equal(draft.status, 201, await draft.clone().text());
+  assert.equal(slant.calls.filter((c) => c.url.endsWith('/files/direct-upload')).length, 3);
+});
+
 test('a quote drafts a Slant 3D order and prices it with Stripe fees', async () => {
   const t = setup({ secrets: { ...PAYMENTS, PRICE_MARKUP_PERCENT: '10' } });
   const src = 'cube(7);';
@@ -196,10 +214,12 @@ test('a quote drafts a Slant 3D order and prices it with Stripe fees', async () 
   assert.equal((await t.post('/api/slant/orders', { customer: { email: 'x' }, items })).status, 400);
 
   const order = await quote(t);
-  // (14.25 * 1.10 + 0.30) / (1 - 0.029), rounded up to the cent.
+  // (9.75 * 1.10 + 0.30) / (1 - 0.029), rounded up to the cent.
   assert.deepEqual(order, {
     id: 'SLANT_123', status: 'quoted', items: [{ name: 'seven.stl', quantity: 1, filamentId: 'fil-black' }],
-    printingCost: 9, deliveryCost: 5.25, slantTotal: 14.25, total: 16.46, serviceFee: 2.21, error: null, placedAt: null,
+    printingCost: 4.5, deliveryCost: 5.25, slantTotal: 9.75, total: 11.36, serviceFee: 1.61,
+    shipTo: { email: 'me@example.com', name: 'Me', line1: '1 Main St', line2: '', city: 'Brooklyn', state: 'NY', zip: '11201', country: 'US' },
+    error: null, placedAt: null,
   });
   const sent = JSON.parse(t.slant.calls.find((c) => c.method === 'POST' && c.url.endsWith('/orders')).body);
   assert.equal(sent.platformId, 'plat-1');
@@ -217,7 +237,7 @@ test('paying through Stripe Checkout places the Slant 3D order once', async () =
   assert.equal(t.stripe.sessions.size, 1);
 
   const created = new URLSearchParams(t.stripe.calls.find((c) => c.path === '/v1/checkout/sessions').body);
-  assert.equal(created.get('line_items[0][price_data][unit_amount]'), '1499');
+  assert.equal(created.get('line_items[0][price_data][unit_amount]'), '1036');
   assert.equal(created.get('customer_email'), 'me@example.com');
   assert.equal(created.get('metadata[slant_order]'), 'SLANT_123');
   assert.equal(created.get('success_url'), `${BASE}/?order=SLANT_123&session={CHECKOUT_SESSION_ID}`);
@@ -277,7 +297,7 @@ test('a payment is refunded when Slant 3D raised its price', async () => {
   assert.deepEqual(t.stripe.refunds.map((r) => [r.payment_intent, r.reason]), [['pi_test_1', 'slant_order_failed']]);
   const rec = await record(t.env);
   assert.equal(rec.status, 'refunded');
-  assert.match(rec.error, /price went up from \$14\.25 to \$17\.25/);
+  assert.match(rec.error, /price went up from \$9\.75 to \$17\.25/);
 });
 
 test('a payment is refunded when Slant 3D rejects the order', async () => {
@@ -329,7 +349,7 @@ test('a webhook retried after a crash mid-placement finishes without placing twi
   // then died before recording that.
   const rec = await record(t.env);
   await t.env.STL.put('orders/SLANT_123.json', JSON.stringify({ ...rec, status: 'placing', paymentIntent: 'pi_test_1', claimedAt: new Date().toISOString() }));
-  t.slant.state.orderStatus = 'PAID';
+  t.slant.state.orders.set('SLANT_123', 'PAID');
 
   assert.equal((await t.webhook(payload, signature)).status, 503, 'a fresh claim makes Stripe retry later');
   const claimed = await record(t.env);

@@ -2,18 +2,24 @@
 // tests call it directly; e2e/fake-services.js serves it over HTTP for
 // `wrangler dev`.
 
-export const FAKE_ORDER = 'SLANT_123';
-
 // `uploadOrigin` is where the presigned upload URL points; `analysisPolls`
 // is how many GET /files/{id} calls see no metrics before analysis is done.
-// Tests change `state.printingCost` to move the price of the draft and set
-// `state.failProcess` to make placing it fail.
+// A draft's printing cost is the estimate's $4.50 per part unless a test
+// sets `state.printingCost` to move it; `state.failProcess` makes placing
+// an order fail. Order ids start at SLANT_123, and `state.orders` maps each
+// to its status.
 export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisPolls = 1 } = {}) {
   const calls = [];
   const files = new Map();
-  const state = { orderStatus: null, printingCost: '9.00', failProcess: false };
+  const state = { orders: new Map(), printingCost: null, failProcess: false };
+  const parts = new Map();
   const ok = (data, status = 200) => Response.json({ success: true, message: 'ok', data }, { status });
-  const order = () => ({ publicId: FAKE_ORDER, status: state.orderStatus, printingCost: state.printingCost, deliveryCost: '5.25' });
+  const order = (id) => ({
+    publicId: id,
+    status: state.orders.get(id),
+    printingCost: state.printingCost ?? (4.5 * parts.get(id)).toFixed(2),
+    deliveryCost: '5.25',
+  });
 
   const fetchFn = async (url, init = {}) => {
     const method = init.method ?? 'GET';
@@ -26,6 +32,24 @@ export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisP
     }
     const json = body ? JSON.parse(body) : {};
     const path = u.pathname.replace(/^\/v2\/api/, '');
+    const orderRoute = path.match(/^\/orders\/(SLANT_\d+)$/);
+    if (orderRoute) {
+      const id = orderRoute[1];
+      if (!state.orders.has(id)) {
+        return Response.json({ success: false, message: 'no such order' }, { status: 404 });
+      }
+      if (method === 'GET') {
+        return ok({ order: order(id) });
+      }
+      if (state.failProcess) {
+        return Response.json({ success: false, message: 'card declined' }, { status: 402 });
+      }
+      if (state.orders.get(id) !== 'DRAFT') {
+        return Response.json({ success: false, message: `order is ${state.orders.get(id)}` }, { status: 409 });
+      }
+      state.orders.set(id, 'PAID');
+      return ok({ order: order(id) });
+    }
     const fileRoute = path.match(/^\/files\/(file-\d+)(\/estimate)?$/);
     if (fileRoute) {
       const file = files.get(fileRoute[1]);
@@ -59,23 +83,15 @@ export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisP
       }
       case 'POST /files/confirm-upload':
         return ok({ publicFileServiceId: json.filePlaceholder.publicFileServiceId, metrics: {} });
-      case 'POST /orders':
-        state.orderStatus = 'DRAFT';
-        return ok({ order: order() }, 201);
-      case `POST /orders/${FAKE_ORDER}`:
-        if (state.failProcess) {
-          return Response.json({ success: false, message: 'card declined' }, { status: 402 });
-        }
-        if (state.orderStatus !== 'DRAFT') {
-          return Response.json({ success: false, message: `order is ${state.orderStatus}` }, { status: 409 });
-        }
-        state.orderStatus = 'PAID';
-        return ok({ order: order() });
-      case `GET /orders/${FAKE_ORDER}`:
-        return ok({ order: order() });
+      case 'POST /orders': {
+        const id = `SLANT_${123 + state.orders.size}`;
+        state.orders.set(id, 'DRAFT');
+        parts.set(id, json.items.reduce((n, item) => n + item.quantity, 0));
+        return ok({ order: order(id) }, 201);
+      }
       default:
         return Response.json({ success: false, message: `unexpected ${method} ${path}` }, { status: 404 });
     }
   };
-  return { fetchFn, calls, state };
+  return { fetchFn, calls, state, files };
 }

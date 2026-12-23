@@ -4,38 +4,48 @@ import { makeZip } from '../test/helpers.js';
 
 const results = (page) => page.locator('#results > li');
 
-test('the editor sample renders, previews, downloads, and caches', async ({ page }) => {
+test('the editor sample renders on load, downloads, and then comes from the cache', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('#meta')).toContainText('OpenSCAD 2026.07.26');
-  await page.locator('#render-editor').click();
 
   const row = results(page).first();
-  await expect(row.locator('.chip')).toHaveText('rendered', { timeout: 30_000 });
+  await expect(row.locator('.result-meta')).toContainText('rendered in', { timeout: 30_000 });
   await expect(row).toContainText('model.scad');
-  await expect(row.locator('.result-meta').first()).toContainText('mm');
+  await expect(row.locator('.result-meta')).toContainText('mm');
   await expect(page.locator('#viewer canvas')).toBeVisible();
-  await expect(page.locator('#viewer-label')).toContainText('model.scad');
+  await expect(page.locator('#viewer-empty')).toBeHidden();
 
   const [download] = await Promise.all([page.waitForEvent('download'), row.getByRole('link', { name: 'Download model.stl' }).click()]);
   expect(download.suggestedFilename()).toBe('model.stl');
 
   await page.locator('#render-editor').click();
-  await expect(row.locator('.chip')).toHaveText('cached');
+  await expect(row.locator('.result-meta')).toContainText('from cache');
 });
 
 test('a syntax error shows the OpenSCAD log', async ({ page }) => {
   await page.goto('/');
+  await expect(results(page).first().locator('.result-meta')).toBeVisible({ timeout: 30_000 });
   await page.locator('#editor').fill('cube(;');
   await page.locator('#editor').press('Control+Enter');
   const row = results(page).first();
-  await expect(row.locator('.chip')).toHaveText('error');
-  await row.locator('summary').click();
+  await expect(row.locator('.state')).toHaveText('Failed');
   await expect(row.locator('pre')).toContainText('Parser error');
+});
+
+test('the source tabs follow the arrow keys', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('tab', { name: 'Editor' }).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'Files' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('button', { name: 'Choose files' })).toBeVisible();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'GitHub' })).toBeFocused();
+  await expect(page.locator('#gh-repo')).toBeVisible();
 });
 
 test('a zip renders every top-level model and skips libraries and docs', async ({ page }) => {
   await page.goto('/');
-  await page.getByRole('tab', { name: 'Files or .zip' }).click();
+  await page.getByRole('tab', { name: 'Files' }).click();
   const zip = makeZip([
     { path: 'parts/lib/shapes.scad', text: 'module peg(h){ cylinder(h=h, r=3, $fn=32); }' },
     { path: 'parts/short.scad', text: 'use <lib/shapes.scad>\npeg(5);' },
@@ -51,9 +61,9 @@ test('a zip renders every top-level model and skips libraries and docs', async (
 
   await page.locator('#render-project').click();
   await expect(results(page)).toHaveCount(2);
-  await expect(results(page).locator('.chip')).toHaveText(['rendered', 'rendered'], { timeout: 30_000 });
+  await expect(results(page).locator('.result-meta')).toContainText(['rendered in', 'rendered in'], { timeout: 30_000 });
   await page.locator('#show-all').click();
-  await expect(page.locator('#viewer-label')).toHaveText('2 models');
+  await expect(page.locator('#viewer-label')).toContainText('All 2 models');
 });
 
 test('loads .scad files from a GitHub repository', async ({ page }) => {
@@ -82,49 +92,72 @@ test('loads .scad files from a GitHub repository', async ({ page }) => {
   await expect(page.locator('#project-title')).toContainText('octo/models');
   await expect(page.locator('#file-list li')).toHaveText(['boxes/box.scad']);
   await page.locator('#render-project').click();
-  await expect(results(page).first().locator('.chip')).toHaveText('rendered', { timeout: 30_000 });
-  await expect(results(page).first()).toContainText('20.0 × 10.0 × 5.0 mm');
+  await expect(results(page)).toHaveCount(1);
+  await expect(results(page).first().locator('.result-meta')).toContainText('20.0 × 10.0 × 5.0 mm', { timeout: 30_000 });
 });
 
-test('estimate, quote, and pay for a print with Slant 3D', async ({ page }) => {
+test('price, quote, and pay for a print through Stripe Checkout', async ({ page }) => {
   await page.goto('/');
   await page.locator('#editor-name').fill('coaster');
   await page.locator('#editor').fill('cylinder(h = 4, r = 45, $fn = 64);');
   await page.locator('#render-editor').click();
-  await expect(results(page).first().locator('.chip')).toHaveText(/rendered|cached/, { timeout: 30_000 });
+  await expect(results(page).first()).toContainText('coaster.scad');
+  await expect(results(page).first().locator('.result-meta')).toContainText('mm', { timeout: 30_000 });
 
   await expect(page.locator('#print-card')).toBeVisible();
   const filament = page.getByLabel('Filament for coaster.scad');
   await expect(filament).toHaveValue('fil-black');
   await expect(filament.locator('option')).toHaveText(['PLA BLACK', 'PLA RED']);
   await filament.selectOption('fil-red');
-  await page.getByLabel('Quantity of coaster.stl').fill('2');
-  await page.getByRole('button', { name: 'Estimate' }).click();
-  await expect(page.locator('.estimate')).toHaveText('$4.50 each · $9.00 for 2 · 13 g');
+  const quantity = page.getByLabel('Quantity of coaster.stl');
+  await quantity.fill('2');
+  await page.getByRole('button', { name: 'Get a price for coaster.stl' }).click();
+  await expect(page.locator('.estimate')).toHaveText('$4.50 each · $9.00 for 2 · 13 g each');
 
   const form = page.locator('#ship-form');
-  await form.getByLabel('Name').fill('Ada Lovelace');
+  await form.getByLabel('Name', { exact: true }).fill('Ada Lovelace');
   await form.getByLabel('Email').fill('ada@example.com');
-  await form.getByLabel('Address').fill('1 Analytical Way');
+  await form.getByLabel('Street address').fill('1 Analytical Way');
   await form.getByLabel('City').fill('Brooklyn');
-  await form.getByLabel('State / region').fill('NY');
-  await form.getByLabel('ZIP / postal code').fill('11201');
-  await page.locator('#quote-button').click();
+  await form.getByLabel('State or region').fill('NY');
+  await form.getByLabel('ZIP or postal code').fill('11201');
+  await page.getByRole('button', { name: 'Get a quote with shipping' }).click();
 
+  const receipt = page.locator('#order-box');
+  await expect(page.locator('#receipt-heading')).toHaveText('Your quote');
+  await expect(page.locator('#receipt-heading')).toBeFocused();
   await expect(page.locator('#order-id')).toHaveText('SLANT_123');
-  await expect(page.locator('#order-status')).toHaveText('DRAFT');
-  await expect(page.locator('#order-total')).toHaveText('$14.25');
-  await expect(page.locator('#print-status')).toHaveText('Quote ready. Nothing has been charged yet.');
+  await expect(receipt.locator('.receipt-items')).toContainText('coaster.stl');
+  await expect(receipt.locator('.receipt-items')).toContainText('PLA RED');
+  await expect(page.locator('#order-printing')).toHaveText('$9.00');
+  await expect(page.locator('#order-fee')).toHaveText('$0.74');
+  await expect(page.locator('#order-total')).toHaveText('$14.99');
+  await expect(page.locator('#order-ship')).toContainText('1 Analytical Way');
+  const pay = page.getByRole('button', { name: 'Pay $14.99 with Stripe' });
+  await expect(pay).toBeEnabled();
 
-  page.on('dialog', (dialog) => dialog.accept());
-  await page.locator('#passcode').fill('wrong');
-  await page.locator('#pay-button').click();
-  await expect(page.locator('#print-status')).toContainText('passcode');
-  await expect(page.locator('#order-status')).toHaveText('DRAFT');
+  await quantity.fill('3');
+  await quantity.dispatchEvent('change');
+  await expect(page.locator('#receipt-status')).toHaveText('Your order changed. Update the quote to pay.');
+  await expect(pay).toBeDisabled();
+  await quantity.fill('2');
+  await page.getByRole('button', { name: 'Update quote' }).click();
+  await expect(page.locator('#order-id')).toHaveText('SLANT_124');
+  await expect(pay).toBeEnabled();
 
-  await page.locator('#passcode').fill('e2e-passcode');
-  await page.locator('#pay-button').click();
-  await expect(page.locator('#order-status')).toHaveText('PAID');
+  await pay.click();
+  await expect(page).toHaveTitle('Fake Stripe Checkout');
+  await page.getByRole('link', { name: 'Back to scad-print' }).click();
+  await expect(page.locator('#print-heading')).toHaveText('Payment canceled');
+  await expect(page.locator('#receipt-status')).toHaveText('Nothing was charged. Your quote is still open.');
+
+  await page.getByRole('button', { name: 'Pay $14.99 with Stripe' }).click();
+  await expect(page).toHaveTitle('Fake Stripe Checkout');
+  await page.getByRole('button', { name: 'Pay $14.99' }).click();
+  await expect(page).toHaveURL(/\?order=SLANT_124&session=cs_test_\d+$/);
+  await expect(page.locator('#print-heading')).toHaveText('Thanks for your order');
+  await expect(page.locator('#order-state')).toHaveText('Paid and placed. Slant 3D is printing it.');
+  await expect(page.locator('.workspace')).toBeHidden();
   await expect(page.locator('#pay-button')).toBeHidden();
-  await expect(page.locator('#print-status')).toContainText('Order SLANT_123 placed: PAID');
+  await expect(page.locator('#order-ref-label')).toHaveText('Order');
 });

@@ -3,7 +3,7 @@ import { projectFromUploads } from './lib/project.js';
 import { subsetFor, validateProject } from './lib/scad.js';
 import { Viewer, dimensions, parseStl } from './viewer.js';
 
-const SAMPLE = `// Edit me, then press Render (⌘/Ctrl + Enter).
+const SAMPLE = `// Edit me, then press Render.
 $fn = 96;
 
 height = 40;
@@ -40,14 +40,18 @@ const state = {
   results: new Map(),
   current: null,
   showAll: false,
-  config: { slant: false, ordering: false },
+  config: { slant: false, payments: false },
   filaments: null,
   order: null,
 };
 
 let viewer = null;
 function getViewer() {
-  viewer ??= new Viewer($('viewer'));
+  if (!viewer) {
+    viewer = new Viewer($('viewer'));
+    // OrbitControls takes every touch; let vertical swipes scroll the page.
+    viewer.renderer.domElement.style.touchAction = 'pan-y';
+  }
   return viewer;
 }
 
@@ -71,19 +75,32 @@ const kb = (n) => (n > 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.ma
 
 // ---------- step 1: sources ----------
 
+// Selection follows focus; focusgroup (or its polyfill) moves focus with the
+// arrow keys and lands on the selected tab when focus enters the list.
 function setTab(name) {
-  for (const tab of document.querySelectorAll('.tab')) {
+  for (const tab of document.querySelectorAll('[role="tab"]')) {
     const on = tab.dataset.tab === name;
-    tab.classList.toggle('active', on);
-    tab.setAttribute('aria-selected', String(on));
+    tab.ariaSelected = String(on);
+    tab.toggleAttribute('focusgroupstart', on);
   }
-  for (const panel of document.querySelectorAll('.panel')) {
-    panel.hidden = panel.dataset.panel !== name;
+  for (const panel of document.querySelectorAll('[role="tabpanel"]')) {
+    panel.hidden = panel.dataset.panel === name ? false : 'until-found';
   }
+}
+
+async function polyfillFocusgroup() {
+  if (Object.hasOwn(HTMLElement.prototype, 'focusGroup')) {
+    return;
+  }
+  const { polyfill } = await import('./vendor/focusgroup-polyfill.min.js');
+  polyfill();
 }
 
 function setProject(project, { showList }) {
   state.project = project;
+  state.results.clear();
+  state.current = null;
+  state.showAll = false;
   $('project').hidden = !showList;
   if (!showList) {
     return;
@@ -166,7 +183,7 @@ async function renderTargets(paths) {
   if (!paths.length) {
     return;
   }
-  $('models-card').hidden = false;
+  const project = state.project;
   for (const path of paths) {
     state.results.set(path, { path, name: path.split('/').pop().replace(/\.scad$/i, '.stl'), status: 'pending' });
   }
@@ -175,7 +192,10 @@ async function renderTargets(paths) {
   buttons.forEach((b) => { b.disabled = true; });
   try {
     for (const path of paths) {
-      const files = subsetFor(state.project.files, path);
+      if (state.project !== project) {
+        return;
+      }
+      const files = subsetFor(project.files, path);
       let result;
       try {
         const data = await api('/api/render', { method: 'POST', body: { files, main: path } });
@@ -189,6 +209,9 @@ async function renderTargets(paths) {
         entry.geometry = parseStl(buffer);
         entry.dims = dimensions(entry.geometry);
       }
+      if (state.project !== project) {
+        return;
+      }
       state.results.set(path, entry);
       if (entry.status === 'ok' && (!state.current || !state.results.get(state.current)?.geometry)) {
         state.current = path;
@@ -197,14 +220,23 @@ async function renderTargets(paths) {
       drawViewer();
     }
   } finally {
-    buttons.forEach((b) => { b.disabled = false; });
+    if (state.project === project) {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
   }
   drawPrint();
 }
 
-function statusChip(entry) {
-  const label = { ok: entry.cached ? 'cached' : 'rendered', pending: 'rendering…', empty: 'no geometry', error: 'error' }[entry.status];
-  return el('span', { className: `chip ${entry.status}` }, label);
+function statusWord(entry) {
+  const label = { pending: 'Rendering…', empty: 'No geometry', error: 'Failed' }[entry.status];
+  return label ? el('span', { className: `state ${entry.status}` }, label) : null;
+}
+
+function selectModel(path) {
+  state.current = path;
+  state.showAll = false;
+  drawResults();
+  drawViewer();
 }
 
 function drawResults() {
@@ -216,35 +248,33 @@ function drawResults() {
     if (entry.size) {
       meta.push(kb(entry.size));
     }
-    if (entry.ms) {
-      meta.push(`${(entry.ms / 1000).toFixed(1)} s`);
+    if (entry.status === 'ok') {
+      meta.push(entry.cached ? 'from cache' : `rendered in ${(entry.ms / 1000).toFixed(1)} s`);
     }
     if (entry.dims && Math.max(entry.dims.x, entry.dims.y, entry.dims.z) > 220) {
       meta.push('larger than Slant 3D’s 220 mm build volume');
     }
-    const li = el('li', { className: `result${state.current === entry.path ? ' selected' : ''}` },
-      el('div', { className: 'result-head' }, el('span', { className: 'result-name' }, entry.path), statusChip(entry)),
-      meta.length ? el('div', { className: 'result-meta' }, meta.join(' · ')) : null,
-      entry.status === 'empty' ? el('div', { className: 'result-meta' }, 'Nothing at the top level; probably a library of modules.') : null,
+    if (entry.status === 'empty') {
+      meta.push('nothing at the top level, so probably a library of modules');
+    }
+    const selected = state.current === entry.path && !state.showAll && state.results.size > 1;
+    const name = el('button', { type: 'button', className: 'result-name', disabled: !entry.geometry, 'aria-pressed': String(selected) }, entry.path);
+    name.addEventListener('click', () => selectModel(entry.path));
+    const details = [];
+    if (entry.digest) {
+      details.push(el('p', {}, 'Cache key (sha256 of the source): ', el('code', {}, entry.digest)));
+    }
+    if (entry.log) {
+      details.push(el('pre', {}, entry.log));
+    }
+    return el('li', { className: `result${selected ? ' selected' : ''}` },
+      el('div', {}, name, ' ', statusWord(entry)),
+      meta.length ? el('p', { className: 'result-meta' }, meta.join(' · ')) : null,
+      details.length ? el('details', { open: entry.status === 'error' }, el('summary', {}, entry.log ? 'OpenSCAD log' : 'Details'), ...details) : null,
       entry.status === 'ok'
-        ? el('div', { className: 'row' },
-          el('a', { href: `${entry.url}?download&name=${encodeURIComponent(entry.name)}`, download: entry.name }, `Download ${entry.name}`),
-          el('code', { className: 'result-meta', title: 'sha256 cache key' }, entry.digest.slice(0, 12)))
+        ? el('a', { className: 'button-link result-download', href: `${entry.url}?download&name=${encodeURIComponent(entry.name)}`, download: entry.name, 'aria-label': `Download ${entry.name}` }, 'Download STL')
         : null,
-      entry.log ? el('details', {}, el('summary', {}, 'OpenSCAD log'), el('pre', {}, entry.log)) : null,
     );
-    li.addEventListener('click', (e) => {
-      if (e.target.closest('a, summary, pre')) {
-        return;
-      }
-      if (entry.geometry) {
-        state.current = entry.path;
-        state.showAll = false;
-        drawResults();
-        drawViewer();
-      }
-    });
-    return li;
   });
   $('results').replaceChildren(...items);
 }
@@ -252,7 +282,10 @@ function drawResults() {
 function modelColor(path) {
   const row = document.querySelector(`tr[data-path="${CSS.escape(path)}"] select`);
   const hex = row?.selectedOptions[0]?.dataset.hex;
-  return hex ? Number.parseInt(hex.slice(1), 16) : 0x4f8cff;
+  const color = hex ? Number.parseInt(hex.slice(1), 16) : 0xd9662e;
+  const luma = 0.2126 * (color >> 16) + 0.7152 * ((color >> 8) & 0xff) + 0.0722 * (color & 0xff);
+  // Black filament would vanish against the dark-mode viewer.
+  return luma < 64 && matchMedia('(prefers-color-scheme: dark)').matches ? 0x6b6e75 : color;
 }
 
 function drawViewer() {
@@ -261,9 +294,11 @@ function drawViewer() {
     return;
   }
   const shown = state.showAll ? ready : ready.filter((e) => e.path === state.current);
+  $('viewer-empty').hidden = true;
   getViewer().show(shown.map((e) => ({ geometry: e.geometry, color: modelColor(e.path) })));
-  $('viewer-label').textContent = state.showAll ? `${ready.length} models` : `${shown[0]?.path ?? ''}${shown[0] ? ` · ${mm(shown[0].dims)}` : ''}`;
-  $('show-all').textContent = state.showAll ? 'Show selected' : 'Show all';
+  $('viewer-label').textContent = `${state.showAll ? `All ${ready.length} models. ` : ''}Drag to orbit; scroll to zoom.`;
+  $('show-all').hidden = ready.length < 2;
+  $('show-all').textContent = state.showAll ? 'Show one' : 'Show all';
 }
 
 // ---------- step 3: Slant 3D ----------
@@ -297,6 +332,10 @@ function filamentSelect(path) {
   return select;
 }
 
+function filamentName(id) {
+  return state.filaments?.find((f) => f.id === id)?.name ?? id;
+}
+
 function swatchFor(select) {
   const swatch = el('span', { className: 'swatch' });
   const update = () => { swatch.style.background = select.selectedOptions[0]?.dataset.hex ?? 'transparent'; };
@@ -319,22 +358,24 @@ async function drawPrint() {
   }
   const tbody = $('order-rows');
   const existing = new Map([...tbody.querySelectorAll('tr')].map((tr) => [tr.dataset.path, tr]));
+  let changed = existing.size !== ok.length;
   const rows = ok.map((entry) => {
     const prev = existing.get(entry.path);
     if (prev && prev.dataset.digest === entry.digest) {
       return prev;
     }
+    changed = true;
     const include = el('input', { type: 'checkbox', checked: true, 'aria-label': `Order ${entry.name}` });
     const select = filamentSelect(entry.path);
     const qty = el('input', { type: 'number', min: 1, max: 100, value: 1, 'aria-label': `Quantity of ${entry.name}` });
     const out = el('span', { className: 'estimate' }, '');
-    const button = el('button', { type: 'button' }, 'Estimate');
+    const button = el('button', { type: 'button', 'aria-label': `Get a price for ${entry.name}` }, 'Get price');
     const tr = el('tr', {},
       el('td', {}, include),
       el('td', {}, entry.name),
-      el('td', {}, swatchFor(select), select),
+      el('td', {}, el('span', { className: 'filament' }, swatchFor(select), select)),
       el('td', {}, qty),
-      el('td', {}, button, ' ', out));
+      el('td', {}, el('span', { className: 'price' }, button, out)));
     tr.dataset.path = entry.path;
     tr.dataset.digest = entry.digest;
     select.addEventListener('change', () => { out.textContent = ''; drawViewer(); });
@@ -343,12 +384,15 @@ async function drawPrint() {
     return tr;
   });
   tbody.replaceChildren(...rows);
+  if (changed) {
+    markQuoteStale();
+  }
   drawViewer();
 }
 
 async function estimate(entry, select, qty, out, button) {
   button.disabled = true;
-  out.textContent = 'Uploading to Slant 3D and pricing…';
+  out.textContent = 'Sending the STL to Slant 3D…';
   try {
     const data = await api('/api/slant/estimate', {
       method: 'POST',
@@ -356,14 +400,16 @@ async function estimate(entry, select, qty, out, button) {
     });
     const e = data.estimate ?? {};
     const m = data.metrics ?? {};
-    const parts = [`${money(e.pricePerUnit)} each`, `${money(e.total)} for ${e.quantity ?? qty.value}`];
+    const parts = [`${money(e.total)} for ${e.quantity ?? qty.value}`];
     if (m.weight != null) {
-      parts.push(`${Number(m.weight).toFixed(0)} g`);
+      parts.push(`${Number(m.weight).toFixed(0)} g each`);
     }
     if (m.supportRequired) {
       parts.push('needs supports');
     }
-    out.replaceChildren(m.imageURL ? el('img', { src: m.imageURL, alt: 'Slant 3D preview' }) : '', parts.join(' · '));
+    out.replaceChildren(
+      m.imageURL ? el('img', { src: m.imageURL, alt: `Slant 3D’s preview of ${entry.name}` }) : '',
+      el('strong', {}, `${money(e.pricePerUnit)} each`), ` · ${parts.join(' · ')}`);
   } catch (err) {
     out.textContent = err.message;
   } finally {
@@ -400,22 +446,43 @@ function orderItems() {
     });
 }
 
+// Any change to the models, filaments, or address makes a quote stale.
+function markQuoteStale() {
+  if (state.order?.status !== 'quoted' || $('order-box').classList.contains('stale')) {
+    return;
+  }
+  $('order-box').classList.add('stale');
+  $('pay-button').disabled = true;
+  setReceiptStatus('Your order changed. Update the quote to pay.');
+}
+
+function setReceiptStatus(text, kind = '') {
+  const s = $('receipt-status');
+  s.textContent = text;
+  s.className = `status ${kind}`;
+}
+
 async function quote(event) {
   event.preventDefault();
   const items = orderItems();
   if (!items.length) {
-    setPrintStatus('Check at least one model to order.', 'error');
+    setPrintStatus('Select at least one model to print.', 'error');
     return;
   }
   const customer = shippingDetails();
   localStorage.setItem('scad-print:ship', JSON.stringify(customer));
   const button = $('quote-button');
   button.disabled = true;
-  setPrintStatus('Drafting the order with Slant 3D (uploads any new STLs first)…');
+  setPrintStatus('Getting a quote from Slant 3D. New models are uploaded first, which takes a little while.');
   try {
     const { order } = await api('/api/slant/orders', { method: 'POST', body: { customer, items } });
     showOrder(order);
-    setPrintStatus('Quote ready. Nothing has been charged yet.', 'ok');
+    setPrintStatus('');
+    setReceiptStatus(state.config.payments ? 'Quote ready. You haven’t been charged.' : 'Paying is turned off on this site.', state.config.payments ? 'ok' : '');
+    button.textContent = 'Update quote';
+    button.classList.remove('primary');
+    $('receipt-heading').focus({ preventScroll: true });
+    $('order-box').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   } catch (err) {
     setPrintStatus(err.message, 'error');
   } finally {
@@ -423,69 +490,125 @@ async function quote(event) {
   }
 }
 
-function showOrder(order) {
+const ORDER_STATES = {
+  quoted: ['Your quote', '', ''],
+  placing: ['Your order', 'Payment received. Placing the order with Slant 3D…', ''],
+  placed: ['Your order', 'Paid and placed. Slant 3D is printing it.', 'ok'],
+  refunded: ['Your order', 'Refunded: Slant 3D couldn’t take the order.', 'error'],
+};
+
+function showOrder(order, { shipping } = {}) {
   state.order = order;
+  $('print-card').hidden = false;
   $('order-box').hidden = false;
-  $('order-id').textContent = order.id;
-  $('order-status').textContent = order.status ?? '';
-  $('order-status').className = `chip ${order.status === 'DRAFT' ? 'pending' : 'ok'}`;
+  $('order-box').classList.remove('stale');
+  const [heading, text, kind] = ORDER_STATES[order.status] ?? ['Your order', `Status: ${order.status}`, ''];
+  $('receipt-heading').textContent = heading;
+  const details = [text, order.error];
+  if (shipping?.arriveBy) {
+    details.push(`Arrives by ${new Date(shipping.arriveBy).toLocaleDateString()}.`);
+  }
+  if (shipping?.tracking?.trackingNumber) {
+    details.push(`Tracking number ${shipping.tracking.trackingNumber}.`);
+  }
+  $('order-state').textContent = details.filter(Boolean).join(' ');
+  $('order-state').className = `order-state ${kind}`;
+
+  $('order-items').replaceChildren(...(order.items ?? []).map((i) => {
+    const dims = [...state.results.values()].find((e) => e.name === i.name)?.dims;
+    return el('li', {},
+      el('span', { className: 'item-name' }, i.name),
+      el('span', { className: 'item-qty' }, `× ${i.quantity}`),
+      el('span', { className: 'item-detail' }, [filamentName(i.filamentId), dims ? mm(dims) : ''].filter(Boolean).join(' · ')));
+  }));
   $('order-printing').textContent = money(order.printingCost);
   $('order-shipping').textContent = money(order.deliveryCost);
-  $('order-total').textContent = money(order.total);
-  const placed = order.status && order.status !== 'DRAFT';
-  $('pay-button').hidden = placed;
-  $('pay-button').disabled = !state.config.ordering;
-  $('pay-button').title = state.config.ordering ? '' : 'Ordering is disabled until the Worker has an ORDER_PASSCODE secret';
-}
+  $('fee-row').hidden = order.serviceFee === null;
+  $('order-fee').textContent = money(order.serviceFee);
+  $('order-total').textContent = money(order.total ?? order.slantTotal);
 
-function passcodeHeaders() {
-  const passcode = $('passcode').value;
-  sessionStorage.setItem('scad-print:passcode', passcode);
-  return { authorization: `Bearer ${passcode}` };
+  const to = order.shipTo ?? {};
+  const cityLine = [to.city, [to.state, to.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  $('order-ship').replaceChildren(...[to.name, to.line1, to.line2, cityLine, to.country, to.email]
+    .filter(Boolean).flatMap((line, i) => (i ? [el('br'), line] : [line])));
+
+  const open = order.status === 'quoted';
+  $('order-ref-label').textContent = open ? 'Quote' : 'Order';
+  $('order-id').textContent = order.id;
+  $('pay-button').hidden = !open;
+  $('pay-hint').hidden = !open;
+  $('pay-button').disabled = !state.config.payments || order.total === null;
+  $('pay-button').textContent = order.total === null ? 'Pay with Stripe' : `Pay ${money(order.total)} with Stripe`;
+  $('order-links').hidden = open;
 }
 
 async function pay() {
   if (!state.order) {
     return;
   }
-  if (!confirm(`Pay ${money(state.order.total)} and place order ${state.order.id} with Slant 3D?`)) { // pasta:ignore js_no_alert — paying spends real money
-    return;
-  }
   $('pay-button').disabled = true;
-  setPrintStatus('Placing the order…');
+  setReceiptStatus('Opening Stripe checkout…');
   try {
-    const { order } = await api(`/api/slant/orders/${state.order.id}/process`, { method: 'POST', headers: passcodeHeaders() });
-    showOrder({ ...state.order, ...order, total: order.total || state.order.total });
-    setPrintStatus(`Order ${order.id} placed: ${order.status}. Slant 3D prints, packs, and ships it.`, 'ok');
+    const { url } = await api(`/api/orders/${state.order.id}/checkout`, { method: 'POST' });
+    const filaments = Object.fromEntries((state.order.items ?? []).map((i) => [i.filamentId, filamentName(i.filamentId)]));
+    sessionStorage.setItem(`scad-print:order:${state.order.id}`, JSON.stringify({ order: state.order, filaments }));
+    location.assign(url);
   } catch (err) {
     $('pay-button').disabled = false;
-    setPrintStatus(err.message, 'error');
+    setReceiptStatus(err.message, 'error');
   }
 }
 
-async function refreshOrder() {
-  if (!state.order) {
+// After Stripe sends the buyer back: show the saved quote, then follow the
+// order until the webhook has placed or refunded it.
+async function resumeCheckout(params) {
+  const id = params.get('order');
+  if (!/^SLANT_[A-Za-z0-9]+$/.test(id ?? '')) {
     return;
   }
-  try {
-    const { order } = await api(`/api/slant/orders/${state.order.id}`, { headers: passcodeHeaders() });
-    showOrder(order);
-    setPrintStatus(order.tracking ? `Tracking: ${JSON.stringify(order.tracking)}` : `Status: ${order.status}`, 'ok');
-  } catch (err) {
-    setPrintStatus(err.message, 'error');
+  document.body.classList.add('returning');
+  $('print-card').hidden = false;
+  const saved = JSON.parse(sessionStorage.getItem(`scad-print:order:${id}`) ?? 'null');
+  state.filaments = Object.entries(saved?.filaments ?? {}).map(([fid, name]) => ({ id: fid, name }));
+  const session = params.get('session');
+  if (!session) {
+    $('print-heading').textContent = 'Payment canceled';
+    if (saved) {
+      showOrder(saved.order);
+      setReceiptStatus('Nothing was charged. Your quote is still open.');
+    } else {
+      setPrintStatus('This quote isn’t available in this tab. Start a new order to get another.');
+    }
+    $('order-links').hidden = false;
+    return;
   }
+  $('print-heading').textContent = 'Thanks for your order';
+  if (saved) {
+    showOrder({ ...saved.order, status: 'placing' });
+  }
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      const body = await api(`/api/orders/${id}?session=${encodeURIComponent(session)}`);
+      showOrder(body.order, body);
+      if (body.order.status === 'placed' || body.order.status === 'refunded') {
+        setReceiptStatus(body.order.status === 'placed' ? 'Keep this page’s link to check on the order later.' : 'Stripe is returning the payment to your card.');
+        return;
+      }
+    } catch (err) {
+      setPrintStatus(err.message, 'error');
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  setReceiptStatus('Still waiting for the payment to go through. Reload this page to check again.');
 }
 
-async function cancelOrder() {
-  if (!state.order || !confirm(`Cancel order ${state.order.id}? A paid order is refunded.`)) { // pasta:ignore js_no_alert — intentional cancel confirmation
-    return;
-  }
+async function copyOrderLink() {
   try {
-    await api(`/api/slant/orders/${state.order.id}`, { method: 'DELETE', headers: passcodeHeaders() });
-    showOrder({ ...state.order, status: 'CANCELED' });
-    setPrintStatus(`Order ${state.order.id} canceled.`, 'ok');
-  } catch (err) {
-    setPrintStatus(err.message, 'error');
+    await navigator.clipboard.writeText(location.href);
+    setReceiptStatus('Copied the link to this order.', 'ok');
+  } catch {
+    setReceiptStatus(`Copy this link to check on the order later: ${location.href}`);
   }
 }
 
@@ -511,11 +634,15 @@ function restoreShipping() {
 
 function init() {
   $('editor').value = SAMPLE;
-  $('passcode').value = sessionStorage.getItem('scad-print:passcode') ?? '';
   restoreShipping();
+  polyfillFocusgroup().catch((err) => console.error('focusgroup polyfill', err));
 
-  for (const tab of document.querySelectorAll('.tab')) {
+  for (const tab of document.querySelectorAll('[role="tab"]')) {
     tab.addEventListener('click', () => setTab(tab.dataset.tab));
+    tab.addEventListener('focus', () => setTab(tab.dataset.tab));
+  }
+  for (const panel of document.querySelectorAll('[role="tabpanel"]')) {
+    panel.addEventListener('beforematch', () => setTab(panel.dataset.panel));
   }
   $('render-editor').addEventListener('click', renderEditor);
   $('editor').addEventListener('keydown', (e) => {
@@ -529,11 +656,17 @@ function init() {
     }
   });
 
+  $('choose-files').addEventListener('click', () => $('file-input').click());
+  $('choose-folder').addEventListener('click', () => $('dir-input').click());
   $('file-input').addEventListener('change', (e) => loadUploads(e.target.files));
   $('dir-input').addEventListener('change', (e) => loadUploads(e.target.files));
   const drop = $('drop');
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
-  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('dragleave', (e) => {
+    if (!drop.contains(e.relatedTarget)) {
+      drop.classList.remove('over');
+    }
+  });
   drop.addEventListener('drop', (e) => {
     e.preventDefault();
     drop.classList.remove('over');
@@ -551,17 +684,23 @@ function init() {
 
   $('ship-form').addEventListener('submit', quote);
   $('pay-button').addEventListener('click', pay);
-  $('refresh-order').addEventListener('click', refreshOrder);
-  $('cancel-order').addEventListener('click', cancelOrder);
-  $('api-link').addEventListener('click', (e) => {
-    e.preventDefault();
-    $('api').hidden = !$('api').hidden;
-  });
+  $('copy-link').addEventListener('click', copyOrderLink);
+  $('order-rows').addEventListener('change', markQuoteStale);
+  $('ship-form').addEventListener('input', markQuoteStale);
+  const country = $('ship-form').elements.country;
+  const stateRequired = () => { $('ship-form').elements.state.required = country.value.trim().toUpperCase() === 'US'; };
+  country.addEventListener('input', stateRequired);
+  stateRequired();
 
   api('/api/config').then((config) => {
     state.config = config;
-    $('meta').textContent = `OpenSCAD ${config.openscad} in a Cloudflare Worker${config.slant ? ' · Slant 3D printing' : ''}`;
-    drawPrint();
+    $('meta').textContent = `OpenSCAD ${config.openscad}`;
+    const params = new URLSearchParams(location.search);
+    if (params.has('order')) {
+      resumeCheckout(params);
+    } else {
+      renderEditor();
+    }
   }).catch(() => {});
 }
 
