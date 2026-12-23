@@ -9,6 +9,10 @@
 //! [`bool`] and [`chance`] toward `false`, and [`pick`] toward the first
 //! item.
 //!
+//! Don't loop until a draw passes a filter. A shrunk run's draws go to
+//! zero, and a replay whose choices have run out draws zero every time, so
+//! such a loop may never end. Use [`pick_where`] or a bounded [`find`].
+//!
 //! Elsewhere, draws come from a pseudo-random generator seeded from the
 //! `UATU_SEED` environment variable, or from a random seed that the crate
 //! prints, so plain `cargo test` runs each test once with random values.
@@ -124,6 +128,37 @@ pub fn pick<T>(items: &[T]) -> &T {
     &items[range(0..items.len())]
 }
 
+/// Draws one of the items in `items` for which `pred` returns true, with
+/// one draw, or returns `None` without drawing when none does. Shrinks
+/// toward the first matching item.
+///
+/// Use it instead of drawing until an item passes a filter. uatu shrinks a
+/// run by lowering its draws toward zero, so a loop that retries until a
+/// draw passes can draw the same failing value forever while shrinking.
+pub fn pick_where<T>(items: &[T], mut pred: impl FnMut(&T) -> bool) -> Option<&T> {
+    let matching: Vec<&T> = items.iter().filter(|item| pred(item)).collect();
+    if matching.is_empty() {
+        return None;
+    }
+    Some(matching[range(0..matching.len())])
+}
+
+/// Calls `draw` up to `tries` times and returns the first value for which
+/// `pred` returns true, or `None` when none does.
+///
+/// Prefer drawing a value that can't fail the filter, or [`pick_where`].
+/// When only a filter will do, `find` bounds the retries: while uatu
+/// shrinks a run, `draw` may keep returning the same value, and an
+/// unbounded loop never ends. Handle `None`, for example by returning
+/// early from the test.
+pub fn find<T>(
+    tries: usize,
+    mut draw: impl FnMut() -> T,
+    mut pred: impl FnMut(&T) -> bool,
+) -> Option<T> {
+    (0..tries).map(|_| draw()).find(|v| pred(v))
+}
+
 /// Draws `n` bytes, one choice each.
 pub fn bytes(n: usize) -> Vec<u8> {
     (0..n).map(|_| host::draw(256) as u8).collect()
@@ -188,6 +223,44 @@ mod tests {
             assert!(s == "a" || s == "b", "pick = {s}");
         }
         assert_eq!(bytes(5).len(), 5);
+    }
+
+    #[test]
+    fn pick_where_draws_only_matching_items() {
+        let items = [1, 2, 3, 4, 5, 6];
+        for _ in 0..1000 {
+            let n = *pick_where(&items, |n| n % 2 == 0).unwrap();
+            assert!(n % 2 == 0, "pick_where(even) = {n}");
+        }
+        assert_eq!(pick_where(&items, |&n| n > 6), None);
+        assert_eq!(pick_where(&items, |&n| n == 4), Some(&4));
+    }
+
+    #[test]
+    fn find_stops_after_its_tries() {
+        let mut calls = 0;
+        let got = find(
+            5,
+            || {
+                calls += 1;
+                0
+            },
+            |&v| v > 0,
+        );
+        assert_eq!((got, calls), (None, 5));
+        let mut n = 0;
+        assert_eq!(
+            find(
+                10,
+                || {
+                    n += 1;
+                    n
+                },
+                |&v| v == 3
+            ),
+            Some(3)
+        );
+        assert_eq!(find(0, || 1, |_| true), None);
     }
 
     #[test]

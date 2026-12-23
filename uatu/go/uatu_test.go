@@ -24,6 +24,32 @@ func TestDrawsStayInRange(t *testing.T) {
 	}
 }
 
+func TestPickWhere(t *testing.T) {
+	items := []int{1, 2, 3, 4, 5, 6}
+	even := func(n int) bool { return n%2 == 0 }
+	for range 1000 {
+		if n, ok := PickWhere(items, even); !ok || n%2 != 0 {
+			t.Fatalf("PickWhere(even) = %d, %v", n, ok)
+		}
+	}
+	if n, ok := PickWhere(items, func(n int) bool { return n > 6 }); ok {
+		t.Errorf("PickWhere(> 6) = %d, true", n)
+	}
+}
+
+func TestFind(t *testing.T) {
+	calls := 0
+	zero := func() int { calls++; return 0 }
+	if _, ok := Find(5, zero, func(v int) bool { return v > 0 }); ok || calls != 5 {
+		t.Errorf("Find over zeros = %v after %d calls, want false after 5", ok, calls)
+	}
+	n := 0
+	count := func() int { n++; return n }
+	if v, ok := Find(10, count, func(v int) bool { return v == 3 }); !ok || v != 3 {
+		t.Errorf("Find(== 3) = %d, %v", v, ok)
+	}
+}
+
 func TestIntRangeFullWidth(t *testing.T) {
 	// The bound wraps to 0, which must not panic or divide by zero.
 	_ = IntRange(-1<<63, 1<<63-1)
