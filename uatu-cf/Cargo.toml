@@ -2,6 +2,7 @@
 name = "uatu-cf"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 description = "Simulated Cloudflare R2, KV, and Durable Object faults for Uatu harnesses"
 publish = false
