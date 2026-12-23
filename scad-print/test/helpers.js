@@ -44,20 +44,32 @@ export function makeZip(entries) {
   return Buffer.concat([...locals, cdir, end]);
 }
 
-// The slice of the R2 bucket binding the Worker uses.
+// The slice of the R2 bucket binding the Worker uses, including conditional
+// writes on etags.
 export class FakeBucket {
   constructor() {
     this.objects = new Map();
+    this.version = 0;
   }
 
-  async put(key, value, { customMetadata = {} } = {}) {
+  meta(o) {
+    return { size: o.bytes.length, customMetadata: o.customMetadata, etag: o.etag, httpEtag: `"${o.etag}"` };
+  }
+
+  async put(key, value, { customMetadata = {}, onlyIf } = {}) {
+    const current = this.objects.get(key);
+    if (onlyIf?.etagMatches !== undefined && current?.etag !== onlyIf.etagMatches) {
+      return null;
+    }
     const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value);
-    this.objects.set(key, { bytes, customMetadata });
+    const o = { bytes, customMetadata, etag: `v${++this.version}` };
+    this.objects.set(key, o);
+    return this.meta(o);
   }
 
   async head(key) {
     const o = this.objects.get(key);
-    return o ? { size: o.bytes.length, customMetadata: o.customMetadata, httpEtag: '"e"' } : null;
+    return o ? this.meta(o) : null;
   }
 
   async get(key) {
@@ -66,9 +78,7 @@ export class FakeBucket {
       return null;
     }
     return {
-      size: o.bytes.length,
-      customMetadata: o.customMetadata,
-      httpEtag: '"e"',
+      ...this.meta(o),
       get body() {
         return new Blob([o.bytes]).stream();
       },

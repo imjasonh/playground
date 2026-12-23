@@ -30,19 +30,32 @@ run_worker_first = ["/api/*", "/stl/*"]
 [limits]
 cpu_ms = 120000
 
-# STLs by digest (stl/<sha256>.stl) and the Slant 3D file id uploaded for
-# each (slant/<sha256>.json).
+# STLs by digest (stl/<sha256>.stl), the Slant 3D file id uploaded for
+# each (slant/<sha256>.json), and quotes and their payments
+# (orders/<SLANT_id>.json).
 [[r2_buckets]]
 binding = "STL"
 bucket_name = "scad-print"
 
+# Estimates, quotes, and checkouts per client address: each can upload to
+# Slant 3D, which allows 100 uploads a day.
+[[ratelimits]]
+name = "RATE_LIMIT"
+namespace_id = "2401"
+simple = { limit = 20, period = 60 }
+
 # Secrets to set with `wrangler secret put`:
-#   SLANT_API_KEY    Slant 3D API key (sl-...), for estimates and orders
-#   ORDER_PASSCODE   passcode the UI must send to pay for and place an order;
-#                    ordering is disabled until it is set
-#   GITHUB_TOKEN     optional; raises the GitHub API rate limit for /api/render
-# Optional vars: SLANT_PLATFORM_ID (defaults to the account's first
-# platform) and SLANT_API_BASE (the end-to-end tests point it at a fake).
+#   SLANT_API_KEY          Slant 3D API key (sl-...), for estimates and orders
+#   STRIPE_SECRET_KEY      Stripe secret key (sk_...); with the webhook secret,
+#                          turns on checkout
+#   STRIPE_WEBHOOK_SECRET  signing secret (whsec_...) of the Stripe webhook
+#                          endpoint for /api/stripe/webhook
+#   GITHUB_TOKEN           optional; raises the GitHub API rate limit for
+#                          /api/render
+# Optional vars: PRICE_MARKUP_PERCENT (added to the Slant 3D cost before
+# Stripe's fee; default 0), SLANT_PLATFORM_ID (defaults to the account's
+# first platform), and SLANT_API_BASE and STRIPE_API_BASE (the end-to-end
+# tests point them at fakes).
 
 [observability]
 enabled = true

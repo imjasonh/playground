@@ -3,7 +3,9 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 
 import { createApp } from '../src/app.js';
+import { signWebhook } from '../src/stripe.js';
 import { createFakeSlant } from './fake-slant.js';
+import { FAKE_WEBHOOK_SECRET, createFakeStripe } from './fake-stripe.js';
 import { FakeBucket, makeZip } from './helpers.js';
 
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
@@ -27,15 +29,48 @@ function fakeRender() {
   return { render, calls };
 }
 
+const PAYMENTS = { SLANT_API_KEY: 'sl-test', STRIPE_SECRET_KEY: 'sk_test_fake', STRIPE_WEBHOOK_SECRET: FAKE_WEBHOOK_SECRET };
+
 function setup({ secrets = {} } = {}) {
   const renderer = fakeRender();
   const slant = createFakeSlant();
-  const handle = createApp({ render: renderer.render, openscadVersion: 'test', fetchFn: slant.fetchFn, slantOptions: { pollMs: 0 } });
+  const stripe = createFakeStripe({ onWebhook: (payload, signature) => webhook(payload, signature) });
+  const fetchFn = (url, init) => (new URL(url).hostname === 'api.stripe.com' ? stripe : slant).fetchFn(url, init);
+  const handle = createApp({ render: renderer.render, openscadVersion: 'test', fetchFn, slantOptions: { pollMs: 0 } });
   const env = { STL: new FakeBucket(), ...secrets };
   const call = (path, init) => handle(new Request(`${BASE}${path}`, init), env);
   const post = (path, body, headers = {}) => call(path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
-  return { call, post, env, renderer, slant };
+  const webhook = (payload, signature) => call('/api/stripe/webhook', { method: 'POST', headers: { 'stripe-signature': signature }, body: payload });
+  return { call, post, webhook, env, renderer, slant, stripe };
 }
+
+const CUSTOMER = {
+  email: 'me@example.com',
+  address: { name: 'Me', line1: '1 Main St', city: 'Brooklyn', state: 'NY', zip: '11201', country: 'us' },
+};
+
+// Renders a part and drafts a Slant 3D order for it.
+async function quote(t) {
+  const src = 'cube(7);';
+  await t.call('/api/stl', { method: 'POST', body: src });
+  const items = [{ digest: sha256(src), name: 'seven.stl', filamentId: 'fil-black', quantity: 1 }];
+  const resp = await t.post('/api/slant/orders', { customer: CUSTOMER, items });
+  assert.equal(resp.status, 201, await resp.clone().text());
+  return (await resp.json()).order;
+}
+
+async function checkout(t) {
+  const resp = await t.call('/api/orders/SLANT_123/checkout', { method: 'POST' });
+  assert.equal(resp.status, 200, await resp.clone().text());
+  const { url } = await resp.json();
+  return url.split('/').at(-1);
+}
+
+async function record(env) {
+  return (await env.STL.get('orders/SLANT_123.json')).json();
+}
+
+const slantProcessCalls = (slant) => slant.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/orders/SLANT_123')).length;
 
 test('POST /api/stl renders once and caches by the sha256 of the source', async () => {
   const { call, renderer, env } = setup();
@@ -119,7 +154,7 @@ test('Slant 3D routes need the API key secret', async () => {
   assert.equal(resp.status, 503);
   assert.match((await resp.json()).error, /SLANT_API_KEY/);
   const config = await (await call('/api/config')).json();
-  assert.deepEqual(config, { openscad: 'test', slant: false, ordering: false });
+  assert.deepEqual(config, { openscad: 'test', slant: false, payments: false });
 });
 
 test('filaments hide out-of-stock colors', async () => {
@@ -153,44 +188,179 @@ test('estimate uploads an STL to Slant 3D once, then prices it', async () => {
   assert.equal(slant.calls.filter((c) => c.url.startsWith('https://s3.example')).length, 1);
 });
 
-test('draft, pay, check, and cancel an order', async () => {
-  const { call, post, slant } = setup({ secrets: { SLANT_API_KEY: 'sl-test', ORDER_PASSCODE: 'hunter2' } });
+test('a quote drafts a Slant 3D order and prices it with Stripe fees', async () => {
+  const t = setup({ secrets: { ...PAYMENTS, PRICE_MARKUP_PERCENT: '10' } });
   const src = 'cube(7);';
-  await call('/api/stl', { method: 'POST', body: src });
-  const customer = {
-    email: 'me@example.com',
-    address: { name: 'Me', line1: '1 Main St', city: 'Brooklyn', state: 'NY', zip: '11201', country: 'us' },
-  };
+  await t.call('/api/stl', { method: 'POST', body: src });
   const items = [{ digest: sha256(src), name: 'seven.stl', filamentId: 'fil-black', quantity: 1 }];
+  assert.equal((await t.post('/api/slant/orders', { customer: { email: 'x' }, items })).status, 400);
 
-  assert.equal((await post('/api/slant/orders', { customer: { email: 'x' }, items })).status, 400);
-  const draft = await post('/api/slant/orders', { customer, items });
-  assert.equal(draft.status, 201);
-  assert.deepEqual((await draft.json()).order, {
-    id: 'SLANT_123', status: 'DRAFT', printingCost: 9, deliveryCost: 5.25, total: 14.25, arriveBy: null, tracking: null,
+  const order = await quote(t);
+  // (14.25 * 1.10 + 0.30) / (1 - 0.029), rounded up to the cent.
+  assert.deepEqual(order, {
+    id: 'SLANT_123', status: 'quoted', items: [{ name: 'seven.stl', quantity: 1, filamentId: 'fil-black' }],
+    printingCost: 9, deliveryCost: 5.25, slantTotal: 14.25, total: 16.46, serviceFee: 2.21, error: null, placedAt: null,
   });
-  const sent = JSON.parse(slant.calls.find((c) => c.method === 'POST' && c.url.endsWith('/orders')).body);
+  const sent = JSON.parse(t.slant.calls.find((c) => c.method === 'POST' && c.url.endsWith('/orders')).body);
   assert.equal(sent.platformId, 'plat-1');
   assert.equal(sent.customer.details.address.country, 'US');
   assert.deepEqual(sent.items, [{ type: 'PRINT', publicFileServiceId: 'file-1', filamentId: 'fil-black', quantity: 1, name: 'seven.stl' }]);
-
-  assert.equal((await call('/api/slant/orders/SLANT_123/process', { method: 'POST' })).status, 401);
-  assert.equal((await call('/api/slant/orders/SLANT_123/process', { method: 'POST', headers: { authorization: 'Bearer nope' } })).status, 401);
-  assert.ok(!slant.calls.some((c) => c.method === 'POST' && c.url.endsWith('/orders/SLANT_123')));
-
-  const auth = { authorization: 'Bearer hunter2' };
-  const paid = await call('/api/slant/orders/SLANT_123/process', { method: 'POST', headers: auth });
-  assert.equal(paid.status, 200);
-  assert.equal((await paid.json()).order.status, 'PAID');
-  assert.equal((await (await call('/api/slant/orders/SLANT_123', { headers: auth })).json()).order.status, 'PAID');
-  assert.deepEqual(await (await call('/api/slant/orders/SLANT_123', { method: 'DELETE', headers: auth })).json(), { canceled: 'SLANT_123' });
+  assert.equal(slantProcessCalls(t.slant), 0);
 });
 
-test('paying is disabled without ORDER_PASSCODE', async () => {
-  const { call } = setup({ secrets: { SLANT_API_KEY: 'sl-test' } });
-  const resp = await call('/api/slant/orders/SLANT_123/process', { method: 'POST', headers: { authorization: 'Bearer ' } });
-  assert.equal(resp.status, 403);
-  assert.match((await resp.json()).error, /ORDER_PASSCODE/);
+test('paying through Stripe Checkout places the Slant 3D order once', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  assert.deepEqual(await (await t.call('/api/config')).json(), { openscad: 'test', slant: true, payments: true });
+  await quote(t);
+  const session = await checkout(t);
+  assert.equal(await checkout(t), session, 'an open checkout is reused');
+  assert.equal(t.stripe.sessions.size, 1);
+
+  const created = new URLSearchParams(t.stripe.calls.find((c) => c.path === '/v1/checkout/sessions').body);
+  assert.equal(created.get('line_items[0][price_data][unit_amount]'), '1499');
+  assert.equal(created.get('customer_email'), 'me@example.com');
+  assert.equal(created.get('metadata[slant_order]'), 'SLANT_123');
+  assert.equal(created.get('success_url'), `${BASE}/?order=SLANT_123&session={CHECKOUT_SESSION_ID}`);
+  assert.equal(t.stripe.calls[0].auth, 'Bearer sk_test_fake');
+
+  assert.equal((await t.call('/api/orders/SLANT_123')).status, 404, 'status needs the checkout session');
+  assert.equal((await t.call('/api/orders/SLANT_123?session=cs_test_99')).status, 404);
+  const before = await (await t.call(`/api/orders/SLANT_123?session=${session}`)).json();
+  assert.equal(before.order.status, 'quoted');
+
+  const { payload, signature } = await t.stripe.pay(session);
+  const resp = await t.webhook(payload, signature);
+  assert.equal(resp.status, 200, await resp.clone().text());
+  assert.equal((await resp.json()).status, 'placed');
+  assert.equal(slantProcessCalls(t.slant), 1);
+
+  const after = await (await t.call(`/api/orders/SLANT_123?session=${session}`)).json();
+  assert.equal(after.order.status, 'placed');
+  assert.equal(after.shipping.status, 'PAID');
+
+  assert.equal((await t.webhook(payload, signature)).status, 200, 'a redelivered event is a no-op');
+  assert.equal(slantProcessCalls(t.slant), 1);
+  assert.equal(t.stripe.refunds.length, 0);
+  assert.equal((await t.call('/api/orders/SLANT_123/checkout', { method: 'POST' })).status, 409);
+});
+
+test('webhooks with bad signatures change nothing', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const { payload } = await t.stripe.pay(session);
+  const forged = await signWebhook(payload, 'whsec_wrong');
+  const stale = await signWebhook(payload, FAKE_WEBHOOK_SECRET, Math.floor(Date.now() / 1000) - 600);
+  for (const signature of [forged, stale, '', 't=1', 'v1=abc']) {
+    const resp = await t.webhook(payload, signature);
+    assert.equal(resp.status, 400, signature);
+  }
+  assert.equal(slantProcessCalls(t.slant), 0);
+  assert.equal((await record(t.env)).status, 'quoted');
+});
+
+test('events other than a paid checkout are ignored', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  const payload = JSON.stringify({ type: 'checkout.session.completed', data: { object: { payment_status: 'unpaid' } } });
+  const resp = await t.webhook(payload, await signWebhook(payload, FAKE_WEBHOOK_SECRET));
+  assert.deepEqual(await resp.json(), { received: true, ignored: 'checkout.session.completed' });
+});
+
+test('a payment is refunded when Slant 3D raised its price', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  t.slant.state.printingCost = '12.00';
+  const { payload, signature } = await t.stripe.pay(session);
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
+  assert.equal(slantProcessCalls(t.slant), 0);
+  assert.deepEqual(t.stripe.refunds.map((r) => [r.payment_intent, r.reason]), [['pi_test_1', 'slant_order_failed']]);
+  const rec = await record(t.env);
+  assert.equal(rec.status, 'refunded');
+  assert.match(rec.error, /price went up from \$14\.25 to \$17\.25/);
+});
+
+test('a payment is refunded when Slant 3D rejects the order', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  t.slant.state.failProcess = true;
+  const { payload, signature } = await t.stripe.pay(session);
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
+  assert.equal(t.stripe.refunds.length, 1);
+  assert.match((await record(t.env)).error, /card declined/);
+  const status = await (await t.call(`/api/orders/SLANT_123?session=${session}`)).json();
+  assert.equal(status.order.status, 'refunded');
+});
+
+test('a payment that does not match the quote is refunded', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const { payload, signature } = await t.stripe.pay(session, { amountTotal: 100 });
+  assert.deepEqual(await (await t.webhook(payload, signature)).json(), { received: true, refunded: true });
+  assert.equal(slantProcessCalls(t.slant), 0);
+  assert.equal((await record(t.env)).status, 'refunded');
+});
+
+test('a second paid checkout for the same quote is refunded', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const first = await checkout(t);
+  t.stripe.sessions.get(first).status = 'expired';
+  const second = await checkout(t);
+  assert.notEqual(first, second);
+
+  for (const session of [first, second]) {
+    const { payload, signature } = await t.stripe.pay(session);
+    assert.equal((await t.webhook(payload, signature)).status, 200);
+  }
+  assert.equal(slantProcessCalls(t.slant), 1);
+  assert.deepEqual(t.stripe.refunds.map((r) => [r.payment_intent, r.reason]), [['pi_test_2', 'duplicate_payment']]);
+  assert.equal((await record(t.env)).paymentIntent, 'pi_test_1');
+});
+
+test('a webhook retried after a crash mid-placement finishes without placing twice', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const { payload, signature } = await t.stripe.pay(session);
+  // The first delivery claimed the order and got Slant 3D to process it,
+  // then died before recording that.
+  const rec = await record(t.env);
+  await t.env.STL.put('orders/SLANT_123.json', JSON.stringify({ ...rec, status: 'placing', paymentIntent: 'pi_test_1', claimedAt: new Date().toISOString() }));
+  t.slant.state.orderStatus = 'PAID';
+
+  assert.equal((await t.webhook(payload, signature)).status, 503, 'a fresh claim makes Stripe retry later');
+  const claimed = await record(t.env);
+  await t.env.STL.put('orders/SLANT_123.json', JSON.stringify({ ...claimed, claimedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString() }));
+
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
+  assert.equal(slantProcessCalls(t.slant), 0);
+  assert.equal(t.stripe.refunds.length, 0);
+});
+
+test('checkout needs the Stripe secrets', async () => {
+  const t = setup({ secrets: { SLANT_API_KEY: 'sl-test' } });
+  const order = await quote(t);
+  assert.equal(order.total, null);
+  const resp = await t.call('/api/orders/SLANT_123/checkout', { method: 'POST' });
+  assert.equal(resp.status, 503);
+  assert.match((await resp.json()).error, /STRIPE_SECRET_KEY/);
+  assert.equal((await t.call('/api/stripe/webhook', { method: 'POST', body: '{}' })).status, 503);
+  assert.equal((await t.call('/api/orders/SLANT_9/checkout', { method: 'POST' })).status, 503);
+});
+
+test('Slant 3D requests are rate limited per address', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  const keys = [];
+  t.env.RATE_LIMIT = { limit: async ({ key }) => ({ success: keys.push(key) < 2 }) };
+  const estimate = () => t.post('/api/slant/estimate', { digest: 'nope' }, { 'cf-connecting-ip': '203.0.113.9' });
+  assert.equal((await estimate()).status, 400);
+  const limited = await estimate();
+  assert.equal(limited.status, 429);
+  assert.match((await limited.json()).error, /too many/);
+  assert.deepEqual(keys, ['203.0.113.9', '203.0.113.9']);
 });
 
 test('unknown API routes are JSON 404s', async () => {

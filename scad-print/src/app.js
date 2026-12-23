@@ -8,18 +8,25 @@
 //   GET  /api/slant/filaments          Slant 3D filaments in stock
 //   POST /api/slant/estimate           upload an STL to Slant 3D and price it
 //   POST /api/slant/orders             draft an order: prints + shipping, no charge
-//   POST /api/slant/orders/<id>/process  pay for and place a drafted order (passcode)
-//   GET  /api/slant/orders/<id>        order status (passcode)
-//   DELETE /api/slant/orders/<id>      cancel and refund (passcode)
+//   POST /api/orders/<id>/checkout     a Stripe Checkout page for a drafted order
+//   GET  /api/orders/<id>?session=<cs> an order's status, for whoever paid for it
+//   POST /api/stripe/webhook           Stripe says a checkout was paid: place the order
 
 import { fetchGitHubProject, parseGitHubInput } from '../public/lib/github.js';
 import { projectFromUploads } from '../public/lib/project.js';
-import { basename, pickTargets, projectDigest, sha256Hex, subsetFor, validateProject } from '../public/lib/scad.js';
+import { basename, pickTargets, projectDigest, subsetFor, validateProject } from '../public/lib/scad.js';
 import { SLANT_API, Slant, SlantError, summarizeOrder } from './slant.js';
+import { STRIPE_API, Stripe, StripeError, chargeFor, verifyWebhook } from './stripe.js';
 
 const MAX_BODY_BYTES = 10 << 20;
 const MAX_LOG_CHARS = 8000;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
+const ORDER_RE = /^SLANT_[A-Za-z0-9]+$/;
+// A checkout that started placing an order and has been silent this long
+// crashed; a retried webhook takes over.
+const STALE_PLACING_MS = 5 * 60 * 1000;
+// Stripe Checkout sessions last at least 30 minutes.
+const CHECKOUT_TTL_S = 45 * 60;
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -191,21 +198,6 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     });
   }
 
-  async function requirePasscode(request, env) {
-    if (!env.ORDER_PASSCODE) {
-      throw new HttpError(403, 'ordering is disabled: set the ORDER_PASSCODE secret on the Worker');
-    }
-    const given = (request.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
-    const [a, b] = await Promise.all([sha256Hex(given), sha256Hex(env.ORDER_PASSCODE)]);
-    let diff = 0;
-    for (let i = 0; i < a.length; i++) {
-      diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    }
-    if (!given || diff !== 0) {
-      throw new HttpError(401, 'wrong order passcode');
-    }
-  }
-
   // The Slant file for an STL, uploading it the first time. Slant allows 100
   // uploads a day per platform, so the file id is remembered in R2.
   async function slantFileId(env, slant, digest, name) {
@@ -300,8 +292,230 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
         name: String(item.name ?? '').slice(0, 100),
       });
     }
-    const order = await slant.draftOrder({ customer, items });
-    return json({ order: summarizeOrder(order) }, 201);
+    const order = summarizeOrder(await slant.draftOrder({ customer, items }));
+    if (!ORDER_RE.test(order.id ?? '')) {
+      throw new SlantError(`Slant 3D returned an order without an id: ${JSON.stringify(order.id)}`);
+    }
+    const slantCents = Math.round(order.total * 100);
+    const record = {
+      id: order.id,
+      status: 'quoted',
+      customer,
+      items: items.map(({ name, quantity, filamentId }) => ({ name, quantity, filamentId })),
+      printingCost: order.printingCost,
+      deliveryCost: order.deliveryCost,
+      slantCents,
+      chargeCents: payments(env) ? chargeFor(slantCents, pricing(env)) : null,
+      sessions: [],
+      createdAt: new Date().toISOString(),
+    };
+    await env.STL.put(orderKey(order.id), JSON.stringify(record), { httpMetadata: { contentType: 'application/json' } });
+    return json({ order: publicOrder(record) }, 201);
+  }
+
+  function payments(env) {
+    return Boolean(env.SLANT_API_KEY && env.STRIPE_SECRET_KEY && env.STRIPE_WEBHOOK_SECRET);
+  }
+
+  function pricing(env) {
+    const markup = Number(env.PRICE_MARKUP_PERCENT ?? 0);
+    return { markupPercent: Number.isFinite(markup) && markup >= 0 ? markup : 0 };
+  }
+
+  function stripeFor(env) {
+    return new Stripe({ secretKey: env.STRIPE_SECRET_KEY, base: env.STRIPE_API_BASE || STRIPE_API, fetchFn });
+  }
+
+  const orderKey = (id) => `orders/${id}.json`;
+
+  // An order record and the etag that a conditional write must match.
+  async function loadOrder(env, id) {
+    if (!ORDER_RE.test(id ?? '')) {
+      return null;
+    }
+    const obj = await env.STL.get(orderKey(id));
+    return obj ? { record: await obj.json(), etag: obj.etag } : null;
+  }
+
+  // Writes `record` only if the stored one still has `etag`. Returns the new
+  // etag, or null when another request changed the record first.
+  async function saveOrder(env, record, etag) {
+    const put = await env.STL.put(orderKey(record.id), JSON.stringify(record), {
+      httpMetadata: { contentType: 'application/json' },
+      onlyIf: { etagMatches: etag },
+    });
+    return put?.etag ?? null;
+  }
+
+  // The parts of an order record its buyer sees.
+  function publicOrder(record) {
+    return {
+      id: record.id,
+      status: record.status,
+      items: record.items,
+      printingCost: record.printingCost,
+      deliveryCost: record.deliveryCost,
+      slantTotal: record.slantCents / 100,
+      total: record.chargeCents === null ? null : record.chargeCents / 100,
+      serviceFee: record.chargeCents === null ? null : (record.chargeCents - record.slantCents) / 100,
+      error: record.error ?? null,
+      placedAt: record.placedAt ?? null,
+    };
+  }
+
+  async function handleCheckout(request, env, id) {
+    if (!payments(env)) {
+      throw new HttpError(503, 'payments are not configured: set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET');
+    }
+    const loaded = await loadOrder(env, id);
+    if (!loaded) {
+      throw new HttpError(404, `no quote ${id}`);
+    }
+    const { record, etag } = loaded;
+    if (record.status !== 'quoted') {
+      throw new HttpError(409, `order ${id} is already ${record.status}`);
+    }
+    if (record.chargeCents === null) {
+      throw new HttpError(409, `quote ${id} predates payments; get a new quote`);
+    }
+    const stripe = stripeFor(env);
+    const last = record.sessions.at(-1);
+    if (last) {
+      const session = await stripe.getCheckoutSession(last);
+      if (session.status === 'open' && session.url) {
+        return json({ url: session.url });
+      }
+    }
+    const origin = new URL(request.url).origin;
+    const names = record.items.map((i) => (i.quantity > 1 ? `${i.quantity} × ${i.name}` : i.name)).join(', ');
+    const session = await stripe.createCheckoutSession({
+      mode: 'payment',
+      customer_email: record.customer.email,
+      client_reference_id: id,
+      expires_at: Math.floor(Date.now() / 1000) + CHECKOUT_TTL_S,
+      line_items: [{
+        quantity: 1,
+        price_data: {
+          currency: 'usd',
+          unit_amount: record.chargeCents,
+          product_data: { name: '3D print from scad-print', description: `${names}, printed and shipped by Slant 3D (order ${id})`.slice(0, 500) },
+        },
+      }],
+      metadata: { slant_order: id },
+      payment_intent_data: { metadata: { slant_order: id } },
+      success_url: `${origin}/?order=${id}&session={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/?order=${id}&canceled=1`,
+    }, `checkout-${id}-${record.sessions.length}`);
+    record.sessions.push(session.id);
+    if (!(await saveOrder(env, record, etag))) {
+      throw new HttpError(409, `order ${id} changed while starting checkout; try again`);
+    }
+    return json({ url: session.url });
+  }
+
+  async function handleOrderStatus(request, env, id) {
+    const session = new URL(request.url).searchParams.get('session') ?? '';
+    const loaded = await loadOrder(env, id);
+    if (!loaded || !session || !loaded.record.sessions.includes(session)) {
+      throw new HttpError(404, `no order ${id} for that checkout`);
+    }
+    const { record } = loaded;
+    const body = { order: publicOrder(record) };
+    if (record.status === 'placed') {
+      try {
+        const live = summarizeOrder(await slantFor(env).getOrder(id));
+        body.shipping = { status: live.status, arriveBy: live.arriveBy, tracking: live.tracking };
+      } catch (err) {
+        console.error(err);
+      }
+    }
+    return json(body);
+  }
+
+  // Places the Slant 3D order for a paid checkout, at most once. Any payment
+  // that doesn't end in a placed order is refunded.
+  async function fulfill(env, session) {
+    const stripe = stripeFor(env);
+    const paymentIntent = session.payment_intent;
+    const id = session.metadata?.slant_order;
+    const loaded = await loadOrder(env, id);
+    if (!loaded) {
+      console.error(`paid checkout ${session.id} for unknown order ${id}; refunding`);
+      await stripe.refund(paymentIntent, 'unknown_order');
+      return json({ received: true, refunded: true });
+    }
+    let { record, etag } = loaded;
+    const mine = record.paymentIntent === paymentIntent;
+    if (record.paymentIntent && !mine) {
+      // A second checkout for the same quote was paid too.
+      await stripe.refund(paymentIntent, 'duplicate_payment');
+      return json({ received: true, refunded: true });
+    }
+    if (mine && record.status !== 'placing') {
+      return json({ received: true });
+    }
+    if (mine && Date.now() - Date.parse(record.claimedAt) < STALE_PLACING_MS) {
+      return json({ error: 'order is being placed; retry later' }, 503);
+    }
+    if (!record.sessions.includes(session.id) || session.amount_total !== record.chargeCents || session.currency !== 'usd') {
+      record = { ...record, status: 'refunded', paymentIntent, error: 'the payment did not match the quote' };
+      await stripe.refund(paymentIntent, 'amount_mismatch');
+      await saveOrder(env, record, etag);
+      return json({ received: true, refunded: true });
+    }
+
+    record = { ...record, status: 'placing', paymentIntent, claimedAt: new Date().toISOString() };
+    etag = await saveOrder(env, record, etag);
+    if (!etag) {
+      return json({ error: 'order changed; retry later' }, 503);
+    }
+
+    const slant = slantFor(env);
+    try {
+      const current = summarizeOrder(await slant.getOrder(id));
+      if (current.status === 'DRAFT') {
+        if (Math.round(current.total * 100) > record.slantCents) {
+          throw new SlantError(`Slant 3D's price went up from $${(record.slantCents / 100).toFixed(2)} to $${current.total.toFixed(2)}`, 409);
+        }
+        await slant.processOrder(id);
+      }
+      record = { ...record, status: 'placed', placedAt: new Date().toISOString() };
+    } catch (err) {
+      console.error(`placing ${id} failed; refunding`, err);
+      await stripe.refund(paymentIntent, 'slant_order_failed');
+      record = { ...record, status: 'refunded', error: `Slant 3D couldn't take the order: ${err.message}` };
+    }
+    if (!(await saveOrder(env, record, etag))) {
+      console.error(`order ${id} changed while it was being placed; left as ${record.status} in the log only`);
+    }
+    return json({ received: true, status: record.status });
+  }
+
+  async function handleWebhook(request, env) {
+    if (!payments(env)) {
+      throw new HttpError(503, 'payments are not configured');
+    }
+    checkLength(request);
+    const event = await verifyWebhook(await request.text(), request.headers.get('stripe-signature'), env.STRIPE_WEBHOOK_SECRET);
+    const session = event.data?.object;
+    const paid = (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded')
+      && session?.payment_status === 'paid';
+    if (!paid) {
+      return json({ received: true, ignored: event.type });
+    }
+    return fulfill(env, session);
+  }
+
+  // Estimates and quotes upload to Slant 3D, which allows 100 uploads a day.
+  async function rateLimit(request, env) {
+    if (!env.RATE_LIMIT) {
+      return;
+    }
+    const key = request.headers.get('cf-connecting-ip') ?? 'unknown';
+    const { success } = await env.RATE_LIMIT.limit({ key });
+    if (!success) {
+      throw new HttpError(429, 'too many Slant 3D requests from your address; wait a minute');
+    }
   }
 
   async function route(request, env) {
@@ -313,7 +527,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       return json({
         openscad: openscadVersion,
         slant: Boolean(env.SLANT_API_KEY),
-        ordering: Boolean(env.SLANT_API_KEY && env.ORDER_PASSCODE),
+        payments: payments(env),
       });
     }
     if (pathname === '/api/stl' && method === 'POST') {
@@ -330,25 +544,23 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       return json({ filaments: await slantFor(env).filaments() }, 200, { 'cache-control': 'public, max-age=300' });
     }
     if (pathname === '/api/slant/estimate' && method === 'POST') {
+      await rateLimit(request, env);
       return handleEstimate(request, env);
     }
     if (pathname === '/api/slant/orders' && method === 'POST') {
+      await rateLimit(request, env);
       return handleDraft(request, env);
     }
-    const order = pathname.match(/^\/api\/slant\/orders\/(SLANT_[A-Za-z0-9]+)(\/process)?$/);
-    if (order) {
-      await requirePasscode(request, env);
-      const slant = slantFor(env);
-      if (order[2] && method === 'POST') {
-        return json({ order: summarizeOrder(await slant.processOrder(order[1])) });
-      }
-      if (!order[2] && method === 'GET') {
-        return json({ order: summarizeOrder(await slant.getOrder(order[1])) });
-      }
-      if (!order[2] && method === 'DELETE') {
-        await slant.cancelOrder(order[1]);
-        return json({ canceled: order[1] });
-      }
+    const order = pathname.match(/^\/api\/orders\/(SLANT_[A-Za-z0-9]+)(\/checkout)?$/);
+    if (order && order[2] && method === 'POST') {
+      await rateLimit(request, env);
+      return handleCheckout(request, env, order[1]);
+    }
+    if (order && !order[2] && method === 'GET') {
+      return handleOrderStatus(request, env, order[1]);
+    }
+    if (pathname === '/api/stripe/webhook' && method === 'POST') {
+      return handleWebhook(request, env);
     }
     if (pathname.startsWith('/api/') || pathname.startsWith('/stl/')) {
       throw new HttpError(404, `no route for ${method} ${pathname}`);
@@ -360,7 +572,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     try {
       return await route(request, env);
     } catch (err) {
-      const status = err instanceof HttpError || err instanceof SlantError ? err.status : 400;
+      const status = err instanceof HttpError || err instanceof SlantError || err instanceof StripeError ? err.status : 400;
       if (!(err instanceof HttpError)) {
         console.error(err);
       }

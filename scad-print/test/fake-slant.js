@@ -1,17 +1,19 @@
 // Slant 3D v2 as far as the Worker uses it, as a fetch function. The unit
-// tests call it directly; e2e/fake-slant-server.js serves it over HTTP for
+// tests call it directly; e2e/fake-services.js serves it over HTTP for
 // `wrangler dev`.
 
 export const FAKE_ORDER = 'SLANT_123';
 
 // `uploadOrigin` is where the presigned upload URL points; `analysisPolls`
 // is how many GET /files/{id} calls see no metrics before analysis is done.
+// Tests change `state.printingCost` to move the price of the draft and set
+// `state.failProcess` to make placing it fail.
 export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisPolls = 1 } = {}) {
   const calls = [];
   const files = new Map();
-  let orderStatus = null;
+  const state = { orderStatus: null, printingCost: '9.00', failProcess: false };
   const ok = (data, status = 200) => Response.json({ success: true, message: 'ok', data }, { status });
-  const order = () => ({ publicId: FAKE_ORDER, status: orderStatus, printingCost: '9.00', deliveryCost: '5.25' });
+  const order = () => ({ publicId: FAKE_ORDER, status: state.orderStatus, printingCost: state.printingCost, deliveryCost: '5.25' });
 
   const fetchFn = async (url, init = {}) => {
     const method = init.method ?? 'GET';
@@ -58,19 +60,22 @@ export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisP
       case 'POST /files/confirm-upload':
         return ok({ publicFileServiceId: json.filePlaceholder.publicFileServiceId, metrics: {} });
       case 'POST /orders':
-        orderStatus = 'DRAFT';
+        state.orderStatus = 'DRAFT';
         return ok({ order: order() }, 201);
       case `POST /orders/${FAKE_ORDER}`:
-        orderStatus = 'PAID';
+        if (state.failProcess) {
+          return Response.json({ success: false, message: 'card declined' }, { status: 402 });
+        }
+        if (state.orderStatus !== 'DRAFT') {
+          return Response.json({ success: false, message: `order is ${state.orderStatus}` }, { status: 409 });
+        }
+        state.orderStatus = 'PAID';
         return ok({ order: order() });
       case `GET /orders/${FAKE_ORDER}`:
         return ok({ order: order() });
-      case `DELETE /orders/${FAKE_ORDER}`:
-        orderStatus = 'CANCELLED';
-        return ok(null);
       default:
         return Response.json({ success: false, message: `unexpected ${method} ${path}` }, { status: 404 });
     }
   };
-  return { fetchFn, calls };
+  return { fetchFn, calls, state };
 }

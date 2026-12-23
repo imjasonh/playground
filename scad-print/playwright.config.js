@@ -1,6 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
 
-const SLANT_PORT = 4598;
+const FAKES_PORT = 4598;
 const WORKER_PORT = 8788;
 
 export default defineConfig({
@@ -18,17 +18,19 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: `node e2e/fake-slant-server.js ${SLANT_PORT}`,
-      url: `http://127.0.0.1:${SLANT_PORT}/v2/api/platforms`,
+      command: `node e2e/fake-services.js ${FAKES_PORT} http://127.0.0.1:${WORKER_PORT}`,
+      url: `http://127.0.0.1:${FAKES_PORT}/v2/api/platforms`,
       reuseExistingServer: false,
     },
     {
-      // A fresh local R2 store each run, and Slant 3D pointed at the fake.
+      // A fresh local R2 store each run, and Slant 3D and Stripe pointed at
+      // the fakes.
       command: [
         'rm -rf .wrangler/e2e-state &&',
         `npx wrangler dev --port ${WORKER_PORT} --ip 127.0.0.1 --persist-to .wrangler/e2e-state`,
-        `--var SLANT_API_BASE:http://127.0.0.1:${SLANT_PORT}/v2/api`,
-        '--var SLANT_API_KEY:sl-e2e --var ORDER_PASSCODE:e2e-passcode',
+        `--var SLANT_API_BASE:http://127.0.0.1:${FAKES_PORT}/v2/api --var SLANT_API_KEY:sl-e2e`,
+        `--var STRIPE_API_BASE:http://127.0.0.1:${FAKES_PORT}/v1 --var STRIPE_SECRET_KEY:sk_test_e2e`,
+        '--var STRIPE_WEBHOOK_SECRET:whsec_fake',
       ].join(' '),
       url: `http://127.0.0.1:${WORKER_PORT}/api/config`,
       reuseExistingServer: false,

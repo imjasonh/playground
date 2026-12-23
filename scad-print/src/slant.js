@@ -133,10 +133,6 @@ export class Slant {
     const data = await this.request('GET', `/orders/${encodeURIComponent(orderId)}`);
     return data?.order ?? data;
   }
-
-  async cancelOrder(orderId) {
-    return this.request('DELETE', `/orders/${encodeURIComponent(orderId)}`);
-  }
 }
 
 // The fields of a Slant order the UI shows.
