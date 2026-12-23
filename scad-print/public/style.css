@@ -138,9 +138,6 @@ button:disabled { opacity: 0.55; cursor: progress; }
   gap: var(--gap);
   align-items: start;
 }
-@media (width < 900px) {
-  .workspace { grid-template-columns: minmax(0, 1fr); }
-}
 
 .pane {
   background: var(--surface);
@@ -258,9 +255,6 @@ textarea {
   text-align: center;
   color: var(--muted);
 }
-@media (width < 900px) {
-  .viewer { height: 18rem; }
-}
 .viewer-caption { min-height: 1.5em; margin-top: 0.5rem; color: var(--muted); font-size: 0.875rem; font-family: var(--mono); }
 
 .results { list-style: none; margin: 0.75rem 0 0; padding: 0; border-top: 1px solid var(--rule); }
@@ -362,9 +356,6 @@ textarea {
   align-items: start;
   margin-top: 1.5rem;
 }
-@media (width < 900px) {
-  .checkout { grid-template-columns: minmax(0, 1fr); }
-}
 .ship-form { max-width: 44rem; }
 
 .receipt {
@@ -374,9 +365,6 @@ textarea {
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
   padding: 1.25rem;
-}
-@media (width < 900px) {
-  .receipt { position: static; }
 }
 .receipt h3:focus { outline: none; }
 .receipt.stale :is(.receipt-items, .totals, .ship-to) { opacity: 0.55; }
@@ -441,6 +429,9 @@ footer p { max-width: 75ch; }
 }
 
 @media (width < 900px) {
+  .workspace, .checkout { grid-template-columns: minmax(0, 1fr); }
+  .viewer { height: 18rem; }
+  .receipt { position: static; }
   #render-editor { flex: 1 1 100%; }
 }
 @media (pointer: coarse) {
