@@ -83,7 +83,7 @@ playground/
 ├── patches/               # generate and play Patches rectangle-partition puzzles (JS + Node tests)
 ├── population-rays/       # directional 5° population-slice map (JS + Node tests)
 ├── posts/                 # human-authored blog posts (posts/<stub>.md; built to /posts/)
-├── scad-print/            # JS Cloudflare Worker: OpenSCAD → STL in R2, Slant 3D print orders (not a Pages app)
+├── scad-print/            # JS Cloudflare Worker: OpenSCAD → STL in R2, Slant 3D print orders paid through Stripe (not a Pages app)
 ├── sshapp/                # GKE Autopilot Wish SSH apps (Go + Terraform + ko_build)
 ├── stream-boids/          # Go: boids streamed to YouTube Live from a Spot VM (apko + ko + Terraform)
 ├── sumbreak/              # generate and play Sumbreak number-merge puzzles (JS + Node tests)

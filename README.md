@@ -176,7 +176,8 @@ them:
   Worker, plus a native CLI for spot-checking).
 - **[`scad-print/`](scad-print/)** — paste, upload, or point at OpenSCAD on
   GitHub; a Cloudflare Worker renders it to STL (cached in R2 by digest),
-  previews it, and orders a print from Slant 3D. Deployed as Worker
+  previews it, and orders a print from Slant 3D, paid for through Stripe
+  Checkout. Deployed as Worker
   `scad-print`.
 - **[`life-scad/`](life-scad/)** — OpenSCAD Game of Life sculpture (Z = time)
   plus an offline reverse-history searcher for shallow roof targets.

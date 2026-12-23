@@ -15,22 +15,24 @@ Deployed at <https://scad-print.imjasonh.workers.dev>.
    in a 3D viewer, one at a time or all together.
 3. **Download** the STLs.
 4. **Print** — choose a filament and quantity per model, get a price from
-   Slant 3D, enter a shipping address for a quote, then pay to place the
-   order. Slant 3D prints, packs, and ships it.
+   Slant 3D, and enter a shipping address for a quote. Pay on Stripe's
+   checkout page; once the payment goes through, the Worker places the order
+   and Slant 3D prints, packs, and ships it.
 
 ## API
 
 | Route | |
 |-------|---|
-| `POST /api/stl[?name=]` | Body is one `.scad` file. Returns the binary STL, with `x-scad-digest` and `x-cache: HIT` or `MISS`. 422 with the OpenSCAD log when it doesn't render. |
-| `POST /api/render` | A project: JSON `{files: {path: source}, main?, targets?}`, JSON `{github: "owner/repo", ref?, path?}`, an `application/zip` body, multipart files, or plain text. Renders each target and returns `{results: [{path, status, digest, url, cached, log, ...}]}`. Status is `ok`, `empty` (a library with no top-level geometry), or `error`. |
+| `POST /api/stl[?name=]` | Body is one `.scad` file. Returns the binary STL, with `x-scad-digest`, `x-cache: HIT` or `MISS`, and `x-scad-warnings`, the number of missing parts. 422 with the OpenSCAD log when it doesn't render. |
+| `POST /api/render` | A project: JSON `{files: {path: source}, main?, targets?}`, JSON `{github: "owner/repo", ref?, path?}`, an `application/zip` body, multipart files, or plain text. Renders up to 20 targets and returns `{results: [{path, status, digest, url, cached, log, warnings, ...}]}`. Status is `ok`, `empty` (a library with no top-level geometry), or `error`. |
 | `GET /stl/<digest>.stl[?download&name=]` | A rendered STL. |
-| `GET /api/config` | OpenSCAD version, and whether Slant 3D and ordering are configured. |
+| `GET /api/config` | OpenSCAD version, and whether Slant 3D and payments are configured. |
 | `GET /api/slant/filaments` | Filaments in stock. |
 | `POST /api/slant/estimate` | `{digest, name, filamentId, quantity}`: uploads the STL to Slant 3D once (remembered in R2) and prices it. |
-| `POST /api/slant/orders` | `{customer: {email, address}, items: [{digest, name, filamentId, quantity}]}`: drafts an order with printing and shipping costs. Nothing is charged. |
-| `POST /api/slant/orders/<id>/process` | Pays for and places a drafted order. Needs `Authorization: Bearer <ORDER_PASSCODE>`. |
-| `GET`, `DELETE /api/slant/orders/<id>` | Order status, or cancel. Same passcode. |
+| `POST /api/slant/orders` | `{customer: {email, address}, items: [{digest, name, filamentId, quantity}]}`: drafts a Slant 3D order and returns the quote and a `token`. Nothing is charged. |
+| `POST /api/orders/<id>/checkout` | `{token}`: returns the `url` of a Stripe Checkout page for the quote. |
+| `GET /api/orders/<id>?session=<id>` | The order's status, for whoever paid through that checkout session. |
+| `POST /api/stripe/webhook` | Stripe's webhook. A paid checkout places the Slant 3D order. |
 
 ```sh
 curl --data-binary @model.scad https://scad-print.imjasonh.workers.dev/api/stl -o model.stl
@@ -41,9 +43,9 @@ curl -H 'content-type: application/json' -d '{"github":"imjasonh/playground","pa
 ### Cache key
 
 A file with no `include` or `use` is keyed by the sha256 of its text, so
-`sha256sum model.scad` names its STL. A file with dependencies is keyed by
-the sha256 of a manifest listing the sha256 and path of every file it pulls
-in. The key doesn't include the OpenSCAD version; after an upgrade, old STLs
+`sha256sum model.scad` names its STL. Any other file is keyed by the sha256
+of a manifest of its path and the sha256 and path of every file it may pull
+in, because what an include finds depends on where the file is. The key doesn't include the OpenSCAD version; after an upgrade, old STLs
 are served from the cache until the bucket is cleared.
 
 ## Setup
@@ -55,24 +57,54 @@ Rendering needs the **Workers Paid plan**: OpenSCAD needs seconds of CPU, and
 Secrets, set with `wrangler secret put <NAME>`:
 
 - `SLANT_API_KEY` — a Slant 3D API key. Without it the print step is hidden.
-- `ORDER_PASSCODE` — anyone who knows it can pay for orders; see below.
-  Without it, quotes work and paying is disabled.
+- `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` — turn on paying; see
+  [Payments](#payments). Without them, quotes work and paying is disabled.
 - `GITHUB_TOKEN` (optional) — raises the GitHub API rate limit for
-  `/api/render` with `github`. The browser UI fetches from GitHub itself.
+  `/api/render` with `github`. Use a token that can't read private
+  repositories: anyone can ask the Worker to fetch with it. The browser UI
+  fetches from GitHub itself.
 
-Vars: `SLANT_PLATFORM_ID` picks a Slant 3D platform (the first enabled one
-otherwise), and `SLANT_API_BASE` points the Worker at another Slant 3D API,
-which the end-to-end tests use for a fake.
+Vars:
+
+- `PRICE_MARKUP_PERCENT` — added to Slant 3D's price before Stripe's fee.
+  Defaults to 0.
+- `SLANT_PLATFORM_ID` — the Slant 3D platform; the first enabled one
+  otherwise.
+- `SLANT_API_BASE` and `STRIPE_API_BASE` — other API hosts, which the
+  end-to-end tests use for fakes.
 
 The R2 bucket `scad-print` is created on the first deploy.
 
-### Paying
+### Payments
 
-Slant 3D's API has no checkout for a shopper's own card: processing an order
-charges the payment method on the Slant 3D account that owns the API key.
-So paying here spends that account's money, and it needs `ORDER_PASSCODE`.
-Share the passcode only with people you'll pay for. A draft order costs
-nothing and can be left alone.
+Slant 3D charges the payment method on the account that owns
+`SLANT_API_KEY` when an order is placed, so buyers pay scad-print through
+[Stripe Checkout](https://docs.stripe.com/payments/checkout) first:
+
+1. A quote drafts a Slant 3D order and prices it: Slant 3D's printing and
+   shipping, plus `PRICE_MARKUP_PERCENT`, plus Stripe's 2.9% + 30¢ card fee,
+   shown as a service fee.
+2. **Pay** opens a Checkout page for that amount.
+3. When Stripe reports the payment, the webhook checks it against the quote
+   and places the Slant 3D order. If Slant 3D's price went up, or Slant 3D
+   refuses or cancels the order, the payment is refunded. While Slant 3D
+   doesn't answer, the webhook asks Stripe to retry, and refunds after a day.
+
+To set it up:
+
+1. In the Stripe dashboard, add a webhook endpoint for
+   `https://scad-print.imjasonh.workers.dev/api/stripe/webhook` with the
+   events `checkout.session.completed` and
+   `checkout.session.async_payment_succeeded`.
+2. `wrangler secret put STRIPE_SECRET_KEY` with a secret or restricted key
+   that can write Checkout Sessions and Refunds.
+3. `wrangler secret put STRIPE_WEBHOOK_SECRET` with the endpoint's signing
+   secret (`whsec_...`).
+4. Keep a payment method on the Slant 3D account: Slant 3D charges it for
+   each order.
+
+Stripe Tax isn't turned on, so no sales tax is collected. Checkout events
+for other products on the same Stripe account are ignored.
 
 ## Limitations
 
@@ -81,6 +113,9 @@ nothing and can be left alone.
   project to use it.
 - Fonts: Liberation Sans, in regular, bold, italic, and bold italic.
 - A render is one Worker request, within 128 MB of memory and the CPU limit.
+  Renders run one at a time per isolate.
+- Each address can make 30 render requests and 20 Slant 3D requests
+  (estimates, quotes, and checkouts) a minute.
 - Slant 3D's build volume is 220 mm a side; the UI flags larger models.
 - Slant 3D accepts 100 uploads a day per platform. Each distinct STL uploads
   once.
@@ -90,7 +125,7 @@ nothing and can be left alone.
 ```sh
 npm install
 npm test            # fetch OpenSCAD, unit tests, wrangler deploy --dry-run
-npm run test:e2e    # Playwright against wrangler dev and a fake Slant 3D
+npm run test:e2e    # Playwright against wrangler dev and fake Slant 3D and Stripe
 npm run dev         # wrangler dev on http://localhost:8787
 ```
 
