@@ -22,9 +22,12 @@ need it.
 
 ## Test
 
+Like `uatu`, uatu-cf builds with Rust 1.88 or later and pins no toolchain.
+
 ```bash
 cd uatu-cf
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo +1.88 check --locked --all-targets
 ```

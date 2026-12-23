@@ -317,9 +317,16 @@ and a shared virtual TCP/Unix socket switchboard (`src/net.rs`):
 
 ## Test
 
+uatu builds with Rust 1.88 or later (`rust-version` in `Cargo.toml`). It
+doesn't pin a toolchain, so it builds with whatever toolchain the project
+that uses it has. CI lints and tests it with the newest stable release and
+checks that it still builds with 1.88. `.cargo/config.toml` makes
+`cargo update` keep dependencies that build with 1.88.
+
 ```bash
 cd uatu
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo +1.88 check --locked --all-targets
 ```
