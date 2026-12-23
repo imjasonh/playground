@@ -56,11 +56,16 @@ async function quote(t) {
   const items = [{ digest: sha256(src), name: 'seven.stl', filamentId: 'fil-black', quantity: 1 }];
   const resp = await t.post('/api/slant/orders', { customer: CUSTOMER, items });
   assert.equal(resp.status, 201, await resp.clone().text());
-  return (await resp.json()).order;
+  const body = await resp.json();
+  assert.match(body.token, /^[0-9a-f]{32}$/);
+  t.token = body.token;
+  return body.order;
 }
 
+const startCheckout = (t, token = t.token) => t.post('/api/orders/SLANT_123/checkout', { token });
+
 async function checkout(t) {
-  const resp = await t.call('/api/orders/SLANT_123/checkout', { method: 'POST' });
+  const resp = await startCheckout(t);
   assert.equal(resp.status, 200, await resp.clone().text());
   const { url } = await resp.json();
   return url.split('/').at(-1);
@@ -261,7 +266,45 @@ test('paying through Stripe Checkout places the Slant 3D order once', async () =
   assert.equal((await t.webhook(payload, signature)).status, 200, 'a redelivered event is a no-op');
   assert.equal(slantProcessCalls(t.slant), 1);
   assert.equal(t.stripe.refunds.length, 0);
-  assert.equal((await t.call('/api/orders/SLANT_123/checkout', { method: 'POST' })).status, 409);
+  assert.equal((await startCheckout(t)).status, 409);
+});
+
+test('only the tab that asked for a quote can pay for it', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  for (const token of [null, '', 'nope', t.token.replace(/.$/, (c) => (c === '0' ? '1' : '0'))]) {
+    assert.equal((await startCheckout(t, token)).status, 404, String(token));
+  }
+  assert.equal(t.stripe.sessions.size, 0);
+});
+
+test('a paid checkout waiting on its webhook is not offered again', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  t.stripe.sessions.get(session).status = 'complete';
+  const resp = await startCheckout(t);
+  assert.equal(resp.status, 409);
+  assert.match((await resp.json()).error, /is paid/);
+  assert.equal(t.stripe.sessions.size, 1);
+});
+
+test('a checkout retried after a failed save gets the same Stripe session', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const put = t.env.STL.put.bind(t.env.STL);
+  let fail = true;
+  t.env.STL.put = async (key, value, options) => {
+    if (fail && key === 'orders/SLANT_123.json' && JSON.parse(value).sessions.length) {
+      fail = false;
+      return null;
+    }
+    return put(key, value, options);
+  };
+  assert.equal((await startCheckout(t)).status, 409);
+  const session = await checkout(t);
+  assert.equal(t.stripe.sessions.size, 1);
+  assert.deepEqual((await record(t.env)).sessions, [session]);
 });
 
 test('webhooks with bad signatures change nothing', async () => {
@@ -304,7 +347,7 @@ test('a payment is refunded when Slant 3D rejects the order', async () => {
   const t = setup({ secrets: PAYMENTS });
   await quote(t);
   const session = await checkout(t);
-  t.slant.state.failProcess = true;
+  t.slant.state.failProcess = 'declined';
   const { payload, signature } = await t.stripe.pay(session);
   assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
   assert.equal(t.stripe.refunds.length, 1);
@@ -318,9 +361,105 @@ test('a payment that does not match the quote is refunded', async () => {
   await quote(t);
   const session = await checkout(t);
   const { payload, signature } = await t.stripe.pay(session, { amountTotal: 100 });
-  assert.deepEqual(await (await t.webhook(payload, signature)).json(), { received: true, refunded: true });
+  assert.deepEqual(await (await t.webhook(payload, signature)).json(), { received: true, status: 'refunded' });
   assert.equal(slantProcessCalls(t.slant), 0);
   assert.equal((await record(t.env)).status, 'refunded');
+});
+
+test('an order Slant 3D placed but whose answer was lost is not refunded', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  t.slant.state.failProcess = 'lost';
+  const { payload, signature } = await t.stripe.pay(session);
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
+  assert.equal(t.stripe.refunds.length, 0);
+});
+
+test('while Slant 3D is down a paid order waits for Stripe to retry', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const { payload, signature } = await t.stripe.pay(session);
+  for (const failure of [() => { t.slant.state.down = true; }, () => { t.slant.state.failProcess = 'down'; }]) {
+    failure();
+    assert.equal((await t.webhook(payload, signature)).status, 503);
+    assert.equal((await record(t.env)).status, 'placing');
+    t.slant.state.down = false;
+    t.slant.state.failProcess = null;
+  }
+  assert.equal(t.stripe.refunds.length, 0);
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
+  assert.equal(slantProcessCalls(t.slant), 2);
+
+  // After a day of that, the buyer gets the money back.
+  const t2 = setup({ secrets: PAYMENTS });
+  await quote(t2);
+  const again = await t2.stripe.pay(await checkout(t2));
+  t2.slant.state.down = true;
+  assert.equal((await t2.webhook(again.payload, again.signature)).status, 503);
+  const rec = await record(t2.env);
+  await t2.env.STL.put('orders/SLANT_123.json', JSON.stringify({ ...rec, firstClaimedAt: new Date(Date.now() - 25 * 3600 * 1000).toISOString() }));
+  assert.equal((await (await t2.webhook(again.payload, again.signature)).json()).status, 'refunded');
+  assert.match((await record(t2.env)).error, /didn't take the order/);
+});
+
+test('a payment for an order Slant 3D cancelled is refunded', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  t.slant.state.orders.set('SLANT_123', 'CANCELLED');
+  const { payload, signature } = await t.stripe.pay(session);
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
+  assert.match((await record(t.env)).error, /cancelled/);
+});
+
+test('a refund interrupted by a crash is finished, and the order never placed', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const { payload, signature } = await t.stripe.pay(session);
+  const rec = await record(t.env);
+  await t.env.STL.put('orders/SLANT_123.json', JSON.stringify({ ...rec, status: 'refunding', paymentIntent: 'pi_test_1', refundReason: 'slant_order_failed' }));
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
+  assert.equal(slantProcessCalls(t.slant), 0);
+  assert.equal(t.stripe.refunds.length, 1);
+});
+
+test('payments that are not for a known scad-print order are left alone', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  for (const metadata of [{}, { slant_order: 'SLANT_999' }]) {
+    const payload = JSON.stringify({
+      type: 'checkout.session.completed',
+      data: { object: { id: 'cs_other', payment_status: 'paid', payment_intent: 'pi_other', amount_total: 500, currency: 'usd', metadata } },
+    });
+    const resp = await t.webhook(payload, await signWebhook(payload, FAKE_WEBHOOK_SECRET));
+    assert.equal(resp.status, 200);
+    assert.ok((await resp.json()).ignored);
+  }
+  assert.equal(t.stripe.refunds.length, 0);
+});
+
+test('a Slant 3D order without usable costs is never quoted', async () => {
+  for (const printingCost of ['', '$9.00', '0', '-1']) {
+    const t = setup({ secrets: PAYMENTS });
+    t.slant.state.printingCost = printingCost;
+    const src = 'cube(7);';
+    await t.call('/api/stl', { method: 'POST', body: src });
+    const items = [{ digest: sha256(src), name: 'seven.stl', filamentId: 'fil-black', quantity: 1 }];
+    const resp = await t.post('/api/slant/orders', { customer: CUSTOMER, items });
+    assert.equal(resp.status, 502, printingCost);
+    assert.equal(t.env.STL.objects.has('orders/SLANT_123.json'), false);
+  }
+});
+
+test('a bad quantity is refused before anything is uploaded', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  const src = 'cube(7);';
+  await t.call('/api/stl', { method: 'POST', body: src });
+  const items = [{ digest: sha256(src), name: 'a.stl', filamentId: 'fil-black', quantity: 1 }, { digest: sha256(src), name: 'b.stl', filamentId: 'fil-black', quantity: 0 }];
+  assert.equal((await t.post('/api/slant/orders', { customer: CUSTOMER, items })).status, 400);
+  assert.equal(t.slant.calls.length, 0);
 });
 
 test('a second paid checkout for the same quote is refunded', async () => {
@@ -364,7 +503,7 @@ test('checkout needs the Stripe secrets', async () => {
   const t = setup({ secrets: { SLANT_API_KEY: 'sl-test' } });
   const order = await quote(t);
   assert.equal(order.total, null);
-  const resp = await t.call('/api/orders/SLANT_123/checkout', { method: 'POST' });
+  const resp = await startCheckout(t);
   assert.equal(resp.status, 503);
   assert.match((await resp.json()).error, /STRIPE_SECRET_KEY/);
   assert.equal((await t.call('/api/stripe/webhook', { method: 'POST', body: '{}' })).status, 503);

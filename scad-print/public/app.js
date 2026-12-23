@@ -43,6 +43,8 @@ const state = {
   config: { slant: false, payments: false },
   filaments: null,
   order: null,
+  // Proves to the Worker that this tab asked for the quote.
+  orderToken: null,
 };
 
 let viewer = null;
@@ -475,7 +477,8 @@ async function quote(event) {
   button.disabled = true;
   setPrintStatus('Getting a quote from Slant 3D. New models are uploaded first, which takes a little while.');
   try {
-    const { order } = await api('/api/slant/orders', { method: 'POST', body: { customer, items } });
+    const { order, token } = await api('/api/slant/orders', { method: 'POST', body: { customer, items } });
+    state.orderToken = token;
     showOrder(order);
     setPrintStatus('');
     setReceiptStatus(state.config.payments ? 'Quote ready. You haven’t been charged.' : 'Paying is turned off on this site.', state.config.payments ? 'ok' : '');
@@ -549,9 +552,9 @@ async function pay() {
   $('pay-button').disabled = true;
   setReceiptStatus('Opening Stripe checkout…');
   try {
-    const { url } = await api(`/api/orders/${state.order.id}/checkout`, { method: 'POST' });
+    const { url } = await api(`/api/orders/${state.order.id}/checkout`, { method: 'POST', body: { token: state.orderToken } });
     const filaments = Object.fromEntries((state.order.items ?? []).map((i) => [i.filamentId, filamentName(i.filamentId)]));
-    sessionStorage.setItem(`scad-print:order:${state.order.id}`, JSON.stringify({ order: state.order, filaments }));
+    sessionStorage.setItem(`scad-print:order:${state.order.id}`, JSON.stringify({ order: state.order, token: state.orderToken, filaments }));
     location.assign(url);
   } catch (err) {
     $('pay-button').disabled = false;
@@ -570,6 +573,7 @@ async function resumeCheckout(params) {
   $('print-card').hidden = false;
   const saved = JSON.parse(sessionStorage.getItem(`scad-print:order:${id}`) ?? 'null');
   state.filaments = Object.entries(saved?.filaments ?? {}).map(([fid, name]) => ({ id: fid, name }));
+  state.orderToken = saved?.token ?? null;
   const session = params.get('session');
   if (!session) {
     $('print-heading').textContent = 'Payment canceled';

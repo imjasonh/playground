@@ -81,7 +81,8 @@ async function hmacHex(secret, message) {
   return [...sig].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function equalHex(a, b) {
+// Compares two strings in time that depends only on their length.
+export function timingSafeEqual(a, b) {
   if (a.length !== b.length) {
     return false;
   }
@@ -110,7 +111,7 @@ export async function verifyWebhook(payload, header, secret, nowS = Math.floor(D
     throw new StripeError('webhook: signature timestamp outside the tolerance', 400);
   }
   const expected = await hmacHex(secret, `${timestamp}.${payload}`);
-  if (!signatures.some((s) => equalHex(s, expected))) {
+  if (!signatures.some((s) => timingSafeEqual(s, expected))) {
     throw new StripeError('webhook: signature does not match', 400);
   }
   return JSON.parse(payload);

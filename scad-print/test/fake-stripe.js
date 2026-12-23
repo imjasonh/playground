@@ -98,7 +98,11 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
     }
     const key = headers.get('idempotency-key');
     if (key && idempotent.has(key)) {
-      return idempotent.get(key).clone();
+      const seen = idempotent.get(key);
+      if (seen.body !== body) {
+        return err('Keys for idempotent requests can only be used with the same parameters they were first used with.', 400);
+      }
+      return seen.resp.clone();
     }
     const form = new URLSearchParams(body);
     let resp;
@@ -115,7 +119,7 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
       resp = err(`unexpected ${method} ${u.pathname}`, 404);
     }
     if (key) {
-      idempotent.set(key, resp.clone());
+      idempotent.set(key, { body, resp: resp.clone() });
     }
     return resp;
   };

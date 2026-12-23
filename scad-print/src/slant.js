@@ -135,10 +135,20 @@ export class Slant {
   }
 }
 
-// The fields of a Slant order the UI shows.
+function cost(order, field, { positive = false } = {}) {
+  const raw = order?.[field];
+  const value = typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '') ? Number(raw) : NaN;
+  if (!Number.isFinite(value) || value < 0 || (positive && value === 0)) {
+    throw new SlantError(`Slant 3D returned order ${order?.publicId} without a usable ${field}: ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+// The fields of a Slant order the UI shows. Throws unless both costs are
+// present, so an order is never priced from a missing number.
 export function summarizeOrder(order) {
-  const printing = Number(order?.printingCost ?? 0);
-  const delivery = Number(order?.deliveryCost ?? 0);
+  const printing = cost(order, 'printingCost', { positive: true });
+  const delivery = cost(order, 'deliveryCost');
   return {
     id: order?.publicId,
     status: order?.status,
