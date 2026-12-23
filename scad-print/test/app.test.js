@@ -602,3 +602,12 @@ test('a bug in the Worker is a 500 that says nothing about the code', async () =
   assert.equal(resp.status, 500);
   assert.deepEqual(await resp.json(), { error: 'internal error' });
 });
+
+test('names become safe file names, and ./ in a target is the same file', async () => {
+  const { call } = setup();
+  const resp = await call('/api/stl?name=a%22b', { method: 'POST', body: 'cube(12);' });
+  assert.equal(resp.headers.get('content-disposition'), 'attachment; filename="a_b.stl"');
+  const render = await call('/api/render', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ files: { './a.scad': 'cube(1);' }, main: './a.scad' }) });
+  assert.equal(render.status, 200, await render.clone().text());
+  assert.equal((await render.json()).results[0].path, 'a.scad');
+});

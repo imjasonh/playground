@@ -14,7 +14,7 @@
 
 import { fetchGitHubProject, parseGitHubInput } from '../public/lib/github.js';
 import { projectFromUploads } from '../public/lib/project.js';
-import { basename, pickTargets, projectDigest, subsetFor, validateProject } from '../public/lib/scad.js';
+import { basename, normalizePath, pickTargets, projectDigest, subsetFor, validateProject } from '../public/lib/scad.js';
 import { missingParts } from './render.js';
 import { SLANT_API, Slant, SlantError, summarizeOrder } from './slant.js';
 import { STRIPE_API, Stripe, StripeError, chargeFor, timingSafeEqual, verifyWebhook } from './stripe.js';
@@ -58,6 +58,11 @@ function trimLog(log) {
 
 function stlName(path) {
   return basename(path).replace(/\.scad$/i, '.stl');
+}
+
+// A file name that is safe inside a quoted content-disposition header.
+function safeFileName(name) {
+  return name.replace(/[^\w.-]/g, '_');
 }
 
 // The request body, counted as it streams in: content-length can be absent
@@ -136,9 +141,9 @@ async function projectFromRequest(request, env, fetchFn) {
     const files = validateProject(body.files);
     let targets;
     if (typeof body.main === 'string') {
-      targets = [body.main];
+      targets = [normalizePath(body.main) ?? body.main];
     } else if (Array.isArray(body.targets)) {
-      targets = body.targets.map(String);
+      targets = body.targets.map((t) => normalizePath(String(t)) ?? String(t));
     } else {
       targets = pickTargets(files);
     }
@@ -223,7 +228,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     return new Response(obj.body, {
       headers: {
         'content-type': 'model/stl',
-        'content-disposition': `attachment; filename="${result.name}"`,
+        'content-disposition': `attachment; filename="${safeFileName(result.name)}"`,
         'x-scad-digest': result.digest,
         'x-cache': result.cached ? 'HIT' : 'MISS',
         'x-scad-warnings': String(result.warnings.length),
@@ -237,7 +242,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       throw new HttpError(404, 'no STL with that digest; render it first');
     }
     const url = new URL(request.url);
-    const name = (url.searchParams.get('name') || obj.customMetadata?.name || `${digest.slice(0, 12)}.stl`).replace(/[^\w.-]/g, '_');
+    const name = safeFileName(url.searchParams.get('name') || obj.customMetadata?.name || `${digest.slice(0, 12)}.stl`);
     const headers = {
       'content-type': 'model/stl',
       'content-length': String(obj.size),
