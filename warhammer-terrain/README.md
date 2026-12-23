@@ -4,14 +4,16 @@ Procedural, support-free FDM (≤45° overhangs), watertight Gothic terrain gene
 
 ## Files
 
-- **`terrain_generator.scad` (v6 MakerWorld Edition)** — Single self-contained OpenSCAD file ready for OpenSCAD Customizer and MakerWorld's Parametric Model Maker. Covers all 5 footprint archetypes (`large_L_ruin`, `angled_center_ruin`, `medium_corner_ruin`, `long_wall_strip`, `short_light_barricade`) and split/unsplit `footprint_template`, with:
+- **`terrain_generator.scad` (v6 MakerWorld Edition)** — Single self-contained OpenSCAD file ready for OpenSCAD Customizer and MakerWorld's Parametric Model Maker. Covers all 5 footprint archetypes (`large_L_ruin`, `angled_center_ruin`, `medium_corner_ruin`, `long_wall_strip`, `short_light_barricade`), the `light_corner_wall` that shares each large area and wedge with its dense ruin, and split/unsplit `footprint_template`, with:
   - Variable-width Structural Bay Graph (`32–46 mm` bays) with per-bay architectural roles (open Gothic tracery windows, half-barricaded portals with X-braced steel blast plates & tumbled blocks, Sector Mechanicus conduit bays with twin collared pipes/louvres/valve manifold, Fortress Casemates, and open Shrine Cross windows)
   - Open ground-floor & upper-floor Gothic windows by default (`SOLID_GROUND_WINDOWS = false`; toggle `true` for tournament Solid LoS blocking)
   - Pier-mounted riveted steel access ladder (`ADD_ACCESS_LADDER`), tiered Gothic corbels, and multi-layer fractured upper deck with exposed structural steel girder stubs (≤220×220 mm `flat_pack`)
   - Physically correlated rubble spills + fallen octagonal column drums, plus OpenSCAD-native ashlar stone block relief & multi-faceted shell craters
   - Pieces sized like the Battlefields: Armageddon ruins that the Event Companion layouts place on each terrain area. In `assembled` layout, each piece stands at least `FOOTPRINT_EDGE_CLEARANCE` (0.5") inside its area, so models can still step onto the area around it. The `angled_center_ruin` sits in the tall end of the official 8" × 11.5" wedge polygon.
+  - A light corner wall (`light_corner_wall`) for each large area and wedge, like the low light L that the Event Companion layouts place beside each dense ruin. It stays under 2" tall. `LIGHT_WALL_AREA` picks the area: `large_rect` gives a 3" × 1.5–2" L in the corner opposite the dense ruin, and `angled_poly` gives a 1.5" × 1.5" L in the wedge's narrow end.
 - **`generate_terrain.py`** — Experimental Python (`manifold3d` + `numpy` + `trimesh`) prototype that adds post-boolean triangle refinement and organic per-vertex ferrocrete stone displacement/edge-chipping.
-- **`validate_stl.py`** — Automated STL mesh validator that checks 2-manifold watertightness, exact connected-component count (catching both floating islands and sealed internal cavities), `Z = 0` bed seating, ≤220×220 mm flat-pack envelope, and >48° FDM overhang area across all 5 archetypes.
+- **`generate_board.py`** — Renders every piece one board needs, with a `manifest.json` that lists each STL, its seed, and how many copies to print.
+- **`validate_stl.py`** — Automated STL mesh validator that checks 2-manifold watertightness, exact connected-component count (catching both floating islands and sealed internal cavities), `Z = 0` bed seating, ≤220×220 mm flat-pack envelope, and >48° FDM overhang area across all 6 archetypes.
 
 ## Usage
 
@@ -27,18 +29,36 @@ openscad -o large_L_42.stl \
   terrain_generator.scad
 ```
 
+### A whole board
+
+One board has 4 large areas, 2 wedges, 4 medium areas, 2 long strips, and 4 short strips: 22 terrain pieces (6 of them light corner walls) and 16 footprint templates.
+
+```bash
+# Every piece uses seed 42; each distinct piece renders once, and the manifest gives copies to print
+python3 generate_board.py --out board --seed 42
+
+# Each copy gets its own seed derived from 42, so no two ruins match
+python3 generate_board.py --out board --seed 42 --vary-seeds --validate
+
+# See the plan without rendering
+python3 generate_board.py --vary-seeds --dry-run
+```
+
+`--validate` checks each flat-pack STL the same way `validate_stl.py` does, and checks that each part fits a 220 mm bed. With `--vary-seeds`, a copy that fails to render or validate is retried with another derived seed (`--retries`, default 2). Other options: `--severity`, `--layout assembled`, `--templates frame|solid|none`, `--no-split-templates`, `--jobs`, and `-D VAR=VALUE` for any other OpenSCAD parameter.
+
 ### Automated Zero-Floating-Island Validation
 ```bash
 # Validate a single STL (expected-parts=2 for flat_pack ruins with slide-in deck, 1 otherwise)
 python3 validate_stl.py --expected-parts 2 large_L_42.stl
 
-# Export & validate all 5 OpenSCAD archetypes across 4 seeds (20 STLs)
+# Export & validate all 6 OpenSCAD archetypes across 4 seeds (28 STLs, both light wall sizes)
 python3 validate_stl.py --suite
 
-# Sweep RUIN_SEVERITY 0.0, 0.5, and 1.0 (15 STLs)
+# Sweep RUIN_SEVERITY 0.0, 0.5, and 1.0 (18 STLs)
 python3 validate_stl.py --severity-suite
 
-# Check each assembled piece stays 0.5" inside its official terrain area (40 renders)
+# Check each assembled piece stays 0.5" inside its official terrain area, and that
+# pieces sharing an area stay apart (56 cases, 72 checks)
 python3 validate_stl.py --footprint-suite
 ```
 
