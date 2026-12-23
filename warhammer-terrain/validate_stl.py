@@ -11,7 +11,7 @@ Checks every STL for:
 
 Usage:
   python3 validate_stl.py --expected-parts 2 model.stl
-  python3 validate_stl.py --suite   # Export & validate all 5 OpenSCAD archetypes across multiple seeds
+  python3 validate_stl.py --suite   # Export & validate all 6 OpenSCAD archetypes across multiple seeds
   python3 validate_stl.py --footprint-suite   # Check assembled pieces stay 0.5" inside official terrain areas
 """
 
@@ -24,6 +24,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import trimesh
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 
 def connected_components_uf(tm: trimesh.Trimesh):
@@ -128,7 +130,7 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
 
 def run_suite():
     os.makedirs("/tmp/scad_validate", exist_ok=True)
-    # Test all 5 archetypes across 4 diverse seeds (covering all 4 orders: Cathedral, Shrine, Bastion, Rose Cloister!)
+    # Test all 6 archetypes across 4 diverse seeds (covering all 4 orders: Cathedral, Shrine, Bastion, Rose Cloister!)
     jobs = []
     for seed in [11, 42, 77, 109]:
         jobs.append((f"large_L_s{seed}",   "large_L_ruin",          "flat_pack", seed, 2, 220.0))
@@ -136,9 +138,13 @@ def run_suite():
         jobs.append((f"medium_s{seed}",    "medium_corner_ruin",    "flat_pack", seed, 1, 220.0))
         jobs.append((f"long_s{seed}",      "long_wall_strip",       "flat_pack", seed, 1, 220.0))
         jobs.append((f"barricade_s{seed}", "short_light_barricade", "flat_pack", seed, 1, 220.0))
+        jobs.append((f"light_wall_s{seed}", "light_corner_wall",   "flat_pack", seed, 1, 220.0))
+        jobs.append((f"light_wedge_s{seed}", "light_corner_wall",  "flat_pack", seed, 1, 220.0,
+                     ['LIGHT_WALL_AREA="angled_poly"']))
 
     def worker(j):
-        tag, piece, layout, seed, exp_parts, max_bed = j
+        tag, piece, layout, seed, exp_parts, max_bed = j[:6]
+        defines = [arg for d in (j[6] if len(j) > 6 else []) for arg in ("-D", d)]
         stl = f"/tmp/scad_validate/{tag}.stl"
         t0 = time.time()
         subprocess.run([
@@ -148,6 +154,7 @@ def run_suite():
             "-D", f"SEED={seed}",
             "-D", "RUIN_SEVERITY=0.55",
             "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
+            *defines,
             "terrain_generator.scad",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed)
@@ -177,14 +184,27 @@ def run_suite():
 
 # Official terrain area polygons (mm, counter-clockwise) from the Warhammer Event Companion
 # footprint PDF, matching footprint_2d() in terrain_generator.scad.
-FOOTPRINTS = {
-    "large_L_ruin": [(0, 0), (292.1, 0), (292.1, 177.8), (0, 177.8)],
-    "angled_center_ruin": [(0, 0), (292.1, 0), (292.1, 203.2), (266.7, 203.2), (0, 50.8)],
-    "medium_corner_ruin": [(0, 0), (152.4, 0), (152.4, 101.6), (0, 101.6)],
-    "long_wall_strip": [(0, 0), (254.0, 0), (254.0, 63.5), (0, 63.5)],
-    "short_light_barricade": [(0, 0), (152.4, 0), (152.4, 50.8), (0, 50.8)],
+AREAS = {
+    "large_rect": [(0, 0), (292.1, 0), (292.1, 177.8), (0, 177.8)],
+    "angled_poly": [(0, 0), (292.1, 0), (292.1, 203.2), (266.7, 203.2), (0, 50.8)],
+    "medium_rect": [(0, 0), (152.4, 0), (152.4, 101.6), (0, 101.6)],
+    "long_strip": [(0, 0), (254.0, 0), (254.0, 63.5), (0, 63.5)],
+    "short_strip": [(0, 0), (152.4, 0), (152.4, 50.8), (0, 50.8)],
 }
+# Assembled cases: name -> (PIECE_TYPE, terrain area, extra OpenSCAD defines).
+FOOTPRINT_CASES = {
+    "large_L_ruin": ("large_L_ruin", "large_rect", []),
+    "angled_center_ruin": ("angled_center_ruin", "angled_poly", []),
+    "medium_corner_ruin": ("medium_corner_ruin", "medium_rect", []),
+    "long_wall_strip": ("long_wall_strip", "long_strip", []),
+    "short_light_barricade": ("short_light_barricade", "short_strip", []),
+    "light_wall_large": ("light_corner_wall", "large_rect", ['LIGHT_WALL_AREA="large_rect"']),
+    "light_wall_wedge": ("light_corner_wall", "angled_poly", ['LIGHT_WALL_AREA="angled_poly"']),
+}
+# Pieces that share one terrain area, and the smallest gap allowed between them.
+SHARED_AREAS = [("large_L_ruin", "light_wall_large"), ("angled_center_ruin", "light_wall_wedge")]
 EDGE_CLEARANCE = 12.7
+MIN_PIECE_GAP = 6.0
 
 
 def footprint_clearance(tm: trimesh.Trimesh, polygon) -> float:
@@ -199,48 +219,73 @@ def footprint_clearance(tm: trimesh.Trimesh, polygon) -> float:
     return worst
 
 
+def plan_outline(meshes):
+    """Top-down outline of one or more meshes as a shapely geometry."""
+    tris = [Polygon(t) for tm in meshes for t in np.asarray(tm.vertices)[np.asarray(tm.faces)][:, :, :2]]
+    return unary_union([t for t in tris if t.area > 1e-6])
+
+
+def render_assembled(case, part, seed, sev, out_dir):
+    piece, _, defines = FOOTPRINT_CASES[case]
+    stl = f"{out_dir}/{case}_s{seed}_v{int(sev * 100):03d}_{part}.stl"
+    cmd = ["openscad", "-o", stl,
+           "-D", f'PIECE_TYPE="{piece}"',
+           "-D", 'PRINT_LAYOUT="assembled"',
+           "-D", f'PRINT_PART="{part}"',
+           "-D", f"SEED={seed}",
+           "-D", f"RUIN_SEVERITY={sev}",
+           "-D", "INCLUDE_FOOTPRINT_PREVIEW=false"]
+    for d in defines:
+        cmd += ["-D", d]
+    render = subprocess.run(cmd + ["terrain_generator.scad"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return trimesh.load(stl, force="mesh") if render.returncode == 0 else None
+
+
 def run_footprint_suite():
-    os.makedirs("/tmp/scad_footprint", exist_ok=True)
-    jobs = [(piece, seed, sev)
-            for piece in FOOTPRINTS
-            for seed in [11, 42, 77, 109]
-            for sev in [0.0, 1.0]]
+    out_dir = "/tmp/scad_footprint"
+    os.makedirs(out_dir, exist_ok=True)
+    seeds, sevs = [11, 42, 77, 109], [0.0, 1.0]
+    jobs = [(case, seed, sev) for case in FOOTPRINT_CASES for seed in seeds for sev in sevs]
 
     # Walls and deck render separately: OpenSCAD 2021's CGAL union of the seated deck and its
     # wall pockets can hit an assertion, and clearance is a per-part property anyway.
     parts_with_deck = {"large_L_ruin", "angled_center_ruin"}
 
     def worker(j):
-        piece, seed, sev = j
-        clearance = np.inf
-        for part in ["walls_only", "deck_only"] if piece in parts_with_deck else ["all"]:
-            stl = f"/tmp/scad_footprint/{piece}_s{seed}_v{int(sev * 100):03d}_{part}.stl"
-            render = subprocess.run([
-                "openscad", "-o", stl,
-                "-D", f'PIECE_TYPE="{piece}"',
-                "-D", 'PRINT_LAYOUT="assembled"',
-                "-D", f'PRINT_PART="{part}"',
-                "-D", f"SEED={seed}",
-                "-D", f"RUIN_SEVERITY={sev}",
-                "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
-                "terrain_generator.scad",
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if render.returncode != 0:
-                return piece, seed, sev, -np.inf
-            clearance = min(clearance, footprint_clearance(trimesh.load(stl, force="mesh"), FOOTPRINTS[piece]))
-        return piece, seed, sev, clearance
+        case, seed, sev = j
+        meshes = []
+        for part in ["walls_only", "deck_only"] if case in parts_with_deck else ["all"]:
+            tm = render_assembled(case, part, seed, sev, out_dir)
+            if tm is None:
+                return j, None
+            meshes.append(tm)
+        return j, meshes
 
     with ThreadPoolExecutor(max_workers=4) as ex:
-        results = list(ex.map(worker, jobs))
+        rendered = dict(ex.map(worker, jobs))
 
-    passed = 0
-    for piece, seed, sev, clearance in results:
+    passed = total = 0
+    for (case, seed, sev), meshes in rendered.items():
+        area = FOOTPRINT_CASES[case][1]
+        clearance = -np.inf if meshes is None else min(footprint_clearance(tm, AREAS[area]) for tm in meshes)
         ok = clearance >= EDGE_CLEARANCE - 0.05
         passed += ok
-        print(f"{'PASS' if ok else 'FAIL'} | {piece:22s} seed={seed:3d} sev={sev:.1f} | edge clearance {clearance:5.1f}mm")
+        total += 1
+        print(f"{'PASS' if ok else 'FAIL'} | {case:22s} seed={seed:3d} sev={sev:.1f} | edge clearance {clearance:5.1f}mm")
 
-    print(f"\nFootprint suite result: {passed}/{len(results)} assembled pieces stay >= {EDGE_CLEARANCE}mm inside their terrain area")
-    return 0 if passed == len(results) else 1
+    for dense, light in SHARED_AREAS:
+        for seed in seeds:
+            for sev in sevs:
+                a, b = rendered[(dense, seed, sev)], rendered[(light, seed, sev)]
+                gap = -np.inf if a is None or b is None else plan_outline(a).distance(plan_outline(b))
+                ok = gap >= MIN_PIECE_GAP
+                passed += ok
+                total += 1
+                print(f"{'PASS' if ok else 'FAIL'} | {dense} + {light} seed={seed:3d} sev={sev:.1f} | gap {gap:5.1f}mm")
+
+    print(f"\nFootprint suite result: {passed}/{total} checks: pieces stay >= {EDGE_CLEARANCE}mm inside their "
+          f"terrain area and >= {MIN_PIECE_GAP}mm apart when they share one")
+    return 0 if passed == total else 1
 
 
 def run_severity_suite():
@@ -253,6 +298,7 @@ def run_severity_suite():
         jobs.append((f"medium_{tag_s}",    "medium_corner_ruin",    "flat_pack", 42, sev, 1, 220.0))
         jobs.append((f"long_{tag_s}",      "long_wall_strip",       "flat_pack", 42, sev, 1, 220.0))
         jobs.append((f"barricade_{tag_s}", "short_light_barricade", "flat_pack", 42, sev, 1, 220.0))
+        jobs.append((f"light_wall_{tag_s}", "light_corner_wall",    "flat_pack", 42, sev, 1, 220.0))
 
     def worker(j):
         tag, piece, layout, seed, sev, exp_parts, max_bed = j
@@ -297,8 +343,8 @@ def main():
     ap.add_argument("stl", nargs="?", help="Path to STL file to validate")
     ap.add_argument("--expected-parts", type=int, default=1)
     ap.add_argument("--max-bed", type=float, default=220.0)
-    ap.add_argument("--suite", action="store_true", help="Run 20-model OpenSCAD validation suite across all 5 archetypes")
-    ap.add_argument("--severity-suite", action="store_true", help="Run 15-model OpenSCAD sweep across RUIN_SEVERITY 0.0, 0.5, 1.0")
+    ap.add_argument("--suite", action="store_true", help="Run 28-model OpenSCAD validation suite across all 6 archetypes")
+    ap.add_argument("--severity-suite", action="store_true", help="Run 18-model OpenSCAD sweep across RUIN_SEVERITY 0.0, 0.5, 1.0")
     ap.add_argument("--footprint-suite", action="store_true",
                     help="Render assembled pieces and check each stays 0.5\" inside its official terrain area")
     args = ap.parse_args()

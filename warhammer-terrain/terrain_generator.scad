@@ -1,7 +1,7 @@
 /* =================================================================================
    WARHAMMER 40,000 (11TH EDITION) PROCEDURAL GOTHIC TERRAIN GENERATOR (v6)
    MakerWorld Parametric Model Maker & OpenSCAD Customizer Edition
-   All 5 Event Companion footprint archetypes + printable dovetail templates.
+   All 5 Event Companion footprint archetypes, light corner walls + printable dovetail templates.
    Structural Bay-Graph Architecture (breaks fixed 40mm grid):
    - Variable-width structural bays (30..46mm) independently typed per bay:
        * Open Vaulted Cathedral / Rose Cloister Gothic tracery windows
@@ -20,7 +20,10 @@
 
 /* [Archetype & Export Selection] */
 // Select which terrain piece or footprint template to generate
-PIECE_TYPE = "large_L_ruin"; // [large_L_ruin, angled_center_ruin, medium_corner_ruin, long_wall_strip, short_light_barricade, footprint_template]
+PIECE_TYPE = "large_L_ruin"; // [large_L_ruin, angled_center_ruin, medium_corner_ruin, long_wall_strip, short_light_barricade, light_corner_wall, footprint_template]
+
+// Area the light corner wall shares with a dense ruin: sets its arm lengths and assembled position
+LIGHT_WALL_AREA = "large_rect"; // [large_rect, angled_poly]
 
 // Mirror geometry left-to-right (use for symmetric boards and angled center pairs)
 MIRROR_PIECE = false;
@@ -273,6 +276,12 @@ function barricade_len(seed) = 112 + round(h01(71, seed) * 14);  // 112..126mm
 
 // Farthest that corner piers, buttresses, and rubble reach outside a wing's wall line.
 OUTWARD_REACH = 13.2;
+// Same for the low piers and rubble of the light corner wall.
+LIGHT_OUTWARD_REACH = 9.0;
+
+// Assembled x of the wedge's dense-ruin corner and of the light wall's corner in the narrow end.
+WEDGE_RUIN_X = 207.5;
+WEDGE_LIGHT_X = 56;
 
 // Places a piece on its terrain area when assembled. Flat-pack keeps the print-bed offset.
 module place(assembled_xy, flat_pack_xy, rot=0) {
@@ -296,7 +305,7 @@ mirror([MIRROR_PIECE ? 1 : 0, 0, 0]) {
     } else if (PIECE_TYPE == "angled_center_ruin") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("angled_poly");
         // Corner in the wedge's tall end, both wings angled away from the sloped edge.
-        place([204.5, 28.5], [88, 18], rot = 60) build_angled_center_ruin();
+        place([WEDGE_RUIN_X, 28.5], [88, 18], rot = 60) build_angled_center_ruin();
     } else if (PIECE_TYPE == "medium_corner_ruin") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("medium_rect");
         place([corner_inset, corner_inset], [14, 14]) build_medium_corner_ruin();
@@ -306,6 +315,16 @@ mirror([MIRROR_PIECE ? 1 : 0, 0, 0]) {
     } else if (PIECE_TYPE == "short_light_barricade") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("short_strip");
         place([(152.4 - barricade_len(SEED)) / 2, 22], [9, 22]) build_short_light_barricade();
+    } else if (PIECE_TYPE == "light_corner_wall") {
+        if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview(LIGHT_WALL_AREA);
+        light_inset = FOOTPRINT_EDGE_CLEARANCE + LIGHT_OUTWARD_REACH;
+        if (LIGHT_WALL_AREA == "angled_poly") {
+            // Wedge: the narrow end, arms along the bottom edge and up toward the slope.
+            place([WEDGE_LIGHT_X, light_inset], [14, 14], rot = 90) build_light_corner_wall();
+        } else {
+            // Large area: the corner diagonally opposite the dense L-ruin.
+            place([292.1 - light_inset, 177.8 - light_inset], [14, 14], rot = 180) build_light_corner_wall();
+        }
     } else if (PIECE_TYPE == "footprint_template") {
         build_footprint_template(FOOTPRINT_SHAPE);
     }
@@ -836,59 +855,92 @@ module build_short_light_barricade() {
         //   2: Right-skewed tall corner tapering down to low shattered rubble stub on left
         //   3: Twin-post blown-out gatehouse (two heavy 45mm pillars flanking an 18mm central breach!)
         //   4: Crenellated Imperial Trench / Bastion Defence Line (castle battlements & firing slots!)
-        heights = compute_barricade_heights(L_X, h_peak, macro, pier_xs, SEED + 503);
+        low_wall_wing(L_X, h_peak, macro, pier_xs, [peak_x - 21, peak_x + 21], order, SEED);
+    }
+}
 
-        union() {
-            intersection() {
-                difference() {
-                    union() {
-                        difference() {
-                            ashlar_wall_core_x(L_X, h_peak, double_sided = true);
-                            if (SURFACE_DETAIL) {
-                                wall_vertical_joints_x(L_X, h_peak, SEED + 541, both_sides = true);
-                            }
-                        }
+// One low (<= 2") double-sided wall run along +X, shared by the barricade and the light
+// corner wall. bay_xs lists window bay centres; s offsets every seeded detail.
+module low_wall_wing(L_X, h_peak, macro, pier_xs, bay_xs, order, s) {
+    cren = (macro == 4);
+    heights = compute_barricade_heights(L_X, h_peak, macro, pier_xs, s + 503);
 
-                        for (px = pier_xs) {
-                            translate([px, 0, 0]) low_barricade_pier(h_peak, order = order);
-                            translate([px, WALL_T, 0]) mirror([0, 1, 0]) low_barricade_pier(h_peak, order = order);
-                        }
-
-                        for (k = [-1 : 0]) {
-                            bx = peak_x + (k + 0.5) * 42;
-                            gothic_sill_x(bx, 33, 8.2, both_sides = true);
+    union() {
+        intersection() {
+            difference() {
+                union() {
+                    difference() {
+                        ashlar_wall_core_x(L_X, h_peak, double_sided = true);
+                        if (SURFACE_DETAIL) {
+                            wall_vertical_joints_x(L_X, h_peak, s + 541, both_sides = true);
                         }
                     }
 
-                    if (SURFACE_DETAIL) {
-                        battle_scars_x(L_X, h_peak, SEED + 557, both_sides = true, pier_xs = pier_xs, heights = heights);
+                    for (px = pier_xs) {
+                        translate([px, 0, 0]) low_barricade_pier(h_peak, order = order);
+                        translate([px, WALL_T, 0]) mirror([0, 1, 0]) low_barricade_pier(h_peak, order = order);
                     }
 
-                    for (k = [-1 : 0]) {
-                        bx = peak_x + (k + 0.5) * 42;
-                        for (off = [-9.2, 9.2]) {
-                            ax = bx + off;
-                            h_loc = min(
-                                height_at_x(heights, L_X, ax - 5),
-                                height_at_x(heights, L_X, ax),
-                                height_at_x(heights, L_X, ax + 5)
-                            );
-                            if (h_loc > 23) {
-                                arch_spring = max(4.5, min(9.0, h_loc - 25.0));
-                                barricade_bay_cutout(ax, arch_spring, order);
-                            }
+                    for (bx = bay_xs) {
+                        gothic_sill_x(bx, 33, 8.2, both_sides = true);
+                    }
+                }
+
+                if (SURFACE_DETAIL) {
+                    battle_scars_x(L_X, h_peak, s + 557, both_sides = true, pier_xs = pier_xs, heights = heights);
+                }
+
+                for (bx = bay_xs) {
+                    for (off = [-9.2, 9.2]) {
+                        ax = bx + off;
+                        h_loc = min(
+                            height_at_x(heights, L_X, ax - 5),
+                            height_at_x(heights, L_X, ax),
+                            height_at_x(heights, L_X, ax + 5)
+                        );
+                        if (h_loc > 23) {
+                            arch_spring = max(4.5, min(9.0, h_loc - 25.0));
+                            barricade_bay_cutout(ax, arch_spring, order);
                         }
                     }
                 }
-                spalled_ruin_mask_3d(heights, L_X, SEED + 577, extend_left = false, spall_amp = (cren ? 1.2 : 2.0), crenellated = cren);
             }
+            spalled_ruin_mask_3d(heights, L_X, s + 577, extend_left = false, spall_amp = (cren ? 1.2 : 2.0), crenellated = cren);
+        }
 
-            // Grounded post-mask rubble clusters (zero clipping into floating slivers!)
-            if (ADD_EXTERIOR_RUBBLE) {
-                fused_rubble_clusters(L_X, 8, SEED + 521, max_out = 6.5, max_h = 6.2);
-                translate([0, WALL_T, 0]) mirror([0, 1, 0])
-                    fused_rubble_clusters(L_X, 8, SEED + 533, max_out = 6.5, max_h = 6.2);
-            }
+        // Grounded post-mask rubble clusters (zero clipping into floating slivers!)
+        if (ADD_EXTERIOR_RUBBLE) {
+            fused_rubble_clusters(L_X, 8, s + 521, max_out = 6.5, max_h = 6.2);
+            translate([0, WALL_T, 0]) mirror([0, 1, 0])
+                fused_rubble_clusters(L_X, 8, s + 533, max_out = 6.5, max_h = 6.2);
+        }
+    }
+}
+
+// =================================================================================
+// 6. LIGHT CORNER WALL (the small light L that shares a large or wedge area with the
+//    dense ruin; strictly <= 2" tall). Large areas get 3" x 1.5-2" arms; the wedge's
+//    narrow end only fits 1.5" x 1.5".
+// =================================================================================
+function light_wall_arms(area, seed) =
+    (area == "angled_poly") ? [38, 38]
+                            : [72 + round(h01(81, seed) * 8), 38 + round(h01(83, seed) * 13)];
+
+module build_light_corner_wall() {
+    if (PRINT_PART == "deck_only") {
+        // Light walls have no upper deck
+    } else {
+        order = resolved_order(SEED);
+        arms = light_wall_arms(LIGHT_WALL_AREA, SEED);
+        // Macros that keep the wall tallest at the corner and falling away along each arm.
+        macro = [1, 4, 1, 0][pick_int(87, 4, SEED)];
+        h_peak = min(45.5, BREACH_MAX_H);
+
+        union() {
+            low_wall_wing(arms[0], h_peak, macro, [7, arms[0] - 7],
+                          (arms[0] >= 64) ? [(WALL_T + arms[0]) / 2 + 2] : [], order, SEED + 601);
+            rotate([0, 0, 90]) mirror([0, 1, 0])
+                low_wall_wing(arms[1], h_peak, macro, [7, arms[1] - 7], [], order, SEED + 653);
         }
     }
 }
