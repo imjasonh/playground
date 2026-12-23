@@ -15,7 +15,7 @@ export async function projectFromUploads(uploads) {
     const name = upload.webkitRelativePath || upload.name;
     if (/\.zip$/i.test(name)) {
       const entries = await readZip(await upload.arrayBuffer(), (p) => {
-        if (isScadPath(p)) {
+        if (isScadPath(normalizePath(p) ?? '')) {
           return true;
         }
         if (!p.endsWith('/') && !isIgnoredPath(p)) {

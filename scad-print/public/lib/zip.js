@@ -6,9 +6,29 @@ const EOCD_SIG = 0x06054b50;
 const CDIR_SIG = 0x02014b50;
 const LOCAL_SIG = 0x04034b50;
 
-async function inflateRaw(bytes) {
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+// Inflates at most `limit` bytes, so a small entry that claims to be small
+// can't expand to fill memory.
+async function inflateRaw(bytes, limit, path) {
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const out = new Uint8Array(limit);
+  let size = 0;
+  for (;;) {
+    let step;
+    try {
+      step = await reader.read();
+    } catch {
+      throw new Error(`${path}: corrupt compressed data`);
+    }
+    if (step.done) {
+      return out.subarray(0, size);
+    }
+    if (size + step.value.byteLength > limit) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`${path}: larger than it says it is`);
+    }
+    out.set(step.value, size);
+    size += step.value.byteLength;
+  }
 }
 
 function findEndOfCentralDirectory(view) {
@@ -22,7 +42,9 @@ function findEndOfCentralDirectory(view) {
 }
 
 // Entries for which `want(path)` is true, as [{ path, data: Uint8Array }].
-export async function readZip(buffer, want = () => true, { maxEntryBytes = 1 << 20 } = {}) {
+// Throws once more than `maxEntries` are wanted or they add up to more than
+// `maxTotalBytes`.
+export async function readZip(buffer, want = () => true, { maxEntryBytes = 1 << 20, maxEntries = 500, maxTotalBytes = 16 << 20 } = {}) {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const eocd = findEndOfCentralDirectory(view);
@@ -30,6 +52,8 @@ export async function readZip(buffer, want = () => true, { maxEntryBytes = 1 << 
   let p = view.getUint32(eocd + 16, true);
   const decoder = new TextDecoder();
   const out = [];
+  const starts = new Set();
+  let total = 0;
   for (let n = 0; n < count; n++) {
     if (view.getUint32(p, true) !== CDIR_SIG) {
       throw new Error('corrupt zip central directory');
@@ -54,6 +78,18 @@ export async function readZip(buffer, want = () => true, { maxEntryBytes = 1 << 
     if (size > maxEntryBytes || compressedSize === 0xffffffff) {
       throw new Error(`${path}: larger than ${maxEntryBytes} bytes`);
     }
+    if (out.length === maxEntries) {
+      throw new Error(`more than ${maxEntries} files in the zip`);
+    }
+    total += size;
+    if (total > maxTotalBytes) {
+      throw new Error(`the zip's files add up to more than ${maxTotalBytes} bytes`);
+    }
+    // Entries that share their data are how a small zip holds a lot.
+    if (starts.has(localOffset)) {
+      throw new Error(`${path}: shares its data with another entry`);
+    }
+    starts.add(localOffset);
     if (view.getUint32(localOffset, true) !== LOCAL_SIG) {
       throw new Error(`${path}: corrupt local header`);
     }
@@ -63,7 +99,7 @@ export async function readZip(buffer, want = () => true, { maxEntryBytes = 1 << 
     if (method === 0) {
       data = raw.slice();
     } else if (method === 8) {
-      data = await inflateRaw(raw);
+      data = await inflateRaw(raw, size, path);
     } else {
       throw new Error(`${path}: unsupported zip compression method ${method}`);
     }

@@ -57,3 +57,10 @@ test('fetchGitHubProject explains rate limiting', async () => {
   const fetchFn = async () => new Response('limited', { status: 403 });
   await assert.rejects(fetchGitHubProject({ owner: 'o', repo: 'r', fetchFn }), /rate limit/);
 });
+
+test('fetchGitHubProject refuses names that would change the GitHub URL', async () => {
+  const fetchFn = () => assert.fail('no request should be made');
+  for (const [owner, repo, ref] of [['..', 'x', ''], ['o', '..', ''], ['o', 'r', '..'], ['o', 'r', 'a/../b'], ['o', 'r', 'a//b'], ['o/x', 'r', '']]) {
+    await assert.rejects(fetchGitHubProject({ owner, repo, ref, fetchFn }), /not a GitHub/, `${owner} ${repo} ${ref}`);
+  }
+});

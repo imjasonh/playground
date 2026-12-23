@@ -11,6 +11,8 @@ import { dependencyClosure, dirname } from '../public/lib/scad.js';
 const ROOT = '/project';
 const OUT = '/out.stl';
 const FONTS = '/fonts';
+// Long echo() loops would otherwise keep every line in memory.
+const MAX_LOG_CHARS = 64 * 1024;
 const FONTS_CONF = `<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig><dir>${FONTS}</dir><cachedir>/tmp/fontconfig</cachedir></fontconfig>
@@ -28,14 +30,47 @@ function mkdirs(FS, dir) {
   }
 }
 
+// OpenSCAD still writes geometry after a failed assert() or an error in a
+// used file, so those are errors even though it exits 0.
+const ERROR_RE = /^ERROR:/m;
+// Parts of the model that are silently missing.
+const MISSING_RE = /^WARNING: (Can't open |Can't find include file|Ignoring unknown )/;
+
+// The last `max` characters of what's logged, in lines.
+function lineLog(max = MAX_LOG_CHARS) {
+  const lines = [];
+  let chars = 0;
+  let dropped = false;
+  return {
+    push(line) {
+      lines.push(line);
+      chars += line.length + 1;
+      while (chars > max && lines.length > 1) {
+        chars -= lines.shift().length + 1;
+        dropped = true;
+      }
+    },
+    text: () => (dropped ? '…\n' : '') + lines.join('\n'),
+  };
+}
+
+// Lines of an OpenSCAD log that say part of the model is missing.
+export function missingParts(log) {
+  return log.split('\n').filter((line) => MISSING_RE.test(line));
+}
+
 // Returns { status: 'ok' | 'empty' | 'error', stl?: Uint8Array, log, ms }.
 // 'empty' means the file parsed but made no top-level geometry, which is
 // what a library of modules looks like. `fonts` maps file names to TTF bytes
 // for text(); the build has no fonts compiled in.
 export async function renderScad({ files, main, factory, wasmModule, fonts = {} }) {
   const started = Date.now();
-  const log = [];
-  const instance = await factory({
+  const log = lineLog();
+  let failStartup;
+  const startupFailed = new Promise((resolve, reject) => {
+    failStartup = reject;
+  });
+  const instance = await Promise.race([startupFailed, factory({
     noInitialRun: true,
     print: (line) => log.push(line),
     printErr: (line) => log.push(line),
@@ -52,10 +87,10 @@ export async function renderScad({ files, main, factory, wasmModule, fonts = {} 
       }
     }],
     instantiateWasm(imports, done) {
-      WebAssembly.instantiate(wasmModule, imports).then((inst) => done(inst, wasmModule));
+      WebAssembly.instantiate(wasmModule, imports).then((inst) => done(inst, wasmModule), failStartup);
       return {};
     },
-  });
+  })]);
   const { FS } = instance;
   mkdirs(FS, ROOT);
   for (const path of dependencyClosure(files, main)) {
@@ -79,9 +114,9 @@ export async function renderScad({ files, main, factory, wasmModule, fonts = {} 
   } catch {
     // No output file.
   }
-  const text = log.join('\n');
+  const text = log.text();
   const ms = Date.now() - started;
-  if (code === 0 && stl && stl.length > 84) {
+  if (code === 0 && stl && stl.length > 84 && !ERROR_RE.test(text)) {
     return { status: 'ok', stl, log: text, ms };
   }
   if (/top level object is empty/i.test(text)) {

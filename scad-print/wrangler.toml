@@ -44,6 +44,12 @@ name = "RATE_LIMIT"
 namespace_id = "2401"
 simple = { limit = 20, period = 60 }
 
+# Render requests per client address; a render can take seconds of CPU.
+[[ratelimits]]
+name = "RENDER_LIMIT"
+namespace_id = "2402"
+simple = { limit = 30, period = 60 }
+
 # Secrets to set with `wrangler secret put`:
 #   SLANT_API_KEY          Slant 3D API key (sl-...), for estimates and orders
 #   STRIPE_SECRET_KEY      Stripe secret key (sk_...); with the webhook secret,

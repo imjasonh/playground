@@ -143,14 +143,16 @@ export async function sha256Hex(data) {
   return Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// The cache key for rendering `main`. A file that includes nothing hashes to
-// the sha256 of its own text, so `sha256sum model.scad` predicts the key.
-// A file with dependencies hashes a manifest of every file it reaches.
+// The cache key for rendering `main`. A file that names no other file hashes
+// to the sha256 of its own text, so `sha256sum model.scad` predicts the key.
+// Any other file hashes a manifest of its path and every file it reaches:
+// what an include or use finds, even a missing one or the file itself,
+// depends on where the file is.
 export async function projectDigest(files, main) {
-  const closure = dependencyClosure(files, main);
-  if (closure.length === 1) {
+  if (findReferences(files[main]).length === 0) {
     return sha256Hex(files[main]);
   }
+  const closure = dependencyClosure(files, main);
   const lines = ['scad-print-bundle/1', `main ${main}`];
   for (const path of closure) {
     lines.push(`${await sha256Hex(files[path])} ${path}`);
@@ -182,6 +184,11 @@ export function validateProject(files) {
     }
     if (typeof src !== 'string') {
       throw new Error(`${path}: contents must be text`);
+    }
+    // A lone surrogate would be written and hashed as U+FFFD, so two
+    // different sources would share a cache key.
+    if (/\p{Surrogate}/u.test(src.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''))) {
+      throw new Error(`${path}: not valid Unicode text`);
     }
     if (textEncoder.encode(src).length > MAX_FILE_BYTES) {
       throw new Error(`${path}: larger than ${MAX_FILE_BYTES} bytes`);

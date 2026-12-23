@@ -41,3 +41,41 @@ test('projectFromUploads keeps .scad files from zips and loose uploads, skipping
   assert.deepEqual(project.targets, ['loose.scad', 'proj/main.scad']);
   assert.deepEqual(project.skipped, ['proj/README.md', 'notes.txt']);
 });
+
+// Rewrites the declared uncompressed size of every entry.
+function understate(zip, size) {
+  const out = Buffer.from(zip);
+  for (let i = 0; i + 4 <= out.length; i++) {
+    const sig = out.readUInt32LE(i);
+    if (sig === 0x04034b50) {
+      out.writeUInt32LE(size, i + 22);
+    } else if (sig === 0x02014b50) {
+      out.writeUInt32LE(size, i + 24);
+    }
+  }
+  return out;
+}
+
+test('readZip stops inflating an entry that is bigger than it says', async () => {
+  const bomb = understate(makeZip([{ path: 'a.scad', text: 'x'.repeat(8 << 20) }]), 10);
+  assert.ok(bomb.length < 20000);
+  await assert.rejects(readZip(bomb), /larger than it says/);
+});
+
+test('readZip caps the number of entries, their total size, and shared data', async () => {
+  const many = makeZip(Array.from({ length: 6 }, (_, i) => ({ path: `${i}.scad`, text: 'cube(1);' })));
+  await assert.rejects(readZip(many, () => true, { maxEntries: 5 }), /more than 5 files/);
+  await assert.rejects(readZip(many, () => true, { maxTotalBytes: 40 }), /add up to more than 40/);
+
+  // Two central directory entries pointing at the same data.
+  const zip = Buffer.from(makeZip([{ path: 'a.scad', text: 'cube(1);' }, { path: 'b.scad', text: 'cube(1);' }]));
+  const second = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  zip.writeUInt32LE(0, second + 42);
+  await assert.rejects(readZip(zip), /shares its data/);
+});
+
+test('projectFromUploads keeps zip entries named with ./', async () => {
+  const zip = makeZip([{ path: './main.scad', text: 'cube(1);' }]);
+  const project = await projectFromUploads([new File([zip], 'p.zip')]);
+  assert.deepEqual(project.files, { 'main.scad': 'cube(1);' });
+});

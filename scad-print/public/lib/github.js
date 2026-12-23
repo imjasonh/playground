@@ -40,8 +40,18 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
+// "." and ".." would move the request to another GitHub URL, with the token.
+function checkName(kind, value, pattern) {
+  if (!pattern.test(value) || value.split('/').some((part) => part === '.' || part === '..' || part === '')) {
+    throw new Error(`not a GitHub ${kind}: ${value}`);
+  }
+}
+
 export async function fetchGitHubProject({ owner, repo, ref = '', path = '', token = '', fetchFn = fetch }) {
   const treeRef = ref || 'HEAD';
+  checkName('owner', owner, /^[\w.-]+$/);
+  checkName('repository', repo, /^[\w.-]+$/);
+  checkName('ref', treeRef, /^[^\s~^:?*[\\]+$/);
   const scope = normalizePath(path) ?? '';
   const inScope = (p) => scope === '' || p === scope || p.startsWith(`${scope}/`);
 

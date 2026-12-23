@@ -95,3 +95,19 @@ test('validateProject rejects bad input', () => {
   assert.throws(() => validateProject({ 'a.scad': 'x'.repeat((1 << 20) + 1) }), /larger than/);
   assert.deepEqual(validateProject({ './a//b.scad': 'x' }), { 'a/b.scad': 'x' });
 });
+
+test('projectDigest depends on the path of a file that names any file', async () => {
+  // OpenSCAD lets a file include itself once, so this renders differently
+  // as foo.scad than as model.scad.
+  const src = 'difference(){ cube(5); translate([2,2,2]){ include <foo.scad>\n} }';
+  assert.notEqual(await projectDigest({ 'foo.scad': src }, 'foo.scad'), await projectDigest({ 'model.scad': src }, 'model.scad'));
+  const missing = 'include <gone.scad>\ncube(1);';
+  assert.notEqual(await projectDigest({ 'a.scad': missing }, 'a.scad'), await projectDigest({ 'b/a.scad': missing }, 'b/a.scad'));
+  assert.notEqual(await projectDigest({ 'a.scad': missing }, 'a.scad'), sha256(missing));
+});
+
+test('validateProject refuses text with lone surrogates, which would hash like U+FFFD', () => {
+  assert.throws(() => validateProject({ 'a.scad': 'cube(ord("\ud800"));' }), /not valid Unicode/);
+  assert.throws(() => validateProject({ 'a.scad': 'x\udc00' }), /not valid Unicode/);
+  assert.deepEqual(validateProject({ 'a.scad': 'text("😀 é");' }), { 'a.scad': 'text("😀 é");' });
+});

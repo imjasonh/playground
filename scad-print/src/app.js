@@ -15,11 +15,16 @@
 import { fetchGitHubProject, parseGitHubInput } from '../public/lib/github.js';
 import { projectFromUploads } from '../public/lib/project.js';
 import { basename, pickTargets, projectDigest, subsetFor, validateProject } from '../public/lib/scad.js';
+import { missingParts } from './render.js';
 import { SLANT_API, Slant, SlantError, summarizeOrder } from './slant.js';
 import { STRIPE_API, Stripe, StripeError, chargeFor, timingSafeEqual, verifyWebhook } from './stripe.js';
 
 const MAX_BODY_BYTES = 10 << 20;
 const MAX_LOG_CHARS = 8000;
+// R2 custom metadata holds at most 2 KB in all.
+const MAX_WARNING_CHARS = 1500;
+// Each render can take seconds of CPU and most of an isolate's memory.
+const MAX_TARGETS = 20;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const ORDER_RE = /^SLANT_[A-Za-z0-9]+$/;
 // A checkout that started placing an order and has been silent this long
@@ -55,17 +60,48 @@ function stlName(path) {
   return basename(path).replace(/\.scad$/i, '.stl');
 }
 
-function checkLength(request) {
-  const length = Number(request.headers.get('content-length') ?? 0);
-  if (length > MAX_BODY_BYTES) {
-    throw new HttpError(413, `request body larger than ${MAX_BODY_BYTES} bytes`);
+// The request body, counted as it streams in: content-length can be absent
+// or wrong.
+async function readBody(request) {
+  const tooBig = () => new HttpError(413, `request body larger than ${MAX_BODY_BYTES} bytes`);
+  if (Number(request.headers.get('content-length') ?? 0) > MAX_BODY_BYTES) {
+    throw tooBig();
   }
+  if (!request.body) {
+    return new Uint8Array();
+  }
+  const chunks = [];
+  let total = 0;
+  const reader = request.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel();
+      throw tooBig();
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
+async function readText(request) {
+  return new TextDecoder().decode(await readBody(request));
 }
 
 async function readJson(request) {
-  checkLength(request);
+  const text = await readText(request);
   try {
-    return await request.json();
+    return JSON.parse(text);
   } catch {
     throw new HttpError(400, 'body must be JSON');
   }
@@ -73,16 +109,14 @@ async function readJson(request) {
 
 // A project from any of the request shapes /api/render accepts.
 async function projectFromRequest(request, env, fetchFn) {
-  checkLength(request);
   const type = (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
   const url = new URL(request.url);
 
   if (type === 'application/zip' || type === 'application/x-zip-compressed') {
-    const blob = await request.blob();
-    return projectFromUploads([new File([blob], 'upload.zip')]);
+    return projectFromUploads([new File([await readBody(request)], 'upload.zip')]);
   }
   if (type === 'multipart/form-data') {
-    const form = await request.formData();
+    const form = await new Response(await readBody(request), { headers: { 'content-type': request.headers.get('content-type') } }).formData();
     const uploads = [...form.values()].filter((v) => typeof v === 'object' && 'arrayBuffer' in v);
     return projectFromUploads(uploads);
   }
@@ -116,7 +150,7 @@ async function projectFromRequest(request, env, fetchFn) {
     return { files, targets };
   }
   const name = url.searchParams.get('name') || 'model.scad';
-  const files = validateProject({ [name.endsWith('.scad') ? name : `${name}.scad`]: await request.text() });
+  const files = validateProject({ [name.endsWith('.scad') ? name : `${name}.scad`]: await readText(request) });
   return { files, targets: Object.keys(files) };
 }
 
@@ -129,21 +163,43 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
 
     const existing = await env.STL.head(key);
     if (existing) {
-      return { ...base, status: 'ok', cached: true, size: existing.size, log: '' };
+      const warnings = existing.customMetadata?.warnings ?? '';
+      return { ...base, status: 'ok', cached: true, size: existing.size, log: warnings, warnings: warnings ? warnings.split('\n') : [] };
     }
-    const result = await render({ files: project, main });
+    const result = await renderOneAtATime({ files: project, main });
     if (result.status !== 'ok') {
-      return { ...base, url: null, status: result.status, cached: false, size: 0, log: trimLog(result.log), ms: result.ms };
+      return { ...base, url: null, status: result.status, cached: false, size: 0, log: trimLog(result.log), warnings: [], ms: result.ms };
+    }
+    const warnings = missingParts(result.log);
+    let kept = '';
+    for (const line of warnings) {
+      const next = kept ? `${kept}\n${line}` : line;
+      if (next.length > MAX_WARNING_CHARS) {
+        break;
+      }
+      kept = next;
     }
     await env.STL.put(key, result.stl, {
       httpMetadata: { contentType: 'model/stl' },
-      customMetadata: { name: base.name, openscad: openscadVersion, renderMs: String(result.ms) },
+      customMetadata: { name: base.name, openscad: openscadVersion, renderMs: String(result.ms), warnings: kept },
     });
-    return { ...base, status: 'ok', cached: false, size: result.stl.length, log: trimLog(result.log), ms: result.ms };
+    return { ...base, status: 'ok', cached: false, size: result.stl.length, log: trimLog(result.log), warnings, ms: result.ms };
+  }
+
+  // Renders wait their turn: two at once could need more memory than an
+  // isolate has.
+  let queue = Promise.resolve();
+  function renderOneAtATime(job) {
+    const run = queue.then(() => render(job));
+    queue = run.catch(() => {});
+    return run;
   }
 
   async function handleRender(request, env) {
     const project = await projectFromRequest(request, env, fetchFn);
+    if (project.targets.length > MAX_TARGETS) {
+      throw new HttpError(400, `this project has ${project.targets.length} models; render at most ${MAX_TARGETS} at a time`);
+    }
     const results = [];
     for (const main of project.targets) {
       results.push(await renderTarget(env, project.files, main));
@@ -170,6 +226,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
         'content-disposition': `attachment; filename="${result.name}"`,
         'x-scad-digest': result.digest,
         'x-cache': result.cached ? 'HIT' : 'MISS',
+        'x-scad-warnings': String(result.warnings.length),
       },
     });
   }
@@ -619,8 +676,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     if (!payments(env)) {
       throw new HttpError(503, 'payments are not configured');
     }
-    checkLength(request);
-    const event = await verifyWebhook(await request.text(), request.headers.get('stripe-signature'), env.STRIPE_WEBHOOK_SECRET);
+    const event = await verifyWebhook(await readText(request), request.headers.get('stripe-signature'), env.STRIPE_WEBHOOK_SECRET);
     const session = event.data?.object;
     const paid = (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded')
       && session?.payment_status === 'paid';
@@ -630,15 +686,16 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     return fulfill(env, session);
   }
 
-  // Estimates and quotes upload to Slant 3D, which allows 100 uploads a day.
-  async function rateLimit(request, env) {
-    if (!env.RATE_LIMIT) {
+  // Estimates and quotes upload to Slant 3D, which allows 100 uploads a day,
+  // and renders cost CPU time.
+  async function rateLimit(request, env, binding = 'RATE_LIMIT', what = 'Slant 3D requests') {
+    if (!env[binding]) {
       return;
     }
     const key = request.headers.get('cf-connecting-ip') ?? 'unknown';
-    const { success } = await env.RATE_LIMIT.limit({ key });
+    const { success } = await env[binding].limit({ key });
     if (!success) {
-      throw new HttpError(429, 'too many Slant 3D requests from your address; wait a minute');
+      throw new HttpError(429, `too many ${what} from your address; wait a minute`);
     }
   }
 
@@ -655,9 +712,11 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       });
     }
     if (pathname === '/api/stl' && method === 'POST') {
+      await rateLimit(request, env, 'RENDER_LIMIT', 'renders');
       return handleStl(request, env);
     }
     if (pathname === '/api/render' && method === 'POST') {
+      await rateLimit(request, env, 'RENDER_LIMIT', 'renders');
       return handleRender(request, env);
     }
     const stl = pathname.match(/^\/stl\/([0-9a-f]{64})\.stl$/);

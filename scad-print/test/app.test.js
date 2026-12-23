@@ -24,7 +24,8 @@ function fakeRender() {
     }
     const stl = new Uint8Array(134);
     new DataView(stl.buffer).setUint32(80, 1, true);
-    return { status: 'ok', stl, log: 'rendered', ms: 5 };
+    const log = files[main].includes('fancy') ? "WARNING: Ignoring unknown module 'fancy' in file a.scad, line 1\nrendered" : 'rendered';
+    return { status: 'ok', stl, log, ms: 5 };
   };
   return { render, calls };
 }
@@ -527,4 +528,77 @@ test('unknown API routes are JSON 404s', async () => {
   const resp = await call('/api/nope');
   assert.equal(resp.status, 404);
   assert.match((await resp.json()).error, /no route/);
+});
+
+test('warnings about missing parts come back on a cache hit too', async () => {
+  const { call } = setup();
+  const src = 'cube(1); fancy();';
+  for (const cache of ['MISS', 'HIT']) {
+    const resp = await call('/api/stl', { method: 'POST', body: src });
+    assert.equal(resp.headers.get('x-cache'), cache);
+    assert.equal(resp.headers.get('x-scad-warnings'), '1');
+  }
+  const body = await (await call('/api/render', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ files: { 'a.scad': src } }) })).json();
+  assert.equal(body.results[0].cached, true);
+  assert.deepEqual(body.results[0].warnings, ["WARNING: Ignoring unknown module 'fancy' in file a.scad, line 1"]);
+});
+
+test('the body limit counts bytes, not the content-length header', async () => {
+  const { call, renderer } = setup();
+  const chunk = new TextEncoder().encode('x'.repeat(1 << 20));
+  let sent = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      sent++;
+      controller.enqueue(chunk);
+      if (sent === 12) {
+        controller.close();
+      }
+    },
+  });
+  const resp = await call('/api/stl', { method: 'POST', body, duplex: 'half' });
+  assert.equal(resp.status, 413);
+  assert.ok(sent <= 12);
+  assert.equal(renderer.calls.length, 0);
+});
+
+test('a render request may hold at most 20 models', async () => {
+  const { call, renderer } = setup();
+  const files = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`m${i}.scad`, `cube(${i});`]));
+  const resp = await call('/api/render', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ files }) });
+  assert.equal(resp.status, 400);
+  assert.match((await resp.json()).error, /at most 20/);
+  assert.equal(renderer.calls.length, 0);
+});
+
+test('renders are rate limited per address and run one at a time', async () => {
+  let running = 0;
+  let most = 0;
+  const handle = createApp({
+    openscadVersion: 'test',
+    render: async () => {
+      most = Math.max(most, ++running);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      running--;
+      const stl = new Uint8Array(134);
+      return { status: 'ok', stl, log: '', ms: 1 };
+    },
+  });
+  const keys = [];
+  const env = { STL: new FakeBucket(), RENDER_LIMIT: { limit: async ({ key }) => ({ success: keys.push(key) <= 3 }) } };
+  const stl = (src) => handle(new Request(`${BASE}/api/stl`, { method: 'POST', body: src, headers: { 'cf-connecting-ip': '198.51.100.7' } }), env);
+  const statuses = (await Promise.all(['cube(1);', 'cube(2);', 'cube(3);', 'cube(4);'].map(stl))).map((r) => r.status);
+  assert.deepEqual(statuses, [200, 200, 200, 429]);
+  assert.equal(most, 1);
+  assert.deepEqual(new Set(keys), new Set(['198.51.100.7']));
+});
+
+test('a bug in the Worker is a 500 that says nothing about the code', async () => {
+  const { call, env } = setup();
+  env.STL.head = async () => {
+    throw new TypeError("Cannot read properties of null (reading 'size')");
+  };
+  const resp = await call('/api/stl', { method: 'POST', body: 'cube(1);' });
+  assert.equal(resp.status, 500);
+  assert.deepEqual(await resp.json(), { error: 'internal error' });
 });

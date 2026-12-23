@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { test } from 'node:test';
 
-import { renderScad } from '../src/render.js';
+import { missingParts, renderScad } from '../src/render.js';
 import factory from '../vendor/openscad/openscad.js';
 
 const vendor = new URL('../vendor/openscad/', import.meta.url);
@@ -57,4 +57,36 @@ test('reports syntax errors with the OpenSCAD log', async () => {
   const result = await render({ 'bad.scad': 'cube(;' }, 'bad.scad');
   assert.equal(result.status, 'error');
   assert.match(result.log, /Parser error/);
+});
+
+test('a failed assert is an error even though OpenSCAD wrote geometry', async () => {
+  const result = await render({ 'a.scad': 'cube(10); assert(false);' }, 'a.scad');
+  assert.equal(result.status, 'error');
+  assert.match(result.log, /Assertion 'false' failed/);
+});
+
+test('missingParts finds what a model silently left out', async () => {
+  const result = await render({ 'a.scad': 'use <BOSL2/std.scad>\ninclude <nope.scad>\ncube(10); fancy(); import("part.stl");' }, 'a.scad');
+  assert.equal(result.status, 'ok');
+  const missing = missingParts(result.log);
+  assert.equal(missing.length, 4, missing.join('\n'));
+  assert.deepEqual(missingParts((await render({ 'a.scad': 'cube(1);' }, 'a.scad')).log), []);
+});
+
+test('the log keeps its last lines when a model echoes a lot', async () => {
+  const result = await render({ 'a.scad': 'for (i = [0:20000]) echo(i, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"); cube(1);' }, 'a.scad');
+  assert.equal(result.status, 'ok');
+  assert.ok(result.log.length <= 64 * 1024 + 2, String(result.log.length));
+  assert.match(result.log, /^…\n/);
+  assert.match(result.log, /20000/);
+});
+
+test('a WebAssembly start-up failure is an error, not a hang', async () => {
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = () => Promise.reject(new RangeError('out of memory'));
+  try {
+    await assert.rejects(render({ 'a.scad': 'cube(1);' }, 'a.scad'), /out of memory/);
+  } finally {
+    WebAssembly.instantiate = instantiate;
+  }
 });
