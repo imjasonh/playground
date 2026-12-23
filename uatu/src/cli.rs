@@ -273,6 +273,9 @@ where
                         r.recipe.total_steps,
                         r.runs
                     );
+                    for note in r.limit_notes() {
+                        println!("{note}");
+                    }
                     violation = r.violation;
                     recipe = r.recipe;
                     let tail_start = r.trace.len().saturating_sub(30);
@@ -376,6 +379,9 @@ where
         report.recipe.total_steps,
         report.runs
     );
+    for note in report.limit_notes() {
+        println!("{note}");
+    }
     for line in &report.trace {
         println!("  {line}");
     }

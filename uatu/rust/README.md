@@ -35,6 +35,8 @@ fn stack_len_matches() {
 | `chance(num, den)` | `true` with probability `num`/`den` | `false` |
 | `f64()` | an `f64` in [0, 1) | 0 |
 | `pick(items)` | one of `items` | the first item |
+| `pick_where(items, pred)` | one of the `items` that pass `pred`, or `None` | the first matching item |
+| `find(tries, draw, pred)` | the first of up to `tries` calls of `draw` that passes `pred`, or `None` | what `draw` shrinks toward |
 | `bytes(n)` | `n` bytes | zero bytes |
 | `u64()` | any `u64` | 0 |
 
@@ -47,6 +49,15 @@ of a test's runs.
 Draws shrink best when each one is small and the test decides whether to
 continue before each step. The [Go SDK's README](../go/README.md) has
 more on shaping draws.
+
+Don't loop on draws. A generator that draws until a value passes a
+filter works on random draws, but uatu shrinks by lowering draws toward
+zero, and a replay that runs out of choices draws zero every time, so the
+loop may never end. Draw from the values that pass instead: a range that
+can't fail the filter, `pick_where`, or, when only a filter will do,
+`find`, which gives up after a number of tries. uatu ends a shrink replay
+that makes 10 times the failing run's draws, at least 1000, counts it as
+passing, and says how many replays did.
 
 ## Run the tests
 
@@ -74,7 +85,27 @@ test and a summary in libtest's format. The
 that set the number of runs, the seed, the fuel, and the variables the
 test can read with `std::env::var`. The test sees none unless
 `UATU_GUEST_ENV` names them. A failing run prints
-a `UATU_REPLAY=...` command that replays it.
+a `UATU_REPLAY=...` command that replays it, and a `UATU_EXPORT=...`
+command that writes the values its draws returned and a `#[test]` that
+replays them natively. Include that test with `include!` in the file that
+defines the failing test, and plain `cargo test` repeats the failure:
+
+```rust
+#[test]
+fn sum_stays_small_uatu_5a9af7e3() {
+    uatu::replay(
+        &uatu::parse_choices(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/uatu/small_sum-5a9af7e3ab999b0e.choices"
+        ))),
+        sum_stays_small,
+    )
+}
+```
+
+`uatu::replay(choices, f)` runs `f` with the thread's draws returning
+`choices` in order. Each value is reduced modulo the draw's bound, and
+draws past the end return zero, as they do in a uatu replay.
 
 On `wasm32-wasip1`, a panic aborts. The crate installs a panic hook at the
 first draw or property that prints the panic and exits with status 101,
@@ -83,7 +114,10 @@ so uatu shows the message and shrinks the run. libtest reports
 
 Plain `cargo test` runs each test once. The draws come from a
 pseudo-random generator seeded from `UATU_SEED`, or from a random seed
-that the crate prints, and `sometimes` does nothing.
+that the crate prints, and `sometimes` does nothing. When `UATU_CHOICES`
+names a file that `UATU_EXPORT` wrote, draws return its values in order
+instead, across all tests, so run only the one test, for example with
+`cargo test -- --exact <name>`.
 
 ## Test
 

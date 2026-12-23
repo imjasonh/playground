@@ -295,6 +295,12 @@ pub struct VmStoreData {
     assertions: Vec<GuestAssertion>,
     /// `uatu.draw` calls since the last `drain_guest_events()`.
     draws: u64,
+    /// How many `uatu.draw` calls may run before the next drain; the next
+    /// one traps with [`VmTrap::DrawLimit`].
+    draw_limit: u64,
+    /// The values `uatu.draw` returned, when [`GuestVm::log_draws`] asked
+    /// for them.
+    drawn: Option<Vec<u64>>,
     /// Edges hit since the last `drain_edges()` call.
     cov_bitmap: Vec<u8>,
     /// Indices of non-zero entries in `cov_bitmap` for O(touched) draining.
@@ -316,6 +322,8 @@ impl VmStoreData {
             choices: None,
             assertions: Vec::new(),
             draws: 0,
+            draw_limit: u64::MAX,
+            drawn: None,
             cov_bitmap: vec![0u8; COV_MAP_SIZE],
             touched_edges: Vec::new(),
             hit_sites: vec![false; num_sites as usize + 1],
@@ -436,9 +444,12 @@ fn uatu_read_response(mut caller: Caller<'_, VmStoreData>, dst: i32) -> wasmtime
 /// `uatu.draw(bound) -> u64`: a value in `[0, bound)`, or any `u64` when
 /// `bound` is 0, drawn from the universe's choices so that the shrinker
 /// can make it smaller. A VM run outside a universe draws from its WASI
-/// generator.
-fn uatu_draw(mut caller: Caller<'_, VmStoreData>, bound: i64) -> i64 {
+/// generator. Traps once the VM's draw limit is spent.
+fn uatu_draw(mut caller: Caller<'_, VmStoreData>, bound: i64) -> wasmtime::Result<i64> {
     let data = caller.data_mut();
+    if data.draws >= data.draw_limit {
+        return Err(wasmtime::Error::new(DrawLimit));
+    }
     data.draws += 1;
     let bound = bound as u64;
     let v = match data.choices.as_mut() {
@@ -452,8 +463,23 @@ fn uatu_draw(mut caller: Caller<'_, VmStoreData>, bound: i64) -> i64 {
             }
         }
     };
-    v as i64
+    if let Some(drawn) = data.drawn.as_mut() {
+        drawn.push(v);
+    }
+    Ok(v as i64)
 }
+
+/// The error `uatu.draw` traps with when the VM's draw limit is spent.
+#[derive(Debug)]
+struct DrawLimit;
+
+impl std::fmt::Display for DrawLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "uatu.draw passed the draw limit")
+    }
+}
+
+impl std::error::Error for DrawLimit {}
 
 /// `uatu.assert(kind, name_ptr, name_len, ok, detail_ptr, detail_len)`:
 /// records an `always` (kind 0) or `sometimes` (kind 1) assertion.
@@ -521,6 +547,9 @@ pub struct GuestSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmTrap {
     OutOfFuel,
+    /// The guest called `uatu.draw` more times than
+    /// [`GuestVm::set_draw_limit`] allowed.
+    DrawLimit,
     Trap(String),
 }
 
@@ -528,6 +557,7 @@ impl std::fmt::Display for VmTrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VmTrap::OutOfFuel => write!(f, "guest out of fuel (CPU limit)"),
+            VmTrap::DrawLimit => write!(f, "guest passed the draw limit"),
             VmTrap::Trap(s) => write!(f, "guest trap: {s}"),
         }
     }
@@ -748,6 +778,30 @@ impl GuestVm {
         self.store.data_mut().choices.take()
     }
 
+    /// Lets the guest call `uatu.draw` `limit` more times before the next
+    /// [`Self::drain_guest_events`]. The call after that traps with
+    /// [`VmTrap::DrawLimit`].
+    pub fn set_draw_limit(&mut self, limit: u64) {
+        self.store.data_mut().draw_limit = limit;
+    }
+
+    /// Makes the VM keep the values `uatu.draw` returns, for
+    /// [`Self::take_drawn`].
+    pub fn log_draws(&mut self) {
+        self.store.data_mut().drawn.get_or_insert_with(Vec::new);
+    }
+
+    /// Takes the values `uatu.draw` returned since the last call, when
+    /// [`Self::log_draws`] asked for them.
+    pub fn take_drawn(&mut self) -> Vec<u64> {
+        self.store
+            .data_mut()
+            .drawn
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Seeds the generator behind the guest's WASI `random_get`.
     pub fn seed_random(&mut self, seed: u64) {
         self.store.data_mut().wasi.seed_random(seed);
@@ -961,6 +1015,9 @@ fn classify_trap(err: wasmtime::Error) -> VmTrap {
         if *trap == Trap::OutOfFuel {
             return VmTrap::OutOfFuel;
         }
+    }
+    if err.downcast_ref::<DrawLimit>().is_some() {
+        return VmTrap::DrawLimit;
     }
     let cause = err.root_cause().to_string();
     let top = err.to_string();
