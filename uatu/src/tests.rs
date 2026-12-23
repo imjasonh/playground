@@ -627,6 +627,27 @@ fn the_recipe_database_saves_each_failure_once() {
         .unwrap()
         .starts_with("some_property-"));
     let loaded = db::load(&dir).unwrap();
-    assert_eq!(loaded, vec![(a, recipe)]);
+    assert_eq!(loaded, vec![(a.clone(), recipe.clone())]);
+
+    let mut other_seed = recipe.clone();
+    other_seed.root_seed = 2;
+    assert_ne!(
+        db::save(&dir, "some/property", &other_seed).unwrap(),
+        a,
+        "a recipe without choices replays from its seed"
+    );
+
+    let mut shrunk = recipe.clone();
+    shrunk.choices = Some(vec![1, 2, 3]);
+    let c = db::save(&dir, "some/property", &shrunk).unwrap();
+    shrunk.root_seed = 7;
+    shrunk.branch_path = vec![(1, 9)];
+    assert_eq!(
+        db::save(&dir, "some/property", &shrunk).unwrap(),
+        c,
+        "a recipe with choices replays without its seed and forks"
+    );
+    shrunk.choices = Some(vec![1, 2, 4]);
+    assert_ne!(db::save(&dir, "some/property", &shrunk).unwrap(), c);
     std::fs::remove_dir_all(&dir).unwrap();
 }

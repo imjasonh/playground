@@ -149,6 +149,7 @@ impl<T: Target> Shrinker<'_, T> {
             drain_from_step: self.base.drain_from_step.filter(|&s| s < steps),
             total_steps: steps,
             argv: self.base.argv.clone(),
+            env: self.base.env.clone(),
             test: self.base.test.clone(),
         }
     }

@@ -32,16 +32,32 @@
 //!   nothing runs once.
 //! - `UATU_SEED`: the first run's seed (default random). Run `i` uses the
 //!   seed plus `i`.
+//! - `UATU_SEEDS`: a campaign's seeds, `a..b` (`b` excluded) or `a..=b`
+//!   (`b` included), in place of `UATU_SEED` and `UATU_RUNS`. A campaign
+//!   runs each test once for each seed and keeps going past failures. It
+//!   shrinks the first 10 failing runs of each property, groups the ones
+//!   that shrink to the same choices, and saves one recipe for each group.
+//!   It then prints one summary for each test: the runs, each property's
+//!   failures with the seeds that hit each distinct one, and how many runs
+//!   each `sometimes` held in. A test fails if any run failed, a saved
+//!   recipe still fails, or a `sometimes` never held.
 //! - `UATU_FUEL`: Wasm fuel for one run of the program (default 1e11,
 //!   about half a minute). A run that uses it all fails as a hang.
 //! - `UATU_SHRINK_RUNS`: replays the shrinker may spend (default 300).
 //! - `UATU_DB`: the failure database, a directory of recipes (default
 //!   `uatu` in the temporary directory). uatu writes the recipe of each
-//!   failing run there. When the variable is set, uatu first replays the
-//!   recipes there for the same program and test, and a test whose saved
-//!   recipe still fails fails without a search.
+//!   failing run there, one file for each distinct shrunk failure. When
+//!   the variable is set, uatu first replays the recipes there for the
+//!   same program and test, and a test whose saved recipe still fails
+//!   fails without a search. A campaign reports such recipes and searches
+//!   anyway.
 //! - `UATU_REPLAY`: a recipe to replay instead of searching. The replay
-//!   uses the arguments the recipe saved.
+//!   uses the arguments and environment the recipe saved.
+//! - `UATU_GUEST_ENV`: a comma-separated list of variable names to copy
+//!   into the program's environment, which is otherwise empty. A name that
+//!   isn't set is left out. Every run gets them, including the one that
+//!   lists the tests, and recipes save them, so a replay sees the values
+//!   of the run it replays, not the values set when it replays.
 //!
 //! A relative path in `UATU_DB` or `UATU_REPLAY` is resolved from the
 //! package's directory, where `go test` and `cargo test` run the binary.
@@ -54,6 +70,8 @@ use crate::shrink::shrink;
 use crate::sim::{ReplayRecipe, ScheduleConfig, SimConfig, Universe};
 use crate::target::VmFaultConfig;
 use crate::vm::{CommandOutput, DetEngine};
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -69,6 +87,48 @@ struct Settings {
     shrink_runs: usize,
     db: Option<PathBuf>,
     replay: Option<PathBuf>,
+    /// The guest's environment, as `NAME=VALUE` entries.
+    env: Vec<String>,
+    /// A campaign's seeds, from `UATU_SEEDS`.
+    seeds: Option<Range<u64>>,
+}
+
+/// Parses `a..b` (`b` excluded) or `a..=b` (`b` included).
+fn parse_seeds(v: &str) -> Result<Range<u64>, String> {
+    let err = || format!("UATU_SEEDS={v} is not a range such as 0..1000 or 0..=999");
+    let (start, end) = if let Some((a, b)) = v.split_once("..=") {
+        let b: u64 = b.trim().parse().map_err(|_| err())?;
+        (a, b.checked_add(1).ok_or_else(err)?)
+    } else if let Some((a, b)) = v.split_once("..") {
+        (a, b.trim().parse().map_err(|_| err())?)
+    } else {
+        return Err(err());
+    };
+    let start: u64 = start.trim().parse().map_err(|_| err())?;
+    if end <= start {
+        return Err(format!("UATU_SEEDS={v} holds no seeds"));
+    }
+    Ok(start..end)
+}
+
+/// Reads the variables that `spec`, a comma-separated list of names,
+/// names, as `NAME=VALUE` entries. A name that isn't set is left out.
+fn guest_env(
+    spec: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Vec<String>, String> {
+    let mut env = Vec::new();
+    for name in spec.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if name.contains('=') {
+            return Err(format!("UATU_GUEST_ENV: {name:?} is not a variable name"));
+        }
+        let Some(value) = lookup(name) else { continue };
+        let value = value
+            .into_string()
+            .map_err(|_| format!("UATU_GUEST_ENV: the value of {name} is not UTF-8"))?;
+        env.push(format!("{name}={value}"));
+    }
+    Ok(env)
 }
 
 /// The largest whole number that an `f64` holds below `u64::MAX`.
@@ -93,6 +153,15 @@ fn env_num(name: &str) -> Result<Option<u64>, String> {
 
 impl Settings {
     fn from_env() -> Result<Self, String> {
+        let seeds = match std::env::var("UATU_SEEDS").ok().filter(|v| !v.is_empty()) {
+            Some(v) => {
+                if env_num("UATU_SEED")?.is_some() || env_num("UATU_RUNS")?.is_some() {
+                    return Err("set UATU_SEEDS, or UATU_SEED and UATU_RUNS, not both".into());
+                }
+                Some(parse_seeds(&v)?)
+            }
+            None => None,
+        };
         let seed = match env_num("UATU_SEED")? {
             Some(s) => s,
             None => {
@@ -114,6 +183,11 @@ impl Settings {
             replay: std::env::var_os("UATU_REPLAY")
                 .filter(|p| !p.is_empty())
                 .map(|p| absolute(PathBuf::from(p))),
+            env: guest_env(
+                &std::env::var("UATU_GUEST_ENV").unwrap_or_default(),
+                |name| std::env::var_os(name),
+            )?,
+            seeds,
         })
     }
 
@@ -289,6 +363,54 @@ struct Runner {
     deadline: Option<Instant>,
 }
 
+/// A failing run after shrinking.
+struct Shrunk {
+    recipe: ReplayRecipe,
+    violation: Violation,
+    output: Option<CommandOutput>,
+}
+
+/// The failures of one property in a campaign.
+#[derive(Default)]
+struct PropertyFailures {
+    /// Distinct shrunk failures, each with the seeds whose runs shrank to
+    /// it.
+    distinct: Vec<(Shrunk, Vec<u64>)>,
+    /// Seeds of failing runs past [`CAMPAIGN_SHRINKS`], which weren't
+    /// shrunk.
+    unshrunk: Vec<u64>,
+}
+
+impl PropertyFailures {
+    fn shrunk_runs(&self) -> usize {
+        self.distinct.iter().map(|(_, s)| s.len()).sum()
+    }
+
+    fn runs(&self) -> usize {
+        self.shrunk_runs() + self.unshrunk.len()
+    }
+}
+
+/// The most failing runs of one property that a campaign shrinks for each
+/// test. Shrinking costs up to `UATU_SHRINK_RUNS` replays, and runs of the
+/// same property usually shrink to a few distinct failures.
+const CAMPAIGN_SHRINKS: usize = 10;
+
+/// Lists `seeds`, eliding all but the first few.
+fn seed_list(seeds: &[u64]) -> String {
+    const SHOWN: usize = 8;
+    let mut s = seeds
+        .iter()
+        .take(SHOWN)
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if seeds.len() > SHOWN {
+        s += &format!(" and {} more", seeds.len() - SHOWN);
+    }
+    s
+}
+
 /// One finished universe.
 struct RunResult {
     universe: Universe<CommandTarget>,
@@ -303,8 +425,17 @@ impl Runner {
         argv
     }
 
+    /// An engine that runs the program with `args` and the environment
+    /// from `UATU_GUEST_ENV`.
     fn engine(&self, args: &[String]) -> DetEngine {
-        self.compiled.clone().with_args(&self.argv(args))
+        self.engine_with_env(args, &self.settings.env)
+    }
+
+    fn engine_with_env(&self, args: &[String], env: &[String]) -> DetEngine {
+        self.compiled
+            .clone()
+            .with_args(&self.argv(args))
+            .with_env(env)
     }
 
     fn judge(universe: Universe<CommandTarget>) -> RunResult {
@@ -411,6 +542,9 @@ impl Runner {
     /// shrinks the first one it finds. Returns the first run's output when
     /// every run passed, and `None` when one failed.
     fn search(&self, test: Option<&str>, args: &[String]) -> Result<Option<CommandOutput>, String> {
+        if let Some(seeds) = &self.settings.seeds {
+            return self.campaign(test, args, seeds.clone());
+        }
         if !self.replay_saved(test)? {
             return Ok(None);
         }
@@ -475,6 +609,123 @@ impl Runner {
         Ok(first)
     }
 
+    /// Runs the program once for each seed in `seeds`, past failures, and
+    /// prints one summary. Returns the first passing run's output when
+    /// nothing failed and every `sometimes` held, and `None` otherwise.
+    fn campaign(
+        &self,
+        test: Option<&str>,
+        args: &[String],
+        seeds: Range<u64>,
+    ) -> Result<Option<CommandOutput>, String> {
+        let label = test.unwrap_or(&self.program);
+        let saved = self.saved_failures(test, false)?;
+        let engine = self.engine(args);
+        let mut failures: BTreeMap<String, PropertyFailures> = BTreeMap::new();
+        let mut held: BTreeMap<String, u64> = BTreeMap::new();
+        let mut first: Option<CommandOutput> = None;
+        let mut runs = 0u64;
+        let mut out_of_time = false;
+        for seed in seeds.clone() {
+            let RunResult { universe, failure } = self.run_seed(&engine, seed)?;
+            runs += 1;
+            for (name, &n) in &universe.ledger.sometimes {
+                *held.entry(name.clone()).or_insert(0) += u64::from(n > 0);
+            }
+            let draws = universe.guest_draws;
+            match failure {
+                Some(v) => {
+                    let f = failures.entry(v.property.clone()).or_default();
+                    if f.shrunk_runs() >= CAMPAIGN_SHRINKS {
+                        f.unshrunk.push(seed);
+                    } else {
+                        let shrunk = self.shrink_failure(test, args, universe, v)?;
+                        match f
+                            .distinct
+                            .iter_mut()
+                            .find(|(d, _)| d.recipe.choices == shrunk.recipe.choices)
+                        {
+                            Some((_, s)) => s.push(seed),
+                            None => f.distinct.push((shrunk, vec![seed])),
+                        }
+                    }
+                }
+                None if first.is_none() => first = universe.target.last.clone(),
+                None => {}
+            }
+            if draws == 0 {
+                break;
+            }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                out_of_time = runs < seeds.end - seeds.start;
+                break;
+            }
+        }
+
+        let failed_runs: usize = failures.values().map(PropertyFailures::runs).sum();
+        let never: Vec<&String> = held
+            .iter()
+            .filter(|(_, &n)| n == 0)
+            .map(|(name, _)| name)
+            .collect();
+        let ok = saved == 0 && failed_runs == 0 && never.is_empty();
+        if failed_runs == 0 {
+            self.print_output(first.as_ref(), test, !ok);
+        }
+        for f in failures.values() {
+            for (shrunk, _) in &f.distinct {
+                self.print_output(shrunk.output.as_ref(), test, true);
+            }
+        }
+        if out_of_time {
+            eprintln!("uatu: {label}: stopped after {runs} runs to leave time in -test.timeout");
+        }
+        eprintln!(
+            "uatu: {label}: {runs} runs (seeds {}..{}), {failed_runs} failed",
+            seeds.start,
+            seeds.start + runs
+        );
+        let dir = self.settings.save_dir();
+        for (property, f) in &failures {
+            eprintln!(
+                "uatu: {label}: {property} failed in {} runs, {} distinct after shrinking",
+                f.runs(),
+                f.distinct.len()
+            );
+            for (i, (shrunk, hit)) in f.distinct.iter().enumerate() {
+                let path = db::save(&dir, property, &shrunk.recipe)?;
+                eprintln!(
+                    "uatu:   {}. seeds {}: {}",
+                    i + 1,
+                    seed_list(hit),
+                    shrunk.violation.detail
+                );
+                eprintln!("uatu:      recipe: {}", path.display());
+                eprintln!("uatu:      replay: {}", self.replay_hint(test, &path));
+            }
+            if !f.unshrunk.is_empty() {
+                eprintln!(
+                    "uatu:   not shrunk, past the first {CAMPAIGN_SHRINKS}: seeds {}",
+                    seed_list(&f.unshrunk)
+                );
+            }
+        }
+        for (name, n) in &held {
+            if *n == 0 {
+                eprintln!("uatu: {label}: sometimes {name} never held in {runs} runs");
+            } else {
+                eprintln!("uatu: {label}: sometimes {name} held in {n} of {runs} runs");
+            }
+        }
+        if saved > 0 {
+            eprintln!("uatu: {label}: {saved} saved recipes still fail");
+        }
+        if !ok && failed_runs == 0 && test.is_some() && self.harness == Harness::Go {
+            println!("--- FAIL: {label}");
+        }
+        Ok(if ok { first } else { None })
+    }
+
     fn report_failure(
         &self,
         test: Option<&str>,
@@ -485,11 +736,31 @@ impl Runner {
         runs: u64,
     ) -> Result<(), String> {
         let label = test.unwrap_or(&self.program);
-        let engine = &self.engine(args);
         eprintln!(
             "uatu: {label} failed {} on run {runs} (seed {seed})",
             violation.property
         );
+        let shrunk = self.shrink_failure(test, args, universe, violation)?;
+        self.print_output(shrunk.output.as_ref(), test, true);
+        let path = db::save(
+            &self.settings.save_dir(),
+            &shrunk.violation.property,
+            &shrunk.recipe,
+        )?;
+        self.print_violation(test, &shrunk.violation, &path);
+        Ok(())
+    }
+
+    /// Shrinks a failing run, when it finished and drew, and returns the
+    /// recipe of the smallest failing run with its argv, env, and test set.
+    fn shrink_failure(
+        &self,
+        test: Option<&str>,
+        args: &[String],
+        universe: Universe<CommandTarget>,
+        violation: Violation,
+    ) -> Result<Shrunk, String> {
+        let engine = &self.engine(args);
         let finished = universe.target.last.is_some();
         let mut recipe = universe.recipe();
         let mut output = universe.target.last.clone();
@@ -521,12 +792,14 @@ impl Runner {
         } else {
             recipe.choices = Some(universe.choices.record().to_vec());
         }
-        self.print_output(output.as_ref(), test, true);
         recipe.argv = Some(self.argv(args));
+        recipe.env = self.settings.env.clone();
         recipe.test = test.map(str::to_string);
-        let path = db::save(&self.settings.save_dir(), &violation.property, &recipe)?;
-        self.print_violation(test, &violation, &path);
-        Ok(())
+        Ok(Shrunk {
+            recipe,
+            violation,
+            output,
+        })
     }
 
     fn print_violation(&self, test: Option<&str>, violation: &Violation, path: &Path) {
@@ -538,9 +811,17 @@ impl Runner {
     /// Replays the recipes in `UATU_DB` that ran this program and `test`.
     /// Returns whether they all passed.
     fn replay_saved(&self, test: Option<&str>) -> Result<bool, String> {
+        Ok(self.saved_failures(test, true)? == 0)
+    }
+
+    /// Replays the recipes in `UATU_DB` that ran this program and `test`,
+    /// reports each that still fails, and returns how many did. Stops at
+    /// the first when `stop_at_first` is set.
+    fn saved_failures(&self, test: Option<&str>, stop_at_first: bool) -> Result<usize, String> {
         let Some(dir) = &self.settings.db else {
-            return Ok(true);
+            return Ok(0);
         };
+        let mut failures = 0;
         for (path, recipe) in db::load(dir)? {
             let Some(argv) = &recipe.argv else { continue };
             if argv.first() != Some(&self.program) || recipe.test.as_deref() != test {
@@ -548,7 +829,7 @@ impl Runner {
             }
             let args: Vec<String> = argv.iter().skip(1).cloned().collect();
             let result = Self::judge(Universe::replay(
-                self.engine(&args),
+                self.engine_with_env(&args, &recipe.env),
                 CommandTarget::new(Mode::Exec),
                 &recipe,
             )?);
@@ -560,10 +841,13 @@ impl Runner {
                 );
                 self.print_output(result.universe.target.last.as_ref(), test, true);
                 self.print_violation(test, &v, &path);
-                return Ok(false);
+                failures += 1;
+                if stop_at_first {
+                    break;
+                }
             }
         }
-        Ok(true)
+        Ok(failures)
     }
 
     fn replay(&self, path: &Path, args: &[String]) -> Result<bool, String> {
@@ -576,7 +860,7 @@ impl Runner {
             (None, Some(t)) => with_flag(args, "run", &format!("^{}$", quote_meta(t))),
             (None, None) => args.to_vec(),
         };
-        let engine = self.engine(&args);
+        let engine = self.engine_with_env(&args, &recipe.env);
         let result = Self::judge(Universe::replay(
             engine,
             CommandTarget::new(Mode::Exec),
@@ -909,6 +1193,32 @@ mod tests {
         )
     }
 
+    /// A program that writes its environment block to stdout, draws a
+    /// value, and asserts that it is below 600 when the environment is not
+    /// empty.
+    fn env_wat() -> String {
+        format!(
+            r#"(module
+  (import "uatu" "draw" (func $draw (param i64) (result i64)))
+  (import "uatu" "assert" (func $assert (param i32 i32 i32 i32 i32 i32)))
+  (import "{WASI}" "environ_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "{WASI}" "environ_get" (func $get (param i32 i32) (result i32)))
+  (import "{WASI}" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 400) "below_limit")
+  (func (export "_start")
+    (drop (call $sizes (i32.const 100) (i32.const 104)))
+    (drop (call $get (i32.const 1000) (i32.const 2000)))
+    (i32.store (i32.const 0) (i32.const 2000))
+    (i32.store (i32.const 4) (i32.load (i32.const 104)))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $assert (i32.const 0) (i32.const 400) (i32.const 11)
+      (i32.or (i32.eqz (i32.load (i32.const 100)))
+        (i64.lt_u (call $draw (i64.const 0)) (i64.const 600)))
+      (i32.const 0) (i32.const 0))))"#
+        )
+    }
+
     fn runner(wat_src: &str, db: PathBuf) -> Runner {
         let raw = wat::parse_str(wat_src).unwrap();
         Runner {
@@ -923,6 +1233,8 @@ mod tests {
                 shrink_runs: 300,
                 db: Some(db),
                 replay: None,
+                env: Vec::new(),
+                seeds: None,
             },
             deadline: None,
         }
@@ -974,6 +1286,129 @@ mod tests {
             "the saved recipe still fails"
         );
         assert!(r.replay_saved(Some("TestOther")).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_seed_ranges() {
+        assert_eq!(parse_seeds("0..10"), Ok(0..10));
+        assert_eq!(parse_seeds("5..=5"), Ok(5..6));
+        assert!(parse_seeds("3..3").is_err());
+        assert!(parse_seeds("7").is_err());
+        assert!(parse_seeds("a..b").is_err());
+        assert!(parse_seeds(&format!("0..={}", u64::MAX)).is_err());
+    }
+
+    /// A program that draws a value below 10 and reports `sometimes` that
+    /// it is zero and that it is at least `big`.
+    fn sometimes_wat(big: i64) -> String {
+        format!(
+            r#"(module
+  (import "uatu" "draw" (func $draw (param i64) (result i64)))
+  (import "uatu" "assert" (func $assert (param i32 i32 i32 i32 i32 i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 400) "is_zero")
+  (data (i32.const 420) "is_big")
+  (func (export "_start")
+    (local $v i64)
+    (local.set $v (call $draw (i64.const 10)))
+    (call $assert (i32.const 1) (i32.const 400) (i32.const 7)
+      (i64.eqz (local.get $v)) (i32.const 0) (i32.const 0))
+    (call $assert (i32.const 1) (i32.const 420) (i32.const 6)
+      (i64.ge_u (local.get $v) (i64.const {big})) (i32.const 0) (i32.const 0))))"#
+        )
+    }
+
+    #[test]
+    fn campaign_groups_failures_that_shrink_alike() {
+        let dir = std::env::temp_dir().join(format!("uatu-exec-campaign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = runner(&draw_wat(0, 600), dir.clone());
+        r.settings.seeds = Some(1..21);
+        assert!(r.search(None, &["-x".to_string()]).unwrap().is_none());
+        let saved = db::load(&dir).unwrap();
+        assert_eq!(saved.len(), 1, "one recipe for one distinct failure");
+        let recipe = &saved[0].1;
+        let result = Runner::judge(
+            Universe::replay(
+                r.engine(&["-x".to_string()]),
+                CommandTarget::new(Mode::Exec),
+                recipe,
+            )
+            .unwrap(),
+        );
+        assert_eq!(drawn(result.universe.target.last.as_ref().unwrap()), 600);
+
+        let mut r = runner(&draw_wat(1000, 1000), dir.join("pass"));
+        r.settings.seeds = Some(0..20);
+        assert!(r.search(None, &["-x".to_string()]).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn campaign_fails_a_sometimes_that_never_held() {
+        let dir = std::env::temp_dir().join(format!("uatu-exec-sometimes-{}", std::process::id()));
+        let mut r = runner(&sometimes_wat(5), dir.clone());
+        r.settings.seeds = Some(0..50);
+        assert!(r.search(None, &[]).unwrap().is_some());
+        let mut r = runner(&sometimes_wat(10), dir.clone());
+        r.settings.seeds = Some(0..50);
+        assert!(r.search(None, &[]).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_the_guest_env() {
+        let lookup = |name: &str| match name {
+            "A" => Some("1".into()),
+            "B" => Some("x=y".into()),
+            _ => None,
+        };
+        assert_eq!(
+            guest_env(" A, MISSING,,B ", lookup).unwrap(),
+            vec!["A=1", "B=x=y"]
+        );
+        assert!(guest_env("", lookup).unwrap().is_empty());
+        assert!(guest_env("A=1", lookup).is_err());
+    }
+
+    #[test]
+    fn exec_passes_the_guest_env_and_replays_it_from_the_recipe() {
+        let dir = std::env::temp_dir().join(format!("uatu-exec-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let plain = runner(&env_wat(), dir.join("plain"));
+        let out = plain
+            .search(None, &[])
+            .unwrap()
+            .expect("no env, no failure");
+        assert!(out.stdout.is_empty(), "empty environment: {:?}", out.stdout);
+
+        let mut r = runner(&env_wat(), dir.join("db"));
+        r.settings.env = vec!["TRACE=1".to_string()];
+        assert!(r.search(None, &[]).unwrap().is_none());
+        let saved = db::load(&dir.join("db")).unwrap();
+        assert_eq!(saved.len(), 1);
+        let (path, recipe) = &saved[0];
+        assert_eq!(recipe.env, vec!["TRACE=1"]);
+
+        // A runner without the variable still replays the recipe with it.
+        let bare = runner(&env_wat(), dir.join("db"));
+        let u = Universe::replay(
+            bare.engine_with_env(&[], &recipe.env),
+            CommandTarget::new(Mode::Exec),
+            recipe,
+        )
+        .unwrap();
+        assert_eq!(u.target.last.as_ref().unwrap().stdout, b"TRACE=1\0");
+        assert!(!bare.replay(path, &[]).unwrap());
+        assert!(!bare.replay_saved(None).unwrap());
+
+        // A recipe without `env` still loads, with an empty environment.
+        let mut old: serde_json::Value = serde_json::to_value(recipe).unwrap();
+        old.as_object_mut().unwrap().remove("env");
+        let old: ReplayRecipe = serde_json::from_value(old).unwrap();
+        assert!(old.env.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
