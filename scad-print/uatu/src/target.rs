@@ -14,7 +14,7 @@ use uatu::target::Target;
 use uatu::vm::CommandOutput;
 
 /// The scenarios, in the order of `SCENARIOS` in `guest/checks.js`.
-const SCENARIOS: [&str; 10] = [
+const SCENARIOS: [&str; 13] = [
     "paths",
     "project",
     "soup",
@@ -25,6 +25,9 @@ const SCENARIOS: [&str; 10] = [
     "github",
     "hostile-github",
     "order",
+    "zip-limits",
+    "uploads",
+    "github-project",
 ];
 
 /// The most entropy a run gets, which is more than the largest input uses.
@@ -33,12 +36,7 @@ const MAX_ENTROPY: usize = 512;
 /// Properties that scad-print is known to break. A failure of one counts as
 /// a `sometimes` hit, unless the target is strict. When a bug is fixed,
 /// remove its property, or `known_bugs_still_reproduce` fails.
-pub const KNOWN_BUGS: [&str; 4] = [
-    "findReferences ignores string literals",
-    "findReferences takes comment markers in a file name as text",
-    "parseGitHubInput decodes a percent-encoded path",
-    "parseGitHubInput stays under /repos in API URLs",
-];
+pub const KNOWN_BUGS: [&str; 1] = ["parseGitHubInput decodes a percent-encoded path"];
 
 /// Every run that starts must finish. Uatu counts a run that uses up its
 /// fuel as an injected fault, so without this an endless loop would pass.
@@ -174,7 +172,7 @@ mod tests {
     use uatu::vm::DetEngine;
 
     /// Every case in `guest/checks.js` that a scenario can reach.
-    const CASES: [&str; 21] = [
+    const CASES: [&str; 30] = [
         "path escapes the root",
         "path uses backslashes",
         "self-include",
@@ -182,20 +180,29 @@ mod tests {
         "unresolved reference",
         "every file is referenced",
         "library left out of the targets",
-        "digest of a lone file",
-        "digest of a manifest",
+        "reference that may mean two files",
+        "digest of a file without references",
+        "digest of a file whose references find nothing else",
+        "digest of a file and its dependencies",
         "edit outside the closure",
-        "comment in arbitrary source",
         "reference in arbitrary source",
+        "comment marker in a file name",
         "project accepted",
         "project rejected",
         "two names for one path",
         "zip read back",
         "zip rejected",
         "damaged zip still read",
+        "zip over its limits",
+        "zip entries that share data",
+        "zip entry with a path to clean",
         "GitHub URL with a path",
         "GitHub input accepted",
         "GitHub input rejected",
+        "GitHub name refused",
+        "GitHub path without .scad files",
+        "GitHub file outside the path",
+        "order without a usable cost",
     ];
 
     fn run(strict: bool) -> ExploreReport {

@@ -2,26 +2,30 @@
 // scenario builds an input from the entropy, calls the app, and reports
 // named checks. The app's modules are imported, never copied.
 
-import { parseGitHubInput } from '../../public/lib/github.js';
+import { fetchGitHubProject, parseGitHubInput } from '../../public/lib/github.js';
+import { projectFromUploads } from '../../public/lib/project.js';
 import {
+  candidatePaths,
   dependencyClosure,
   findReferences,
   isScadPath,
   normalizePath,
   pickTargets,
   projectDigest,
-  resolveReference,
-  stripComments,
   subsetFor,
   validateProject,
 } from '../../public/lib/scad.js';
 import { readZip } from '../../public/lib/zip.js';
-import { summarizeOrder } from '../../src/slant.js';
+import { SlantError, summarizeOrder } from '../../src/slant.js';
 import { Entropy } from './entropy.js';
 import {
   modelClosure,
+  modelCost,
   modelGraph,
+  modelIsProject,
+  modelIsScad,
   modelNormalize,
+  modelReferences,
   modelTargets,
 } from './model.js';
 import { Report } from './report.js';
@@ -102,7 +106,7 @@ function refTo(ent, from, to) {
   const up = '../'.repeat(from.split('/').length - 1);
   const forms = [
     to, `${up}${to}`, `./${to}`, `/${to}`, `none/../${to}`,
-    `${up}${to}`.replaceAll('/', '\\'), ` ${to} `, `../${up}${to}`,
+    `${up}${to}`.replaceAll('/', '\\'), ` ${to} `, `../${up}${to}`, to.split('/').pop(),
   ];
   return ent.pick(forms);
 }
@@ -151,19 +155,25 @@ async function checkDigest(ent, report, files, main) {
     new Set(closure).size === closure.length
     && closure.every((p) => Object.hasOwn(files, p)), { ...input, closure });
   const reached = closure.flatMap((p) => (
-    findReferences(files[p]).map(({ ref }) => resolveReference(files, p, ref))
+    findReferences(files[p]).flatMap(({ ref }) => candidatePaths(p, ref))
   ));
   report.check('dependencyClosure is closed under references',
-    reached.every((p) => p === null || closure.includes(p)), { ...input, closure });
+    reached.every((p) => !Object.hasOwn(files, p) || closure.includes(p)), { ...input, closure });
 
   report.equal('subsetFor holds exactly the closure', Object.keys(subset), closure, input);
   report.equal('projectDigest is deterministic', await projectDigest(files, main), digest, input);
   report.equal('projectDigest of subsetFor is the same', await projectDigest(subset, main), digest, input);
-  if (closure.length === 1) {
-    report.equal('a lone file is keyed by its own sha256', digest, sha256Text(files[main]), input);
+  const ownDigest = sha256Text(files[main]);
+  if (findReferences(files[main]).length === 0) {
+    report.equal('a file without references is keyed by its own sha256', digest, ownDigest, input);
+    report.saw('digest of a file without references');
+  } else {
+    // What the references find depends on where the file is, so its text
+    // alone can't be the key.
+    report.check('a file with references is not keyed by its own sha256', digest !== ownDigest, input);
+    report.saw('digest of a file whose references find nothing else', closure.length === 1);
+    report.saw('digest of a file and its dependencies', closure.length > 1);
   }
-  report.saw('digest of a lone file', closure.length === 1);
-  report.saw('digest of a manifest', closure.length > 1);
 
   const edited = ent.pick(Object.keys(files));
   const after = await projectDigest({ ...files, [edited]: `;${files[edited]}` }, main);
@@ -177,9 +187,12 @@ async function checkDigest(ent, report, files, main) {
 
 async function checkProject(ent, report) {
   const { files, refs, paths } = project(ent);
-  const graph = modelGraph(refs);
+  // A render reads the first file that a reference may mean, unless that
+  // file is already open. The closure has to hold all of them.
+  const graph = modelGraph(refs, 1);
+  const wide = modelGraph(refs, 2);
   const main = ent.pick(paths);
-  const expected = modelClosure(graph, main);
+  const expected = modelClosure(wide, main);
   const closure = dependencyClosure(files, main);
   report.equal('dependencyClosure matches the model', closure,
     [main, ...[...expected].filter((p) => p !== main).sort()], { files, main });
@@ -194,6 +207,7 @@ async function checkProject(ent, report) {
   report.saw('unresolved reference', paths.some((p) => refs.get(p).length > 0 && graph.get(p).size === 0));
   report.saw('every file is referenced', targets.length > 1 && targets.length === paths.length && graph.get(targets[0]).size > 0);
   report.saw('library left out of the targets', targets.length < paths.length);
+  report.saw('reference that may mean two files', paths.some((p) => wide.get(p).size > graph.get(p).size));
   await checkDigest(ent, report, files, main);
 }
 
@@ -211,13 +225,8 @@ async function checkSoup(ent, report) {
     files[path] = soup(ent);
   }
   const src = files['a.scad'];
-  const stripped = stripComments(src);
-  report.equal('stripComments is idempotent', stripComments(stripped), stripped, src);
   const refs = findReferences(src);
-  report.check('findReferences returns trimmed one-line names', refs.every(({ kind, ref }) => (
-    (kind === 'include' || kind === 'use') && ref === ref.trim() && !/[>\n]/.test(ref)
-  )), { src, refs });
-  report.saw('comment in arbitrary source', stripped !== src);
+  report.equal('findReferences matches the model', refs, modelReferences(src), src);
   report.saw('reference in arbitrary source', refs.length > 0);
   report.check('pickTargets is never empty', pickTargets(files).length > 0, files);
   await checkDigest(ent, report, files, 'a.scad');
@@ -231,31 +240,37 @@ function checkReferences(ent, report) {
   const ref = `${ent.list(1, 5, () => ent.pick(REF_PARTS)).join('')}.scad`.trim();
   const src = statement(ent, ref).replace(/ \/\* use <b\.scad>$/, '');
   const got = findReferences(src).map((r) => r.ref);
-  const property = /\/[/*]/.test(ref)
-    ? 'findReferences takes comment markers in a file name as text'
-    : 'findReferences finds a reference with any name';
-  report.equal(property, got, [ref], src);
+  report.equal('findReferences finds a reference with any name', got, [ref], src);
+  report.saw('comment marker in a file name', /\/[/*]/.test(ref));
 
   const text = ent.pick(['a', 'use <a.scad>', 'include <a.scad>', '\\"', '\\\\', '//', '/*']);
   const string = `echo("${text}${ent.pick(['', ' ', '\\"', '>'])}");`;
   report.equal('findReferences ignores string literals', findReferences(string), [], string);
 }
 
+// The last two are halves of a surrogate pair, which are text only together.
+const TEXTS = ['cube(1);', 'cube(2);', '', 'é', '// é', '\u{1f600}', 'x', '\ufffd', '\ud83d', '\ude00'];
+
 function checkValidate(ent, report) {
   const raw = {};
   for (let n = ent.int(5); n > 0; n--) {
     const name = ent.chance(1, 3) ? rawPath(ent) : ent.pick(PATHS);
     const dots = ent.pick(['', './', 'q/../', '/', '.\\']);
-    raw[`${dots}${name}`] = ent.chance(1, 12) ? ent.pick([null, 1, {}]) : `cube(${n});`;
+    raw[`${dots}${name}`] = ent.chance(1, 12)
+      ? ent.pick([null, 1, {}])
+      : ent.pick(TEXTS) + (ent.chance(1, 3) ? ent.pick(TEXTS) : '');
   }
+  const valid = modelIsProject(raw);
   let clean;
   try {
     clean = validateProject(raw);
   } catch (err) {
     report.check('validateProject rejects with a plain Error', isRejection(err), () => ({ raw, err: describe(err) }));
+    report.check('validateProject accepts exactly the valid projects', !valid, () => ({ raw, err: describe(err) }));
     report.saw('project rejected');
     return;
   }
+  report.check('validateProject accepts exactly the valid projects', valid, raw);
   const paths = Object.keys(clean);
   report.check('validateProject returns clean .scad paths', paths.every((p) => isClean(p) && isScadPath(p)), { raw, paths });
   report.equal('validateProject keeps every path', [...paths].sort(),
@@ -310,19 +325,71 @@ function hostileZip(ent) {
 
 async function checkHostileZip(ent, report) {
   const zip = hostileZip(ent);
-  const maxEntryBytes = 16;
+  const limits = { maxEntryBytes: 16, maxEntries: 3, maxTotalBytes: 32 };
   let entries;
   try {
-    entries = await readZip(zip.buffer, undefined, { maxEntryBytes });
+    entries = await readZip(zip.buffer, undefined, limits);
   } catch (err) {
     report.check('readZip rejects a bad zip with an Error', isRejection(err), () => ({ zip: hex(zip), err: describe(err) }));
     report.saw('zip rejected');
     return;
   }
+  const total = entries.reduce((sum, { data }) => sum + data.length, 0);
   report.check('readZip returns paths and bounded bytes', entries.every(({ path, data }) => (
-    typeof path === 'string' && data instanceof Uint8Array && data.length <= maxEntryBytes
-  )), () => ({ zip: hex(zip), entries: shown(entries) }));
+    typeof path === 'string' && data instanceof Uint8Array && data.length <= limits.maxEntryBytes
+  )) && entries.length <= limits.maxEntries && total <= limits.maxTotalBytes,
+  () => ({ zip: hex(zip), entries: shown(entries) }));
   report.saw('damaged zip still read');
+}
+
+async function checkZipLimits(ent, report) {
+  const entries = ent.list(0, 5, (i) => ({
+    path: `${i}${ent.pick(['.scad', '.txt', '/'])}`,
+    data: ent.bytes(ent.int(7)),
+  }));
+  const shareData = ent.chance(1, 3);
+  const limits = { maxEntryBytes: 4 + ent.int(6), maxEntries: 1 + ent.int(5), maxTotalBytes: 4 + ent.int(24) };
+  const zip = storedZip(entries, { shareData });
+  const wanted = entries.filter(({ path }) => isScadPath(path));
+  const total = wanted.reduce((sum, { data }) => sum + data.length, 0);
+  const fits = wanted.every(({ data }) => data.length <= limits.maxEntryBytes)
+    && wanted.length <= limits.maxEntries && total <= limits.maxTotalBytes;
+  const shared = shareData && wanted.length > 1;
+  const input = () => ({ zip: hex(zip), limits });
+  try {
+    const got = await readZip(zip.buffer, isScadPath, limits);
+    report.check('readZip refuses a zip over its limits', fits, input);
+    report.check('readZip refuses entries that share data', !shared, input);
+    report.equal('readZip returns every wanted entry', got.length, wanted.length, input);
+  } catch (err) {
+    report.check('readZip rejects a bad zip with an Error', isRejection(err), () => ({ zip: hex(zip), err: describe(err) }));
+    report.check('readZip accepts a zip within its limits', !fits || shared, input);
+    report.saw('zip over its limits', !fits);
+    report.saw('zip entries that share data', fits && shared);
+  }
+}
+
+async function checkUploads(ent, report) {
+  const entries = ent.list(1, 4, () => ({
+    path: `${ent.pick(['', './', 'q/../', '../', '__MACOSX/', '.git/'])}${ent.pick([...PATHS, 'README.md', 'dir/'])}`,
+    data: encoder.encode(`cube(${ent.int(4)});`),
+  }));
+  const zip = storedZip(entries);
+  const expected = {};
+  for (const { path, data } of entries) {
+    const clean = modelNormalize(path);
+    if (!path.endsWith('/') && clean !== null && modelIsScad(clean)) {
+      expected[clean] = decoder.decode(data);
+    }
+  }
+  let got;
+  try {
+    got = (await projectFromUploads([{ name: 'a.zip', arrayBuffer: async () => zip.buffer }])).files;
+  } catch (err) {
+    got = isRejection(err) ? {} : describe(err);
+  }
+  report.equal('projectFromUploads keeps every .scad file in a zip', got, expected, entries.map(({ path }) => path));
+  report.saw('zip entry with a path to clean', Object.keys(expected).some((p) => !entries.some(({ path }) => path === p)));
 }
 
 function checkGitHub(ent, report) {
@@ -351,13 +418,68 @@ function checkGitHub(ent, report) {
   report.saw('GitHub URL with a path', path !== '');
 }
 
+// What fetchGitHubProject asks for, from a repository that holds `files`.
+function fakeGitHub(files) {
+  const urls = [];
+  const fetchFn = async (url) => {
+    urls.push(url);
+    if (url.startsWith('https://api.github.com/')) {
+      const tree = Object.entries(files).map(([path, src]) => ({ type: 'blob', path, size: src.length }));
+      return { ok: true, status: 200, json: async () => ({ tree }) };
+    }
+    const path = decodeURIComponent(url.split('/').slice(6).join('/'));
+    return { ok: Object.hasOwn(files, path), status: 200, text: async () => files[path] };
+  };
+  return { urls, fetchFn };
+}
+
+async function checkFetchGitHub(ent, report) {
+  const { files, refs, paths } = project(ent);
+  const path = ent.pick(['', 'lib', 'a.scad', './lib/', 'lib/deep', 'none', 'li']);
+  const scope = modelNormalize(path);
+  const inScope = (p) => scope === null || `${p}/`.startsWith(`${scope}/`);
+  const wide = modelGraph(refs, 2);
+  const reached = new Set();
+  paths.filter(inScope).forEach((p) => modelClosure(wide, p, reached));
+
+  const { fetchFn } = fakeGitHub(files);
+  const input = { files, path };
+  let got;
+  try {
+    got = await fetchGitHubProject({ owner: 'o', repo: 'r', path, fetchFn });
+  } catch (err) {
+    report.check('fetchGitHubProject finds the files under a path', isRejection(err) && reached.size === 0, () => ({ ...input, err: describe(err) }));
+    report.saw('GitHub path without .scad files');
+    return;
+  }
+  report.equal('fetchGitHubProject fetches the path and all it may reach', Object.keys(got.files).sort(), [...reached].sort(), input);
+  const fetched = new Map([...modelGraph(refs, 1)].filter(([p]) => reached.has(p)));
+  report.equal('fetchGitHubProject targets match the model', got.targets, modelTargets(fetched, inScope), input);
+  report.saw('GitHub file outside the path', !paths.filter((p) => reached.has(p)).every(inScope));
+}
+
 const URL_PARTS = [
   'o', 'r', '/', '//', '..', '.', 'github.com/', 'https://', 'www.', '.git',
   'tree', 'blob', 'main', '?', '#', '%2e%2e', '@', ':', ' ', '\\', 'é', '\n',
 ];
 
-function checkHostileGitHub(ent, report) {
-  const input = ent.list(0, 12, () => ent.pick(URL_PARTS)).join('');
+const URL_NAMES = ['o', 'r.x', '..', '.', '...', '.git', '%2e%2e', 'o?', 'a#b', ' ', '-'];
+
+// Whether a URL, after the parser that fetch uses removes dot segments,
+// still names `owner`/`repo`.
+function staysInside(url, owner, repo) {
+  const [, api, rest] = /^https:\/\/(api\.github\.com\/repos|raw\.githubusercontent\.com)\/(.*)$/.exec(url) ?? [];
+  const path = api?.startsWith('api') ? rest.replace(/\?recursive=1$/, '') : rest;
+  return path?.startsWith(`${owner}/${repo}/`)
+    && !/[?#\\\s]/.test(path)
+    && path.split('/').every((s) => s !== '' && !/^(?:\.|%2e){1,2}$/i.test(s));
+}
+
+async function checkHostileGitHub(ent, report) {
+  const name = () => ent.pick(URL_NAMES);
+  const input = ent.chance(1, 2)
+    ? `${name()}/${name()}/tree/${name()}/${name()}`
+    : ent.list(0, 12, () => ent.pick(URL_PARTS)).join('');
   let got;
   try {
     got = parseGitHubInput(input);
@@ -366,27 +488,47 @@ function checkHostileGitHub(ent, report) {
     report.saw('GitHub input rejected');
     return;
   }
-  // The owner and repo go into api.github.com URLs unescaped.
-  const api = `/repos/${got.owner}/${got.repo}/git/trees/`;
-  report.check('parseGitHubInput stays under /repos in API URLs',
-    [got.owner, got.repo].every((s) => s !== '.' && s !== '..' && !/[/\\?#%]/.test(s)), { input, got, api });
   report.saw('GitHub input accepted');
+
+  const { urls, fetchFn } = fakeGitHub({ 'a.scad': '', 'o/#?.scad': '' });
+  try {
+    await fetchGitHubProject({ ...got, fetchFn });
+  } catch (err) {
+    report.check('fetchGitHubProject rejects with a plain Error', isRejection(err), () => ({ input, err: describe(err) }));
+    report.saw('GitHub name refused', urls.length === 0);
+  }
+  report.check('fetchGitHubProject requests only URLs in the repository',
+    urls.every((url) => staysInside(url, got.owner, got.repo)), { input, got, urls });
 }
 
+const BAD_COSTS = [
+  undefined, null, '', ' ', '$9.00', '1,000', -1, '-0.01', NaN, Infinity, 'Infinity', true, [5], {},
+];
+
 function checkOrder(ent, report) {
-  const cents = () => ent.int(65536) * (1 + ent.int(100));
-  const [printing, delivery] = [cents(), cents()];
-  const asSent = (n) => (ent.chance(1, 3) ? (n / 100).toFixed(2) : n / 100);
-  const order = {
-    publicId: 'SLANT_1',
-    printingCost: asSent(printing),
-    deliveryCost: asSent(delivery),
+  const cost = () => {
+    if (ent.chance(1, 8)) {
+      return ent.pick(BAD_COSTS);
+    }
+    const cents = ent.int(65536) * (1 + ent.int(100));
+    return ent.chance(1, 3) ? (cents / 100).toFixed(2) : cents / 100;
   };
-  const got = summarizeOrder(order);
-  report.equal('summarizeOrder totals to the cent', got.total, (printing + delivery) / 100, order);
-  report.equal('summarizeOrder keeps both costs', [got.printingCost, got.deliveryCost], [printing / 100, delivery / 100], order);
-  const missing = ent.pick([undefined, null, {}, { printingCost: null }]);
-  report.equal('summarizeOrder of an order without costs is 0', summarizeOrder(missing).total, 0, missing);
+  const order = { publicId: 'SLANT_1', printingCost: cost(), deliveryCost: cost() };
+  const [printing, delivery] = [modelCost(order.printingCost), modelCost(order.deliveryCost)];
+  const usable = printing !== null && printing > 0 && delivery !== null;
+  let got;
+  try {
+    got = summarizeOrder(order);
+  } catch (err) {
+    report.check('summarizeOrder refuses only unusable costs, with a SlantError',
+      !usable && err instanceof SlantError, () => ({ order, err: describe(err) }));
+    report.saw('order without a usable cost');
+    return;
+  }
+  report.check('summarizeOrder never prices an unusable cost', usable, order);
+  report.equal('summarizeOrder keeps both costs', [got.printingCost, got.deliveryCost], [printing, delivery], order);
+  report.equal('summarizeOrder totals to the cent', got.total,
+    (Math.round(printing * 100) + Math.round(delivery * 100)) / 100, order);
 }
 
 // main.rs names these in the same order.
@@ -401,6 +543,9 @@ const SCENARIOS = [
   checkGitHub,
   checkHostileGitHub,
   checkOrder,
+  checkZipLimits,
+  checkUploads,
+  checkFetchGitHub,
 ];
 
 // The first byte picks the scenario, and the rest is its entropy.

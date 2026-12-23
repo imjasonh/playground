@@ -26,8 +26,9 @@ function record(fields) {
 const NONE = new Uint8Array(0);
 
 // `entries` are { path, data, localExtra?, centralExtra?, comment? }, where
-// everything but the path is bytes.
-export function storedZip(entries, { prefix = NONE, comment = NONE } = {}) {
+// everything but the path is bytes. With `shareData`, every entry in the
+// central directory points at the first entry's header.
+export function storedZip(entries, { prefix = NONE, comment = NONE, shareData = false } = {}) {
   const encoder = new TextEncoder();
   const out = [...prefix];
   const central = [];
@@ -35,7 +36,7 @@ export function storedZip(entries, { prefix = NONE, comment = NONE } = {}) {
     const { path, data, localExtra = NONE, centralExtra = NONE } = entry;
     const entryComment = entry.comment ?? NONE;
     const name = encoder.encode(path);
-    const offset = out.length;
+    const offset = shareData ? prefix.length : out.length;
     // Flags, method, time, date, CRC-32, and both sizes: the fields that
     // the two headers share. Flag 11 marks a UTF-8 name.
     const shared = [
