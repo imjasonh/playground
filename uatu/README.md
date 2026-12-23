@@ -159,8 +159,8 @@ runs it finished. A replay runs the binary with the arguments in the
 recipe. Recipes go to the same failure database that `explore --db`
 uses. When `UATU_DB` is set, `uatu exec` first replays the recipes there
 for the same binary and test, and a test whose saved recipe still fails
-fails without a search. Relative paths in `UATU_DB` and `UATU_REPLAY`
-are relative to the package directory, where `go test` and `cargo test`
+fails without a search. Relative paths in `UATU_DB`, `UATU_REPLAY`,
+and `UATU_EXPORT` are relative to the package directory, where `go test` and `cargo test`
 run the binary.
 
 | Variable | Default | Effect |
@@ -171,6 +171,18 @@ run the binary.
 | `UATU_SHRINK_RUNS` | 300 | Replays the shrinker may spend. Each may make 10 times the failing run's draws and use 10 times its fuel, at least 1000 draws and 1e9 fuel |
 | `UATU_DB` | `uatu` in the temporary directory | The failure database: where recipes of failing runs go, and, when set, which run first |
 | `UATU_REPLAY` | none | A recipe to replay instead of searching |
+| `UATU_EXPORT` | none | With `UATU_REPLAY`, a directory to write the replay's drawn values to, and for a libtest test, a native regression test |
+
+A recipe's choices drive the whole simulation, not only the program's
+draws, so they don't replay outside uatu. `UATU_EXPORT` replays the recipe
+and writes the values that the program's draws returned, one per line, to
+`<recipe>.choices`. The SDKs return those values in order when
+`UATU_CHOICES` names the file, so a native `go test -run` or `cargo test
+-- --exact` of the one test repeats the failure. For a libtest test,
+`uatu exec` also writes `<recipe>.rs`, a `#[test]` that runs the test
+under `uatu::replay` with the values; `include!` it in the module that
+defines the test to keep the failure as a regression test. A failing run
+prints the command that exports it.
 
 `uatu exec` runs any WASI program, not only test binaries. A program
 without `-test.` flags or libtest's usage text runs as one test.
@@ -207,7 +219,18 @@ tests and runs each one with `--exact --nocapture`, keeping `--ignored`
 and `--include-ignored`, and searches it the way it searches a Go test,
 with the same variables and limits. It prints libtest's `test ... ok`
 lines and summary itself, and it shows a test's output only when the test
-fails.
+fails. To keep a failure as a regression test that plain `cargo test`
+runs, replay it with `UATU_EXPORT` set, as the failure's output shows:
+
+```bash
+UATU_EXPORT=tests/uatu UATU_REPLAY=... uatu exec ...
+```
+
+Then include the test it writes in the file that defines the test:
+
+```rust
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/uatu/small_sum-5a9af7e3ab999b0e.rs"));
+```
 
 ## Usage
 

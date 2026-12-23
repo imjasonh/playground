@@ -264,6 +264,9 @@ pub struct Universe<T: Target> {
     pub limits: ReplayLimits,
     /// The cap in [`Self::limits`] that a guest reached, which ends a replay.
     pub limit_hit: Option<LimitHit>,
+    /// The values guests' `uatu.draw` calls returned, in order, when set.
+    /// [`Self::tick`] appends to it.
+    pub draw_log: Option<Vec<u64>>,
     pub target: T,
     pub ledger: PropertyLedger,
     /// The last [`TRACE_CAP`] events.
@@ -311,6 +314,7 @@ impl<T: Target> Universe<T> {
             guest_fuel: 0,
             limits: ReplayLimits::default(),
             limit_hit: None,
+            draw_log: None,
             target,
             ledger,
             trace: Vec::new(),
@@ -405,6 +409,7 @@ impl<T: Target> Universe<T> {
             guest_fuel: snap.guest_fuel,
             limits: snap.limits,
             limit_hit: snap.limit_hit,
+            draw_log: None,
             target: snap.target.clone(),
             ledger: snap.ledger.clone(),
             trace: snap.trace.clone(),
@@ -452,6 +457,18 @@ impl<T: Target> Universe<T> {
         target: T,
         recipe: &ReplayRecipe,
         limits: ReplayLimits,
+        stop: impl FnMut(&Self) -> bool,
+    ) -> Result<Self, String> {
+        Self::replay_with(engine, target, recipe, |u| u.limits = limits, stop)
+    }
+
+    /// Replays `recipe`, calling `setup` on the new universe before its
+    /// first tick and stopping early as [`Self::replay_limited`] does.
+    pub fn replay_with(
+        engine: DetEngine,
+        target: T,
+        recipe: &ReplayRecipe,
+        setup: impl FnOnce(&mut Self),
         mut stop: impl FnMut(&Self) -> bool,
     ) -> Result<Self, String> {
         let (mut u, forks) = match &recipe.choices {
@@ -470,7 +487,7 @@ impl<T: Target> Universe<T> {
             ),
         };
         u.root_seed = recipe.root_seed;
-        u.limits = limits;
+        setup(&mut u);
         let mut fork_idx = 0;
         while u.step < recipe.total_steps {
             while fork_idx < forks.len() && forks[fork_idx].0 == u.step {
@@ -713,6 +730,9 @@ impl<T: Target> Universe<T> {
                 .draws
                 .map_or(u64::MAX, |d| d.saturating_sub(self.guest_draws)),
         );
+        if self.draw_log.is_some() {
+            inst.vm.log_draws();
+        }
         inst.vm.lend_choices(std::mem::replace(
             &mut self.choices,
             Choices::replay(Vec::new()),
@@ -744,6 +764,9 @@ impl<T: Target> Universe<T> {
         out.sites.extend(inst.vm.drain_sites());
         let (assertions, draws) = inst.vm.drain_guest_events();
         self.guest_draws += draws;
+        if let Some(log) = self.draw_log.as_mut() {
+            log.extend(inst.vm.take_drawn());
+        }
         for a in assertions {
             match a.kind {
                 AssertKind::Always => {

@@ -286,6 +286,9 @@ pub struct VmStoreData {
     /// How many `uatu.draw` calls may run before the next drain; the next
     /// one traps with [`VmTrap::DrawLimit`].
     draw_limit: u64,
+    /// The values `uatu.draw` returned, when [`GuestVm::log_draws`] asked
+    /// for them.
+    drawn: Option<Vec<u64>>,
     /// Edges hit since the last `drain_edges()` call.
     cov_bitmap: Vec<u8>,
     /// Indices of non-zero entries in `cov_bitmap` for O(touched) draining.
@@ -308,6 +311,7 @@ impl VmStoreData {
             assertions: Vec::new(),
             draws: 0,
             draw_limit: u64::MAX,
+            drawn: None,
             cov_bitmap: vec![0u8; COV_MAP_SIZE],
             touched_edges: Vec::new(),
             hit_sites: vec![false; num_sites as usize + 1],
@@ -447,6 +451,9 @@ fn uatu_draw(mut caller: Caller<'_, VmStoreData>, bound: i64) -> wasmtime::Resul
             }
         }
     };
+    if let Some(drawn) = data.drawn.as_mut() {
+        drawn.push(v);
+    }
     Ok(v as i64)
 }
 
@@ -763,6 +770,23 @@ impl GuestVm {
     /// [`VmTrap::DrawLimit`].
     pub fn set_draw_limit(&mut self, limit: u64) {
         self.store.data_mut().draw_limit = limit;
+    }
+
+    /// Makes the VM keep the values `uatu.draw` returns, for
+    /// [`Self::take_drawn`].
+    pub fn log_draws(&mut self) {
+        self.store.data_mut().drawn.get_or_insert_with(Vec::new);
+    }
+
+    /// Takes the values `uatu.draw` returned since the last call, when
+    /// [`Self::log_draws`] asked for them.
+    pub fn take_drawn(&mut self) -> Vec<u64> {
+        self.store
+            .data_mut()
+            .drawn
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Seeds the generator behind the guest's WASI `random_get`.

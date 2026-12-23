@@ -46,9 +46,16 @@
 //!   recipe still fails fails without a search.
 //! - `UATU_REPLAY`: a recipe to replay instead of searching. The replay
 //!   uses the arguments the recipe saved.
+//! - `UATU_EXPORT`: a directory. With `UATU_REPLAY`, uatu writes the values
+//!   the program's draws returned in the replay to `<recipe>.choices` there,
+//!   one per line. For a libtest test, it also writes `<recipe>.rs`, a
+//!   `#[test]` that runs the test natively under `uatu::replay` with those
+//!   values, so the failure becomes a regression test that plain `cargo
+//!   test` runs. The SDKs also read the file from `UATU_CHOICES`.
 //!
-//! A relative path in `UATU_DB` or `UATU_REPLAY` is resolved from the
-//! package's directory, where `go test` and `cargo test` run the binary.
+//! A relative path in `UATU_DB`, `UATU_REPLAY`, or `UATU_EXPORT` is
+//! resolved from the package's directory, where `go test` and `cargo test`
+//! run the binary.
 
 use crate::command::{failure_detail, CommandTarget, Mode};
 use crate::db;
@@ -73,6 +80,7 @@ struct Settings {
     shrink_runs: usize,
     db: Option<PathBuf>,
     replay: Option<PathBuf>,
+    export: Option<PathBuf>,
 }
 
 /// The largest whole number that an `f64` holds below `u64::MAX`.
@@ -116,6 +124,9 @@ impl Settings {
                 .filter(|d| !d.is_empty())
                 .map(|d| absolute(PathBuf::from(d))),
             replay: std::env::var_os("UATU_REPLAY")
+                .filter(|p| !p.is_empty())
+                .map(|p| absolute(PathBuf::from(p))),
+            export: std::env::var_os("UATU_EXPORT")
                 .filter(|p| !p.is_empty())
                 .map(|p| absolute(PathBuf::from(p))),
         })
@@ -384,7 +395,7 @@ impl Runner {
         eprint!("{stderr}");
     }
 
-    fn replay_hint(&self, test: Option<&str>, path: &Path) -> String {
+    fn replay_hint(&self, test: Option<&str>, path: &Path, export: Option<&str>) -> String {
         let me = std::env::args()
             .next()
             .unwrap_or_else(|| "uatu".to_string());
@@ -394,7 +405,10 @@ impl Runner {
         let cwd = std::env::current_dir()
             .map(|d| format!("cd {} && ", sh_quote(&d.display().to_string())))
             .unwrap_or_default();
-        let replay = format!("UATU_REPLAY={}", sh_quote(&path.display().to_string()));
+        let mut replay = format!("UATU_REPLAY={}", sh_quote(&path.display().to_string()));
+        if let Some(dir) = export {
+            replay = format!("UATU_EXPORT={} {replay}", sh_quote(dir));
+        }
         if self.harness != Harness::Go {
             return format!(
                 "{cwd}{replay} {} exec {}",
@@ -540,7 +554,15 @@ impl Runner {
     fn print_violation(&self, test: Option<&str>, violation: &Violation, path: &Path) {
         eprintln!("uatu: {}: {}", violation.property, violation.detail);
         eprintln!("uatu: recipe: {}", path.display());
-        eprintln!("uatu: replay: {}", self.replay_hint(test, path));
+        eprintln!("uatu: replay: {}", self.replay_hint(test, path, None));
+        let dir = match self.harness {
+            Harness::Go => "testdata/uatu",
+            Harness::Libtest | Harness::Plain => "tests/uatu",
+        };
+        eprintln!(
+            "uatu: export the draws for a native regression test: {}",
+            self.replay_hint(test, path, Some(dir))
+        );
     }
 
     /// Replays the recipes in `UATU_DB` that ran this program and `test`.
@@ -585,10 +607,17 @@ impl Runner {
             (None, None) => args.to_vec(),
         };
         let engine = self.engine(&args);
-        let result = Self::judge(Universe::replay(
+        let export = self.settings.export.is_some();
+        let result = Self::judge(Universe::replay_with(
             engine,
             CommandTarget::new(Mode::Exec),
             &recipe,
+            |u| {
+                if export {
+                    u.draw_log = Some(Vec::new());
+                }
+            },
+            |_| false,
         )?);
         let out = result.universe.target.last.as_ref();
         self.print_output(out, None, false);
@@ -602,6 +631,9 @@ impl Runner {
                 recipe.test.as_deref().unwrap_or("the test")
             ));
         }
+        if let (Some(dir), Some(drawn)) = (&self.settings.export, &result.universe.draw_log) {
+            self.export(dir, path, recipe.test.as_deref(), drawn)?;
+        }
         match result.failure {
             Some(v) => {
                 eprintln!("uatu: replay failed {}: {}", v.property, v.detail);
@@ -612,6 +644,46 @@ impl Runner {
                 Ok(true)
             }
         }
+    }
+
+    /// Writes the values a replay of the recipe at `recipe` drew to `dir`,
+    /// and for a libtest test, a test that replays them natively.
+    fn export(
+        &self,
+        dir: &Path,
+        recipe: &Path,
+        test: Option<&str>,
+        drawn: &[u64],
+    ) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let stem = recipe
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "replay".to_string());
+        let choices = dir.join(format!("{stem}.choices"));
+        let name = recipe.file_name().map(|n| n.to_string_lossy().into_owned());
+        let text = choices_text(test, name.as_deref().unwrap_or(&stem), drawn);
+        std::fs::write(&choices, text).map_err(|e| format!("write {}: {e}", choices.display()))?;
+        eprintln!("uatu: wrote {} draws to {}", drawn.len(), choices.display());
+        let Some(test) = test.filter(|_| self.harness == Harness::Libtest) else {
+            return Ok(());
+        };
+        let manifest = std::env::current_dir().unwrap_or_default();
+        let from_manifest = |p: &Path| match p.strip_prefix(&manifest) {
+            Ok(rel) => format!(
+                "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{}\")",
+                rel.display()
+            ),
+            Err(_) => format!("{:?}", p.display().to_string()),
+        };
+        let stub = dir.join(format!("{stem}.rs"));
+        let text = libtest_stub(test, &stem, &from_manifest(&choices), &from_manifest(&stub));
+        std::fs::write(&stub, text).map_err(|e| format!("write {}: {e}", stub.display()))?;
+        eprintln!(
+            "uatu: wrote {}; include it in the module that defines {test}",
+            stub.display()
+        );
+        Ok(())
     }
 
     /// Lists the Go tests, examples, and fuzz targets that `args` selects.
@@ -755,6 +827,46 @@ impl Runner {
         );
         Ok(failed.is_empty())
     }
+}
+
+/// The text of a `.choices` file: a comment naming the test and recipe,
+/// then one drawn value per line.
+fn choices_text(test: Option<&str>, recipe: &str, drawn: &[u64]) -> String {
+    let mut text = match test {
+        Some(t) => format!("# uatu draws of {t}, replayed from {recipe}\n"),
+        None => format!("# uatu draws, replayed from {recipe}\n"),
+    };
+    for v in drawn {
+        text.push_str(&v.to_string());
+        text.push('\n');
+    }
+    text
+}
+
+/// A Rust test that replays `choices` natively through libtest test
+/// `test`. The paths are Rust expressions for `include_str!` and
+/// `include!`.
+fn libtest_stub(test: &str, stem: &str, choices: &str, stub: &str) -> String {
+    let func = test.rsplit("::").next().unwrap_or(test);
+    let hash = stem.rsplit('-').next().unwrap_or(stem);
+    let suffix: String = hash
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(8)
+        .collect();
+    format!(
+        "// Replays the draws of a uatu failure of `{test}` natively. Include this\n\
+         // file in the module that defines `{func}`:\n\
+         //\n\
+         //     include!({stub});\n\
+         #[test]\n\
+         fn {func}_uatu_{suffix}() {{\n\
+         \x20   uatu::replay(\n\
+         \x20       &uatu::parse_choices(include_str!({choices})),\n\
+         \x20       {func},\n\
+         \x20   )\n\
+         }}\n"
+    )
 }
 
 /// Runs `uatu exec <wasm> [args...]`.
@@ -956,6 +1068,7 @@ mod tests {
                 shrink_runs: 300,
                 db: Some(db),
                 replay: None,
+                export: None,
             },
             deadline: None,
         }
@@ -1077,6 +1190,18 @@ mod tests {
             ["prog.wasm", "t", "--exact", "--nocapture"]
         );
         assert_eq!(recipe.test.as_deref(), Some("t"));
+
+        let mut r = r;
+        let export = dir.join("export");
+        r.settings.export = Some(export.clone());
+        assert!(!r.replay(&entries[0], &[]).unwrap());
+        let stem = entries[0].file_stem().unwrap().to_string_lossy();
+        let choices = std::fs::read_to_string(export.join(format!("{stem}.choices"))).unwrap();
+        let values: Vec<&str> = choices.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(values, ["600"], "{choices}");
+        let stub = std::fs::read_to_string(export.join(format!("{stem}.rs"))).unwrap();
+        assert!(stub.contains("#[test]\nfn t_uatu_"), "{stub}");
+        assert!(stub.contains("uatu::parse_choices(include_str!("), "{stub}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
