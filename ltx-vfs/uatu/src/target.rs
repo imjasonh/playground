@@ -197,6 +197,8 @@ pub fn default_r2_faults() -> R2FaultConfig {
         brownout_len_range: (3, 7),
         corrupt_bitflip_permille: 18,
         stale_list_permille: 20,
+        abandoned_permille: 0,
+        abandoned_retry_permille: 0,
     }
 }
 
