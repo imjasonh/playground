@@ -106,9 +106,10 @@ export async function fetchGitHubProject({ owner, repo, ref = '', path = '', tok
     const wanted = new Set();
     for (const p of pending) {
       for (const { ref: r } of findReferences(files[p])) {
-        const dep = candidatePaths(p, r).find((c) => blobs.has(c));
-        if (dep && !Object.hasOwn(files, dep)) {
-          wanted.add(dep);
+        for (const dep of candidatePaths(p, r)) {
+          if (blobs.has(dep) && !Object.hasOwn(files, dep)) {
+            wanted.add(dep);
+          }
         }
       }
     }

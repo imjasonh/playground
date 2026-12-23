@@ -111,3 +111,18 @@ test('validateProject refuses text with lone surrogates, which would hash like U
   assert.throws(() => validateProject({ 'a.scad': 'x\udc00' }), /not valid Unicode/);
   assert.deepEqual(validateProject({ 'a.scad': 'text("😀 é");' }), { 'a.scad': 'text("😀 é");' });
 });
+
+test('findReferences reads include paths before comments, in linear time', () => {
+  assert.deepEqual(findReferences('use <lib//s.scad>\ninclude<a.scad> reuse <r.scad>'), [
+    { kind: 'use', ref: 'lib//s.scad' },
+    { kind: 'include', ref: 'a.scad' },
+  ]);
+  const started = Date.now();
+  findReferences('use<'.repeat(1 << 18));
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('dependencyClosure keeps a root file that a same-named include falls through to', () => {
+  const files = { 'config.scad': 'size = 7;', 'parts/config.scad': 'include <config.scad>\ncube(size);' };
+  assert.deepEqual(dependencyClosure(files, 'parts/config.scad'), ['parts/config.scad', 'config.scad']);
+});

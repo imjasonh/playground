@@ -4,6 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { test } from 'node:test';
 
 import { missingParts, renderScad } from '../src/render.js';
+import { subsetFor } from '../public/lib/scad.js';
 import factory from '../vendor/openscad/openscad.js';
 
 const vendor = new URL('../vendor/openscad/', import.meta.url);
@@ -89,4 +90,21 @@ test('a WebAssembly start-up failure is an error, not a hang', async () => {
   } finally {
     WebAssembly.instantiate = instantiate;
   }
+});
+
+test('an include of a file by its own name falls through to the root copy', async () => {
+  const files = {
+    'config.scad': 'size = 7;',
+    'parts/config.scad': 'include <config.scad>\ncube(size);',
+  };
+  const result = await render(subsetFor(files, 'parts/config.scad'), 'parts/config.scad');
+  assert.equal(result.status, 'ok', result.log);
+  const view = new DataView(result.stl.buffer, result.stl.byteOffset);
+  let top = -Infinity;
+  for (let t = 0; t < triangles(result.stl); t++) {
+    for (let v = 0; v < 3; v++) {
+      top = Math.max(top, view.getFloat32(84 + t * 50 + 12 + v * 12 + 8, true));
+    }
+  }
+  assert.equal(top, 7);
 });

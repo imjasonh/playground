@@ -77,10 +77,40 @@ export function stripComments(src) {
   return out;
 }
 
+// One pass over the source: the <...> after include or use is read before
+// comments, so `use <lib//x.scad>` keeps its path, and a failed match
+// costs nothing more than the characters it looked at.
 export function findReferences(src) {
   const refs = [];
-  for (const m of stripComments(src).matchAll(/\b(include|use)\s*<([^>\n]+)>/g)) {
-    refs.push({ kind: m[1], ref: m[2].trim() });
+  const directive = /(include|use)\s*<([^<>\n]+)>/y;
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    const next = src[i + 1];
+    if (c === '"') {
+      i++;
+      while (i < src.length && src[i] !== '"') {
+        i += src[i] === '\\' ? 2 : 1;
+      }
+      i++;
+    } else if (c === '/' && next === '/') {
+      const end = src.indexOf('\n', i);
+      i = end < 0 ? src.length : end;
+    } else if (c === '/' && next === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end < 0 ? src.length : end + 2;
+    } else if ((c === 'i' || c === 'u') && !/\w/.test(src[i - 1] ?? '')) {
+      directive.lastIndex = i;
+      const m = directive.exec(src);
+      if (m) {
+        refs.push({ kind: m[1], ref: m[2].trim() });
+        i = directive.lastIndex;
+      } else {
+        i++;
+      }
+    } else {
+      i++;
+    }
   }
   return refs;
 }
@@ -101,18 +131,21 @@ export function resolveReference(files, fromPath, ref) {
   return candidatePaths(fromPath, ref).find((p) => Object.hasOwn(files, p)) ?? null;
 }
 
-// Every project file `main` reaches through include/use, main first and the
-// rest sorted.
+// Every project file `main` may reach through include/use, main first and
+// the rest sorted. It keeps every candidate that exists, not just the first:
+// OpenSCAD skips a file that is already open, so parts/config.scad's
+// `include <config.scad>` reads the root config.scad.
 export function dependencyClosure(files, main) {
   const seen = new Set([main]);
   const queue = [main];
   while (queue.length) {
     const path = queue.shift();
     for (const { ref } of findReferences(files[path])) {
-      const dep = resolveReference(files, path, ref);
-      if (dep && !seen.has(dep)) {
-        seen.add(dep);
-        queue.push(dep);
+      for (const dep of candidatePaths(path, ref)) {
+        if (Object.hasOwn(files, dep) && !seen.has(dep)) {
+          seen.add(dep);
+          queue.push(dep);
+        }
       }
     }
   }
