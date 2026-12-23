@@ -83,11 +83,14 @@ GOOS=wasip1 GOARCH=wasm go test -exec "$PWD/../uatu/target/release/uatu exec" ./
 The [uatu README](../README.md#go-tests) lists the environment variables
 that set the number of runs, the seed, and the fuel, and the limits on
 what a test can do under uatu. A failing run prints a `UATU_REPLAY=...`
-command that replays it.
+command that replays it, and a `UATU_EXPORT=...` command that writes the
+values its draws returned to a `.choices` file, one per line.
 
 Plain `go test` runs each test once. The draws come from a pseudo-random
 generator seeded from `UATU_SEED`, or from a random seed that the package
-logs, and `Sometimes` does nothing.
+logs, and `Sometimes` does nothing. When `UATU_CHOICES` names a
+`.choices` file, draws return its values in order instead, across all
+tests, so run only the one test with `go test -run '^TestName$'`.
 
 ## Test
 

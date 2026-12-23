@@ -83,7 +83,27 @@ one on its own, as it does a Go test binary. It prints a line for each
 test and a summary in libtest's format. The
 [uatu README](../README.md#rust-tests) lists the environment variables
 that set the number of runs, the seed, and the fuel. A failing run prints
-a `UATU_REPLAY=...` command that replays it.
+a `UATU_REPLAY=...` command that replays it, and a `UATU_EXPORT=...`
+command that writes the values its draws returned and a `#[test]` that
+replays them natively. Include that test with `include!` in the file that
+defines the failing test, and plain `cargo test` repeats the failure:
+
+```rust
+#[test]
+fn sum_stays_small_uatu_5a9af7e3() {
+    uatu::replay(
+        &uatu::parse_choices(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/uatu/small_sum-5a9af7e3ab999b0e.choices"
+        ))),
+        sum_stays_small,
+    )
+}
+```
+
+`uatu::replay(choices, f)` runs `f` with the thread's draws returning
+`choices` in order. Each value is reduced modulo the draw's bound, and
+draws past the end return zero, as they do in a uatu replay.
 
 On `wasm32-wasip1`, a panic aborts. The crate installs a panic hook at the
 first draw or property that prints the panic and exits with status 101,
@@ -92,7 +112,10 @@ so uatu shows the message and shrinks the run. libtest reports
 
 Plain `cargo test` runs each test once. The draws come from a
 pseudo-random generator seeded from `UATU_SEED`, or from a random seed
-that the crate prints, and `sometimes` does nothing.
+that the crate prints, and `sometimes` does nothing. When `UATU_CHOICES`
+names a file that `UATU_EXPORT` wrote, draws return its values in order
+instead, across all tests, so run only the one test, for example with
+`cargo test -- --exact <name>`.
 
 ## Test
 

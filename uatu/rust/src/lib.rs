@@ -16,7 +16,14 @@
 //! Elsewhere, draws come from a pseudo-random generator seeded from the
 //! `UATU_SEED` environment variable, or from a random seed that the crate
 //! prints, so plain `cargo test` runs each test once with random values.
+//!
+//! To replay a failure that uatu found without uatu, export the values its
+//! draws returned with `UATU_EXPORT` (see uatu's README), then run the test
+//! under [`replay`] with them, or set `UATU_CHOICES` to the exported file.
+//! In a replay, each draw returns the next value, reduced modulo the draw's
+//! bound, and draws past the end return zero, as they do under uatu.
 
+use std::cell::RefCell;
 use std::ops::{Bound, RangeBounds};
 
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -26,6 +33,74 @@ mod host;
 #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
 #[path = "host_native.rs"]
 mod host;
+
+/// Recorded values that draws return in order.
+struct Choices {
+    values: Vec<u64>,
+    next: usize,
+}
+
+impl Choices {
+    fn new(values: Vec<u64>) -> Self {
+        Choices { values, next: 0 }
+    }
+
+    fn draw(&mut self, bound: u64) -> u64 {
+        let v = self.values.get(self.next).copied().unwrap_or(0);
+        self.next += 1;
+        if bound == 0 {
+            v
+        } else {
+            v % bound
+        }
+    }
+}
+
+thread_local! {
+    static REPLAY: RefCell<Option<Choices>> = const { RefCell::new(None) };
+}
+
+fn draw(bound: u64) -> u64 {
+    REPLAY
+        .with_borrow_mut(|r| r.as_mut().map(|c| c.draw(bound)))
+        .unwrap_or_else(|| host::draw(bound))
+}
+
+/// Runs `f` with this thread's draws returning `choices` in order, then
+/// restores the draws as they were. A draw returns the next value modulo
+/// its bound, and zero once `choices` runs out.
+///
+/// ```
+/// let v = uatu_sdk::replay(&[7, 12], || (uatu_sdk::range(0..10), uatu_sdk::u64()));
+/// assert_eq!(v, (7, 12));
+/// ```
+pub fn replay<R>(choices: &[u64], f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Choices>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPLAY.set(self.0.take());
+        }
+    }
+    let _restore = Restore(REPLAY.replace(Some(Choices::new(choices.to_vec()))));
+    f()
+}
+
+/// Parses a `.choices` file that `UATU_EXPORT` wrote: one number per line.
+/// Blank lines and lines that start with `#` are skipped.
+///
+/// # Panics
+///
+/// Panics on a line that isn't a number.
+pub fn parse_choices(text: &str) -> Vec<u64> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            l.parse()
+                .unwrap_or_else(|e| panic!("uatu::parse_choices: {l:?}: {e}"))
+        })
+        .collect()
+}
 
 const KIND_ALWAYS: u32 = 0;
 const KIND_SOMETIMES: u32 = 1;
@@ -66,7 +141,7 @@ impl_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
 /// Draws any `u64`.
 pub fn u64() -> u64 {
-    host::draw(0)
+    draw(0)
 }
 
 /// Draws an integer in `range`, such as `0..n` or `1..=6`.
@@ -88,12 +163,12 @@ pub fn range<T: Int>(range: impl RangeBounds<T>) -> T {
     assert!(lo <= hi, "uatu::range: empty range {lo}..={hi}");
     // A span of 2^64 wraps to 0, which draws any u64.
     let span = (hi - lo + 1) as u64;
-    T::from_i128(lo + i128::from(host::draw(span)))
+    T::from_i128(lo + i128::from(draw(span)))
 }
 
 /// Draws a bool.
 pub fn bool() -> bool {
-    host::draw(2) == 1
+    draw(2) == 1
 }
 
 /// Draws `true` with probability `num / den`. Draws nothing when the answer
@@ -110,12 +185,12 @@ pub fn chance(num: u32, den: u32) -> bool {
     if num >= den {
         return true;
     }
-    host::draw(u64::from(den)) >= u64::from(den - num)
+    draw(u64::from(den)) >= u64::from(den - num)
 }
 
 /// Draws an `f64` in `[0, 1)`.
 pub fn f64() -> f64 {
-    host::draw(1 << 53) as f64 / (1u64 << 53) as f64
+    draw(1 << 53) as f64 / (1u64 << 53) as f64
 }
 
 /// Draws one of `items`.
@@ -161,7 +236,7 @@ pub fn find<T>(
 
 /// Draws `n` bytes, one choice each.
 pub fn bytes(n: usize) -> Vec<u8> {
-    (0..n).map(|_| host::draw(256) as u8).collect()
+    (0..n).map(|_| draw(256) as u8).collect()
 }
 
 /// Reports a property that must hold every time it is checked. When `ok`
@@ -206,6 +281,35 @@ pub fn sometimes(name: &str, ok: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_returns_choices_then_zeros() {
+        let got = super::replay(&[3, 25, 1], || {
+            (
+                super::range(0..10),
+                super::range(0..10),
+                super::bool(),
+                super::u64(),
+            )
+        });
+        assert_eq!(got, (3, 5, true, 0));
+    }
+
+    #[test]
+    fn replay_restores_draws() {
+        let inner = super::replay(&[1, 2], || {
+            let nested = super::replay(&[9], || super::range(0..10u64));
+            (nested, super::range(0..10u64))
+        });
+        assert_eq!(inner, (9, 1));
+        assert!(super::REPLAY.with_borrow(|r| r.is_none()));
+    }
+
+    #[test]
+    fn parse_choices_skips_comments() {
+        let text = "# uatu draws of t\n600\n\n 7 \n";
+        assert_eq!(super::parse_choices(text), vec![600, 7]);
+    }
+
     use super::*;
 
     #[test]
