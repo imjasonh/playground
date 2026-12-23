@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>scad-print · OpenSCAD to STL to your door</title>
+<meta name="description" content="Render OpenSCAD to STL in a Cloudflare Worker, download it, and order a print from Slant 3D.">
+<link rel="stylesheet" href="./style.css">
+<script type="importmap">
+  { "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+<script type="module" src="./app.js"></script>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>scad-print</h1>
+    <p class="tagline">OpenSCAD → STL → a printed part in the mail.</p>
+  </div>
+  <p class="meta" id="meta">OpenSCAD in a Cloudflare Worker</p>
+</header>
+
+<main>
+  <section class="card" id="source-card">
+    <h2><span class="step">1</span> Source</h2>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" class="tab active" data-tab="editor" aria-selected="true">Editor</button>
+      <button type="button" role="tab" class="tab" data-tab="files" aria-selected="false">Files or .zip</button>
+      <button type="button" role="tab" class="tab" data-tab="github" aria-selected="false">GitHub</button>
+    </div>
+
+    <div class="panel" data-panel="editor">
+      <label class="inline">File name <input id="editor-name" value="model.scad" spellcheck="false"></label>
+      <textarea id="editor" spellcheck="false" aria-label="OpenSCAD source"></textarea>
+      <div class="row">
+        <button type="button" class="primary" id="render-editor">Render</button>
+        <span class="hint">⌘/Ctrl + Enter</span>
+      </div>
+    </div>
+
+    <div class="panel" data-panel="files" hidden>
+      <label class="drop" id="drop">
+        <input type="file" id="file-input" multiple accept=".scad,.zip">
+        <strong>Drop .scad files or a .zip here</strong>
+        <span>or click to choose. Other files in a zip (README.md and so on) are ignored.</span>
+      </label>
+      <div class="row">
+        <label class="button-like">Choose a folder <input type="file" id="dir-input" webkitdirectory multiple hidden></label>
+      </div>
+    </div>
+
+    <div class="panel" data-panel="github" hidden>
+      <form id="github-form" class="grid-form">
+        <label>Repository <input id="gh-repo" placeholder="owner/repo or a github.com URL" required spellcheck="false"></label>
+        <label>Branch <input id="gh-ref" placeholder="default branch" spellcheck="false"></label>
+        <label>Path <input id="gh-path" placeholder="directory or file (optional)" spellcheck="false"></label>
+        <div class="row"><button class="primary" type="submit">Load .scad files</button></div>
+      </form>
+    </div>
+
+    <div id="project" hidden>
+      <div class="project-head">
+        <h3 id="project-title">Project</h3>
+        <div class="row">
+          <button type="button" class="link" id="select-all">All</button>
+          <button type="button" class="link" id="select-none">None</button>
+        </div>
+      </div>
+      <p class="hint" id="project-hint"></p>
+      <ul class="file-list" id="file-list"></ul>
+      <div class="row"><button type="button" class="primary" id="render-project">Render selected</button></div>
+    </div>
+    <p class="status" id="source-status" role="status"></p>
+  </section>
+
+  <section class="card" id="models-card" hidden>
+    <h2><span class="step">2</span> Models</h2>
+    <div class="models">
+      <ul class="results" id="results"></ul>
+      <div class="viewer-wrap">
+        <div class="viewer" id="viewer"></div>
+        <div class="viewer-bar">
+          <span id="viewer-label">—</span>
+          <button type="button" class="link" id="show-all">Show all</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="print-card" hidden>
+    <h2><span class="step">3</span> Print with Slant 3D</h2>
+    <p class="hint" id="print-hint">Pick a filament and quantity for each model, get an estimate, then a shipping quote. Paying places the order with Slant 3D, billed to the Slant 3D account behind this site.</p>
+    <table class="order-table">
+      <thead><tr><th></th><th>Model</th><th>Filament</th><th>Qty</th><th>Estimate</th></tr></thead>
+      <tbody id="order-rows"></tbody>
+    </table>
+
+    <form id="ship-form" class="grid-form ship">
+      <h3>Ship to</h3>
+      <label>Name <input name="name" autocomplete="name" required></label>
+      <label>Email <input name="email" type="email" autocomplete="email" required></label>
+      <label class="wide">Address <input name="line1" autocomplete="address-line1" required></label>
+      <label class="wide">Apt, suite <input name="line2" autocomplete="address-line2"></label>
+      <label>City <input name="city" autocomplete="address-level2" required></label>
+      <label>State / region <input name="state" autocomplete="address-level1"></label>
+      <label>ZIP / postal code <input name="zip" autocomplete="postal-code" required></label>
+      <label>Country <input name="country" autocomplete="country" value="US" maxlength="2" required></label>
+      <div class="row wide"><button class="primary" type="submit" id="quote-button">Get shipping quote</button></div>
+    </form>
+
+    <div id="order-box" hidden>
+      <h3>Order <code id="order-id"></code> <span class="chip" id="order-status"></span></h3>
+      <dl class="totals">
+        <dt>Printing</dt><dd id="order-printing"></dd>
+        <dt>Shipping</dt><dd id="order-shipping"></dd>
+        <dt>Total</dt><dd id="order-total"></dd>
+      </dl>
+      <div class="row pay">
+        <label class="inline">Order passcode <input id="passcode" type="password" autocomplete="current-password"></label>
+        <button type="button" class="primary pay-button" id="pay-button">Pay &amp; place order</button>
+        <button type="button" class="link" id="refresh-order">Refresh status</button>
+        <button type="button" class="link danger" id="cancel-order">Cancel order</button>
+      </div>
+    </div>
+    <p class="status" id="print-status" role="status"></p>
+  </section>
+</main>
+
+<footer>
+  <p>Rendering runs the OpenSCAD WebAssembly build inside the Worker. STLs are cached by the sha256 of their source, so the same .scad never renders twice. <a href="https://github.com/imjasonh/playground/tree/main/scad-print">Source</a> · <a href="#api" id="api-link">API</a></p>
+  <pre id="api" hidden>curl --data-binary @model.scad https://scad-print.imjasonh.workers.dev/api/stl -o model.stl
+curl -H 'content-type: application/zip' --data-binary @project.zip https://scad-print.imjasonh.workers.dev/api/render
+curl -H 'content-type: application/json' -d '{"github":"owner/repo","path":"models"}' https://scad-print.imjasonh.workers.dev/api/render</pre>
+</footer>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "scad-print",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker: OpenSCAD to STL in the Worker, STLs cached in R2 by digest, prints ordered from Slant 3D",
+  "scripts": {
+    "build": "bash scripts/fetch-openscad.sh",
+    "test": "bash scripts/fetch-openscad.sh && node --test 'test/*.test.js' && wrangler deploy --dry-run --outdir .wrangler/dry-run",
+    "test:e2e": "playwright test",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "wrangler": "4.177.0"
+  }
+}

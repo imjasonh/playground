@@ -1,0 +1,192 @@
+// OpenSCAD project helpers shared by the Worker and the browser UI.
+//
+// A project is a map of POSIX-style relative paths to .scad source text.
+// Files refer to each other with `include <...>` and `use <...>`; OpenSCAD
+// resolves those relative to the including file first, then along
+// OPENSCADPATH, which the renderer points at the project root.
+
+export const MAX_FILES = 500;
+export const MAX_FILE_BYTES = 1 << 20;
+
+const textEncoder = new TextEncoder();
+
+export function isScadPath(path) {
+  return /\.scad$/i.test(path) && !isIgnoredPath(path);
+}
+
+// macOS zip metadata and dotfiles are never part of a project.
+export function isIgnoredPath(path) {
+  return path.split('/').some((part) => part.startsWith('.') || part === '__MACOSX');
+}
+
+export function normalizePath(path) {
+  const out = [];
+  for (const part of path.replace(/\\/g, '/').split('/')) {
+    if (part === '' || part === '.') {
+      continue;
+    }
+    if (part === '..') {
+      if (out.length === 0) {
+        return null;
+      }
+      out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return out.length ? out.join('/') : null;
+}
+
+export function dirname(path) {
+  const i = path.lastIndexOf('/');
+  return i < 0 ? '' : path.slice(0, i);
+}
+
+export function basename(path) {
+  return path.slice(path.lastIndexOf('/') + 1);
+}
+
+// Drop // and /* */ comments without touching string literals, so a
+// commented-out include doesn't count as a dependency.
+export function stripComments(src) {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    const next = src[i + 1];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') {
+        j += src[j] === '\\' ? 2 : 1;
+      }
+      out += src.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') {
+        i++;
+      }
+    } else if (c === '/' && next === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end < 0 ? src.length : end + 2;
+      out += ' ';
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+export function findReferences(src) {
+  const refs = [];
+  for (const m of stripComments(src).matchAll(/\b(include|use)\s*<([^>\n]+)>/g)) {
+    refs.push({ kind: m[1], ref: m[2].trim() });
+  }
+  return refs;
+}
+
+// The candidate project paths an include/use in `fromPath` may name, in
+// OpenSCAD's lookup order: next to the including file, then the root.
+export function candidatePaths(fromPath, ref) {
+  const out = [];
+  for (const p of [normalizePath(`${dirname(fromPath)}/${ref}`), normalizePath(ref)]) {
+    if (p && !out.includes(p)) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+export function resolveReference(files, fromPath, ref) {
+  return candidatePaths(fromPath, ref).find((p) => Object.hasOwn(files, p)) ?? null;
+}
+
+// Every project file `main` reaches through include/use, main first and the
+// rest sorted.
+export function dependencyClosure(files, main) {
+  const seen = new Set([main]);
+  const queue = [main];
+  while (queue.length) {
+    const path = queue.shift();
+    for (const { ref } of findReferences(files[path])) {
+      const dep = resolveReference(files, path, ref);
+      if (dep && !seen.has(dep)) {
+        seen.add(dep);
+        queue.push(dep);
+      }
+    }
+  }
+  const rest = [...seen].filter((p) => p !== main).sort();
+  return [main, ...rest];
+}
+
+// Files worth rendering on their own: those no other project file includes
+// or uses. When every file is referenced (a cycle), fall back to all of them.
+export function pickTargets(files, within = null) {
+  const paths = Object.keys(files).filter((p) => within === null || within(p)).sort();
+  const referenced = new Set();
+  for (const [path, src] of Object.entries(files)) {
+    for (const { ref } of findReferences(src)) {
+      const dep = resolveReference(files, path, ref);
+      if (dep && dep !== path) {
+        referenced.add(dep);
+      }
+    }
+  }
+  const targets = paths.filter((p) => !referenced.has(p));
+  return targets.length ? targets : paths;
+}
+
+export async function sha256Hex(data) {
+  const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// The cache key for rendering `main`. A file that includes nothing hashes to
+// the sha256 of its own text, so `sha256sum model.scad` predicts the key.
+// A file with dependencies hashes a manifest of every file it reaches.
+export async function projectDigest(files, main) {
+  const closure = dependencyClosure(files, main);
+  if (closure.length === 1) {
+    return sha256Hex(files[main]);
+  }
+  const lines = ['scad-print-bundle/1', `main ${main}`];
+  for (const path of closure) {
+    lines.push(`${await sha256Hex(files[path])} ${path}`);
+  }
+  return sha256Hex(lines.join('\n'));
+}
+
+export function subsetFor(files, main) {
+  const out = {};
+  for (const path of dependencyClosure(files, main)) {
+    out[path] = files[path];
+  }
+  return out;
+}
+
+export function validateProject(files) {
+  const entries = Object.entries(files ?? {});
+  if (entries.length === 0) {
+    throw new Error('no .scad files');
+  }
+  if (entries.length > MAX_FILES) {
+    throw new Error(`too many files (${entries.length} > ${MAX_FILES})`);
+  }
+  const clean = {};
+  for (const [rawPath, src] of entries) {
+    const path = normalizePath(rawPath);
+    if (!path || !isScadPath(path)) {
+      throw new Error(`not a .scad path: ${rawPath}`);
+    }
+    if (typeof src !== 'string') {
+      throw new Error(`${path}: contents must be text`);
+    }
+    if (textEncoder.encode(src).length > MAX_FILE_BYTES) {
+      throw new Error(`${path}: larger than ${MAX_FILE_BYTES} bytes`);
+    }
+    clean[path] = src;
+  }
+  return clean;
+}
