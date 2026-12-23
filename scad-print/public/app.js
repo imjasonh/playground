@@ -207,9 +207,16 @@ async function renderTargets(paths) {
       }
       const entry = { ...state.results.get(path), ...result };
       if (entry.status === 'ok') {
-        const buffer = await (await fetch(entry.url)).arrayBuffer();
-        entry.geometry = parseStl(buffer);
-        entry.dims = dimensions(entry.geometry);
+        try {
+          const resp = await fetch(entry.url);
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          entry.geometry = parseStl(await resp.arrayBuffer());
+          entry.dims = dimensions(entry.geometry);
+        } catch (err) {
+          Object.assign(entry, { status: 'error', url: null, log: `Couldn’t download the STL: ${err.message}` });
+        }
       }
       if (state.project !== project) {
         return;
@@ -230,6 +237,9 @@ async function renderTargets(paths) {
 }
 
 function statusWord(entry) {
+  if (entry.status === 'ok' && entry.warnings?.length) {
+    return el('span', { className: 'state empty' }, 'Incomplete');
+  }
   const label = { pending: 'Rendering…', empty: 'No geometry', error: 'Failed' }[entry.status];
   return label ? el('span', { className: `state ${entry.status}` }, label) : null;
 }
@@ -259,6 +269,9 @@ function drawResults() {
     if (entry.status === 'empty') {
       meta.push('nothing at the top level, so probably a library of modules');
     }
+    if (entry.warnings?.length) {
+      meta.push(`${entry.warnings.length === 1 ? 'a part is' : `${entry.warnings.length} parts are`} missing; see the log`);
+    }
     const selected = state.current === entry.path && !state.showAll && state.results.size > 1;
     const name = el('button', { type: 'button', className: 'result-name', disabled: !entry.geometry, 'aria-pressed': String(selected) }, entry.path);
     name.addEventListener('click', () => selectModel(entry.path));
@@ -272,7 +285,7 @@ function drawResults() {
     return el('li', { className: `result${selected ? ' selected' : ''}` },
       el('div', {}, name, ' ', statusWord(entry)),
       meta.length ? el('p', { className: 'result-meta' }, meta.join(' · ')) : null,
-      details.length ? el('details', { open: entry.status === 'error' }, el('summary', {}, entry.log ? 'OpenSCAD log' : 'Details'), ...details) : null,
+      details.length ? el('details', { open: entry.status === 'error' || Boolean(entry.warnings?.length) }, el('summary', {}, entry.log ? 'OpenSCAD log' : 'Details'), ...details) : null,
       entry.status === 'ok'
         ? el('a', { className: 'button-link result-download', href: `${entry.url}?download&name=${encodeURIComponent(entry.name)}`, download: entry.name, 'aria-label': `Download ${entry.name}` }, 'Download STL')
         : null,
@@ -348,7 +361,14 @@ function swatchFor(select) {
 
 async function drawPrint() {
   const ok = [...state.results.values()].filter((e) => e.status === 'ok');
-  if (!state.config.slant || ok.length === 0) {
+  if (!state.config.slant) {
+    return;
+  }
+  if (ok.length === 0) {
+    if ($('order-rows').childElementCount) {
+      $('order-rows').replaceChildren();
+      markQuoteStale();
+    }
     return;
   }
   $('print-card').hidden = false;
@@ -367,9 +387,13 @@ async function drawPrint() {
       return prev;
     }
     changed = true;
-    const include = el('input', { type: 'checkbox', checked: true, 'aria-label': `Order ${entry.name}` });
+    // A re-rendered model keeps the choices made for it.
+    const include = el('input', { type: 'checkbox', checked: prev?.querySelector('input[type=checkbox]').checked ?? true, 'aria-label': `Order ${entry.name}` });
     const select = filamentSelect(entry.path);
-    const qty = el('input', { type: 'number', min: 1, max: 100, value: 1, 'aria-label': `Quantity of ${entry.name}` });
+    if (prev) {
+      select.value = prev.querySelector('select').value;
+    }
+    const qty = el('input', { type: 'number', min: 1, max: 100, value: prev?.querySelector('input[type=number]').value ?? 1, 'aria-label': `Quantity of ${entry.name}` });
     const out = el('span', { className: 'estimate' }, '');
     const button = el('button', { type: 'button', 'aria-label': `Get a price for ${entry.name}` }, 'Get price');
     const tr = el('tr', {},

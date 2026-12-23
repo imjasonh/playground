@@ -32,6 +32,20 @@ test('a syntax error shows the OpenSCAD log', async ({ page }) => {
   await expect(row.locator('pre')).toContainText('Parser error');
 });
 
+test('a model that uses something missing is marked incomplete, even from the cache', async ({ page }) => {
+  await page.goto('/');
+  await expect(results(page).first().locator('.result-meta')).toBeVisible({ timeout: 30_000 });
+  await page.locator('#editor').fill('cube(5); fancy();');
+  const row = results(page).first();
+  for (const source of ['rendered in', 'from cache']) {
+    await page.locator('#editor').press('Control+Enter');
+    await expect(row.locator('.result-meta')).toContainText(source);
+    await expect(row.locator('.state')).toHaveText('Incomplete');
+    await expect(row.locator('.result-meta')).toContainText('a part is missing');
+    await expect(row.locator('pre')).toContainText("Ignoring unknown module 'fancy'");
+  }
+});
+
 test('the source tabs follow the arrow keys', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('tab', { name: 'Editor' }).focus();
@@ -113,6 +127,13 @@ test('price, quote, and pay for a print through Stripe Checkout', async ({ page 
   await quantity.fill('2');
   await page.getByRole('button', { name: 'Get a price for coaster.stl' }).click();
   await expect(page.locator('.estimate')).toHaveText('$4.50 each · $9.00 for 2 · 13 g each');
+
+  // Editing the model keeps the filament and quantity picked for it.
+  await page.locator('#editor').fill('cylinder(h = 5, r = 45, $fn = 64);');
+  await page.locator('#render-editor').click();
+  await expect(results(page).first().locator('.result-meta')).toContainText('× 5.0 mm', { timeout: 30_000 });
+  await expect(filament).toHaveValue('fil-red');
+  await expect(quantity).toHaveValue('2');
 
   const form = page.locator('#ship-form');
   await form.getByLabel('Name', { exact: true }).fill('Ada Lovelace');
