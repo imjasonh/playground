@@ -14,6 +14,7 @@ Procedural, support-free FDM (≤45° overhangs), watertight Gothic terrain gene
 - **`generate_terrain.py`** — Experimental Python (`manifold3d` + `numpy` + `trimesh`) prototype that adds post-boolean triangle refinement and organic per-vertex ferrocrete stone displacement/edge-chipping.
 - **`generate_board.py`** — Renders every piece one board needs, with a `manifest.json` that lists each STL, its seed, and how many copies to print.
 - **`validate_stl.py`** — Automated STL mesh validator that checks 2-manifold watertightness, exact connected-component count (catching both floating islands and sealed internal cavities), `Z = 0` bed seating, ≤220×220 mm flat-pack envelope, and >48° FDM overhang area across all 6 archetypes.
+- **`check_fit.py`** — Checks that each two-story ruin's printed deck fits its walls with no sanding: no overlap, at least 0.15 mm clearance, resting on the ledger, held down by its tabs, and a clear drop-in and slide-in path.
 
 ## Usage
 
@@ -60,6 +61,20 @@ python3 validate_stl.py --severity-suite
 # Check each assembled piece stays 0.5" inside its official terrain area, and that
 # pieces sharing an area stay apart (56 cases, 72 checks)
 python3 validate_stl.py --footprint-suite
+```
+
+### Deck fit
+
+The two-story ruins print their upper deck as a separate part. It drops in, slides
+into the corner, and its tabs lock under the pocket roofs in the walls. `check_fit.py`
+renders the walls and the deck in place (`DECK_POSE="installed"`) and tests the fit
+with `manifold3d`:
+
+```bash
+# Both two-story ruins, seeds 42 7 1585 3079, severities 0, 0.5, and 1 (24 cases)
+python3 check_fit.py
+
+python3 check_fit.py --piece angled_center_ruin --seeds 42 --severities 1.0
 ```
 
 ### Python Prototype (with Mesh-Level Organic Weathering)
