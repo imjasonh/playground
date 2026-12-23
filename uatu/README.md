@@ -118,7 +118,9 @@ lowers single choices. A smaller run takes fewer ticks, then fewer choices,
 then smaller values.
 
 `explore --db DIR` saves each failure in `DIR` as
-`<property>-<hash>.json`, once per distinct recipe. A later `explore` with
+`<property>-<hash>.json`, once per distinct recipe. A recipe that holds
+its draws replays without its seed, so the hash leaves the seed out, and
+failures from different seeds that shrink to the same draws share a file. A later `explore` with
 the same `--db` replays the saved failures first, and it exits with an
 error while any of them still fails.
 
@@ -161,6 +163,7 @@ run the binary.
 |----------|---------|--------|
 | `UATU_RUNS` | 100 | Runs for each test that draws |
 | `UATU_SEED` | random | The first run's seed; run `i` uses the seed plus `i` |
+| `UATU_SEEDS` | none | A campaign's seeds, `a..b` (`b` excluded) or `a..=b`, in place of `UATU_SEED` and `UATU_RUNS` |
 | `UATU_FUEL` | 1e11 (about 30 seconds) | Wasm fuel for one run; a run that uses it all fails |
 | `UATU_SHRINK_RUNS` | 300 | Replays the shrinker may spend |
 | `UATU_DB` | `uatu` in the temporary directory | The failure database: where recipes of failing runs go, and, when set, which run first |
@@ -172,6 +175,16 @@ variables, as in `UATU_GUEST_ENV=TRACE,RUST_BACKTRACE`. Every run gets
 them, including the run that lists the tests. A recipe saves them, and a
 replay, of `UATU_REPLAY` or of a recipe in `UATU_DB`, uses the saved
 values, not the ones set when it replays.
+
+A campaign, such as `UATU_SEEDS=0..10000`, runs each test once for each
+seed and keeps going past failures. It shrinks the first 10 failing runs
+of each property, groups the runs that shrink to the same draws, and saves
+one recipe for each group. Then it prints one summary for each test: the
+runs, each property's failures with the seeds that hit each distinct one,
+and how many runs each `sometimes` held in. A campaign reports saved
+recipes in `UATU_DB` that still fail and searches anyway. A test fails
+when any run failed, a saved recipe still fails, or a `sometimes` never
+held. Setting `UATU_SEEDS` with `UATU_SEED` or `UATU_RUNS` is an error.
 
 `uatu exec` runs any WASI program, not only test binaries. A program
 without `-test.` flags or libtest's usage text runs as one test.
