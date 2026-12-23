@@ -52,6 +52,7 @@ playground/
 ├── tank-commander/        # Rust CLI: Tank Commander balance/fun simulator (skirmish/platoon/combined)
 ├── uatu/                  # Rust: deterministic Wasm hypervisor + explorer; harnesses in <app>/uatu/, Go SDK in uatu/go/, Rust SDK in uatu/rust/
 ├── uatu-cf/               # Rust library: simulated R2, KV, and Durable Object faults for uatu harnesses
+├── uatu-s3/               # Rust library: simulated S3 bucket with faults, drawn from the uatu Rust SDK in the guest
 ├── uatu-pg/               # Rust library: deterministic SQLite-backed PostgreSQL v3 simulator for uatu clusters
 ├── uatu-k8s/              # Go library: deterministic in-memory Kubernetes API server (k8s.io/apiserver) for uatu clusters
 ├── testtrace/             # Go library: parent OpenTelemetry spans on the running test's span
@@ -161,6 +162,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `tank-commander/` | no | Rust CLI (Tank Commander balance/fun simulator); no `index.html` |
 | `uatu/` | no | Rust CLI and library (deterministic Wasm hypervisor and explorer); no `index.html` |
 | `uatu-cf/` | no | Rust library (Cloudflare models for uatu harnesses); no `index.html` |
+| `uatu-s3/` | no | Rust library (S3 model for tests that use the uatu Rust SDK); no `index.html` |
 | `uatu-pg/` | no | Rust library (PostgreSQL v3 simulator for uatu clusters); no `index.html` |
 | `uatu-k8s/` | no | Go library (deterministic in-memory Kubernetes API server for uatu clusters); no `index.html` |
 | `mapvelopes/` | no | Rust Cloudflare Worker; no `index.html` |
@@ -1177,6 +1179,7 @@ bundle exec fastlane test
 | `tank-commander/` | Monte Carlo simulator for [Tank Commander](https://github.com/imjasonh/tank-commander) — skirmish 1v1, platoon 3v3, combined arms (drama + stalemate metrics) | `cargo test` + clippy |
 | `uatu/` | Deterministic Wasm hypervisor and coverage-guided explorer. Runs many instances of a guest with fuel limits, a virtual clock, edge coverage, and exact snapshots, and checks `always`, `sometimes`, and `eventually` properties. Guests speak a poll ABI or are WASI commands, with host calls through Asyncify (`uatu.call`); `uatu fuzz` fuzzes any WASI program. Every run records its choices, so failures replay, shrink, and go to a failure database. `uatu exec` runs a `GOOS=wasip1` Go test binary (`go test -exec 'uatu exec'`) or a `wasm32-wasip1` libtest binary (Cargo's runner) many times per test, with draws and properties from the Go SDK in `uatu/go` or the Rust SDK in `uatu/rust`, and shrinks the first failing run. Harnesses live in `<app>/uatu/` (`git-server/uatu` and `rails-server/uatu`) | `cargo test` + clippy (WAT fixtures, including a hand-asyncified guest and a guest that draws through `uatu.draw`) |
 | `uatu-cf/` | Library of simulated Cloudflare services for uatu harnesses: an R2 bucket and a KV namespace with fault injection, and Durable Object storage faults | `cargo test` + clippy |
+| `uatu-s3/` | Library of a simulated S3 bucket for tests that run under uatu. It answers as S3 does (`412`, `404` for `If-Match` on a missing key, `409 ConditionalRequestConflict`, strongly consistent `ListObjectsV2`, and per-key `DeleteObjects` results) and draws each fault from the uatu Rust SDK inside the guest: transient errors, lost responses, and abandoned or retried writes that land later with their preconditions evaluated at landing | `cargo test` + clippy; the uatu job runs `tests/uatu.rs` (a revalidating cache over the model) under uatu |
 | `mapvelopes/` | envelope PDFs with the sender-to-recipient route as the background (requires a Google Maps key; sizes #10, #9, Monarch, #6¾, A7) | `cargo test` + clippy + wasm build |
 | `y/` | One-user microblog (D1 + R2); 260-char posts, images, RSS, passkeys | `cargo test` + clippy + wasm build |
 | `app-attest/` | App Attest handshake + assertion verifier for the Playground iOS experiment — Cloudflare Worker | `cargo test` + clippy + wasm build |

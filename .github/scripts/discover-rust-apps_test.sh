@@ -46,6 +46,11 @@ for dependent in git-fuse life-stl tank-commander; do
 done
 assert_eq "$(has "$changed" y)" "false" "a change in rust/ leaves out apps that don't depend on it"
 
+changed=$(discover uatu/rust/src/lib.rs)
+for crate in uatu/rust life-stl uatu-s3; do
+  assert_eq "$(has "$changed" "$crate")" "true" "a change in uatu/rust/ selects $crate"
+done
+
 assert_eq "$(has "$(discover .github/scripts/test-rust-apps.sh)" wehadababyitsaboy/rust)" "true" \
   "the Rust test script selects the library crate too"
 
