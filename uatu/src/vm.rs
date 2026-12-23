@@ -24,6 +24,7 @@ use crate::choices::Choices;
 use crate::instrument::{instrument_wasm, FuncCovInfo, InstrumentedWasm};
 use crate::wasi::{self, ProcExit, WasiState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use wasmtime::{
     Caller, Config, Engine, Global, Linker, Memory, Module, Store, Trap, TypedFunc, Val,
@@ -89,6 +90,63 @@ pub struct GuestAssertion {
 
 /// Longest assertion name or detail the host keeps, in bytes.
 const MAX_ASSERT_TEXT: usize = 4096;
+
+/// Defines the `env` and `uatu` host functions, and returns their
+/// `(module, name)` pairs.
+fn define_host(
+    linker: &mut Linker<VmStoreData>,
+) -> Result<Vec<(&'static str, &'static str)>, String> {
+    let mut defined = Vec::new();
+    let err = |module: &str, name: &str, e: wasmtime::Error| format!("link {module}.{name}: {e}");
+    let (m, n) = ("env", "host_now_ms");
+    linker
+        .func_wrap(m, n, |caller: Caller<'_, VmStoreData>| caller.data().now_ms)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "cov_hit");
+    linker
+        .func_wrap(m, n, |mut caller: Caller<'_, VmStoreData>, site_id: i32| {
+            caller.data_mut().record_site(site_id as u32);
+        })
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "call");
+    linker
+        .func_wrap(m, n, uatu_call)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "read_response");
+    linker
+        .func_wrap(m, n, uatu_read_response)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "draw");
+    linker
+        .func_wrap(m, n, uatu_draw)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "assert");
+    linker
+        .func_wrap(m, n, uatu_assert)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    Ok(defined)
+}
+
+/// The `(module, name)` imports that a guest VM implements: the `env` and
+/// `uatu` host functions and the implemented part of the WASI shim. A guest
+/// VM answers other `wasi_snapshot_preview1` functions with `ENOSYS` and
+/// traps on any other import when it is called.
+pub fn defined_imports() -> Result<BTreeSet<(&'static str, &'static str)>, String> {
+    let mut linker = Linker::new(&Engine::default());
+    let mut defined: BTreeSet<_> = define_host(&mut linker)?.into_iter().collect();
+    defined.extend(
+        wasi::define_shim(&mut linker)?
+            .into_iter()
+            .map(|name| (wasi::MODULE, name)),
+    );
+    Ok(defined)
+}
 
 /// Shared, immutable deterministic Wasm engine and compiled guest module.
 #[derive(Clone)]
@@ -176,32 +234,7 @@ impl DetEngine {
         }
 
         let mut linker: Linker<VmStoreData> = Linker::new(&engine);
-        linker
-            .func_wrap("env", "host_now_ms", |caller: Caller<'_, VmStoreData>| {
-                caller.data().now_ms
-            })
-            .map_err(|e| format!("link host_now_ms: {e}"))?;
-        linker
-            .func_wrap(
-                "uatu",
-                "cov_hit",
-                |mut caller: Caller<'_, VmStoreData>, site_id: i32| {
-                    caller.data_mut().record_site(site_id as u32);
-                },
-            )
-            .map_err(|e| format!("link cov_hit: {e}"))?;
-        linker
-            .func_wrap("uatu", "call", uatu_call)
-            .map_err(|e| format!("link uatu.call: {e}"))?;
-        linker
-            .func_wrap("uatu", "read_response", uatu_read_response)
-            .map_err(|e| format!("link uatu.read_response: {e}"))?;
-        linker
-            .func_wrap("uatu", "draw", uatu_draw)
-            .map_err(|e| format!("link uatu.draw: {e}"))?;
-        linker
-            .func_wrap("uatu", "assert", uatu_assert)
-            .map_err(|e| format!("link uatu.assert: {e}"))?;
+        define_host(&mut linker)?;
         wasi::add_to_linker(&mut linker, &module)?;
         linker
             .define_unknown_imports_as_traps(&module)
