@@ -12,6 +12,7 @@ Checks every STL for:
 Usage:
   python3 validate_stl.py --expected-parts 2 model.stl
   python3 validate_stl.py --suite   # Export & validate all 5 OpenSCAD archetypes across multiple seeds
+  python3 validate_stl.py --footprint-suite   # Check assembled pieces stay 0.5" inside official terrain areas
 """
 
 import argparse
@@ -174,6 +175,74 @@ def run_suite():
     return 0 if passed == len(results) else 1
 
 
+# Official terrain area polygons (mm, counter-clockwise) from the Warhammer Event Companion
+# footprint PDF, matching footprint_2d() in terrain_generator.scad.
+FOOTPRINTS = {
+    "large_L_ruin": [(0, 0), (292.1, 0), (292.1, 177.8), (0, 177.8)],
+    "angled_center_ruin": [(0, 0), (292.1, 0), (292.1, 203.2), (266.7, 203.2), (0, 50.8)],
+    "medium_corner_ruin": [(0, 0), (152.4, 0), (152.4, 101.6), (0, 101.6)],
+    "long_wall_strip": [(0, 0), (254.0, 0), (254.0, 63.5), (0, 63.5)],
+    "short_light_barricade": [(0, 0), (152.4, 0), (152.4, 50.8), (0, 50.8)],
+}
+EDGE_CLEARANCE = 12.7
+
+
+def footprint_clearance(tm: trimesh.Trimesh, polygon) -> float:
+    """Smallest distance from any vertex to the edge of a convex footprint; negative means outside."""
+    xy = np.asarray(tm.vertices, dtype=np.float64)[:, :2]
+    poly = np.asarray(polygon, dtype=np.float64)
+    worst = np.inf
+    for a, b in zip(poly, np.roll(poly, -1, axis=0)):
+        edge = b - a
+        inward = np.array([-edge[1], edge[0]]) / np.linalg.norm(edge)
+        worst = min(worst, float(((xy - a) @ inward).min()))
+    return worst
+
+
+def run_footprint_suite():
+    os.makedirs("/tmp/scad_footprint", exist_ok=True)
+    jobs = [(piece, seed, sev)
+            for piece in FOOTPRINTS
+            for seed in [11, 42, 77, 109]
+            for sev in [0.0, 1.0]]
+
+    # Walls and deck render separately: OpenSCAD 2021's CGAL union of the seated deck and its
+    # wall pockets can hit an assertion, and clearance is a per-part property anyway.
+    parts_with_deck = {"large_L_ruin", "angled_center_ruin"}
+
+    def worker(j):
+        piece, seed, sev = j
+        clearance = np.inf
+        for part in ["walls_only", "deck_only"] if piece in parts_with_deck else ["all"]:
+            stl = f"/tmp/scad_footprint/{piece}_s{seed}_v{int(sev * 100):03d}_{part}.stl"
+            render = subprocess.run([
+                "openscad", "-o", stl,
+                "-D", f'PIECE_TYPE="{piece}"',
+                "-D", 'PRINT_LAYOUT="assembled"',
+                "-D", f'PRINT_PART="{part}"',
+                "-D", f"SEED={seed}",
+                "-D", f"RUIN_SEVERITY={sev}",
+                "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
+                "terrain_generator.scad",
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if render.returncode != 0:
+                return piece, seed, sev, -np.inf
+            clearance = min(clearance, footprint_clearance(trimesh.load(stl, force="mesh"), FOOTPRINTS[piece]))
+        return piece, seed, sev, clearance
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(worker, jobs))
+
+    passed = 0
+    for piece, seed, sev, clearance in results:
+        ok = clearance >= EDGE_CLEARANCE - 0.05
+        passed += ok
+        print(f"{'PASS' if ok else 'FAIL'} | {piece:22s} seed={seed:3d} sev={sev:.1f} | edge clearance {clearance:5.1f}mm")
+
+    print(f"\nFootprint suite result: {passed}/{len(results)} assembled pieces stay >= {EDGE_CLEARANCE}mm inside their terrain area")
+    return 0 if passed == len(results) else 1
+
+
 def run_severity_suite():
     os.makedirs("/tmp/scad_sev_test", exist_ok=True)
     jobs = []
@@ -230,8 +299,12 @@ def main():
     ap.add_argument("--max-bed", type=float, default=220.0)
     ap.add_argument("--suite", action="store_true", help="Run 20-model OpenSCAD validation suite across all 5 archetypes")
     ap.add_argument("--severity-suite", action="store_true", help="Run 15-model OpenSCAD sweep across RUIN_SEVERITY 0.0, 0.5, 1.0")
+    ap.add_argument("--footprint-suite", action="store_true",
+                    help="Render assembled pieces and check each stays 0.5\" inside its official terrain area")
     args = ap.parse_args()
 
+    if args.footprint_suite:
+        sys.exit(run_footprint_suite())
     if args.suite:
         sys.exit(run_suite())
     if args.severity_suite:

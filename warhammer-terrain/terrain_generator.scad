@@ -69,6 +69,9 @@ BREACH_MAX_H = 46.0; // [36:1:49]
 // Nominal wall height at fortified corners (seeds vary dramatically across 114..168mm)
 CORNER_H = 148.0; // [125:1:165]
 
+// Minimum gap between an assembled piece and its terrain area edge (0.5")
+FOOTPRINT_EDGE_CLEARANCE = 12.7;
+
 /* [Print Tuning & Tolerances] */
 WALL_T = 7.2;          // Structural wall thickness
 FLOOR_T = 4.6;         // Drop-in upper deck thickness
@@ -265,26 +268,44 @@ function resolve_bay_role(idx, bw, is_breach, order, seed_off) =
     (order == 3) ? ((r < 0.48) ? 0 : (r < 0.72) ? 1 : (r < 0.90) ? 4 : 3) :
                    ((r < 0.40) ? 0 : (r < 0.64) ? 1 : (r < 0.80) ? 2 : (r < 0.92) ? 4 : 3);
 
+function long_wall_len(seed) = 198 + round(h01(61, seed) * 16); // 198..214mm
+function barricade_len(seed) = 112 + round(h01(71, seed) * 14);  // 112..126mm
+
+// Farthest that corner piers, buttresses, and rubble reach outside a wing's wall line.
+OUTWARD_REACH = 13.2;
+
+// Places a piece on its terrain area when assembled. Flat-pack keeps the print-bed offset.
+module place(assembled_xy, flat_pack_xy, rot=0) {
+    if (PRINT_LAYOUT == "assembled") {
+        translate([assembled_xy[0], assembled_xy[1], 0]) rotate([0, 0, rot]) children();
+    } else {
+        translate([flat_pack_xy[0], flat_pack_xy[1], 0]) children();
+    }
+}
+
 // =================================================================================
 // TOP-LEVEL DISPATCHER
 // =================================================================================
 
+corner_inset = FOOTPRINT_EDGE_CLEARANCE + OUTWARD_REACH;
+
 mirror([MIRROR_PIECE ? 1 : 0, 0, 0]) {
     if (PIECE_TYPE == "large_L_ruin") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("large_rect");
-        translate([16, 16, 0]) build_large_L_ruin();
+        place([corner_inset, corner_inset], [16, 16]) build_large_L_ruin();
     } else if (PIECE_TYPE == "angled_center_ruin") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("angled_poly");
-        translate([88, 18, 0]) build_angled_center_ruin();
+        // Corner in the wedge's tall end, both wings angled away from the sloped edge.
+        place([204.5, 28.5], [88, 18], rot = 60) build_angled_center_ruin();
     } else if (PIECE_TYPE == "medium_corner_ruin") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("medium_rect");
-        translate([14, 14, 0]) build_medium_corner_ruin();
+        place([corner_inset, corner_inset], [14, 14]) build_medium_corner_ruin();
     } else if (PIECE_TYPE == "long_wall_strip") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("long_strip");
-        translate([21, 28, 0]) build_long_wall_strip();
+        place([(254.0 - long_wall_len(SEED)) / 2, 28], [21, 28]) build_long_wall_strip();
     } else if (PIECE_TYPE == "short_light_barricade") {
         if (INCLUDE_FOOTPRINT_PREVIEW) %footprint_preview("short_strip");
-        translate([9, 22, 0]) build_short_light_barricade();
+        place([(152.4 - barricade_len(SEED)) / 2, 22], [9, 22]) build_short_light_barricade();
     } else if (PIECE_TYPE == "footprint_template") {
         build_footprint_template(FOOTPRINT_SHAPE);
     }
@@ -307,12 +328,13 @@ module build_large_L_ruin() {
     cren_a = (macro == 4 || (order == 2 && pick_int(31, 2, SEED) == 0));
     cren_b = (macro == 4 || (macro == 0 && pick_int(33, 2, SEED) == 0));
 
-    L_A = 190 + round(h01(31, SEED) * 16); // 190..206mm
-    L_B = 130 + round(h01(37, SEED) * 14); // 130..144mm
-    deck_a = 134;
-    deck_b = 110;
-    tabs_a = [28, 96];
-    tabs_b = [28, 76];
+    // Sized like the Battlefields: Armageddon EF ruin (6" x 5") so the 7" x 11.5" area keeps open ground.
+    L_A = 152 + round(h01(31, SEED) * 12); // 152..164mm
+    L_B = 108 + round(h01(37, SEED) * 8);  // 108..116mm
+    deck_a = 106;
+    deck_b = 86;
+    tabs_a = [26, 74];
+    tabs_b = [26, 58];
     tol = (PRINT_LAYOUT == "flat_pack") ? FIT_TOL : 0;
     pocket_slide = (PRINT_LAYOUT == "flat_pack") ? 4.0 : 0;
 
@@ -358,7 +380,7 @@ module build_large_L_ruin() {
     //   0=tapering, 1=blasted-corner mid-tower, 2=intact gallery, 3=shattered fangs, 4=twin saddle, 5=pitched cathedral gable!
     mode_a = (macro == 0) ? 5 : (macro == 1) ? 1 : (macro == 2) ? 3 : (macro == 3) ? 2 : (macro == 4) ? 6 : 4;
     mode_b = (macro == 0) ? 3 : (macro == 1) ? 0 : (macro == 2) ? 5 : (macro == 3) ? 2 : (macro == 4) ? 6 : 3;
-    breach_a_mid = (macro == 2 || macro == 4) ? 142 : (macro == 3) ? 162 : 152;
+    breach_a_mid = (macro == 2 || macro == 4) ? 116 : (macro == 3) ? 124 : 120;
     breach_a = (sev <= 0.5)
         ? breach_a_mid + (L_A - 28 - breach_a_mid) * (1.0 - sev / 0.5)
         : max(deck_a + 6.0, breach_a_mid - 14.0 * ((sev - 0.5) / 0.5));
@@ -395,7 +417,7 @@ module build_large_L_ruin() {
             translate([0, 0, FLOOR_Z - FLOOR_T - 0.25])
                 large_L_deck(deck_a, deck_b, tabs_a, tabs_b, tol, deck_style);
         } else {
-            translate([204, 178, 0]) rotate([0, 0, 180])
+            translate([186, 190, 0]) rotate([0, 0, 180])
                 large_L_deck(deck_a, deck_b, tabs_a, tabs_b, tol, deck_style);
         }
     }
@@ -454,12 +476,13 @@ module build_angled_center_ruin() {
     cren_1 = (macro == 4 || (order == 2 && pick_int(43, 2, SEED) == 0));
     cren_2 = (macro == 4);
 
-    L_1 = 122 + round(h01(43, SEED) * 14);
-    L_2 = 134 + round(h01(47, SEED) * 12);
-    deck_1 = 94;
-    deck_2 = 86;
-    tabs_1 = [24, 66];
-    tabs_2 = [24, 58];
+    // Sized to stand 0.5" inside the official 8" x 11.5" wedge polygon.
+    L_1 = 114 + round(h01(43, SEED) * 12);
+    L_2 = 124 + round(h01(47, SEED) * 10);
+    deck_1 = 86;
+    deck_2 = 78;
+    tabs_1 = [24, 60];
+    tabs_2 = [24, 52];
     tol = (PRINT_LAYOUT == "flat_pack") ? FIT_TOL : 0;
     pocket_slide = (PRINT_LAYOUT == "flat_pack") ? 2.6 : 0;
 
@@ -482,7 +505,7 @@ module build_angled_center_ruin() {
 
     mode_1 = (macro == 0) ? 5 : (macro == 1) ? 1 : (macro == 2) ? 3 : (macro == 3) ? 2 : (macro == 4) ? 6 : 4;
     mode_2 = (macro == 0) ? 3 : (macro == 1) ? 0 : (macro == 2) ? 5 : (macro == 3) ? 2 : (macro == 4) ? 6 : 0;
-    breach_2_mid = (macro == 3) ? 106 : (macro == 4) ? 92 : 98;
+    breach_2_mid = (macro == 3) ? 98 : (macro == 4) ? 88 : 92;
     breach_2 = (sev <= 0.5)
         ? breach_2_mid + (L_2 - 22 - breach_2_mid) * (1.0 - sev / 0.5)
         : max(deck_2 + 6.0, breach_2_mid - 10.0 * ((sev - 0.5) / 0.5));
@@ -580,8 +603,9 @@ module build_medium_corner_ruin() {
         cren = (macro == 4 || (order == 2 && pick_int(45, 2, SEED) == 0));
         sev = max(0.0, min(1.0, RUIN_SEVERITY));
 
-        L_A = 112 + round(h01(53, SEED) * 16);
-        L_B = 66 + round(h01(59, SEED) * 12);
+        // Leaves 0.5" clear to the 6" x 4" area edges once outward buttresses and rubble are included.
+        L_A = 96 + round(h01(53, SEED) * 10);
+        L_B = 52 + round(h01(59, SEED) * 6);
 
         // 6 distinct medium-corner profiles, scaling from intact bastion (sev=0) to barely-standing shell (sev=1):
         h_corner_mid = (macro == 0) ? 124 : (macro == 1) ? 82  : (macro == 2) ? 106 : (macro == 3) ? 112 : (macro == 4) ? 128 : 122;
@@ -591,10 +615,10 @@ module build_medium_corner_ruin() {
         eff_corner_style = (sev <= 0.18 && corner_style == 3) ? 0 : corner_style;
         h_ceil_a = (macro == 1) ? 124 : (macro == 4) ? 100 : max(h_corner_mid, h_corner);
         h_ceil_b = (macro == 2) ? 126 : (macro == 4) ? 100 : (macro == 1) ? 112 : max(h_corner_mid, h_corner);
-        breach_a_mid = (macro == 0 || macro == 2) ? 72 : (macro == 3) ? 92 : 80;
+        breach_a_mid = (macro == 0 || macro == 2) ? 62 : (macro == 3) ? 74 : 68;
         breach_a = (sev <= 0.5)
             ? breach_a_mid + (L_A - 18 - breach_a_mid) * (1.0 - sev / 0.5)
-            : max(46.0, breach_a_mid - 26.0 * ((sev - 0.5) / 0.5));
+            : max(42.0, breach_a_mid - 22.0 * ((sev - 0.5) / 0.5));
         // Deckless medium ruin collapses dramatically at high severity while staying >3" Solid at the corner!
         prot_h_a = (sev <= 0.5) ? 80.0 : (80.0 - 50.0 * ((sev - 0.5) / 0.5));
         prot_h_b = (sev <= 0.5) ? 78.0 : (78.0 - 44.0 * ((sev - 0.5) / 0.5));
@@ -636,7 +660,7 @@ module build_long_wall_strip() {
         order = resolved_order(SEED);
         macro = (SEED + pick_int(41, 6, SEED)) % 6;
         cren = (macro == 4);
-        L_X = 198 + round(h01(61, SEED) * 16); // 198..214mm
+        L_X = long_wall_len(SEED);
 
         // 6 UNMISTAKABLE LINEAR WALL SILHOUETTES:
         //   0: Steep Pitched Cathedral Nave Gable (150mm pitched triangular roof + intact open upper windows!)
@@ -801,7 +825,7 @@ module build_short_light_barricade() {
         order = resolved_order(SEED);
         macro = (SEED + pick_int(51, 5, SEED)) % 5;
         cren = (macro == 4);
-        L_X = 124 + round(h01(71, SEED) * 14); // 124..138mm (strictly <= 152.4mm)
+        L_X = barricade_len(SEED);
         peak_x = L_X / 2;
         h_peak = min(45.5, BREACH_MAX_H);
 
@@ -3137,15 +3161,26 @@ function footprint_dims(shape) =
     (shape == "long_strip")  ? [254.0,  63.5] : // 10" x 2.5"
                                [152.4,  50.8];  // 6" x 2" (short_strip)
 
+// The 8" x 11.5" polygon from the Terrain Area Footprints PDF, traced with its rubble bumps
+// left off: 2" tall at the narrow end, sloping to a 1" flat top above the 8" tall end.
+WEDGE_NARROW_H = 50.8;
+WEDGE_TOP_FLAT = 25.4;
+
+function footprint_height_at(shape, x) =
+    let(d = footprint_dims(shape))
+    (shape == "angled_poly")
+        ? min(d[1], WEDGE_NARROW_H + (d[1] - WEDGE_NARROW_H) * x / (d[0] - WEDGE_TOP_FLAT))
+        : d[1];
+
 module footprint_2d(shape) {
     d = footprint_dims(shape);
     if (shape == "angled_poly") {
         polygon([
             [0, 0],
             [d[0], 0],
-            [d[0], 130.0],
-            [218.0, d[1]],
-            [0, d[1]]
+            [d[0], d[1]],
+            [d[0] - WEDGE_TOP_FLAT, d[1]],
+            [0, WEDGE_NARROW_H]
         ]);
     } else {
         square(d);
@@ -3169,18 +3204,25 @@ module template_2d(shape) {
     }
 }
 
-module dovetail_tabs_2d(mid_x, h, include_mid=false) {
-    ys = include_mid ? [6.0, h / 2, h - 6.0] : [6.0, h - 6.0];
+// The top tab is sheared to follow a sloped top edge so it stays centred in the 12mm frame band.
+module dovetail_tabs_2d(mid_x, h, include_mid=false, top_slope=0) {
+    top_y = h - 6.0 * sqrt(1 + top_slope * top_slope);
+    ys = include_mid ? [6.0, h / 2] : [6.0];
     for (cy = ys) {
         translate([mid_x, cy])
             polygon([[-1, -2.5], [7, -4.2], [7, 4.2], [-1, 2.5]]);
     }
+    translate([mid_x, top_y])
+        multmatrix([[1, 0, 0, 0], [top_slope, 1, 0, 0], [0, 0, 1, 0]])
+            polygon([[-1, -2.5], [7, -4.2], [7, 4.2], [-1, 2.5]]);
 }
 
 module build_footprint_template(shape) {
     d = footprint_dims(shape);
     mid_x = d[0] / 2;
-    use_mid_tab = (TEMPLATE_STYLE == "solid" && d[1] > 80);
+    mid_h = footprint_height_at(shape, mid_x);
+    top_slope = footprint_height_at(shape, mid_x + 1) - mid_h;
+    use_mid_tab = (TEMPLATE_STYLE == "solid" && mid_h > 80);
 
     if (!SPLIT_TEMPLATE) {
         linear_extrude(height = TEMPLATE_THICKNESS)
@@ -3192,7 +3234,7 @@ module build_footprint_template(shape) {
                     template_2d(shape);
                     square([mid_x, d[1] + 2]);
                 }
-                dovetail_tabs_2d(mid_x, d[1], use_mid_tab);
+                dovetail_tabs_2d(mid_x, mid_h, use_mid_tab, top_slope);
             }
         translate([12, 0, 0])
             linear_extrude(height = TEMPLATE_THICKNESS)
@@ -3201,7 +3243,7 @@ module build_footprint_template(shape) {
                         template_2d(shape);
                         translate([mid_x, -1]) square([d[0] - mid_x + 2, d[1] + 2]);
                     }
-                    offset(r = 0.25) dovetail_tabs_2d(mid_x, d[1], use_mid_tab);
+                    offset(r = 0.25) dovetail_tabs_2d(mid_x, mid_h, use_mid_tab, top_slope);
                 }
     }
 }
