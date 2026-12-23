@@ -119,6 +119,58 @@ names a file that `UATU_EXPORT` wrote, draws return its values in order
 instead, across all tests, so run only the one test, for example with
 `cargo test -- --exact <name>`.
 
+## Port a crate to wasm32-wasip1
+
+Code that runs natively can still panic on `wasm32-wasip1`, one call at a
+time. Run `uatu check` on the test binary first, at the path that
+`cargo test --target wasm32-wasip1 --no-run` prints. It lists the WASI
+calls that uatu answers with `ENOSYS`. Most of the failures below don't
+show up there, because Rust's standard library panics without calling
+WASI at all.
+
+```bash
+../uatu/target/release/uatu check <path printed by --no-run>.wasm
+```
+
+| Call | On wasm32-wasip1 | Fix |
+|------|------------------|-----|
+| `std::process::id()` | Panics: `no pids on this platform`. ID generators that mix in the process ID call it too. | Use a constant on Wasm, behind `#[cfg(target_family = "wasm")]`, or draw the ID with `uatu::u64()` |
+| `std::thread::spawn` | Panics: `failed to spawn thread` | Run the work inline, or as a task on the async runtime |
+| `tokio::task::spawn_blocking` | Panics: `OS can't spawn worker thread` | `uatu::spawn_blocking` (below) |
+| tokio's `rt-multi-thread` feature | Doesn't build: tokio supports only `sync`, `macros`, `io-util`, `rt`, and `time` on Wasm | Use a current-thread runtime, and `#[tokio::main(flavor = "current_thread")]` or `#[tokio::test]` |
+| `std::env::temp_dir()` | Panics: `not supported by WASI yet` | Take the directory from configuration |
+| `std::net::TcpStream`, `std::process::Command` | Return an `Unsupported` error | Put the network or process behind a trait and fake it in the test |
+| `std::time::Instant` | Works, but the clock stands still until the guest sleeps | Sleep, or pass time in, to make time pass |
+
+A dependency that doesn't build for `wasm32-wasip1`, such as a database
+client, keeps the whole crate out. Move it to
+`[target.'cfg(not(target_family = "wasm"))'.dependencies]` and put the
+code that uses it behind the same `cfg`. When a crate can't be split, the
+test crate can compile the pure source files it needs on their own, with
+`#[path = "../../src/model.rs"] mod model;`. Generated code, such as
+protobuf types from a build script, builds for Wasm if its runtime crate
+does.
+
+With the `tokio` feature, `uatu::spawn_blocking(f)` calls
+`tokio::task::spawn_blocking` natively and runs `f` inline on Wasm. It
+returns a future of `f`'s result, not a `JoinHandle`: awaiting it gives
+the result, and a panic in `f` panics the awaiting task on both targets.
+Either way, `f` runs whether or not the future is awaited.
+
+```toml
+[dev-dependencies]
+uatu = { package = "uatu-sdk", path = "../uatu/rust", features = ["tokio"] }
+```
+
+```rust
+let rows = uatu::spawn_blocking(move || db.query(&sql)).await;
+```
+
+When the code that calls `spawn_blocking` is outside the tests, make
+`uatu-sdk` an optional dependency of the crate and enable it from the
+test build, or copy its few lines behind
+`#[cfg(target_family = "wasm")]`.
+
 ## Test
 
 ```bash
@@ -126,4 +178,5 @@ cd uatu/rust
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+bash scripts/ci.sh  # the tokio feature, natively and for wasm32-wasip1
 ```

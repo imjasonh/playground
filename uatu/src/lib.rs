@@ -10,6 +10,7 @@
 //! target, using draws and properties from the Go SDK in `uatu/go`.
 
 pub mod abi;
+pub mod check;
 pub mod choices;
 pub mod cli;
 pub mod cluster;

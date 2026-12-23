@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use wasmtime::{Caller, ExternType, Linker, Memory, Module, Val, ValType};
 
-const MODULE: &str = "wasi_snapshot_preview1";
+pub(crate) const MODULE: &str = "wasi_snapshot_preview1";
 
 const ERRNO_SUCCESS: i32 = 0;
 const ERRNO_BADF: i32 = 8;
@@ -215,6 +215,44 @@ pub(crate) fn add_to_linker(
     linker: &mut Linker<VmStoreData>,
     module: &Module,
 ) -> Result<(), String> {
+    let defined = define_shim(linker)?;
+    let err = |name: &str, e: wasmtime::Error| format!("link {MODULE}::{name}: {e}");
+    let mut stubbed = BTreeSet::new();
+    for import in module.imports() {
+        // A module can import one name more than once; Go's wasip1 binaries do.
+        if import.module() != MODULE
+            || defined.contains(import.name())
+            || !stubbed.insert(import.name())
+        {
+            continue;
+        }
+        let ExternType::Func(ty) = import.ty() else {
+            continue;
+        };
+        let returns_errno =
+            ty.results().len() == 1 && matches!(ty.results().next(), Some(ValType::I32));
+        let fname = import.name().to_string();
+        linker
+            .func_new(MODULE, import.name(), ty, move |_, _, results| {
+                if returns_errno {
+                    results[0] = Val::I32(ERRNO_NOSYS);
+                    Ok(())
+                } else {
+                    Err(wasmtime::Error::msg(format!(
+                        "{MODULE}::{fname} is not supported"
+                    )))
+                }
+            })
+            .map_err(|e| err(import.name(), e))?;
+    }
+    Ok(())
+}
+
+/// Defines the `wasi_snapshot_preview1` functions the shim implements, and
+/// returns their names.
+pub(crate) fn define_shim(
+    linker: &mut Linker<VmStoreData>,
+) -> Result<BTreeSet<&'static str>, String> {
     let mut defined = BTreeSet::new();
     let mut def = |name: &'static str| {
         defined.insert(name);
@@ -1101,33 +1139,5 @@ pub(crate) fn add_to_linker(
         })
         .map_err(|e| err(name, e))?;
 
-    let mut stubbed = BTreeSet::new();
-    for import in module.imports() {
-        // A module can import one name more than once; Go's wasip1 binaries do.
-        if import.module() != MODULE
-            || defined.contains(import.name())
-            || !stubbed.insert(import.name())
-        {
-            continue;
-        }
-        let ExternType::Func(ty) = import.ty() else {
-            continue;
-        };
-        let returns_errno =
-            ty.results().len() == 1 && matches!(ty.results().next(), Some(ValType::I32));
-        let fname = import.name().to_string();
-        linker
-            .func_new(MODULE, import.name(), ty, move |_, _, results| {
-                if returns_errno {
-                    results[0] = Val::I32(ERRNO_NOSYS);
-                    Ok(())
-                } else {
-                    Err(wasmtime::Error::msg(format!(
-                        "{MODULE}::{fname} is not supported"
-                    )))
-                }
-            })
-            .map_err(|e| err(import.name(), e))?;
-    }
-    Ok(())
+    Ok(defined)
 }

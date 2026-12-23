@@ -102,6 +102,11 @@ pub fn parse_choices(text: &str) -> Vec<u64> {
         .collect()
 }
 
+#[cfg(feature = "tokio")]
+mod blocking;
+#[cfg(feature = "tokio")]
+pub use blocking::spawn_blocking;
+
 const KIND_ALWAYS: u32 = 0;
 const KIND_SOMETIMES: u32 = 1;
 
