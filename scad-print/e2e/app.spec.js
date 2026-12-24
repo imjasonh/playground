@@ -4,6 +4,16 @@ import { makeZip } from '../test/helpers.js';
 
 const results = (page) => page.locator('#results > li');
 
+async function fillShipping(page) {
+  const form = page.locator('#ship-form');
+  await form.getByLabel('Name', { exact: true }).fill('Ada Lovelace');
+  await form.getByLabel('Email').fill('ada@example.com');
+  await form.getByLabel('Street address').fill('1 Analytical Way');
+  await form.getByLabel('City').fill('Brooklyn');
+  await form.getByLabel('State or region').fill('NY');
+  await form.getByLabel('ZIP or postal code').fill('11201');
+}
+
 test('the editor sample renders on load, downloads, and then comes from the cache', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('#meta')).toContainText('OpenSCAD 2026.07.26');
@@ -179,13 +189,7 @@ test('price, quote, and pay for a print through Stripe Checkout', async ({ page 
   await expect(filament).toHaveValue('fil-red');
   await expect(quantity).toHaveValue('2');
 
-  const form = page.locator('#ship-form');
-  await form.getByLabel('Name', { exact: true }).fill('Ada Lovelace');
-  await form.getByLabel('Email').fill('ada@example.com');
-  await form.getByLabel('Street address').fill('1 Analytical Way');
-  await form.getByLabel('City').fill('Brooklyn');
-  await form.getByLabel('State or region').fill('NY');
-  await form.getByLabel('ZIP or postal code').fill('11201');
+  await fillShipping(page);
   await page.getByRole('button', { name: 'Get a quote with shipping' }).click();
 
   const receipt = page.locator('#order-box');
@@ -225,4 +229,36 @@ test('price, quote, and pay for a print through Stripe Checkout', async ({ page 
   await expect(page.locator('.workspace')).toBeHidden();
   await expect(page.locator('#pay-button')).toBeHidden();
   await expect(page.locator('#order-ref-label')).toHaveText('Order');
+});
+
+test('a quote that comes back after an address edit is stale and can’t be paid', async ({ page }) => {
+  await page.goto('/');
+  await page.locator('#editor-name').fill('washer');
+  await page.locator('#editor').fill('difference() { cylinder(h = 2, r = 10, $fn = 48); cylinder(h = 5, r = 4, $fn = 48, center = true); }');
+  await page.locator('#render-editor').click();
+  await expect(results(page).first().locator('.result-meta')).toContainText('mm', { timeout: 30_000 });
+  await expect(page.locator('#print-card')).toBeVisible();
+  await fillShipping(page);
+
+  const { promise: release, resolve } = Promise.withResolvers();
+  await page.route('**/api/slant/orders', async (route) => {
+    await release;
+    await route.continue();
+  });
+  const sent = page.waitForRequest('**/api/slant/orders');
+  await page.getByRole('button', { name: 'Get a quote with shipping' }).click();
+  await sent;
+  await page.locator('#ship-form').getByLabel('Street address').fill('2 Difference Engine Rd');
+  resolve();
+
+  await expect(page.locator('#order-ship')).toContainText('1 Analytical Way');
+  await expect(page.locator('#order-box')).toHaveClass(/stale/);
+  await expect(page.locator('#receipt-status')).toHaveText('Your order changed. Update the quote to pay.');
+  await expect(page.locator('#pay-button')).toBeDisabled();
+
+  await page.unroute('**/api/slant/orders');
+  await page.getByRole('button', { name: 'Update quote' }).click();
+  await expect(page.locator('#order-ship')).toContainText('2 Difference Engine Rd');
+  await expect(page.locator('#order-box')).not.toHaveClass(/stale/);
+  await expect(page.locator('#pay-button')).toBeEnabled();
 });

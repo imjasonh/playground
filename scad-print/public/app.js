@@ -43,6 +43,9 @@ const state = {
   config: { slant: false, payments: false },
   filaments: null,
   order: null,
+  // Counts edits to the order form, so a quote that comes back after one
+  // is marked stale.
+  edits: 0,
   // Proves to the Worker that this tab asked for the quote.
   orderToken: null,
 };
@@ -534,8 +537,10 @@ function orderItems() {
     });
 }
 
-// Any change to the models, filaments, or address makes a quote stale.
+// Any change to the models, filaments, or address makes a quote stale,
+// including one that is still on its way.
 function markQuoteStale() {
+  state.edits++;
   if (state.order?.status !== 'quoted' || $('order-box').classList.contains('stale')) {
     return;
   }
@@ -562,12 +567,18 @@ async function quote(event) {
   const button = $('quote-button');
   button.disabled = true;
   setPrintStatus('Getting a quote from Slant 3D. New models are uploaded first, which takes a little while.');
+  const edits = state.edits;
   try {
     const { order, token } = await api('/api/slant/orders', { method: 'POST', body: { customer, items } });
     state.orderToken = token;
     showOrder(order);
     setPrintStatus('');
-    setReceiptStatus(state.config.payments ? 'Quote ready. You haven’t been charged.' : 'Paying is turned off on this site.', state.config.payments ? 'ok' : '');
+    if (state.edits !== edits) {
+      // The quote is for what the form held when it was sent.
+      markQuoteStale();
+    } else {
+      setReceiptStatus(state.config.payments ? 'Quote ready. You haven’t been charged.' : 'Paying is turned off on this site.', state.config.payments ? 'ok' : '');
+    }
     button.textContent = 'Update quote';
     button.classList.remove('primary');
     $('receipt-heading').focus({ preventScroll: true });
@@ -632,7 +643,7 @@ function showOrder(order, { shipping } = {}) {
 }
 
 async function pay() {
-  if (!state.order) {
+  if (!state.order || $('order-box').classList.contains('stale')) {
     return;
   }
   $('pay-button').disabled = true;
@@ -776,6 +787,7 @@ function init() {
   $('pay-button').addEventListener('click', pay);
   $('copy-link').addEventListener('click', copyOrderLink);
   $('order-rows').addEventListener('change', markQuoteStale);
+  $('order-rows').addEventListener('input', markQuoteStale);
   $('ship-form').addEventListener('input', markQuoteStale);
   const country = $('ship-form').elements.country;
   const stateRequired = () => { $('ship-form').elements.state.required = country.value.trim().toUpperCase() === 'US'; };
