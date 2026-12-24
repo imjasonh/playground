@@ -272,7 +272,14 @@ test('paying through Stripe Checkout places the Slant 3D order once', async () =
 
   const after = await (await t.call(`/api/orders/SLANT_123?session=${session}`)).json();
   assert.equal(after.order.status, 'placed');
-  assert.equal(after.shipping.status, 'PAID');
+  assert.equal(after.shipping.status, 'SUBMITTED');
+  assert.deepEqual(after.shipping.trackingNumbers, []);
+
+  t.slant.state.orders.set('SLANT_123', 'SHIPPED');
+  const shipped = await (await t.call(`/api/orders/SLANT_123?session=${session}`)).json();
+  assert.deepEqual(shipped.shipping.trackingNumbers, ['1Z999']);
+  assert.equal(shipped.shipping.carrier, 'UPS');
+  t.slant.state.orders.set('SLANT_123', 'SUBMITTED');
 
   assert.equal((await t.webhook(payload, signature)).status, 200, 'a redelivered event is a no-op');
   assert.equal(slantProcessCalls(t.slant), 1);
@@ -436,7 +443,7 @@ test('a placed order whose reply lacks costs stays placed', async () => {
   const t = setup({ secrets: PAYMENTS });
   await quote(t);
   const { payload, signature } = await t.stripe.pay(await checkout(t));
-  t.slant.state.orders.set('SLANT_123', 'PAID');
+  t.slant.state.orders.set('SLANT_123', 'SUBMITTED');
   t.slant.state.bare = true;
   assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
   assert.equal(slantProcessCalls(t.slant), 0);
@@ -492,9 +499,9 @@ test('Slant 3D canceling an order refunds it', async () => {
   const t = setup({ secrets: PAYMENTS });
   await quote(t);
   const { payload, signature } = await t.stripe.pay(await checkout(t));
-  t.slant.state.orders.set('SLANT_123', 'CANCELED');
+  t.slant.state.orders.set('SLANT_123', 'CANCELLED');
   assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
-  assert.match((await record(t.env)).error, /marked the order canceled/);
+  assert.match((await record(t.env)).error, /marked the order cancelled/);
 });
 
 test('a payment refunded or disputed before placing buys no print', async () => {
@@ -556,7 +563,7 @@ test('the sweep finishes stuck orders and refunds ones Slant 3D cancels later', 
   }
   await t.sweep();
   assert.equal((await record(t.env)).status, 'placed');
-  assert.equal((await record(t.env)).slantStatus, 'PAID');
+  assert.equal((await record(t.env)).slantStatus, 'SUBMITTED');
 
   t.slant.state.orders.set('SLANT_123', 'SHIPPED');
   await t.sweep();
@@ -678,7 +685,7 @@ test('a webhook retried after a crash mid-placement finishes without placing twi
   // then died before recording that.
   const rec = await record(t.env);
   await t.env.ORDERS.put('orders/SLANT_123.json', JSON.stringify({ ...rec, status: 'placing', paymentIntent: 'pi_test_1', claimedAt: new Date().toISOString() }));
-  t.slant.state.orders.set('SLANT_123', 'PAID');
+  t.slant.state.orders.set('SLANT_123', 'SUBMITTED');
 
   assert.equal((await t.webhook(payload, signature)).status, 503, 'a fresh claim makes Stripe retry later');
   const claimed = await record(t.env);

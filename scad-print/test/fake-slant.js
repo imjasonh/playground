@@ -28,6 +28,9 @@ export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisP
       status: state.noStatus ? undefined : status,
       printingCost: state.printingCost ?? (4.5 * parts.get(id)).toFixed(2),
       deliveryCost: '5.25',
+      fulfillment: status === 'SHIPPED'
+        ? { status: 'SHIPPED', provider: 'UPS', trackingNumbers: ['1Z999'] }
+        : null,
     };
   };
 
@@ -66,11 +69,11 @@ export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisP
       if (state.orders.get(id) !== 'DRAFT') {
         return Response.json({ success: false, message: `order is ${state.orders.get(id)}` }, { status: 409 });
       }
-      state.orders.set(id, 'PAID');
+      state.orders.set(id, 'SUBMITTED');
       if (state.failProcess === 'lost') {
         return new Response('gateway timeout', { status: 504 });
       }
-      return ok({ order: order(id) });
+      return ok(order(id));
     }
     const fileRoute = path.match(/^\/files\/(file-\d+)(\/estimate)?$/);
     if (fileRoute) {

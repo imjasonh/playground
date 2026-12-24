@@ -45,13 +45,16 @@ const PROCESS_DEADLINE_MS = 60 * 1000;
 // Once an attempt may have reached Slant 3D, a 404 for the order is retried
 // this long before the payment is refunded.
 const GONE_GRACE_MS = 60 * 60 * 1000;
-// Slant 3D order states (its v2 OpenAPI spec) that mean it took the order,
-// and those that mean it won't print. Any other state is retried.
+// Slant 3D order states that mean it took the order, and those that mean it
+// won't print. Any other state is retried. Its documentation lists DRAFT,
+// SUBMITTED, PRINTING, SHIPPED, and CANCELLED (which covers refunded
+// orders); an earlier version of its OpenAPI spec listed the rest.
 const ACCEPTED = new Set([
-  'PAID', 'QUEUED', 'PRINTING', 'ITEMS_ON_SHELF', 'POST_PROCESSING', 'COMPLETED',
-  'IN_REVIEW', 'AWAITING_SHIPMENT', 'SHIPPED', 'DELIVERED',
+  'SUBMITTED', 'PRINTING', 'SHIPPED',
+  'PAID', 'QUEUED', 'ITEMS_ON_SHELF', 'POST_PROCESSING', 'COMPLETED',
+  'IN_REVIEW', 'AWAITING_SHIPMENT', 'DELIVERED',
 ]);
-const REFUSED = new Set(['CANCELED', 'CANCELLED', 'PAYMENT_ERROR']);
+const REFUSED = new Set(['CANCELLED', 'CANCELED', 'PAYMENT_ERROR']);
 // Slant 3D errors that say "not now" rather than "no".
 const RETRYABLE = new Set([408, 409, 425, 429]);
 
@@ -638,7 +641,13 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     if (record.status === 'placed') {
       try {
         const live = await slantFor(env).getOrder(id);
-        body.shipping = { status: live?.status, arriveBy: live?.arriveByDate ?? null, tracking: live?.fulfillment ?? null };
+        const numbers = live?.fulfillment?.trackingNumbers;
+        body.shipping = {
+          status: live?.status,
+          arriveBy: live?.arriveByDate ?? null,
+          trackingNumbers: Array.isArray(numbers) ? numbers.filter((n) => typeof n === 'string' && n) : [],
+          carrier: live?.fulfillment?.provider ?? null,
+        };
       } catch (err) {
         console.error(err);
       }

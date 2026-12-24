@@ -603,6 +603,8 @@ const ORDER_STATES = {
 
 // What a placed order's Slant 3D status means for the buyer.
 const SHIPPING_STATES = {
+  SUBMITTED: ['Paid and placed. Slant 3D will start printing it soon.', 'ok'],
+  CANCELLED: ['Slant 3D canceled the order. Open an issue below to get your money back.', 'error'],
   PAID: ['Paid and placed. Slant 3D will start printing it soon.', 'ok'],
   QUEUED: ['Paid and placed. It’s in Slant 3D’s print queue.', 'ok'],
   PRINTING: ['Slant 3D is printing it.', 'ok'],
@@ -617,26 +619,12 @@ const SHIPPING_STATES = {
   PAYMENT_ERROR: ['Slant 3D had a problem charging for the order. Open an issue below if it doesn’t print.', 'error'],
 };
 
-function trackingDetails(tracking) {
-  if (!tracking) {
+function trackingDetails({ trackingNumbers = [], carrier = null }) {
+  if (trackingNumbers.length === 0) {
     return [];
   }
-  if (typeof tracking === 'string') {
-    return [`Tracking number ${tracking}.`];
-  }
-  const number = tracking.trackingNumber;
-  let url = null;
-  try {
-    url = /^https?:$/.test(new URL(tracking.trackingUrl).protocol) ? tracking.trackingUrl : null;
-  } catch {
-    // Not a URL, so no link.
-  }
-  if (!number && !url) {
-    return [];
-  }
-  const carrier = tracking.carrier ? ` (${tracking.carrier})` : '';
-  const label = number ? `Tracking number ${number}` : 'Track the package';
-  return [url ? el('a', { href: url }, label) : label, `${carrier}.`];
+  const label = trackingNumbers.length > 1 ? 'Tracking numbers' : 'Tracking number';
+  return [`${label} ${trackingNumbers.join(', ')}${carrier ? ` (${carrier})` : ''}.`];
 }
 
 function showOrder(order, { shipping } = {}) {
@@ -654,10 +642,7 @@ function showOrder(order, { shipping } = {}) {
   if (shipping?.arriveBy) {
     details.push(`Arrives by ${new Date(shipping.arriveBy).toLocaleDateString()}.`);
   }
-  const tracking = trackingDetails(shipping?.tracking);
-  if (tracking.length) {
-    details.push(el('span', {}, ...tracking));
-  }
+  details.push(...trackingDetails(shipping ?? {}));
   $('order-state').replaceChildren(...details.flatMap((d, i) => (i ? [' ', d] : [d])));
   $('order-state').className = `order-state ${kind}`;
 

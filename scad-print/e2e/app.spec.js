@@ -299,7 +299,7 @@ test('back from Stripe before the webhook, the paid quote waits without a Pay bu
       shipping: {
         status: 'SHIPPED',
         arriveBy: null,
-        tracking: { trackingNumber: '1Z999', trackingUrl: 'https://carrier.example/track/1Z999', carrier: 'UPS' },
+        trackingNumbers: ['1Z999'], carrier: 'UPS',
       },
     }),
   ]);
@@ -313,7 +313,6 @@ test('back from Stripe before the webhook, the paid quote waits without a Pay bu
   await expect(page.locator('#order-ref-label')).toHaveText('Order');
 
   await expect(page.locator('#order-state')).toHaveText('Shipped. Tracking number 1Z999 (UPS).', { timeout: 10_000 });
-  await expect(page.locator('#order-state').getByRole('link', { name: 'Tracking number 1Z999' })).toHaveAttribute('href', 'https://carrier.example/track/1Z999');
   await expect(page.locator('#pay-button')).toBeHidden();
 });
 
