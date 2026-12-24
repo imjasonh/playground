@@ -12,7 +12,7 @@ and make its writes cheaper. Each one is meant for upstream.
 
 | Commit | Change | Upstream |
 |---|---|---|
-| `bb5a2cdc` | Merge #1293: polls compare remote commits with the installed page index, and synced pages stay in an overlay until a poll installs them | [#1293](https://github.com/benbjohnson/litestream/pull/1293), closed ([#1629](https://github.com/benbjohnson/litestream/pull/1629) merged the unsynced-growth poll fix; [#1140](https://github.com/benbjohnson/litestream/pull/1140) and [#1549](https://github.com/benbjohnson/litestream/pull/1549) cover the synced TXID, but upstream has no synced-page overlay). `TestVFSFile_HydrationContinuityGapDisablesAndDiscards` sets `pos` directly because `Lock` and `Unlock` here don't copy `lastSyncedTXID` into it |
+| `bb5a2cdc` | Merge #1293: polls compare remote commits with the installed page index, and synced pages stay in an overlay until a poll installs them | [#1293](https://github.com/benbjohnson/litestream/pull/1293), closed ([#1629](https://github.com/benbjohnson/litestream/pull/1629) merged the unsynced-growth poll fix; [#1140](https://github.com/benbjohnson/litestream/pull/1140) and [#1549](https://github.com/benbjohnson/litestream/pull/1549) cover the synced TXID, but upstream has no synced-page overlay). `TestVFSFile_HydrationContinuityGapDisablesAndDiscards` sets `pos` directly because `Lock` and `Unlock` here don't copy `lastSyncedTXID` into it. Since [#1723](https://github.com/benbjohnson/litestream/pull/1723), only a poll deferred past the file's own `commitTXID` marks its SHARED snapshot stale and blocks RESERVED |
 | `b4dff65e` | Interleaving tests for the VFS | Not proposed |
 | `f9801067` | Keep written pages cached when the poller installs them | Not proposed |
 | `f9b60a91` | `VFS.ConflictCheckInterval`, which skips the conflict-check LIST while a writer's position is fresh | Not proposed; pairs with conditional L0 uploads below |
@@ -23,7 +23,6 @@ and make its writes cheaper. Each one is meant for upstream.
 | `bdf161ca` | `VFSFile.SetDurableRead`, which serves the previous pages while a local commit is still uploading | Not proposed |
 | `0a2c4c89` | Each `file` replica client LTX write uses its own temporary file, so two replicas that write the same file at once can't publish a mix of both | Not proposed |
 | `c8ea7504` | Rename reserved `"source"` slog key to `"overlay_source"` in `VFSFile.ReadAt` | Not proposed; fixes `bb5a2cdc` |
-| `dcffc975` | Doctor file URL tests expect the `replicas:` deprecation finding, which upstream's [#1725](https://github.com/benbjohnson/litestream/pull/1725) added after [#1724](https://github.com/benbjohnson/litestream/pull/1724)'s tests | Not proposed; upstream's `cmd/litestream` tests fail on `main` at 714f49b until it lands |
 
 To see every change against upstream, diff against the last import:
 
@@ -115,6 +114,13 @@ released version and on `main`. Each change covers a different race:
   `commitTXID` keeps older polls from resurrecting pages past a newer local
   truncation or rewinding `f.commit` before a synced write is polled; and
   `Lock` uses #1549's per-replica `lastSyncedTXID` without moving `pos`.
+  #1723 fixed the same `FileSize` regression by folding deferred poll state
+  into the index at sync; here sync keeps the overlay and `Unlock` skips a
+  `pendingCommit` older than `commitTXID`, so only #1723's error handling
+  applies. Because a sync doesn't move `pos`, a poll that runs while SHARED
+  is held can install the file's own TXIDs, which don't make its snapshot
+  stale, so `Lock` refuses RESERVED only for a deferred TXID past
+  `commitTXID`.
 - Cached written pages: a poll that installs a page this file uploaded
   dropped it from the synced overlay, so the next read downloaded it again.
   An entry at the same TXID holds the same bytes, so the page moves into the
@@ -132,6 +138,10 @@ released version and on `main`. Each change covers a different race:
 - The #1293 merge: `TestVFSFile_WriteModeCompactionPollKeepsNewerPage`
   expected a sync to update the page index itself, which only `main`'s sync
   does. It checks that a read returns the new page instead.
+  `TestVFSFile_WritableDeferredShrink` also accepts the regrown page in the
+  synced overlay, and `TestVFSFile_WritableSQLSameTXIDCompactionRepoint`
+  checks that the poll leaves the snapshot fresh instead of checking that it
+  queues no `pendingCommit`.
 
 `go test -tags vfs ./cmd/litestream-vfs` fails four
 `TestHydration_E2E_SQLiteCLI` tests here with or without the patches; they
