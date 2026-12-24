@@ -3,8 +3,9 @@
 //!
 //! The guest is a WASI command. Each operation is one run: the first stdin
 //! byte picks a scenario in `guest/checks.js`, and the rest is the entropy
-//! that the scenario builds its input from. The guest never calls the host,
-//! so there are no backend faults to inject.
+//! that the scenario builds its input from. The guest never calls the host:
+//! it simulates R2, Stripe, and Slant 3D itself, in `guest/world.js`, and
+//! draws their faults from its entropy.
 
 use uatu::choices::Choices;
 use uatu::properties::PropertyLedger;
@@ -14,7 +15,7 @@ use uatu::target::Target;
 use uatu::vm::CommandOutput;
 
 /// The scenarios, in the order of `SCENARIOS` in `guest/checks.js`.
-const SCENARIOS: [&str; 13] = [
+const SCENARIOS: [&str; 19] = [
     "paths",
     "project",
     "soup",
@@ -28,15 +29,27 @@ const SCENARIOS: [&str; 13] = [
     "zip-limits",
     "uploads",
     "github-project",
+    "order-scripts",
+    "quote-flow",
+    "lost-order",
+    "order-flow",
+    "order-flow",
+    "order-flow",
 ];
 
 /// The most entropy a run gets, which is more than the largest input uses.
-const MAX_ENTROPY: usize = 512;
+const MAX_ENTROPY: usize = 1024;
 
 /// Properties that scad-print is known to break. A failure of one counts as
 /// a `sometimes` hit, unless the target is strict. When a bug is fixed,
 /// remove its property, or `known_bugs_still_reproduce` fails.
-pub const KNOWN_BUGS: [&str; 0] = [];
+pub const KNOWN_BUGS: [&str; 5] = [
+    "an order is not processed once its refund has started after a day of tries",
+    "an order is not processed once its refund has started, even when a call lands late",
+    "an order is processed at most once, even when a call lands late",
+    "an order whose payment went back outside the app is not with Slant 3D",
+    "an order with a payment ends placed or refunded, even when the payment is disputed",
+];
 
 /// Every run that starts must finish. Uatu counts a run that uses up its
 /// fuel as an injected fault, so without this an endless loop would pass.
@@ -172,7 +185,7 @@ mod tests {
     use uatu::vm::DetEngine;
 
     /// Every case in `guest/checks.js` that a scenario can reach.
-    const CASES: [&str; 30] = [
+    const CASES: [&str; 50] = [
         "path escapes the root",
         "path uses backslashes",
         "self-include",
@@ -203,13 +216,33 @@ mod tests {
         "GitHub path without .scad files",
         "GitHub file outside the path",
         "order without a usable cost",
+        "order placed",
+        "order refunded",
+        "second payment for an order",
+        "payment that the app did not ask for",
+        "payment for a lost order",
+        "payment for an order of another program",
+        "outside the app: refund",
+        "outside the app: part",
+        "outside the app: dispute",
+        "refund of a disputed payment",
+        "refund of a refunded payment",
+        "two webhooks at once",
+        "sweep beside a webhook",
+        "Worker crashed",
+        "call took effect after its error",
+        "conditional write refused",
+        "Stripe answered from an idempotency key",
+        "Stripe saved a server error under a key",
+        "Slant 3D lost files",
+        "quote given while calls fail",
     ];
 
     fn run(strict: bool) -> ExploreReport {
         let engine = DetEngine::from_wasm_file(GUEST_WASM_PATH).unwrap();
         let cfg = ExploreConfig {
             root_seed: 7,
-            branches: 20,
+            branches: 30,
             steps_per_branch: 100,
             ..ExploreConfig::default()
         };

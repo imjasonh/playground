@@ -1,4 +1,5 @@
-// The properties of scad-print's pure JavaScript that uatu checks. Each
+// The properties of scad-print that uatu checks. orders.js holds those of the
+// order flow, and the rest are of the app's pure JavaScript. Each
 // scenario builds an input from the entropy, calls the app, and reports
 // named checks. The app's modules are imported, never copied.
 
@@ -28,6 +29,7 @@ import {
   modelReferences,
   modelTargets,
 } from './model.js';
+import { checkLostOrder, checkOrderFlow, checkOrderScripts, checkQuoteFlow } from './orders.js';
 import { Report } from './report.js';
 import { storedZip } from './zip_writer.js';
 
@@ -543,6 +545,11 @@ const SCENARIOS = [
   checkZipLimits,
   checkUploads,
   checkFetchGitHub,
+  checkOrderScripts,
+  checkQuoteFlow,
+  checkLostOrder,
+  // The one with the most to explore.
+  ...Array(3).fill(checkOrderFlow),
 ];
 
 // The first byte picks the scenario, and the rest is its entropy.

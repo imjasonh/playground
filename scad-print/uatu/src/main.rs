@@ -1,5 +1,7 @@
-//! Uatu harness for scad-print's pure JavaScript. See `target.rs` for what it
-//! runs and `guest/checks.js` for the properties.
+//! Uatu harness for scad-print's JavaScript: its pure functions, and its
+//! order and payment flow against simulated services. See `target.rs` for
+//! what it runs, and `guest/checks.js` and `guest/orders.js` for the
+//! properties.
 
 mod target;
 

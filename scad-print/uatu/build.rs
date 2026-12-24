@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    for path in ["guest", "../public/lib", "../src/slant.js"] {
+    for path in ["guest", "../public/lib", "../src"] {
         println!("cargo:rerun-if-changed={path}");
     }
 

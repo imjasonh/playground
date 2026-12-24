@@ -153,13 +153,23 @@ license texts are in `vendor/openscad/LICENSES/` after a build.
 ### uatu
 
 [`uatu/`](uatu/) fuzzes the pure JavaScript (`public/lib/` and
-`summarizeOrder`) with [Uatu](../uatu/README.md). The build bundles
-`uatu/guest/main.js` with the app's modules and compiles the bundle to
-WebAssembly with Javy. Each run turns random bytes into projects, zip files,
+`summarizeOrder`) and the order and payment flow in `src/app.js` with
+[Uatu](../uatu/README.md). The build bundles `uatu/guest/main.js` with the
+app's modules and compiles the bundle to WebAssembly with Javy. Each run
+turns random bytes into projects, zip files,
 GitHub URLs, or orders, and checks properties of the results, many of them
 against a second implementation in `uatu/guest/model.js`. QuickJS has no
 `crypto.subtle` or `DecompressionStream`, so the guest brings its own SHA-256
 and builds only stored zip entries.
+
+For the order and payment flow, `uatu/guest/world.js` simulates R2, Stripe,
+Slant 3D, and the clock. A request stops at each external call until the
+scheduler runs the call, so checkouts, webhooks, and order sweeps interleave.
+Calls fail before they take effect, after, or take effect late, and the
+Worker crashes between calls. `uatu/guest/orders.js` checks that an order is
+placed at most once, that each payment ends in a placed order or a full
+refund, and that the order record changes only as allowed. It also runs
+scripted schedules that random ones rarely reach.
 
 ```sh
 cd uatu
@@ -168,6 +178,6 @@ cargo run --release -- explore --seed 1 --branches 40 --steps 200 --workers 3
 ```
 
 `KNOWN_BUGS` in `uatu/src/target.rs` lists the properties that the app breaks
-today, and is empty. They don't fail a run unless `SCAD_PRINT_UATU_STRICT=1`
+today. They don't fail a run unless `SCAD_PRINT_UATU_STRICT=1`
 is set, which replaying one of their recipes needs. When you fix one, remove
 it from the list, or `known_bugs_still_reproduce` fails.

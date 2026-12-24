@@ -1,10 +1,14 @@
-// The uatu guest's stand-ins for crypto.subtle and a zip library.
+// The uatu guest's stand-ins for crypto.subtle, a zip library, and the web
+// APIs, and its order flow when nothing goes wrong.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { crc32 as zlibCrc32 } from 'node:zlib';
 
 import { readZip } from '../public/lib/zip.js';
+import { Entropy } from '../uatu/guest/entropy.js';
+import { checkOrderFlow } from '../uatu/guest/orders.js';
+import { Report } from '../uatu/guest/report.js';
 import { sha256 } from '../uatu/guest/sha256.js';
 import { crc32, storedZip } from '../uatu/guest/zip_writer.js';
 
@@ -39,4 +43,14 @@ test('storedZip writes entries that readZip reads', async () => {
   const entries = [{ path: 'a.scad', data: bytes('cube(1);') }, { path: 'd/é.scad', data: bytes('') }];
   const zip = storedZip(entries, { prefix: bytes('#!'), comment: bytes('hi') });
   assert.deepEqual(await readZip(zip.buffer), entries);
+});
+
+test('the order flow places an order when nothing goes wrong', async () => {
+  const { Date: date, URL: url } = globalThis;
+  const report = new Report();
+  await checkOrderFlow(new Entropy(new Uint8Array()), report);
+  assert.deepEqual([...report.checks].filter(([, failure]) => failure !== null), []);
+  assert.ok(report.cases.has('order placed'));
+  assert.equal(globalThis.Date, date);
+  assert.equal(globalThis.URL, url);
 });
