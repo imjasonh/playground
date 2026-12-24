@@ -201,7 +201,9 @@ draws, so they don't replay outside uatu. `UATU_EXPORT` replays the recipe
 and writes the values that the program's draws returned, one per line, to
 `<recipe>.choices`. The SDKs return those values in order when
 `UATU_CHOICES` names the file, so a native `go test -run` or `cargo test
--- --exact` of the one test repeats the failure. For a libtest test,
+-- --exact` of the one test replays the same draws, which repeats the
+failure unless something else differs natively, such as hash map order, the
+real clock, or threads. For a libtest test,
 `uatu exec` also writes `<recipe>.rs`, a `#[test]` that runs the test
 under `uatu::replay` with the values; `include!` it in the module that
 defines the test to keep the failure as a regression test. A failing run

@@ -26,31 +26,39 @@ var (
 	nextChoice int
 )
 
-type config struct {
-	Seed    *uint64 `env:"UATU_SEED"`
-	Choices string  `env:"UATU_CHOICES"`
+type choicesConfig struct {
+	Choices string `env:"UATU_CHOICES"`
+}
+
+type seedConfig struct {
+	Seed *uint64 `env:"UATU_SEED"`
 }
 
 func setup() {
-	var cfg config
-	seed := rand.Uint64()
-	switch err := envconfig.Process(context.Background(), &cfg); {
-	case err != nil:
-		slog.Warn("uatu: ignoring UATU_SEED", "error", err)
-	case cfg.Choices != "":
-		text, err := os.ReadFile(cfg.Choices)
+	ctx := context.Background()
+	var cc choicesConfig
+	if err := envconfig.Process(ctx, &cc); err != nil {
+		slog.Warn("uatu: ignoring UATU_CHOICES", "error", err)
+	}
+	if cc.Choices != "" {
+		text, err := os.ReadFile(cc.Choices)
 		if err != nil {
 			panic(fmt.Sprintf("uatu: UATU_CHOICES: %v", err))
 		}
 		choices, err = parseChoices(string(text))
 		if err != nil {
-			panic(fmt.Sprintf("uatu: UATU_CHOICES=%s: %v", cfg.Choices, err))
+			panic(fmt.Sprintf("uatu: UATU_CHOICES=%s: %v", cc.Choices, err))
 		}
 		replaying = true
-		slog.Info("uatu: not running under uatu; replaying recorded draws", "UATU_CHOICES", cfg.Choices, "draws", len(choices))
+		slog.Info("uatu: not running under uatu; replaying recorded draws", "UATU_CHOICES", cc.Choices, "draws", len(choices))
 		return
-	case cfg.Seed != nil:
-		seed = *cfg.Seed
+	}
+	var sc seedConfig
+	seed := rand.Uint64()
+	if err := envconfig.Process(ctx, &sc); err != nil {
+		slog.Warn("uatu: ignoring UATU_SEED", "error", err)
+	} else if sc.Seed != nil {
+		seed = *sc.Seed
 	}
 	slog.Info("uatu: not running under uatu; drawing pseudo-random values", "UATU_SEED", seed)
 	rng = rand.New(rand.NewPCG(seed, 0))

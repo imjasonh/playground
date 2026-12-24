@@ -68,7 +68,9 @@ fn draw(bound: u64) -> u64 {
 
 /// Runs `f` with this thread's draws returning `choices` in order, then
 /// restores the draws as they were. A draw returns the next value modulo
-/// its bound, and zero once `choices` runs out.
+/// its bound, and zero once `choices` runs out. Draws on other threads
+/// aren't replayed; [`spawn_blocking`] runs its closure inline while a
+/// replay is active, so its draws are.
 ///
 /// ```
 /// let v = uatu_sdk::replay(&[7, 12], || (uatu_sdk::range(0..10), uatu_sdk::u64()));
@@ -83,6 +85,11 @@ pub fn replay<R>(choices: &[u64], f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(REPLAY.replace(Some(Choices::new(choices.to_vec()))));
     f()
+}
+
+#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
+fn replaying() -> bool {
+    REPLAY.with_borrow(Option::is_some)
 }
 
 /// Parses a `.choices` file that `UATU_EXPORT` wrote: one number per line.

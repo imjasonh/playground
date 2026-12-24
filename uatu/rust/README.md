@@ -61,7 +61,10 @@ passing, and says how many replays did.
 
 ## Run the tests
 
-The crate needs Rust 1.82 or later. Add it as a dev-dependency named
+The crate needs Rust 1.82 or later; with the `tokio` feature, the tokio
+version that Cargo picks sets the floor, which is 1.85 for tokio 1.55 and
+later. On an older toolchain, pin tokio with `cargo update tokio --precise
+1.53.4`. Add it as a dev-dependency named
 `uatu`, as [`life-stl/Cargo.toml`](../../life-stl/Cargo.toml) does, and
 add `wasm32-wasip1` to the targets in `rust-toolchain.toml`:
 
@@ -88,7 +91,9 @@ test can read with `std::env::var`. The test sees none unless
 a `UATU_REPLAY=...` command that replays it, and a `UATU_EXPORT=...`
 command that writes the values its draws returned and a `#[test]` that
 replays them natively. Include that test with `include!` in the file that
-defines the failing test, and plain `cargo test` repeats the failure:
+defines the failing test, and plain `cargo test` replays the same draws,
+which repeats the failure unless something else in the test differs
+natively, such as hash map order, the real clock, or threads:
 
 ```rust
 #[test]
@@ -134,11 +139,11 @@ WASI at all.
 
 | Call | On wasm32-wasip1 | Fix |
 |------|------------------|-----|
-| `std::process::id()` | Panics: `no pids on this platform`. ID generators that mix in the process ID call it too. | Use a constant on Wasm, behind `#[cfg(target_family = "wasm")]`, or draw the ID with `uatu::u64()` |
-| `std::thread::spawn` | Panics: `failed to spawn thread` | Run the work inline, or as a task on the async runtime |
-| `tokio::task::spawn_blocking` | Panics: `OS can't spawn worker thread` | `uatu::spawn_blocking` (below) |
+| `std::process::id()` | Panics (the message varies by Rust version). ID generators that mix in the process ID call it too. | Use a constant on Wasm, behind `#[cfg(target_family = "wasm")]`, or draw the ID with `uatu::u64()` |
+| `std::thread::spawn` | Panics (the message varies by Rust version) | Run the work inline, or as a task on the async runtime |
+| `tokio::task::spawn_blocking` | Panics | `uatu::spawn_blocking` (below) |
 | tokio's `rt-multi-thread` feature | Doesn't build: tokio supports only `sync`, `macros`, `io-util`, `rt`, and `time` on Wasm | Use a current-thread runtime, and `#[tokio::main(flavor = "current_thread")]` or `#[tokio::test]` |
-| `std::env::temp_dir()` | Panics: `not supported by WASI yet` | Take the directory from configuration |
+| `std::env::temp_dir()` | Panics (the message varies by Rust version) | Take the directory from configuration |
 | `std::net::TcpStream`, `std::process::Command` | Return an `Unsupported` error | Put the network or process behind a trait and fake it in the test |
 | `std::time::Instant` | Works, but the clock stands still until the guest sleeps | Sleep, or pass time in, to make time pass |
 
@@ -154,8 +159,10 @@ does.
 With the `tokio` feature, `uatu::spawn_blocking(f)` calls
 `tokio::task::spawn_blocking` natively and runs `f` inline on Wasm. It
 returns a future of `f`'s result, not a `JoinHandle`: awaiting it gives
-the result, and a panic in `f` panics the awaiting task on both targets.
-Either way, `f` runs whether or not the future is awaited.
+the result. A panic in `f` propagates with its payload: at the call on
+Wasm, and at the await natively. Either way, `f` runs whether or not the
+future is awaited, and inside `uatu::replay` it runs inline natively too, so
+its draws are replayed.
 
 ```toml
 [dev-dependencies]
