@@ -227,6 +227,8 @@ pub enum DeleteResult {
 pub struct Stats {
     pub calls: u64,
     pub transient_faults: u64,
+    /// Keys that failed inside a `DeleteObjects` call that succeeded.
+    pub key_errors: u64,
     pub responses_lost: u64,
     pub abandoned: u64,
     pub retried: u64,
@@ -322,8 +324,8 @@ impl SimS3 {
         }
     }
 
-    /// `DeleteObject`, with an optional `If-Match`. Deleting a missing key
-    /// without `If-Match` succeeds.
+    /// `DeleteObject`, with an optional `If-Match`, where `*` matches any
+    /// ETag. Deleting a missing key without `If-Match` succeeds.
     pub fn delete_object(&mut self, key: &str, if_match: Option<&str>) -> Result<(), S3Error> {
         let mutation = Mutation::Delete {
             if_match: if_match.map(str::to_string),
@@ -410,7 +412,7 @@ impl SimS3 {
         let mut results = Vec::with_capacity(keys.len());
         for &key in keys {
             if uatu::chance(self.faults.key_error_permille, 1000) {
-                self.stats.transient_faults += 1;
+                self.stats.key_errors += 1;
                 results.push(DeleteResult::Error {
                     key: key.to_string(),
                     error: S3Error::InternalError,
@@ -513,7 +515,7 @@ impl SimS3 {
             && self
                 .parked
                 .iter()
-                .any(|p| p.key == key && p.mutation.is_conditional())
+                .any(|p| p.lands && p.key == key && p.mutation.is_conditional())
         {
             self.stats.conflicts += 1;
             return Err(S3Error::ConditionalRequestConflict);
@@ -582,7 +584,7 @@ impl SimS3 {
                 if let Some(want) = &if_match {
                     match current {
                         None => return Err(S3Error::NoSuchKey),
-                        Some(have) if !etag_eq(want, have) => {
+                        Some(have) if want != "*" && !etag_eq(want, have) => {
                             return Err(S3Error::PreconditionFailed)
                         }
                         Some(_) => {}
@@ -852,6 +854,38 @@ mod tests {
             }]
         );
         assert_eq!(s3.peek("b"), Some(b"2".as_slice()));
+        assert_eq!(s3.stats.key_errors, 1);
+        assert_eq!(s3.stats.transient_faults, 0);
+    }
+
+    #[test]
+    fn delete_if_match_star_matches_any_etag() {
+        let mut s3 = SimS3::new(FaultConfig::none());
+        assert_eq!(
+            s3.delete_object("k", Some("*")),
+            Err(S3Error::NoSuchKey),
+            "a missing key is still 404"
+        );
+        s3.put_object("k", b"v", PutCondition::None).unwrap();
+        s3.delete_object("k", Some("*")).unwrap();
+        assert_eq!(s3.peek("k"), None);
+    }
+
+    #[test]
+    fn a_dropped_request_causes_no_conflict() {
+        let mut s3 = SimS3::new(faults(|f| {
+            f.abandon_permille = 1000;
+            f.drop_permille = 1000;
+            f.land_delay_calls = (8, 8);
+        }));
+        assert_eq!(
+            s3.put_object("k", b"v1", PutCondition::IfNoneMatchStar),
+            Err(S3Error::Timeout)
+        );
+        s3.faults = FaultConfig::none();
+        s3.put_object("k", b"v2", PutCondition::IfNoneMatchStar)
+            .unwrap();
+        assert_eq!(s3.stats.conflicts, 0);
     }
 
     #[test]

@@ -26,6 +26,7 @@ the `LastModified` that writes record.
 | `DeleteObject` on a missing key | Success |
 | `DeleteObject` with `If-Match` on a missing key | `404 NoSuchKey` |
 | `DeleteObject` with `If-Match` and another ETag | `412 PreconditionFailed` |
+| `DeleteObject` with `If-Match: *` on an existing key | Success |
 | `ListObjectsV2` | Keys in lexicographic order, with every committed write visible |
 | `ListObjectsV2` with a continuation token this bucket didn't return | `400 InvalidArgument` |
 | `DeleteObjects` | One `Deleted` or `Error` entry per key; a missing key is `Deleted` |
@@ -35,10 +36,11 @@ the `LastModified` that writes record.
 and a continuation token, which wins over `start-after`. It doesn't take a
 delimiter, so it returns no common prefixes.
 
-An ETag is a quoted hash of the body. As with S3's MD5 ETag for a
-single-part object, identical bodies get identical ETags, so an ETag
-doesn't change when a write stores the same bytes again. Comparisons ignore
-the quotes.
+An ETag is a quoted 64-bit FNV-1a hash of the body, 16 hex digits, not an
+MD5 digest. As with S3's ETag for a single-part object, identical bodies get
+identical ETags, so an ETag doesn't change when a write stores the same
+bytes again. A client that compares the ETag with the body's MD5 can't be
+tested here. Comparisons ignore the quotes.
 
 ## Faults
 
@@ -81,8 +83,8 @@ times.
 
 ## Use it in a test
 
-Add the crate and the SDK as dev-dependencies, and add `wasm32-wasip1` to
-the targets in `rust-toolchain.toml`:
+Add the crate and the SDK as dev-dependencies, and add the `wasm32-wasip1`
+target to your toolchain:
 
 ```toml
 [dev-dependencies]
@@ -124,6 +126,12 @@ These S3 behaviors are either left out or uncertain:
   conditional writes race. It also says to retry on `409`. This model
   returns `409` only while another conditional write to the key is parked,
   which is a guess at the race, not S3's documented rule.
+- `*` and weak ETags (`W/"..."`) in `GetObject`'s `If-Match` and
+  `If-None-Match`, and lists of ETags. Only `DeleteObject`'s `If-Match`
+  accepts `*`.
+- `DeleteObjects`' quiet mode and per-key ETag conditions.
+- A parked mutation that will be dropped doesn't cause a `409`, because it
+  never reaches the server.
 - `DeleteObject` with `If-Match` on a missing key. The model returns `404
   NoSuchKey`, but S3's documentation doesn't say which answer to expect.
 - `ListObjectsV2` with `max-keys=0`. The model returns no keys and

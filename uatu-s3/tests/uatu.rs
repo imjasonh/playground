@@ -135,3 +135,60 @@ fn cache_reads_match_the_bucket() {
         s3.stats.resurrected > 0,
     );
 }
+
+/// A counter that clients advance with `If-Match` writes. A write that
+/// times out can still land later, but only while the counter holds the
+/// value it read, so the counter never goes backward and never loses a write
+/// that was acknowledged.
+#[test]
+fn if_match_counter_never_goes_backward() {
+    let mut s3 = SimS3::new(FaultConfig {
+        transient_permille: 50,
+        response_lost_permille: 50,
+        abandon_permille: 200,
+        retry_permille: 100,
+        key_error_permille: 0,
+        drop_permille: 100,
+        land_delay_calls: (0, 16),
+    });
+    let key = "counter";
+    let mut acked = 0u8;
+    let mut last_seen = 0u8;
+
+    let mut steps = 0;
+    while steps < 60 && uatu::chance(59, 60) {
+        steps += 1;
+        s3.now_ms += 1;
+        match s3.get_object(key, None) {
+            Ok(obj) => {
+                let next = obj.body[0] + 1;
+                if s3
+                    .put_object(key, &[next], PutCondition::IfMatch(obj.meta.etag))
+                    .is_ok()
+                {
+                    acked = acked.max(next);
+                }
+            }
+            Err(S3Error::NoSuchKey) => {
+                let _ = s3.put_object(key, &[0], PutCondition::IfNoneMatchStar);
+            }
+            Err(_) => {}
+        }
+        let now = s3.peek(key).map_or(0, |b| b[0]);
+        uatu::always!(
+            "counter_never_decreases",
+            now >= last_seen,
+            "counter went from {last_seen} to {now}"
+        );
+        uatu::always!(
+            "acknowledged_write_survives",
+            now >= acked,
+            "counter is {now}, but a write of {acked} was acknowledged"
+        );
+        last_seen = last_seen.max(now);
+    }
+
+    s3.settle();
+    uatu::sometimes("late_write_landed", s3.stats.late_landed > 0);
+    uatu::sometimes("late_write_rejected", s3.stats.late_rejected > 0);
+}

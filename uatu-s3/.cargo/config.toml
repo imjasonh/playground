@@ -1,0 +1,3 @@
+# `cargo update` keeps dependencies that build with the crate's rust-version.
+[resolver]
+incompatible-rust-versions = "fallback"
