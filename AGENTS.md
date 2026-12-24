@@ -83,6 +83,7 @@ playground/
 ├── patches/               # generate and play Patches rectangle-partition puzzles (JS + Node tests)
 ├── population-rays/       # directional 5° population-slice map (JS + Node tests)
 ├── posts/                 # human-authored blog posts (posts/<stub>.md; built to /posts/)
+├── scad-print/            # JS Cloudflare Worker: OpenSCAD → STL in R2, Slant 3D print orders paid through Stripe (not a Pages app)
 ├── sshapp/                # GKE Autopilot Wish SSH apps (Go + Terraform + ko_build)
 ├── stream-boids/          # Go: boids streamed to YouTube Live from a Spot VM (apko + ko + Terraform)
 ├── sumbreak/              # generate and play Sumbreak number-merge puzzles (JS + Node tests)
@@ -164,6 +165,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `uatu-pg/` | no | Rust library (PostgreSQL v3 simulator for uatu clusters); no `index.html` |
 | `uatu-k8s/` | no | Go library (deterministic in-memory Kubernetes API server for uatu clusters); no `index.html` |
 | `mapvelopes/` | no | Rust Cloudflare Worker; no `index.html` |
+| `scad-print/` | no | JavaScript Cloudflare Worker; its UI is Worker static assets in `public/`, not Pages; no root `index.html` |
 | `rails-server/` | no | Rust Cloudflare Worker (Durable Object) + Wasm engine + AI simulator for `rails/`; no `index.html` |
 | `its-not-jaws/` | no | Cursor SDK knower/guesser guessing harness; no `index.html` |
 | `nethack-agent/` | no | Cursor SDK terminal-game harness; no `index.html` |
@@ -224,6 +226,11 @@ using the repo secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. A
 Rust app may also have a companion browser app that *is* served from Pages —
 `web-push` pairs with `web-push-demo`.
 
+`scad-print/` is a JavaScript Worker: a `wrangler.toml` with no `Cargo.toml`.
+`deploy-workers.yml` deploys it the same way, and its `[build]` command
+fetches the pinned OpenSCAD WebAssembly build. The Browser leg of Test runs
+its `npm test` and `npm run test:e2e`.
+
 Each Rust app is an isolated crate. Keep its sources, tests, `Cargo.toml`, and
 `Cargo.lock` inside its own top-level directory; do not add a repo-root crate or
 Cargo workspace. Pin the toolchain with a `rust-toolchain.toml` (channel,
@@ -238,7 +245,9 @@ Rust apps that depend on it with a path dependency (`path =
 
 Any top-level directory can also hold a [Uatu](uatu/README.md) harness crate
 in its `uatu/` subdirectory. `git-server/uatu` and `rails-server/uatu` are
-two. Rust discovery skips them. A Go app writes its uatu tests in Go instead,
+two. `scad-print/uatu` tests JavaScript: its `build.rs` bundles the app's
+modules with esbuild and compiles them to a WASI command with Javy, both
+pinned by digest. Rust discovery skips them. A Go app writes its uatu tests in Go instead,
 with the SDK in `uatu/go` — either directly in the app's module (`liquid`
 does) or in a nested `uatu/` Go module (`kube/uatu` does, so `kube/go.mod`
 stays free of `k8s.io/*` test dependencies). A Rust app can write them as
@@ -531,7 +540,7 @@ pinned Wrangler version) selects every Cloudflare Worker app, and a change to
 
 | App type | Selected when its dir has | CI runs, per changed app |
 |----------|---------------------------|--------------------------|
-| Browser | `index.html` **and** `package.json` with a `test` script | `npm ci` → `npm test` → `npm run test:e2e` (if defined; installs Playwright Chromium first) |
+| Browser | `package.json` with a `test` script, **and** `index.html` or a `wrangler.toml` without `Cargo.toml` (a JavaScript Worker) | `npm ci` → `npm test` → `npm run test:e2e` (if defined; installs Playwright Chromium first) |
 | Go | `go.mod` | `gofmt` (`.github/scripts/check-gofmt.sh` fails the Go job when `gofmt` would change a `.go` file outside `vendor` and `testdata`) → `go build ./...` → `go test -race ./...`. `cloudrun-sqlite` builds and tests with `GOFLAGS=-tags=vfs`, and `litestream` runs the packages that upstream's CI unit-tests, with `-tags vfs` for the root package |
 | Rust | `Cargo.toml` | `cargo fmt --check` → `cargo clippy --locked --all-targets -D warnings` → `cargo test --locked`; Cloudflare Worker apps (with `wrangler.toml`) also run wasm clippy + a release `wasm32-unknown-unknown` build, then `wrangler deploy --dry-run` with the Wrangler version pinned in `.github/wrangler/package.json` (`.github/scripts/check-worker-deploy-build.sh`, with a decoy `package.json` like wrangler-action creates) so Test covers the deploy artifact path. It fails when that Wrangler doesn't recognize a `wrangler.toml` key. An app with a `scripts/ci.sh` also runs it after the tests, for checks such as builds with other Cargo features or targets. Crates set `[lints.rust] unused = "deny"` so unused methods fail even without clippy. |
 | uatu | `<app>/uatu/Cargo.toml`, a `go.mod` that requires `github.com/imjasonh/playground/uatu/go`, or a `Cargo.toml` path dependency on `../uatu/rust` (or any change under `uatu/`, `uatu-cf/`, or `.github/scripts/*uatu*`) via `discover-uatu-apps.sh` | `test-uatu-app.sh`. A harness: `cargo fmt --check` and `cargo clippy --locked` on `guest/` (wasm32) and the harness → `cargo test --locked --release` → `check-determinism` → `explore`. A Go app: build `uatu` → `UATU_SEED=1 GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` on the packages that import the SDK. A Rust SDK app: build `uatu` → `UATU_SEED=1 CARGO_TARGET_WASM32_WASIP1_RUNNER='uatu exec' cargo test --target wasm32-wasip1` on the integration tests that call the SDK. Uploads replay recipes as an artifact on failure |

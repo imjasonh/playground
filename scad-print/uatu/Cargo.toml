@@ -1,0 +1,13 @@
+[package]
+name = "scad-print-uatu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Uatu harness that runs scad-print's JavaScript in QuickJS with generated input"
+publish = false
+
+[dependencies]
+uatu = { path = "../../uatu" }
+
+[lints.rust]
+unused = "deny"

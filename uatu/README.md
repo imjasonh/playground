@@ -249,6 +249,8 @@ model the environment behind `uatu.call` or inject faults, write a harness: a cr
 1. Build the guest. For a Rust app, add a `wasm32-unknown-unknown`
    `cdylib` in `<app>/uatu/guest/` that wraps the app in the poll ABI.
    Other languages can build a WASI command.
+   [`scad-print/uatu`](../scad-print/uatu) builds one from JavaScript with
+   Javy.
 2. In `<app>/uatu/Cargo.toml`, depend on
    `uatu = { path = "../../uatu" }`, plus `uatu-cf` for a Cloudflare
    Worker.

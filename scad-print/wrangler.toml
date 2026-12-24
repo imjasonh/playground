@@ -1,0 +1,89 @@
+# Cloudflare Workers configuration for scad-print: render OpenSCAD to STL
+# in the Worker, cache STLs in R2 by digest, and order prints from Slant 3D.
+#
+# This is a JavaScript Worker (no Cargo.toml). deploy-workers.yml deploys it
+# on pushes to `main` and creates the R2 bucket if it is missing. The UI is
+# served from public/ as static assets; /api/* and /stl/* run the Worker.
+
+name = "scad-print"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# The OpenSCAD .wasm (11 MB) isn't committed; fetch the pinned, checksummed
+# build into vendor/ before bundling.
+[build]
+command = "bash scripts/fetch-openscad.sh"
+
+# Liberation Sans for text(); OpenSCAD's build has no fonts compiled in.
+[[rules]]
+type = "Data"
+globs = ["**/*.ttf"]
+fallthrough = true
+
+[assets]
+directory = "public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/stl/*"]
+
+# Rendering runs OpenSCAD on the Worker's CPU. Complex models need seconds,
+# which needs the Workers Paid plan (the free plan allows 10 ms).
+[limits]
+cpu_ms = 120000
+
+# STLs by digest (stl/<sha256>.stl) and the Slant 3D file id uploaded for
+# each (slant/<sha256>.json). Safe to clear.
+[[r2_buckets]]
+binding = "STL"
+bucket_name = "scad-print"
+
+# Quotes and their payments (orders/<SLANT_id>.json). Never clear it: a
+# payment whose order is gone can only be refunded.
+[[r2_buckets]]
+binding = "ORDERS"
+bucket_name = "scad-print-orders"
+
+# Finishes orders whose Stripe webhooks stopped retrying, and refunds placed
+# orders that Slant 3D cancels.
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Estimates, quotes, and checkouts per client address: each can upload to
+# Slant 3D, which allows 100 uploads a day.
+[[ratelimits]]
+name = "RATE_LIMIT"
+namespace_id = "2401"
+simple = { limit = 20, period = 60 }
+
+# Render requests per client address; a render can take seconds of CPU.
+[[ratelimits]]
+name = "RENDER_LIMIT"
+namespace_id = "2402"
+simple = { limit = 30, period = 60 }
+
+# Secrets to set with `wrangler secret put`:
+#   SLANT_API_KEY          Slant 3D API key (sl-...), for estimates and orders
+#   STRIPE_SECRET_KEY      Stripe secret key (sk_...); with the webhook secret,
+#                          turns on checkout
+#   STRIPE_WEBHOOK_SECRET  signing secret (whsec_...) of the Stripe webhook
+#                          endpoint for /api/stripe/webhook
+#   GITHUB_TOKEN           optional; raises the GitHub API rate limit for
+#                          /api/render
+# Optional vars: PRICE_MARKUP_PERCENT (added to the Slant 3D cost before
+# Stripe's fee; default 0), SLANT_PLATFORM_ID (defaults to the account's
+# first platform), and SLANT_API_BASE and STRIPE_API_BASE (the end-to-end
+# tests point them at fakes).
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
+[observability.issues]
+enabled = true

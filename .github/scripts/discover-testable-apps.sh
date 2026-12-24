@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Discover testable app directories and emit a JSON array.
 #
-# An app is testable when it has index.html, package.json, and a "test" script
-# (same app definition as deploy/preview workflows).
+# An app is testable when it has package.json with a "test" script and is
+# either a browser app (index.html, the same app definition as the
+# deploy/preview workflows) or a JavaScript Cloudflare Worker (wrangler.toml
+# without Cargo.toml; Rust Workers are tested by the Rust job).
 #
 # Usage:
 #   discover-testable-apps.sh --all
@@ -20,7 +22,11 @@ is_testable_app() {
     return 1
   fi
 
-  if [[ ! -f "$name/index.html" || ! -f "$name/package.json" ]]; then
+  if [[ ! -f "$name/package.json" ]]; then
+    return 1
+  fi
+
+  if [[ ! -f "$name/index.html" ]] && [[ ! -f "$name/wrangler.toml" || -f "$name/Cargo.toml" ]]; then
     return 1
   fi
 
