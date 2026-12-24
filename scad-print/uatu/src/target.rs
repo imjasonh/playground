@@ -43,13 +43,7 @@ const MAX_ENTROPY: usize = 1024;
 /// Properties that scad-print is known to break. A failure of one counts as
 /// a `sometimes` hit, unless the target is strict. When a bug is fixed,
 /// remove its property, or `known_bugs_still_reproduce` fails.
-pub const KNOWN_BUGS: [&str; 5] = [
-    "an order is not processed once its refund has started after a day of tries",
-    "an order is not processed once its refund has started, even when a call lands late",
-    "an order is processed at most once, even when a call lands late",
-    "an order whose payment went back outside the app is not with Slant 3D",
-    "an order with a payment ends placed or refunded, even when the payment is disputed",
-];
+pub const KNOWN_BUGS: [&str; 0] = [];
 
 /// Every run that starts must finish. Uatu counts a run that uses up its
 /// fuel as an injected fault, so without this an endless loop would pass.
@@ -242,7 +236,7 @@ mod tests {
         let engine = DetEngine::from_wasm_file(GUEST_WASM_PATH).unwrap();
         let cfg = ExploreConfig {
             root_seed: 7,
-            branches: 30,
+            branches: 40,
             steps_per_branch: 100,
             ..ExploreConfig::default()
         };

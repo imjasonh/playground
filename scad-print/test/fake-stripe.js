@@ -122,6 +122,8 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
       resp = Response.json({ id: pi, object: 'payment_intent', latest_charge: { id: `ch_${pi}`, refunded, disputed: disputed.has(pi) } });
     } else if (method === 'POST' && u.pathname === '/v1/refunds' && refundedElsewhere.has(form.get('payment_intent'))) {
       resp = err('Charge has already been refunded.', 400, 'charge_already_refunded');
+    } else if (method === 'POST' && u.pathname === '/v1/refunds' && disputed.has(form.get('payment_intent'))) {
+      resp = err('Charge has been disputed.', 400, 'charge_disputed');
     } else if (method === 'POST' && u.pathname === '/v1/refunds') {
       const refund = { id: `re_test_${refunds.length + 1}`, payment_intent: form.get('payment_intent'), reason: form.get('metadata[reason]') };
       refunds.push(refund);

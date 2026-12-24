@@ -87,12 +87,13 @@ export class FakeBucket {
     };
   }
 
-  // Pages of two keys, so callers have to follow the cursor.
-  async list({ prefix = '', cursor } = {}) {
-    const keys = [...this.objects.keys()].filter((k) => k.startsWith(prefix)).sort();
-    const start = cursor ? Number(cursor) : 0;
-    const objects = keys.slice(start, start + 2).map((key) => ({ key, ...this.meta(this.objects.get(key)) }));
-    const truncated = start + 2 < keys.length;
-    return { objects, truncated, cursor: truncated ? String(start + 2) : undefined };
+  // Pages of two keys, so callers have to follow the cursor, which is the
+  // last key of the page.
+  async list({ prefix = '', cursor, startAfter = '' } = {}) {
+    const after = cursor ?? startAfter;
+    const keys = [...this.objects.keys()].filter((k) => k.startsWith(prefix) && k > after).sort();
+    const objects = keys.slice(0, 2).map((key) => ({ key, ...this.meta(this.objects.get(key)) }));
+    const truncated = keys.length > 2;
+    return { objects, truncated, cursor: truncated ? objects.at(-1).key : undefined };
   }
 }

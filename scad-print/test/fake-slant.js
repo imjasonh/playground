@@ -15,7 +15,7 @@
 export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisPolls = 1 } = {}) {
   const calls = [];
   const files = new Map();
-  const state = { orders: new Map(), printingCost: null, failProcess: null, down: false, bare: false, noStatus: false };
+  const state = { orders: new Map(), printingCost: null, failProcess: null, failCancel: false, down: false, bare: false, noStatus: false };
   const parts = new Map();
   const ok = (data, status = 200) => Response.json({ success: true, message: 'ok', data }, { status });
   const order = (id) => {
@@ -56,6 +56,15 @@ export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisP
       }
       if (method === 'GET') {
         return ok({ order: order(id) });
+      }
+      if (method === 'DELETE') {
+        if (state.failCancel) {
+          return new Response('bad gateway', { status: 502 });
+        }
+        if (state.orders.get(id) !== 'SHIPPED') {
+          state.orders.set(id, 'CANCELLED');
+        }
+        return ok(order(id));
       }
       if (state.failProcess === 'declined') {
         return Response.json({ success: false, message: 'card declined' }, { status: 402 });

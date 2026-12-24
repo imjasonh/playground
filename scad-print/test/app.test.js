@@ -42,7 +42,7 @@ function setup({ secrets = {} } = {}) {
   const call = (path, init) => handle(new Request(`${BASE}${path}`, init), env);
   const post = (path, body, headers = {}) => call(path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
   const webhook = (payload, signature) => call('/api/stripe/webhook', { method: 'POST', headers: { 'stripe-signature': signature }, body: payload });
-  return { call, post, webhook, sweep: () => handle.scheduled(env), env, renderer, slant, stripe };
+  return { call, handle, post, webhook, sweep: () => handle.scheduled(env), env, renderer, slant, stripe };
 }
 
 const CUSTOMER = {
@@ -74,6 +74,13 @@ async function checkout(t) {
 
 async function record(env) {
   return (await env.ORDERS.get('orders/SLANT_123.json')).json();
+}
+
+// Lets the next retry take over a claim that a call to Slant 3D may still
+// land under.
+async function staleClaim(env) {
+  const rec = await record(env);
+  await env.ORDERS.put('orders/SLANT_123.json', JSON.stringify({ ...rec, claimedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString() }));
 }
 
 const slantProcessCalls = (slant) => slant.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/orders/SLANT_123')).length;
@@ -370,6 +377,7 @@ test('a payment is refunded when Slant 3D rejects the order', async () => {
   assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
   assert.equal(t.stripe.refunds.length, 1);
   assert.match((await record(t.env)).error, /card declined/);
+  assert.equal(t.slant.state.orders.get('SLANT_123'), 'CANCELLED', 'canceled so a late call can\'t print it');
   const status = await (await t.call(`/api/orders/SLANT_123?session=${session}`)).json();
   assert.equal(status.order.status, 'refunded');
 });
@@ -405,6 +413,7 @@ test('while Slant 3D is down a paid order waits for Stripe to retry', async () =
     assert.equal((await record(t.env)).status, 'placing');
     t.slant.state.down = false;
     t.slant.state.failProcess = null;
+    await staleClaim(t.env);
   }
   assert.equal(t.stripe.refunds.length, 0);
   assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
@@ -423,9 +432,10 @@ test('while Slant 3D is down a paid order waits for Stripe to retry', async () =
   assert.equal((await t2.webhook(again.payload, again.signature)).status, 503);
   assert.equal(t2.stripe.refunds.length, 0);
   t2.slant.state.down = false;
-  t2.slant.state.failProcess = 'down';
   assert.equal((await (await t2.webhook(again.payload, again.signature)).json()).status, 'refunded');
-  assert.match((await record(t2.env)).error, /didn't take the order/);
+  assert.match((await record(t2.env)).error, /still listed the order as a draft/);
+  assert.equal(slantProcessCalls(t2.slant), 0, 'an order past its day is canceled, not processed');
+  assert.equal(t2.slant.state.orders.get('SLANT_123'), 'CANCELLED');
 });
 
 test('Slant 3D asking to slow down is retried, not refunded', async () => {
@@ -436,6 +446,7 @@ test('Slant 3D asking to slow down is retried, not refunded', async () => {
   assert.equal((await t.webhook(payload, signature)).status, 503);
   assert.equal(t.stripe.refunds.length, 0);
   t.slant.state.failProcess = null;
+  await staleClaim(t.env);
   assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
 });
 
@@ -514,7 +525,86 @@ test('a payment refunded or disputed before placing buys no print', async () => 
     assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
     assert.equal(slantProcessCalls(t.slant), 0, mark);
     assert.equal(t.stripe.refunds.length, 0, mark);
+    assert.equal(t.slant.state.orders.get('SLANT_123'), 'CANCELLED', mark);
   }
+});
+
+test('an order stays with Slant 3D until it can be canceled, then goes back', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const { payload, signature } = await t.stripe.pay(session);
+  t.stripe.disputed.add(t.stripe.sessions.get(session).payment_intent);
+  t.slant.state.failCancel = true;
+  assert.equal((await t.webhook(payload, signature)).status, 503);
+  assert.notEqual((await record(t.env)).status, 'refunded');
+  t.slant.state.failCancel = false;
+  await staleClaim(t.env);
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
+  assert.equal(t.slant.state.orders.get('SLANT_123'), 'CANCELLED');
+
+  const u = setup({ secrets: PAYMENTS });
+  await quote(u);
+  u.slant.state.failProcess = 'declined';
+  u.slant.state.failCancel = true;
+  const paid = await u.stripe.pay(await checkout(u));
+  assert.equal((await u.webhook(paid.payload, paid.signature)).status, 503);
+  assert.equal(u.stripe.refunds.length, 0, 'no refund while the order might still print');
+  u.slant.state.failCancel = false;
+  await staleClaim(u.env);
+  assert.equal((await (await u.webhook(paid.payload, paid.signature)).json()).status, 'refunded');
+});
+
+test('a refund of a disputed payment counts as done', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const { payload, signature } = await t.stripe.pay(session);
+  const paymentIntent = t.stripe.sessions.get(session).payment_intent;
+  const rec = await record(t.env);
+  await t.env.ORDERS.put('orders/SLANT_123.json', JSON.stringify({ ...rec, status: 'refunding', paymentIntent, refundReason: 'slant_order_failed' }));
+  t.stripe.disputed.add(paymentIntent);
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
+});
+
+test('the sweep reaches orders past its limit on later runs', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const { payload, signature } = await t.stripe.pay(await checkout(t));
+  t.slant.state.failProcess = 'down';
+  assert.equal((await t.webhook(payload, signature)).status, 503);
+  t.slant.state.failProcess = null;
+  await staleClaim(t.env);
+  for (let i = 0; i < 205; i++) {
+    await t.env.ORDERS.put(`orders/SLANT_0${String(i).padStart(3, '0')}.json`, JSON.stringify({ id: `SLANT_0${i}`, status: 'quoted', sessions: [] }));
+  }
+  await t.sweep();
+  assert.equal((await record(t.env)).status, 'placing', 'past the limit on the first run');
+  await t.sweep();
+  assert.equal((await record(t.env)).status, 'placed');
+});
+
+test('the sweep places a paid quote whose webhooks all failed', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  await t.stripe.pay(await checkout(t));
+  assert.equal((await record(t.env)).status, 'quoted');
+  await t.sweep();
+  assert.equal((await record(t.env)).status, 'placed');
+  assert.equal(slantProcessCalls(t.slant), 1);
+});
+
+test('a checkout from another origin gets its own idempotency key', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  await checkout(t);
+  const other = await t.env.ORDERS.get('orders/SLANT_123.json');
+  const rec = await other.json();
+  await t.env.ORDERS.put('orders/SLANT_123.json', JSON.stringify({ ...rec, sessions: [] }));
+  const resp = await t.handle(new Request('https://preview.example/api/orders/SLANT_123/checkout', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: t.token }),
+  }), t.env);
+  assert.equal(resp.status, 200, await resp.clone().text());
 });
 
 test('a 404 from Slant 3D after an attempt is retried for an hour', async () => {
@@ -525,6 +615,7 @@ test('a 404 from Slant 3D after an attempt is retried for an hour', async () => 
   assert.equal((await t.webhook(payload, signature)).status, 503);
   t.slant.state.failProcess = null;
   t.slant.state.orders.delete('SLANT_123');
+  await staleClaim(t.env);
   assert.equal((await t.webhook(payload, signature)).status, 503);
   assert.equal(t.stripe.refunds.length, 0);
   const rec = await record(t.env);
@@ -558,6 +649,7 @@ test('the sweep finishes stuck orders and refunds ones Slant 3D cancels later', 
   t.slant.state.failProcess = 'down';
   assert.equal((await t.webhook(payload, signature)).status, 503);
   t.slant.state.failProcess = null;
+  await staleClaim(t.env);
   for (let i = 0; i < 3; i++) {
     await t.env.ORDERS.put(`orders/SLANT_9${i}.json`, JSON.stringify({ id: `SLANT_9${i}`, status: 'quoted', sessions: [] }));
   }

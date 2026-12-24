@@ -95,11 +95,17 @@ Slant 3D charges the payment method on the account that owns
    refuses or cancels the order, the payment is refunded. While Slant 3D
    doesn't answer, the webhook asks Stripe to retry. An order that Slant 3D
    still lists as a draft after a day is refunded; one whose state can't be
-   read is left for a person, because Slant 3D may be printing it.
-4. The cron trigger retries orders whose webhooks stopped, and refunds a
-   placed order if Slant 3D cancels it before it ships. A payment refunded
-   or disputed in the Stripe dashboard before the order is placed buys no
-   print.
+   read is left for a person, because Slant 3D may be printing it. Before a
+   payment is refunded, the Slant 3D order is canceled, which also refunds
+   Slant 3D's charge and stops a call that lands late from printing it. After
+   a call to place the order gets an unclear answer, the next try waits five
+   minutes, so that call can land first.
+4. The cron trigger retries orders whose webhooks stopped, finds quotes that
+   were paid while every webhook failed, and refunds a placed order if Slant
+   3D cancels it before it ships. Each run starts after the last order the
+   previous run reached, so a long list of quotes can't starve the orders
+   behind it. A payment refunded or disputed in the Stripe dashboard before
+   the order is placed buys no print, and its Slant 3D order is canceled.
 
 To set it up:
 
@@ -178,6 +184,7 @@ cargo run --release -- explore --seed 1 --branches 40 --steps 200 --workers 3
 ```
 
 `KNOWN_BUGS` in `uatu/src/target.rs` lists the properties that the app breaks
-today. They don't fail a run unless `SCAD_PRINT_UATU_STRICT=1`
-is set, which replaying one of their recipes needs. When you fix one, remove
-it from the list, or `known_bugs_still_reproduce` fails.
+today, and is empty. A listed property doesn't fail a run unless
+`SCAD_PRINT_UATU_STRICT=1` is set, which replaying one of its recipes needs.
+When you fix one, remove it from the list, or `known_bugs_still_reproduce`
+fails.

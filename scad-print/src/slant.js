@@ -137,6 +137,13 @@ export class Slant {
     return data?.order ?? data;
   }
 
+  // Cancels the order and refunds Slant 3D's charge for it. An order that
+  // already shipped is only refunded.
+  async cancelOrder(orderId) {
+    const data = await this.request('DELETE', `/orders/${encodeURIComponent(orderId)}`);
+    return data?.order ?? data;
+  }
+
   async getOrder(orderId) {
     const data = await this.request('GET', `/orders/${encodeURIComponent(orderId)}`);
     return data?.order ?? data;

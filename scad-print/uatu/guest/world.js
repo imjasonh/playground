@@ -56,7 +56,7 @@ class Bucket {
     return {
       get: (key) => call(`get ${key}`, false, () => this.read(key)),
       head: (key) => call(`head ${key}`, false, () => this.read(key)),
-      list: ({ prefix }) => call(`list ${prefix}`, false, () => this.list(prefix)),
+      list: ({ prefix, startAfter }) => call(`list ${prefix}`, false, () => this.list(prefix, startAfter)),
       put: (key, value, options = {}) => call(`put ${key}`, true, () => this.put(key, value, options.onlyIf, task)),
     };
   }
@@ -70,8 +70,8 @@ class Bucket {
     } : null;
   }
 
-  list(prefix) {
-    const keys = [...this.objects.keys()].filter((key) => key.startsWith(prefix));
+  list(prefix, startAfter = '') {
+    const keys = [...this.objects.keys()].filter((key) => key.startsWith(prefix) && key > startAfter).sort();
     return { objects: keys.map((key) => ({ key })), truncated: false };
   }
 
@@ -274,7 +274,19 @@ class FakeSlant {
     if (!order || this.world.now < this.hiddenUntil) {
       return reply(404, { success: false, message: 'no such order' });
     }
+    if (method === 'DELETE') {
+      return this.cancel(order);
+    }
     return method === 'GET' ? this.ok({ order: this.view(order) }) : this.process(order);
+  }
+
+  // Cancelling refunds Slant 3D's charge. A shipped order is only refunded.
+  cancel(order) {
+    if (order.status !== 'SHIPPED') {
+      order.status = 'CANCELLED';
+    }
+    this.world.log(`Slant 3D canceled ${order.id}`);
+    return this.ok(this.view(order));
   }
 
   ok(data) {
