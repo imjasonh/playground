@@ -2836,56 +2836,13 @@ func (f *VFSFile) syncToRemoteWithLock() error {
 		f.vfs.writeMu.Unlock()
 	}
 
-<<<<<<< HEAD
-	// Keep locally synced pages visible until poll installs their TXID.
+	// Keep locally synced pages visible until poll installs their TXID. If
+	// reading from the write buffer fails, evict dirty pages from cache and
+	// disable hydration, but still clear f.dirty so the already-committed
+	// remote upload is not retried.
 	if f.synced == nil {
 		f.synced = make(map[uint32]TPage)
 	}
-	for pgno, bufferOff := range f.dirty {
-		cachedData := make([]byte, f.pageSize)
-		if _, err := f.bufferFile.ReadAt(cachedData, bufferOff); err != nil {
-			return fmt.Errorf("read page %d from buffer for synced page: %w", pgno, err)
-=======
-	// Keep remote pending updates deferred while SHARED is held so sync does
-	// not publish another handle's pages into a pinned read snapshot. When
-	// SHARED is held, overlay our locally synced pages onto f.pending so
-	// Unlock(LockNone) preserves them and clear stale pending commit state
-	// superseded by this sync.
-	var hadPendingTruncate bool
-	if f.lockType < sqlite3vfs.LockShared {
-		hadPendingTruncate = f.pendingReplace || f.pendingShrinkCommit > 0
-		if f.pendingReplace {
-			f.index = f.pending
-			f.cache.Purge()
-		} else if f.pendingShrinkCommit > 0 || len(f.pending) > 0 {
-			if f.pendingShrinkCommit > 0 {
-				prunePageIndexAndCache(f.index, f.cache, f.pendingShrinkCommit)
-			}
-			mergePageIndexes(f.index, nil, f.pending, nil)
-			for k := range f.pending {
-				f.cache.Remove(k)
-			}
-		}
-		f.pending = make(map[uint32]ltx.PageIndexElem)
-		f.pendingReplace = false
-		f.pendingStale = false
-		f.pendingCommit = 0
-		f.pendingShrinkCommit = 0
-	} else {
-		if f.pendingReplace || len(f.pending) > 0 {
-			mergePageIndexes(f.pending, nil, encoded.index, nil)
-		}
-		f.pendingCommit = 0
-		if f.pendingShrinkCommit > 0 && f.commit > f.pendingShrinkCommit {
-			f.pendingShrinkCommit = 0
-		}
-	}
-
-	mergePageIndexes(f.index, nil, encoded.index, nil)
-
-	// Update cache with synced pages. If reading from the write buffer fails,
-	// evict dirty pages from cache and disable hydration, but still clear
-	// f.dirty so the already-committed remote upload is not retried.
 	var syncErr error
 	for pgno, bufferOff := range f.dirty {
 		cachedData := make([]byte, f.pageSize)
@@ -2893,9 +2850,8 @@ func (f *VFSFile) syncToRemoteWithLock() error {
 			for dirtyPgno := range f.dirty {
 				f.cache.Remove(dirtyPgno)
 			}
-			syncErr = fmt.Errorf("read page %d from buffer for cache: %w", pgno, err)
+			syncErr = fmt.Errorf("read page %d from buffer for synced page: %w", pgno, err)
 			break
->>>>>>> 4b0a088fbf6404df759813c8f022654b76709c49
 		}
 		f.synced[pgno] = TPage{txid: f.expectedTXID, data: cachedData}
 	}
@@ -2910,12 +2866,6 @@ func (f *VFSFile) syncToRemoteWithLock() error {
 			f.hydrationReady = false
 			f.hydrator.fail(err)
 			syncErr = fmt.Errorf("apply synced pages to hydrated file: %w", err)
-		} else if hadPendingTruncate && f.commit > 0 {
-			if err := f.hydrator.Truncate(int64(f.commit) * int64(f.pageSize)); err != nil {
-				f.hydrationReady = false
-				f.hydrator.fail(err)
-				syncErr = fmt.Errorf("truncate hydration file: %w", err)
-			}
 		}
 	}
 
@@ -3212,8 +3162,10 @@ func (f *VFSFile) Lock(elock sqlite3vfs.LockType) error {
 		// Reject a write upgrade when a newer remote TXID is deferred behind a
 		// pinned SHARED snapshot so a writer cannot encode against a stale
 		// index or pre-shrink commit size. Same-TXID compaction repoints do not
-		// mark the logical snapshot stale and still permit RESERVED.
-		if f.pendingStale || f.pendingCommit > 0 || f.pendingShrinkCommit > 0 {
+		// mark the logical snapshot stale and still permit RESERVED, and
+		// neither does a poll that only reaches this file's own synced TXIDs,
+		// whose pending commit and shrink the local view already has.
+		if f.pendingStale {
 			return sqlite3vfs.BusyError
 		}
 		if f.vfs != nil {
@@ -3787,15 +3739,11 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	}
 
 	f.pos.TXID = newTXID
-<<<<<<< HEAD
-	commitUpdated := false
-	if advanced && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) && (!f.writeEnabled || newTXID >= f.commitTXID) {
-=======
-	if advanced && !targetIsMain {
+	if advanced && !targetIsMain && (!f.writeEnabled || newTXID > f.commitTXID) {
 		f.pendingStale = true
 	}
-	if advanced && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) {
->>>>>>> 4b0a088fbf6404df759813c8f022654b76709c49
+	commitUpdated := false
+	if advanced && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) && (!f.writeEnabled || newTXID >= f.commitTXID) {
 		if targetIsMain {
 			if len(f.dirty) == 0 && (replaceIndex || shrinkCommit > 0 || newCommit > f.commit) {
 				f.commit = newCommit

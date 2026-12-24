@@ -2407,7 +2407,6 @@ func TestVFSFile_Hydration_SyncBeforeDeferredActivation(t *testing.T) {
 	}
 }
 
-<<<<<<< HEAD
 // TestVFSFile_FileSize_AfterSync verifies that FileSize does not shrink after
 // syncToRemoteWithLock clears f.dirty. Before the fix, if dirty pages extended
 // the database beyond f.index and a sync cleared them before the poll goroutine
@@ -2550,7 +2549,10 @@ func TestVFSFile_SyncedPagesStayReadableBeforePoll(t *testing.T) {
 		}
 		if buf[0] != byte(pgno) || buf[100] != 0xff || buf[101] != byte(pgno) {
 			t.Fatalf("page %d was not preserved after sync before poll", pgno)
-=======
+		}
+	}
+}
+
 func TestVFSFile_WritableFileSizeAfterSyncFlush(t *testing.T) {
 	// Reproduces benbjohnson/litestream#1271: after syncToRemoteWithLock flushes
 	// dirty pages and clears f.dirty (before any poll runs), SQLite must still
@@ -2685,12 +2687,10 @@ func TestVFSFile_WritableFileSizeAfterSyncFlush(t *testing.T) {
 
 		if err := db.Close(); err != nil {
 			t.Fatalf("trial %d: close: %v", trial, err)
->>>>>>> 4b0a088fbf6404df759813c8f022654b76709c49
 		}
 	}
 }
 
-<<<<<<< HEAD
 func TestVFSFile_PollReplacementEvictsSyncedByVisibleState(t *testing.T) {
 	client := newWriteTestReplicaClient()
 
@@ -2839,7 +2839,9 @@ func TestVFSFile_PollCachesSyncedPages(t *testing.T) {
 				t.Fatalf("page 2 read %d, want %d", buf[0], want[0])
 			}
 		})
-=======
+	}
+}
+
 func TestVFSFile_WritableSyncClearsStalePendingCommit(t *testing.T) {
 	const pageSize = 4096
 
@@ -3348,6 +3350,9 @@ func TestVFSFile_WritableDeferredShrink(t *testing.T) {
 				// 3. Index and hydrated file must agree on page 4.
 				a.mu.Lock()
 				_, hasPage4 := a.index[4]
+				if _, ok := a.synced[4]; ok {
+					hasPage4 = true
+				}
 				a.mu.Unlock()
 				if hasPage4 != regrow {
 					t.Fatalf("index contains page 4 = %t, want %t", hasPage4, regrow)
@@ -3562,8 +3567,9 @@ func TestVFSFile_WritableSQLSameTXIDCompactionRepoint(t *testing.T) {
 		t.Fatalf("val = %q, want 'a'", val)
 	}
 
-	// Poll while SHARED is held: same-TXID L1 repoint queues f.pendingReplace
-	// without advancing TXID or pendingCommit.
+	// Poll while SHARED is held: same-TXID L1 repoint queues f.pendingReplace.
+	// The poll installs this file's own TXID 1, which doesn't make the
+	// snapshot stale.
 	if err := vfs.file.pollReplicaClient(t.Context()); err != nil {
 		_ = tx.Rollback()
 		t.Fatalf("poll under SHARED: %v", err)
@@ -3571,13 +3577,13 @@ func TestVFSFile_WritableSQLSameTXIDCompactionRepoint(t *testing.T) {
 	vfs.file.mu.Lock()
 	posTXID := vfs.file.pos.TXID
 	pendingReplace := vfs.file.pendingReplace
-	pendingCommit := vfs.file.pendingCommit
+	pendingStale := vfs.file.pendingStale
 	pendingLen := len(vfs.file.pending)
 	vfs.file.mu.Unlock()
-	if posTXID != l0Info.MaxTXID || !pendingReplace || pendingCommit != 0 || pendingLen == 0 {
+	if posTXID != l0Info.MaxTXID || !pendingReplace || pendingStale || pendingLen == 0 {
 		_ = tx.Rollback()
-		t.Fatalf("unexpected pending state after same-TXID repoint: pos=%s pendingReplace=%t pendingCommit=%d pendingLen=%d",
-			posTXID, pendingReplace, pendingCommit, pendingLen)
+		t.Fatalf("unexpected pending state after same-TXID repoint: pos=%s pendingReplace=%t pendingStale=%t pendingLen=%d",
+			posTXID, pendingReplace, pendingStale, pendingLen)
 	}
 
 	// Upgrading SHARED -> RESERVED inside the same transaction must succeed
@@ -3609,6 +3615,5 @@ func TestVFSFile_WritableSQLSameTXIDCompactionRepoint(t *testing.T) {
 	}
 	if integrity != "ok" {
 		t.Fatalf("integrity_check = %q, want ok", integrity)
->>>>>>> 4b0a088fbf6404df759813c8f022654b76709c49
 	}
 }
