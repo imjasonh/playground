@@ -47,6 +47,10 @@ const state = {
   orderToken: null,
 };
 
+// Counts calls to renderTargets, so only the newest one re-enables the
+// render buttons.
+let renderGeneration = 0;
+
 let viewer = null;
 function getViewer() {
   if (!viewer) {
@@ -186,6 +190,7 @@ async function renderTargets(paths) {
     return;
   }
   const project = state.project;
+  const generation = ++renderGeneration;
   for (const path of paths) {
     state.results.set(path, { path, name: path.split('/').pop().replace(/\.scad$/i, '.stl'), status: 'pending' });
   }
@@ -229,7 +234,9 @@ async function renderTargets(paths) {
       drawViewer();
     }
   } finally {
-    if (state.project === project) {
+    // A project loaded mid-render stops this loop without starting another
+    // render, so the buttons come back on here.
+    if (generation === renderGeneration) {
       buttons.forEach((b) => { b.disabled = false; });
     }
   }

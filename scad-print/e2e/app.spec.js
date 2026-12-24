@@ -80,6 +80,32 @@ test('a zip renders every top-level model and skips libraries and docs', async (
   await expect(page.locator('#viewer-label')).toContainText('All 2 models');
 });
 
+test('loading a project while the sample renders leaves the render buttons usable', async ({ page }) => {
+  const { promise: release, resolve } = Promise.withResolvers();
+  let held = false;
+  await page.route('**/api/render', async (route) => {
+    if (!held) {
+      held = true;
+      await release;
+    }
+    await route.continue();
+  });
+  await page.goto('/');
+  await expect(results(page).first().locator('.state')).toHaveText('Rendering…');
+  await expect(page.locator('#render-editor')).toBeDisabled();
+
+  await page.getByRole('tab', { name: 'Files' }).click();
+  const zip = makeZip([
+    { path: 'a.scad', text: 'cube(3);' },
+    { path: 'b.scad', text: 'sphere(3);' },
+  ]);
+  await page.locator('#file-input').setInputFiles({ name: 'two.zip', mimeType: 'application/zip', buffer: zip });
+  await expect(page.locator('#project-hint')).toContainText('2 .scad files');
+  resolve();
+  await expect(page.locator('#render-project')).toBeEnabled();
+  await expect(page.locator('#render-editor')).toBeEnabled();
+});
+
 test('loads .scad files from a GitHub repository', async ({ page }) => {
   await page.route('https://api.github.com/repos/octo/models/git/trees/main?recursive=1', (route) => route.fulfill({
     json: {
