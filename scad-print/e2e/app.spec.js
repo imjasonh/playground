@@ -106,6 +106,24 @@ test('loading a project while the sample renders leaves the render buttons usabl
   await expect(page.locator('#render-editor')).toBeEnabled();
 });
 
+test('a render over the rate limit waits out Retry-After and tries again', async ({ page }) => {
+  let limited = false;
+  await page.route('**/api/render', async (route) => {
+    if (!limited) {
+      limited = true;
+      await route.fulfill({ status: 429, headers: { 'retry-after': '2' }, json: { error: 'too many renders from your address; wait a minute' } });
+      return;
+    }
+    await route.continue();
+  });
+  await page.goto('/');
+  const row = results(page).first();
+  await expect(row.locator('.state')).toHaveText('Waiting');
+  await expect(row.locator('.result-meta')).toHaveText(/too many renders this minute; trying again in [12] s/);
+  await expect(row.locator('.result-meta')).toContainText('mm', { timeout: 30_000 });
+  await expect(row.locator('.state')).toHaveCount(0);
+});
+
 test('loads .scad files from a GitHub repository', async ({ page }) => {
   await page.route('https://api.github.com/repos/octo/models/git/trees/main?recursive=1', (route) => route.fulfill({
     json: {

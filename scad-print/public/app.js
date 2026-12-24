@@ -70,10 +70,25 @@ async function api(path, { method = 'GET', body, headers = {} } = {}) {
   const resp = await fetch(path, init);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+    throw Object.assign(new Error(data.error || `HTTP ${resp.status}`), {
+      status: resp.status,
+      retryAfter: retryAfterSeconds(resp.headers.get('retry-after')),
+    });
   }
   return data;
 }
+
+// Seconds to wait from a Retry-After header, which holds either seconds or
+// an HTTP date; null when it's missing or unreadable.
+function retryAfterSeconds(header) {
+  if (!header) {
+    return null;
+  }
+  const seconds = /^\d+$/.test(header.trim()) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
+  return Number.isFinite(seconds) ? Math.max(1, Math.ceil(seconds)) : null;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const money = (n) => (Number.isFinite(Number(n)) ? `$${Number(n).toFixed(2)}` : '—');
 const mm = (d) => `${d.x.toFixed(1)} × ${d.y.toFixed(1)} × ${d.z.toFixed(1)} mm`;
@@ -205,10 +220,12 @@ async function renderTargets(paths) {
       const files = subsetFor(project.files, path);
       let result;
       try {
-        const data = await api('/api/render', { method: 'POST', body: { files, main: path } });
-        result = data.results[0];
+        result = await requestRender(project, path, files);
       } catch (err) {
         result = { path, status: 'error', log: err.message };
+      }
+      if (result === null) {
+        return;
       }
       const entry = { ...state.results.get(path), ...result };
       if (entry.status === 'ok') {
@@ -243,9 +260,44 @@ async function renderTargets(paths) {
   drawPrint();
 }
 
+// The Worker allows 30 renders a minute, and a project renders one request
+// per file, so a big project waits out the limit, counting down in the
+// model's row. Returns null when another project replaces this one.
+async function requestRender(project, path, files) {
+  let backoff = 10;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const data = await api('/api/render', { method: 'POST', body: { files, main: path } });
+      return data.results[0];
+    } catch (err) {
+      if (err.status !== 429 || attempt >= 5) {
+        throw err;
+      }
+      const wait = err.retryAfter ?? backoff;
+      backoff = Math.min(backoff * 2, 60);
+      for (let left = wait; left > 0; left--) {
+        if (state.project !== project) {
+          return null;
+        }
+        state.results.set(path, { ...state.results.get(path), status: 'waiting', wait: left });
+        drawResults();
+        await sleep(1000);
+      }
+      if (state.project !== project) {
+        return null;
+      }
+      state.results.set(path, { ...state.results.get(path), status: 'pending', wait: null });
+      drawResults();
+    }
+  }
+}
+
 function statusWord(entry) {
   if (entry.status === 'ok' && entry.warnings?.length) {
     return el('span', { className: 'state empty' }, 'Incomplete');
+  }
+  if (entry.status === 'waiting') {
+    return el('span', { className: 'state pending' }, 'Waiting');
   }
   const label = { pending: 'Rendering…', empty: 'No geometry', error: 'Failed' }[entry.status];
   return label ? el('span', { className: `state ${entry.status}` }, label) : null;
@@ -272,6 +324,9 @@ function drawResults() {
     }
     if (entry.dims && Math.max(entry.dims.x, entry.dims.y, entry.dims.z) > 220) {
       meta.push('larger than Slant 3D’s 220 mm build volume');
+    }
+    if (entry.status === 'waiting') {
+      meta.push(`too many renders this minute; trying again in ${entry.wait} s`);
     }
     if (entry.status === 'empty') {
       meta.push('nothing at the top level, so probably a library of modules');
