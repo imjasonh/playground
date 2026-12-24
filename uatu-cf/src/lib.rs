@@ -126,6 +126,7 @@ pub enum PutCasOutcome {
 
 /// Counters for simulated R2 operations and injected faults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct R2Stats {
     pub puts: u64,
     pub gets: u64,
@@ -166,6 +167,11 @@ pub enum ParkedOp {
         precondition: PutPrecondition,
     },
     Delete,
+    /// An `upload_complete`. It lands only while the upload still exists: a
+    /// multipart upload completes once, so a late duplicate changes nothing.
+    Complete {
+        upload_id: u64,
+    },
 }
 
 /// A request the client gave up on that R2 may still apply.
@@ -191,6 +197,9 @@ pub struct SimR2 {
     pub brownout_remaining: u32,
     /// Abandoned requests that have not landed yet, oldest first.
     pub parked: Vec<ParkedMutation>,
+    /// The latest time any call has passed in. A request that lands during a
+    /// call that passes no time lands at this time.
+    pub clock_ms: i64,
     pub stats: R2Stats,
 }
 
@@ -213,6 +222,7 @@ impl SimR2 {
     /// in [`SimR2::settle_parked`], so a harness that turns faults off for a
     /// quiet phase sees the bucket stop changing.
     pub fn land_parked(&mut self, now_ms: i64, faults: &R2FaultConfig, choices: &mut Choices) {
+        let now_ms = self.advance_clock(now_ms);
         if self.parked.is_empty() {
             return;
         }
@@ -234,6 +244,7 @@ impl SimR2 {
     /// Resolves every parked request now, oldest first: each one lands or is
     /// dropped, by one draw each. A draw of 0 drops it.
     pub fn settle_parked(&mut self, now_ms: i64, choices: &mut Choices) {
+        let now_ms = self.advance_clock(now_ms);
         for p in std::mem::take(&mut self.parked) {
             if choices.chance(1, 2) {
                 self.apply_parked(p, now_ms);
@@ -243,11 +254,25 @@ impl SimR2 {
         }
     }
 
+    fn advance_clock(&mut self, now_ms: i64) -> i64 {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        self.clock_ms
+    }
+
     fn apply_parked(&mut self, p: ParkedMutation, now_ms: i64) {
         match p.op {
             ParkedOp::Delete => {
-                self.remove_object(&p.key);
-                self.stats.abandoned_landed += 1;
+                if self.objects.contains_key(&p.key) {
+                    self.remove_object(&p.key);
+                    self.stats.abandoned_landed += 1;
+                }
+            }
+            ParkedOp::Complete { upload_id } => {
+                if let Some(u) = self.uploads.remove(&upload_id) {
+                    self.stats.uploads_completed += 1;
+                    self.record_write(&u.key, u.buf, now_ms.max(p.sent_ms));
+                    self.stats.abandoned_landed += 1;
+                }
             }
             ParkedOp::Put { data, precondition } => {
                 let current_etag = self.current_etag(&p.key);
@@ -607,15 +632,17 @@ impl SimR2 {
         choices: &mut Choices,
     ) -> Result<u64, String> {
         self.maybe_pre_fault(0, faults, choices)?;
-        if let Some(u) = self.uploads.remove(&upload_id) {
-            let op = || ParkedOp::Put {
-                data: u.buf.clone(),
-                precondition: PutPrecondition::Unconditional,
-            };
-            self.maybe_abandon(&u.key, op, 0, faults, choices)?;
+        if let Some(key) = self.uploads.get(&upload_id).map(|u| u.key.clone()) {
+            let op = || ParkedOp::Complete { upload_id };
+            self.maybe_abandon(&key, op, 0, faults, choices)?;
+            let u = self
+                .uploads
+                .remove(&upload_id)
+                .expect("upload checked above");
             self.stats.uploads_completed += 1;
             let len = u.buf.len() as u64;
-            self.record_write(&u.key, u.buf, 0);
+            let now_ms = self.clock_ms;
+            self.record_write(&u.key, u.buf, now_ms);
             if choices.chance(faults.unknown_outcome_permille, 1000) {
                 self.stats.transient_injected += 1;
                 return Err(
@@ -1060,6 +1087,86 @@ mod tests {
             r2.objects.get("pack").map(Vec::as_slice),
             Some(b"PACK".as_slice())
         );
+    }
+
+    #[test]
+    fn r2_abandoned_upload_complete_can_be_retried_and_lands_once() {
+        let mut r2 = SimR2::default();
+        let none = R2FaultConfig::none();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        let id = r2.upload_start("pack", &none, &mut no()).unwrap();
+        r2.upload_write(id, b"PACK", &none, &mut no()).unwrap();
+        r2.upload_complete(id, &faults, &mut yes()).unwrap_err();
+
+        // The upload is still open, so the client can complete it again.
+        assert_eq!(r2.upload_complete(id, &faults, &mut no()).unwrap(), 4);
+        r2.delete("pack", &none, &mut no()).unwrap();
+
+        // The first request lands after the retry finished the upload.
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(r2.objects.get("pack"), None);
+        assert_eq!(r2.stats.abandoned_landed, 0);
+    }
+
+    #[test]
+    fn r2_retried_upload_complete_does_not_resurrect_a_deleted_object() {
+        let mut r2 = SimR2::default();
+        let none = R2FaultConfig::none();
+        let faults = R2FaultConfig {
+            abandoned_retry_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        let id = r2.upload_start("pack", &none, &mut no()).unwrap();
+        r2.upload_write(id, b"PACK", &none, &mut no()).unwrap();
+        r2.upload_complete(id, &faults, &mut yes()).unwrap();
+        r2.delete("pack", &none, &mut no()).unwrap();
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(r2.objects.get("pack"), None);
+    }
+
+    #[test]
+    fn r2_landed_write_is_never_dated_before_the_bucket_clock() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        let cas = |r2: &mut SimR2, now_ms, choices: &mut Choices| {
+            r2.put_conditional(
+                "k",
+                b"v".to_vec(),
+                &PutPrecondition::Unconditional,
+                now_ms,
+                &faults,
+                choices,
+            )
+        };
+        cas(&mut r2, 100, &mut yes()).unwrap_err();
+        cas(&mut r2, 5000, &mut no()).unwrap();
+        // A call that passes no time lands the parked request.
+        r2.head("k", &faults, &mut yes()).unwrap();
+        assert_eq!(
+            r2.head("k", &faults, &mut no())
+                .unwrap()
+                .unwrap()
+                .last_modified_ms,
+            5000
+        );
+    }
+
+    #[test]
+    fn r2_parked_delete_of_an_absent_key_is_not_counted_as_landed() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        r2.delete("k", &faults, &mut yes()).unwrap_err();
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(r2.stats.abandoned_landed, 0);
     }
 
     #[test]
