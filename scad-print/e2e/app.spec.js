@@ -292,6 +292,7 @@ async function mockStatus(page, replies) {
 
 test('back from Stripe before the webhook, the paid quote waits without a Pay button', async ({ page }) => {
   await mockStatus(page, [
+    { status: 500, error: 'boom' },
     mockOrder('quoted'),
     mockOrder('quoted'),
     mockOrder('placed', {
@@ -304,12 +305,26 @@ test('back from Stripe before the webhook, the paid quote waits without a Pay bu
   ]);
   await page.goto('/?order=SLANT_900&session=cs_test_mock');
   await expect(page.locator('#print-heading')).toHaveText('Thanks for your order');
+  await expect(page.locator('#print-status')).toHaveText('Couldn’t check on the order: boom. Trying again in 3 s.');
 
   await expect(page.locator('#order-state')).toHaveText('Payment received. Waiting for Stripe to confirm it…', { timeout: 10_000 });
+  await expect(page.locator('#print-status')).toBeEmpty();
   await expect(page.locator('#pay-button')).toBeHidden();
   await expect(page.locator('#order-ref-label')).toHaveText('Order');
 
   await expect(page.locator('#order-state')).toHaveText('Shipped. Tracking number 1Z999 (UPS).', { timeout: 10_000 });
   await expect(page.locator('#order-state').getByRole('link', { name: 'Tracking number 1Z999' })).toHaveAttribute('href', 'https://carrier.example/track/1Z999');
+  await expect(page.locator('#pay-button')).toBeHidden();
+});
+
+test('a paid order that is refunded shows even when the config fails to load', async ({ page }) => {
+  await page.route('**/api/config', (route) => route.fulfill({ status: 500, json: { error: 'down' } }));
+  const refunding = mockOrder('refunding');
+  refunding.order.error = 'Slant 3D’s price went up from $10.25 to $12.00';
+  await mockStatus(page, [refunding, { ...refunding, order: { ...refunding.order, status: 'refunded' } }]);
+  await page.goto('/?order=SLANT_900&session=cs_test_mock');
+  await expect(page.locator('#order-state')).toHaveText('The order couldn’t be placed, so your payment is being refunded. Slant 3D’s price went up from $10.25 to $12.00');
+  await expect(page.locator('#order-state')).toHaveText('Refunded. The order couldn’t be placed. Slant 3D’s price went up from $10.25 to $12.00', { timeout: 10_000 });
+  await expect(page.locator('#receipt-status')).toHaveText('Stripe is returning the payment to your card.');
   await expect(page.locator('#pay-button')).toBeHidden();
 });

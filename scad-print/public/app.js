@@ -734,9 +734,13 @@ async function resumeCheckout(params) {
   if (saved) {
     showOrder({ ...saved.order, status: 'confirming' });
   }
+  const every = 1500;
+  let delay = every;
   for (let attempt = 0; attempt < 40; attempt++) {
     try {
       const body = await api(`/api/orders/${id}?session=${encodeURIComponent(session)}`);
+      setPrintStatus('');
+      delay = every;
       // Stripe sent the buyer back, so the quote is paid even before the
       // webhook says so.
       const order = body.order.status === 'quoted' ? { ...body.order, status: 'confirming' } : body.order;
@@ -746,10 +750,14 @@ async function resumeCheckout(params) {
         return;
       }
     } catch (err) {
-      setPrintStatus(err.message, 'error');
-      return;
+      if (err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
+        setPrintStatus(err.message, 'error');
+        return;
+      }
+      delay = Math.min(delay * 2, 30_000);
+      setPrintStatus(`Couldn’t check on the order: ${err.message}. Trying again in ${Math.round(delay / 1000)} s.`, 'error');
     }
-    await sleep(1500);
+    await sleep(delay);
   }
   setReceiptStatus('Still waiting for the payment to go through. Reload this page to check again.');
 }
@@ -844,16 +852,24 @@ function init() {
   country.addEventListener('input', stateRequired);
   stateRequired();
 
-  api('/api/config').then((config) => {
-    state.config = config;
-    $('meta').textContent = `OpenSCAD ${config.openscad}`;
-    const params = new URLSearchParams(location.search);
-    if (params.has('order')) {
-      resumeCheckout(params);
-    } else {
-      renderEditor();
-    }
-  }).catch(() => {});
+  start();
+}
+
+// A paid order's page doesn't need the config, so it shows even when the
+// config can't be loaded.
+async function start() {
+  try {
+    state.config = await api('/api/config');
+    $('meta').textContent = `OpenSCAD ${state.config.openscad}`;
+  } catch (err) {
+    console.error('config', err);
+  }
+  const params = new URLSearchParams(location.search);
+  if (params.has('order')) {
+    resumeCheckout(params);
+  } else {
+    renderEditor();
+  }
 }
 
 init();
