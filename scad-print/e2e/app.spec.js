@@ -225,7 +225,7 @@ test('price, quote, and pay for a print through Stripe Checkout', async ({ page 
   await page.getByRole('button', { name: 'Pay $14.99' }).click();
   await expect(page).toHaveURL(/\?order=SLANT_124&session=cs_test_\d+$/);
   await expect(page.locator('#print-heading')).toHaveText('Thanks for your order');
-  await expect(page.locator('#order-state')).toHaveText('Paid and placed. Slant 3D is printing it.');
+  await expect(page.locator('#order-state')).toHaveText('Paid and placed. Slant 3D will start printing it soon.');
   await expect(page.locator('.workspace')).toBeHidden();
   await expect(page.locator('#pay-button')).toBeHidden();
   await expect(page.locator('#order-ref-label')).toHaveText('Order');
@@ -262,3 +262,4 @@ test('a quote that comes back after an address edit is stale and can’t be paid
   await expect(page.locator('#order-box')).not.toHaveClass(/stale/);
   await expect(page.locator('#pay-button')).toBeEnabled();
 });
+

@@ -593,25 +593,69 @@ async function quote(event) {
 const ORDER_STATES = {
   quoted: ['Your quote', '', ''],
   placing: ['Your order', 'Payment received. Placing the order with Slant 3D…', ''],
-  placed: ['Your order', 'Paid and placed. Slant 3D is printing it.', 'ok'],
-  refunded: ['Your order', 'Refunded: Slant 3D couldn’t take the order.', 'error'],
+  placed: ['Your order', 'Paid and placed with Slant 3D.', 'ok'],
+  refunding: ['Your order', 'The order couldn’t be placed, so your payment is being refunded.', 'error'],
+  refunded: ['Your order', 'Refunded. The order couldn’t be placed.', 'error'],
 };
+
+// What a placed order's Slant 3D status means for the buyer.
+const SHIPPING_STATES = {
+  PAID: ['Paid and placed. Slant 3D will start printing it soon.', 'ok'],
+  QUEUED: ['Paid and placed. It’s in Slant 3D’s print queue.', 'ok'],
+  PRINTING: ['Slant 3D is printing it.', 'ok'],
+  ITEMS_ON_SHELF: ['Printed. Waiting to be finished and packed.', 'ok'],
+  POST_PROCESSING: ['Printed. Slant 3D is finishing the parts.', 'ok'],
+  COMPLETED: ['Printed. Slant 3D is getting it ready to ship.', 'ok'],
+  IN_REVIEW: ['Slant 3D is reviewing the order before printing it.', ''],
+  AWAITING_SHIPMENT: ['Printed and packed. Waiting for the carrier to pick it up.', 'ok'],
+  SHIPPED: ['Shipped.', 'ok'],
+  DELIVERED: ['Delivered.', 'ok'],
+  CANCELED: ['Slant 3D canceled the order. Open an issue below to get your money back.', 'error'],
+  PAYMENT_ERROR: ['Slant 3D had a problem charging for the order. Open an issue below if it doesn’t print.', 'error'],
+};
+
+function trackingDetails(tracking) {
+  if (!tracking) {
+    return [];
+  }
+  if (typeof tracking === 'string') {
+    return [`Tracking number ${tracking}.`];
+  }
+  const number = tracking.trackingNumber;
+  let url = null;
+  try {
+    url = /^https?:$/.test(new URL(tracking.trackingUrl).protocol) ? tracking.trackingUrl : null;
+  } catch {
+    // Not a URL, so no link.
+  }
+  if (!number && !url) {
+    return [];
+  }
+  const carrier = tracking.carrier ? ` (${tracking.carrier})` : '';
+  const label = number ? `Tracking number ${number}` : 'Track the package';
+  return [url ? el('a', { href: url }, label) : label, `${carrier}.`];
+}
 
 function showOrder(order, { shipping } = {}) {
   state.order = order;
   $('print-card').hidden = false;
   $('order-box').hidden = false;
   $('order-box').classList.remove('stale');
-  const [heading, text, kind] = ORDER_STATES[order.status] ?? ['Your order', `Status: ${order.status}`, ''];
+  let [heading, text, kind] = ORDER_STATES[order.status] ?? ['Your order', `Status: ${order.status}`, ''];
+  if (order.status === 'placed' && typeof shipping?.status === 'string') {
+    [text, kind] = SHIPPING_STATES[shipping.status]
+      ?? [`Paid and placed. Slant 3D says it’s ${shipping.status.toLowerCase().replaceAll('_', ' ')}.`, 'ok'];
+  }
   $('receipt-heading').textContent = heading;
-  const details = [text, order.error];
+  const details = [text, order.error].filter(Boolean);
   if (shipping?.arriveBy) {
     details.push(`Arrives by ${new Date(shipping.arriveBy).toLocaleDateString()}.`);
   }
-  if (shipping?.tracking?.trackingNumber) {
-    details.push(`Tracking number ${shipping.tracking.trackingNumber}.`);
+  const tracking = trackingDetails(shipping?.tracking);
+  if (tracking.length) {
+    details.push(el('span', {}, ...tracking));
   }
-  $('order-state').textContent = details.filter(Boolean).join(' ');
+  $('order-state').replaceChildren(...details.flatMap((d, i) => (i ? [' ', d] : [d])));
   $('order-state').className = `order-state ${kind}`;
 
   $('order-items').replaceChildren(...(order.items ?? []).map((i) => {
