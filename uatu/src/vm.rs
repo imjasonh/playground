@@ -24,10 +24,10 @@ use crate::choices::Choices;
 use crate::instrument::{instrument_wasm, FuncCovInfo, InstrumentedWasm};
 use crate::wasi::{self, ProcExit, WasiState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wasmtime::{
-    Caller, Config, Engine, Global, Linker, Memory, Module, Store, Trap, TypedFunc, Val,
+    Caller, Config, Engine, FuncType, Global, Linker, Memory, Module, Store, Trap, TypedFunc, Val,
     WasmBacktraceDetails,
 };
 
@@ -136,16 +136,30 @@ fn define_host(
 /// The `(module, name)` imports that a guest VM implements: the `env` and
 /// `uatu` host functions and the implemented part of the WASI shim. A guest
 /// VM answers other `wasi_snapshot_preview1` functions with `ENOSYS` and
-/// traps on any other import when it is called.
-pub fn defined_imports() -> Result<BTreeSet<(&'static str, &'static str)>, String> {
-    let mut linker = Linker::new(&Engine::default());
-    let mut defined: BTreeSet<_> = define_host(&mut linker)?.into_iter().collect();
-    defined.extend(
+/// traps on any other import when it is called. Each maps to its function
+/// type in `engine`.
+pub fn defined_imports(
+    engine: &Engine,
+) -> Result<BTreeMap<(&'static str, &'static str), FuncType>, String> {
+    let mut linker = Linker::new(engine);
+    let mut names: BTreeSet<_> = define_host(&mut linker)?.into_iter().collect();
+    names.extend(
         wasi::define_shim(&mut linker)?
             .into_iter()
             .map(|name| (wasi::MODULE, name)),
     );
-    Ok(defined)
+    let mut store = Store::new(engine, VmStoreData::new(0.0, 0));
+    names
+        .into_iter()
+        .map(|(m, n)| {
+            let ty = linker
+                .get(&mut store, m, n)
+                .and_then(|e| e.into_func())
+                .ok_or_else(|| format!("{m}.{n} is not a defined function"))?
+                .ty(&store);
+            Ok(((m, n), ty))
+        })
+        .collect()
 }
 
 /// Shared, immutable deterministic Wasm engine and compiled guest module.

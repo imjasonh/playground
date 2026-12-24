@@ -92,7 +92,7 @@ defines the failing test, and plain `cargo test` repeats the failure:
 
 ```rust
 #[test]
-fn sum_stays_small_uatu_5a9af7e3() {
+fn sum_stays_small_uatu_5a9af7e3() -> impl std::process::Termination {
     uatu::replay(
         &uatu::parse_choices(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),

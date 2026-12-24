@@ -745,10 +745,15 @@ impl<T: Target> Universe<T> {
         let (result, fuel_capped) = match run {
             Run::Start(bytes) => {
                 let (fuel, capped) = capped(self.sim.schedule.poll_fuel);
-                let r = inst
-                    .vm
-                    .start(&bytes, now, fuel)
-                    .and_then(|()| inst.vm.poll(now, fuel));
+                let r = inst.vm.start(&bytes, now, fuel).and_then(|()| {
+                    // Under a cap, start and the first poll share it.
+                    let left = if capped {
+                        fuel.saturating_sub(inst.vm.fuel_used - fuel_before)
+                    } else {
+                        fuel
+                    };
+                    inst.vm.poll(now, left)
+                });
                 (r, capped)
             }
             Run::Deliver(d, fuel) => {

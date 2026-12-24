@@ -6,7 +6,8 @@ use crate::vm::defined_imports;
 use crate::wasi;
 use std::collections::BTreeSet;
 use std::fmt;
-use wasmparser::{CompositeInnerType, Parser, Payload, TypeRef};
+use wasmparser::{CompositeInnerType, FuncType, Parser, Payload, TypeRef, ValType};
+use wasmtime::Engine;
 
 /// What a guest VM does with an import it doesn't implement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,9 @@ pub enum Gap {
     Enosys,
     /// A function that traps when the guest calls it.
     Traps,
+    /// A function that uatu implements with another signature. The guest
+    /// doesn't load.
+    Signature,
     /// A memory, table, global, or tag. The guest doesn't load.
     Missing,
 }
@@ -25,6 +29,7 @@ impl fmt::Display for Gap {
         f.write_str(match self {
             Gap::Enosys => "returns ENOSYS",
             Gap::Traps => "traps when called",
+            Gap::Signature => "has another signature in uatu; the guest won't load",
             Gap::Missing => "not provided; the guest won't load",
         })
     }
@@ -38,24 +43,41 @@ pub struct UnsupportedImport {
     pub gap: Gap,
 }
 
+/// Reports whether a host function of type `host` satisfies an import of
+/// type `guest`. Host functions use only numeric types.
+fn same_signature(guest: &FuncType, host: &wasmtime::FuncType) -> bool {
+    fn numeric(t: wasmtime::ValType) -> Option<ValType> {
+        match t {
+            wasmtime::ValType::I32 => Some(ValType::I32),
+            wasmtime::ValType::I64 => Some(ValType::I64),
+            wasmtime::ValType::F32 => Some(ValType::F32),
+            wasmtime::ValType::F64 => Some(ValType::F64),
+            wasmtime::ValType::V128 => Some(ValType::V128),
+            wasmtime::ValType::Ref(_) => None,
+        }
+    }
+    let same = |g: &[ValType], h: &mut dyn ExactSizeIterator<Item = wasmtime::ValType>| {
+        g.len() == h.len() && g.iter().zip(h).all(|(g, h)| numeric(h) == Some(*g))
+    };
+    same(guest.params(), &mut host.params()) && same(guest.results(), &mut host.results())
+}
+
 /// Returns the imports of `wasm` that a guest VM doesn't implement, sorted
 /// by module and name, and the number of distinct imports.
 pub fn unsupported_imports(wasm: &[u8]) -> Result<(Vec<UnsupportedImport>, usize), String> {
-    let defined = defined_imports()?;
-    // For each function type: whether it returns a single i32, an errno.
-    let mut returns_errno = Vec::new();
-    let mut imports = BTreeSet::new();
+    let defined = defined_imports(&Engine::default())?;
+    let mut func_types: Vec<Option<FuncType>> = Vec::new();
+    // (module, name, the function's type or None for another kind)
+    let mut imports = Vec::new();
     for payload in Parser::new(0).parse_all(wasm) {
         match payload.map_err(|e| format!("invalid wasm: {e}"))? {
             Payload::TypeSection(reader) => {
                 for group in reader {
                     let group = group.map_err(|e| format!("invalid type section: {e}"))?;
                     for ty in group.into_types() {
-                        returns_errno.push(match &ty.composite_type.inner {
-                            CompositeInnerType::Func(f) => {
-                                f.results() == [wasmparser::ValType::I32]
-                            }
-                            _ => false,
+                        func_types.push(match ty.composite_type.inner {
+                            CompositeInnerType::Func(f) => Some(f),
+                            _ => None,
                         });
                     }
                 }
@@ -63,18 +85,23 @@ pub fn unsupported_imports(wasm: &[u8]) -> Result<(Vec<UnsupportedImport>, usize
             Payload::ImportSection(reader) => {
                 for import in reader {
                     let import = import.map_err(|e| format!("invalid import section: {e}"))?;
-                    let errno = match import.ty {
-                        TypeRef::Func(idx) => {
-                            Some(returns_errno.get(idx as usize).copied().unwrap_or(false))
-                        }
+                    let ty = match import.ty {
+                        TypeRef::Func(idx) => Some(
+                            func_types
+                                .get(idx as usize)
+                                .cloned()
+                                .flatten()
+                                .ok_or_else(|| format!("import of missing type {idx}"))?,
+                        ),
                         _ => None,
                     };
-                    imports.insert((import.module.to_string(), import.name.to_string(), errno));
+                    imports.push((import.module.to_string(), import.name.to_string(), ty));
                 }
             }
             _ => {}
         }
     }
+    imports.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let total = imports
         .iter()
         .map(|(m, n, _)| (m, n))
@@ -82,18 +109,19 @@ pub fn unsupported_imports(wasm: &[u8]) -> Result<(Vec<UnsupportedImport>, usize
         .len();
     let mut gaps = Vec::new();
     let mut seen = BTreeSet::new();
-    for (module, name, errno) in imports {
-        if defined.contains(&(module.as_str(), name.as_str()))
-            || !seen.insert((module.clone(), name.clone()))
-        {
-            continue;
-        }
-        let gap = match errno {
-            None => Gap::Missing,
-            Some(true) if module == wasi::MODULE => Gap::Enosys,
-            Some(_) => Gap::Traps,
+    for (module, name, ty) in imports {
+        let gap = match (&ty, defined.get(&(module.as_str(), name.as_str()))) {
+            (Some(g), Some(h)) if same_signature(g, h) => continue,
+            (Some(_), Some(_)) => Gap::Signature,
+            (None, _) => Gap::Missing,
+            (Some(g), None) if module == wasi::MODULE && g.results() == [ValType::I32] => {
+                Gap::Enosys
+            }
+            (Some(_), None) => Gap::Traps,
         };
-        gaps.push(UnsupportedImport { module, name, gap });
+        if seen.insert((module.clone(), name.clone())) {
+            gaps.push(UnsupportedImport { module, name, gap });
+        }
     }
     Ok((gaps, total))
 }
@@ -149,8 +177,28 @@ mod tests {
     }
 
     #[test]
+    fn reports_a_defined_import_with_another_signature() {
+        let wat = r#"(module
+  (import "uatu" "draw" (func (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func (param i32) (result i32))))"#;
+        let (gaps, total) = check(wat);
+        let got: Vec<_> = gaps
+            .iter()
+            .map(|g| (g.module.as_str(), g.name.as_str(), g.gap))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("uatu", "draw", Gap::Signature),
+                ("wasi_snapshot_preview1", "fd_write", Gap::Signature),
+            ]
+        );
+        assert_eq!(total, 2);
+    }
+
+    #[test]
     fn defined_imports_match_the_shim() {
-        let defined = defined_imports().unwrap();
+        let defined = defined_imports(&Engine::default()).unwrap();
         for want in [
             (wasi::MODULE, "fd_write"),
             (wasi::MODULE, "poll_oneoff"),
@@ -158,9 +206,9 @@ mod tests {
             ("uatu", "call"),
             ("uatu", "cov_hit"),
         ] {
-            assert!(defined.contains(&want), "missing {want:?}");
+            assert!(defined.contains_key(&want), "missing {want:?}");
         }
-        assert!(!defined.contains(&(wasi::MODULE, "sock_accept")));
+        assert!(!defined.contains_key(&(wasi::MODULE, "sock_accept")));
     }
 
     #[test]

@@ -388,17 +388,17 @@ struct Shrunk {
 /// The failures of one property in a campaign.
 #[derive(Default)]
 struct PropertyFailures {
-    /// Distinct shrunk failures, each with the seeds whose runs shrank to
-    /// it.
-    distinct: Vec<(Shrunk, Vec<u64>)>,
-    /// Seeds of failing runs past [`CAMPAIGN_SHRINKS`], which weren't
-    /// shrunk.
+    /// Distinct shrunk failures, each with its saved recipe and the seeds
+    /// whose runs shrank to it.
+    distinct: Vec<(Shrunk, PathBuf, Vec<u64>)>,
+    /// Seeds of failing runs past [`CAMPAIGN_SHRINKS`], or past the
+    /// deadline, which weren't shrunk.
     unshrunk: Vec<u64>,
 }
 
 impl PropertyFailures {
     fn shrunk_runs(&self) -> usize {
-        self.distinct.iter().map(|(_, s)| s.len()).sum()
+        self.distinct.iter().map(|(_, _, s)| s.len()).sum()
     }
 
     fn runs(&self) -> usize {
@@ -605,7 +605,7 @@ impl Runner {
         }
         if !never.is_empty() {
             eprintln!(
-                "uatu: {label}: sometimes never held in {runs} runs (seeds {}..{}): {}",
+                "uatu: {label}: sometimes never held in {runs} runs (seeds {}..={}): {}",
                 self.settings.seed,
                 self.settings.seed.wrapping_add(runs - 1),
                 never
@@ -620,7 +620,7 @@ impl Runner {
             return Ok(None);
         }
         eprintln!(
-            "uatu: {label}: {runs} runs passed (seeds {}..{})",
+            "uatu: {label}: {runs} runs passed (seeds {}..={})",
             self.settings.seed,
             self.settings.seed.wrapping_add(runs - 1)
         );
@@ -639,6 +639,7 @@ impl Runner {
         let label = test.unwrap_or(&self.program);
         let saved = self.saved_failures(test, false)?;
         let engine = self.engine(args);
+        let dir = self.settings.save_dir();
         let mut failures: BTreeMap<String, PropertyFailures> = BTreeMap::new();
         let mut held: BTreeMap<String, u64> = BTreeMap::new();
         let mut first: Option<CommandOutput> = None;
@@ -654,17 +655,17 @@ impl Runner {
             match failure {
                 Some(v) => {
                     let f = failures.entry(v.property.clone()).or_default();
-                    if f.shrunk_runs() >= CAMPAIGN_SHRINKS {
+                    let late = self.deadline.is_some_and(|d| Instant::now() >= d);
+                    if late || f.shrunk_runs() >= CAMPAIGN_SHRINKS {
                         f.unshrunk.push(seed);
                     } else {
+                        // Save as soon as a failure shrinks, so a campaign
+                        // that go test kills still leaves its recipes.
                         let shrunk = self.shrink_failure(test, args, universe, v)?;
-                        match f
-                            .distinct
-                            .iter_mut()
-                            .find(|(d, _)| d.recipe.choices == shrunk.recipe.choices)
-                        {
-                            Some((_, s)) => s.push(seed),
-                            None => f.distinct.push((shrunk, vec![seed])),
+                        let path = db::save(&dir, &shrunk.violation.property, &shrunk.recipe)?;
+                        match f.distinct.iter_mut().find(|(_, p, _)| *p == path) {
+                            Some((_, _, s)) => s.push(seed),
+                            None => f.distinct.push((shrunk, path, vec![seed])),
                         }
                     }
                 }
@@ -691,7 +692,7 @@ impl Runner {
             self.print_output(first.as_ref(), test, !ok);
         }
         for f in failures.values() {
-            for (shrunk, _) in &f.distinct {
+            for (shrunk, _, _) in &f.distinct {
                 self.print_output(shrunk.output.as_ref(), test, true);
             }
         }
@@ -703,15 +704,13 @@ impl Runner {
             seeds.start,
             seeds.start + runs
         );
-        let dir = self.settings.save_dir();
         for (property, f) in &failures {
             eprintln!(
                 "uatu: {label}: {property} failed in {} runs, {} distinct after shrinking",
                 f.runs(),
                 f.distinct.len()
             );
-            for (i, (shrunk, hit)) in f.distinct.iter().enumerate() {
-                let path = db::save(&dir, property, &shrunk.recipe)?;
+            for (i, (shrunk, path, hit)) in f.distinct.iter().enumerate() {
                 eprintln!(
                     "uatu:   {}. seeds {}: {}",
                     i + 1,
@@ -719,11 +718,11 @@ impl Runner {
                     shrunk.violation.detail
                 );
                 eprintln!("uatu:      recipe: {}", path.display());
-                eprintln!("uatu:      replay: {}", self.replay_hint(test, &path, None));
+                eprintln!("uatu:      replay: {}", self.replay_hint(test, path, None));
             }
             if !f.unshrunk.is_empty() {
                 eprintln!(
-                    "uatu:   not shrunk, past the first {CAMPAIGN_SHRINKS}: seeds {}",
+                    "uatu:   not shrunk, past the first {CAMPAIGN_SHRINKS} or the deadline: seeds {}",
                     seed_list(&f.unshrunk)
                 );
             }
@@ -809,7 +808,10 @@ impl Runner {
                             .target
                             .last;
                 }
-                Err(e) => eprintln!("uatu: shrinking failed: {e}"),
+                Err(e) => {
+                    eprintln!("uatu: shrinking failed: {e}");
+                    recipe.choices = Some(universe.choices.record().to_vec());
+                }
             }
         } else {
             recipe.choices = Some(universe.choices.record().to_vec());
@@ -954,10 +956,16 @@ impl Runner {
         };
         let manifest = std::env::current_dir().unwrap_or_default();
         let from_manifest = |p: &Path| match p.strip_prefix(&manifest) {
-            Ok(rel) => format!(
-                "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{}\")",
-                rel.display()
-            ),
+            Ok(rel) => {
+                let rel: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                format!(
+                    "concat!(env!(\"CARGO_MANIFEST_DIR\"), {:?})",
+                    format!("/{}", rel.join("/"))
+                )
+            }
             Err(_) => format!("{:?}", p.display().to_string()),
         };
         let stub = dir.join(format!("{stem}.rs"));
@@ -1144,7 +1152,7 @@ fn libtest_stub(test: &str, stem: &str, choices: &str, stub: &str) -> String {
          //\n\
          //     include!({stub});\n\
          #[test]\n\
-         fn {func}_uatu_{suffix}() {{\n\
+         fn {func}_uatu_{suffix}() -> impl std::process::Termination {{\n\
          \x20   uatu::replay(\n\
          \x20       &uatu::parse_choices(include_str!({choices})),\n\
          \x20       {func},\n\
