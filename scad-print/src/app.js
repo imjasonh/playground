@@ -37,6 +37,8 @@ const MIN_CHECKOUT_TTL_S = 31 * 60;
 const GIVE_UP_PLACING_MS = 24 * 60 * 60 * 1000;
 // Slant 3D order states that mean it won't print.
 const REFUSED = new Set(['CANCELLED', 'CANCELED', 'REFUNDED', 'FAILED', 'REJECTED']);
+// Slant 3D errors that say "not now" rather than "no".
+const RETRYABLE = new Set([408, 409, 425, 429]);
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -555,18 +557,25 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
   async function placeOrder(slant, record) {
     let current;
     try {
-      current = summarizeOrder(await slant.getOrder(record.id));
+      current = await slant.getOrder(record.id);
+    } catch (err) {
+      if (err instanceof SlantError && err.status === 404) {
+        return { refund: 'Slant 3D no longer has the order' };
+      }
+      return { retry: err };
+    }
+    const before = settled(current);
+    if (before) {
+      return before;
+    }
+    let total;
+    try {
+      total = summarizeOrder(current).total;
     } catch (err) {
       return { retry: err };
     }
-    if (REFUSED.has(current.status)) {
-      return { refund: `Slant 3D marked the order ${current.status.toLowerCase()}` };
-    }
-    if (current.status !== 'DRAFT') {
-      return { placed: true };
-    }
-    if (Math.round(current.total * 100) > record.slantCents) {
-      return { refund: `Slant 3D's price went up from $${(record.slantCents / 100).toFixed(2)} to $${current.total.toFixed(2)}` };
+    if (Math.round(total * 100) > record.slantCents) {
+      return { refund: `Slant 3D's price went up from $${(record.slantCents / 100).toFixed(2)} to $${total.toFixed(2)}` };
     }
     try {
       await slant.processOrder(record.id);
@@ -579,14 +588,28 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       } catch {
         return { retry: err };
       }
-      if (after?.status !== 'DRAFT') {
-        return REFUSED.has(after?.status) ? { refund: `Slant 3D marked the order ${String(after?.status).toLowerCase()}` } : { placed: true };
+      const outcome = settled(after);
+      if (outcome) {
+        return outcome;
       }
-      if (err instanceof SlantError && err.status >= 400 && err.status < 500) {
+      if (err instanceof SlantError && err.status >= 400 && err.status < 500 && !RETRYABLE.has(err.status)) {
         return { refund: `Slant 3D couldn't take the order: ${err.message}` };
       }
       return { retry: err };
     }
+  }
+
+  // The outcome a Slant 3D order's status already decides: null for a
+  // draft, and a retry for a reply without a status, which proves nothing.
+  function settled(order) {
+    const status = order?.status;
+    if (typeof status !== 'string' || status === '') {
+      return { retry: new SlantError(`Slant 3D returned order ${order?.publicId ?? ''} without a status`) };
+    }
+    if (REFUSED.has(status)) {
+      return { refund: `Slant 3D marked the order ${status.toLowerCase()}` };
+    }
+    return status === 'DRAFT' ? null : { placed: true };
   }
 
   // Saves the order as refunding before refunding it, so a retry can never
@@ -601,12 +624,24 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
   }
 
   async function finishRefund(env, record, etag) {
-    await stripeFor(env).refund(record.paymentIntent, record.refundReason ?? 'refund');
+    await refund(env, record.paymentIntent, record.refundReason ?? 'refund');
     const next = { ...record, status: 'refunded' };
     if (!(await saveOrder(env, next, etag))) {
       console.error(`order ${record.id} was refunded but changed before it could be marked refunded`);
     }
     return json({ received: true, status: 'refunded' });
+  }
+
+  // Refunds a payment in full. One that was already refunded, such as from
+  // the Stripe dashboard, counts as done.
+  async function refund(env, paymentIntent, reason) {
+    try {
+      await stripeFor(env).refund(paymentIntent, reason);
+    } catch (err) {
+      if (!(err instanceof StripeError && err.code === 'charge_already_refunded')) {
+        throw err;
+      }
+    }
   }
 
   // Places the Slant 3D order for a paid checkout, at most once. A payment
@@ -616,6 +651,11 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     const id = session.metadata?.slant_order;
     if (!id) {
       return json({ received: true, ignored: 'not a scad-print checkout' });
+    }
+    if (typeof paymentIntent !== 'string' || !paymentIntent) {
+      // Nothing could be refunded, so nothing is placed.
+      console.error(`paid checkout ${session.id} for order ${id} has no payment intent`);
+      return json({ error: 'checkout has no payment intent' }, 400);
     }
     const loaded = await loadOrder(env, id);
     if (!loaded) {
@@ -627,7 +667,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     const mine = record.paymentIntent === paymentIntent;
     if (record.paymentIntent && !mine) {
       // A second checkout for the same quote was paid too.
-      await stripeFor(env).refund(paymentIntent, 'duplicate_payment');
+      await refund(env, paymentIntent, 'duplicate_payment');
       return json({ received: true, refunded: true });
     }
     if (mine) {

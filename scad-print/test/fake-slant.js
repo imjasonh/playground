@@ -7,21 +7,29 @@
 // A draft's printing cost is the estimate's $4.50 per part unless a test
 // sets `state.printingCost` to move it. `state.failProcess` makes placing an
 // order fail: 'declined' refuses it, 'lost' places it but answers 502, and
-// 'down' answers 502 without placing it. `state.down` fails every order
-// read. Order ids start at SLANT_123, and `state.orders` maps each to its
+// 'down' answers 502 without placing it, and 'busy' answers 429 without
+// placing it. `state.down` fails every order read. `state.bare` leaves the
+// costs out of orders that aren't drafts, and `state.noStatus` leaves the
+// status out of every order. Order ids start at SLANT_123, and `state.orders` maps each to its
 // status.
 export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisPolls = 1 } = {}) {
   const calls = [];
   const files = new Map();
-  const state = { orders: new Map(), printingCost: null, failProcess: null, down: false };
+  const state = { orders: new Map(), printingCost: null, failProcess: null, down: false, bare: false, noStatus: false };
   const parts = new Map();
   const ok = (data, status = 200) => Response.json({ success: true, message: 'ok', data }, { status });
-  const order = (id) => ({
-    publicId: id,
-    status: state.orders.get(id),
-    printingCost: state.printingCost ?? (4.5 * parts.get(id)).toFixed(2),
-    deliveryCost: '5.25',
-  });
+  const order = (id) => {
+    const status = state.orders.get(id);
+    if (state.bare && status !== 'DRAFT') {
+      return { publicId: id, status };
+    }
+    return {
+      publicId: id,
+      status: state.noStatus ? undefined : status,
+      printingCost: state.printingCost ?? (4.5 * parts.get(id)).toFixed(2),
+      deliveryCost: '5.25',
+    };
+  };
 
   const fetchFn = async (url, init = {}) => {
     const method = init.method ?? 'GET';
@@ -51,6 +59,9 @@ export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisP
       }
       if (state.failProcess === 'down') {
         return new Response('bad gateway', { status: 502 });
+      }
+      if (state.failProcess === 'busy') {
+        return Response.json({ success: false, message: 'slow down' }, { status: 429 });
       }
       if (state.orders.get(id) !== 'DRAFT') {
         return Response.json({ success: false, message: `order is ${state.orders.get(id)}` }, { status: 409 });

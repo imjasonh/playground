@@ -405,6 +405,71 @@ test('while Slant 3D is down a paid order waits for Stripe to retry', async () =
   assert.match((await record(t2.env)).error, /didn't take the order/);
 });
 
+test('Slant 3D asking to slow down is retried, not refunded', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const { payload, signature } = await t.stripe.pay(await checkout(t));
+  t.slant.state.failProcess = 'busy';
+  assert.equal((await t.webhook(payload, signature)).status, 503);
+  assert.equal(t.stripe.refunds.length, 0);
+  t.slant.state.failProcess = null;
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
+});
+
+test('a placed order whose reply lacks costs stays placed', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const { payload, signature } = await t.stripe.pay(await checkout(t));
+  t.slant.state.orders.set('SLANT_123', 'PAID');
+  t.slant.state.bare = true;
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
+  assert.equal(slantProcessCalls(t.slant), 0);
+  assert.equal(t.stripe.refunds.length, 0);
+});
+
+test('an order reply without a status is never taken as placed', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const { payload, signature } = await t.stripe.pay(await checkout(t));
+  t.slant.state.noStatus = true;
+  assert.equal((await t.webhook(payload, signature)).status, 503);
+  assert.equal(slantProcessCalls(t.slant), 0);
+  assert.equal((await record(t.env)).status, 'placing');
+  t.slant.state.noStatus = false;
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'placed');
+});
+
+test('a paid order that Slant 3D no longer has is refunded at once', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const { payload, signature } = await t.stripe.pay(await checkout(t));
+  t.slant.state.orders.delete('SLANT_123');
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
+  assert.match((await record(t.env)).error, /no longer has/);
+});
+
+test('a payment already refunded from the dashboard is marked refunded', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const { payload, signature } = await t.stripe.pay(session);
+  t.stripe.refundedElsewhere.add(t.stripe.sessions.get(session).payment_intent);
+  t.slant.state.failProcess = 'declined';
+  assert.equal((await (await t.webhook(payload, signature)).json()).status, 'refunded');
+  assert.equal((await record(t.env)).status, 'refunded');
+});
+
+test('a paid checkout without a payment intent places nothing', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  await quote(t);
+  const session = await checkout(t);
+  const event = { type: 'checkout.session.completed', data: { object: { id: session, payment_status: 'paid', payment_intent: null, amount_total: 1, currency: 'usd', metadata: { slant_order: 'SLANT_123' } } } };
+  const payload = JSON.stringify(event);
+  assert.equal((await t.webhook(payload, await signWebhook(payload, FAKE_WEBHOOK_SECRET))).status, 400);
+  assert.equal(slantProcessCalls(t.slant), 0);
+  assert.equal((await record(t.env)).status, 'quoted');
+});
+
 test('a payment for an order Slant 3D cancelled is refunded', async () => {
   const t = setup({ secrets: PAYMENTS });
   await quote(t);

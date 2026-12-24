@@ -14,7 +14,9 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
   const refunds = [];
   const idempotent = new Map();
   let events = 0;
-  const err = (message, status = 400) => Response.json({ error: { message } }, { status });
+  const err = (message, status = 400, code = undefined) => Response.json({ error: { message, code } }, { status });
+  // Payment intents refunded outside the Worker, such as from the dashboard.
+  const refundedElsewhere = new Set();
 
   function createSession(form) {
     if (form.get('mode') !== 'payment') {
@@ -111,6 +113,8 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
       resp = createSession(form);
     } else if (method === 'GET' && get) {
       resp = sessions.has(get[1]) ? Response.json(sessions.get(get[1])) : err('no such checkout session', 404);
+    } else if (method === 'POST' && u.pathname === '/v1/refunds' && refundedElsewhere.has(form.get('payment_intent'))) {
+      resp = err('Charge has already been refunded.', 400, 'charge_already_refunded');
     } else if (method === 'POST' && u.pathname === '/v1/refunds') {
       const refund = { id: `re_test_${refunds.length + 1}`, payment_intent: form.get('payment_intent'), reason: form.get('metadata[reason]') };
       refunds.push(refund);
@@ -124,5 +128,5 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
     return resp;
   };
 
-  return { fetchFn, calls, sessions, refunds, pay };
+  return { fetchFn, calls, sessions, refunds, refundedElsewhere, pay };
 }

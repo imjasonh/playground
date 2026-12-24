@@ -8,9 +8,10 @@ export const STRIPE_API = 'https://api.stripe.com/v1';
 const WEBHOOK_TOLERANCE_S = 300;
 
 export class StripeError extends Error {
-  constructor(message, status = 502) {
+  constructor(message, status = 502, code = '') {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -53,7 +54,7 @@ export class Stripe {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const message = data?.error?.message ?? `HTTP ${resp.status}`;
-      throw new StripeError(`Stripe ${method} ${path}: ${message}`, resp.status >= 400 && resp.status < 500 ? resp.status : 502);
+      throw new StripeError(`Stripe ${method} ${path}: ${message}`, resp.status >= 400 && resp.status < 500 ? resp.status : 502, data?.error?.code ?? '');
     }
     return data;
   }
