@@ -33,10 +33,23 @@ const STALE_PLACING_MS = 5 * 60 * 1000;
 // Stripe Checkout sessions must last at least 30 minutes.
 const CHECKOUT_TTL_S = 45 * 60;
 const MIN_CHECKOUT_TTL_S = 31 * 60;
-// A paid order that Slant 3D hasn't taken after this long is refunded.
+// A paid order that Slant 3D still lists as a draft after this long is
+// refunded.
 const GIVE_UP_PLACING_MS = 24 * 60 * 60 * 1000;
-// Slant 3D order states that mean it won't print.
-const REFUSED = new Set(['CANCELLED', 'CANCELED', 'REFUNDED', 'FAILED', 'REJECTED']);
+// A claim older than this may have been taken over, so its holder doesn't
+// start processing the order. Slant 3D and Stripe calls time out well
+// within STALE_PLACING_MS.
+const PROCESS_DEADLINE_MS = 60 * 1000;
+// Once an attempt may have reached Slant 3D, a 404 for the order is retried
+// this long before the payment is refunded.
+const GONE_GRACE_MS = 60 * 60 * 1000;
+// Slant 3D order states (its v2 OpenAPI spec) that mean it took the order,
+// and those that mean it won't print. Any other state is retried.
+const ACCEPTED = new Set([
+  'PAID', 'QUEUED', 'PRINTING', 'ITEMS_ON_SHELF', 'POST_PROCESSING', 'COMPLETED',
+  'IN_REVIEW', 'AWAITING_SHIPMENT', 'SHIPPED', 'DELIVERED',
+]);
+const REFUSED = new Set(['CANCELED', 'CANCELLED', 'PAYMENT_ERROR']);
 // Slant 3D errors that say "not now" rather than "no".
 const RETRYABLE = new Set([408, 409, 425, 429]);
 
@@ -404,7 +417,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       sessions: [],
       createdAt: new Date().toISOString(),
     };
-    await env.STL.put(orderKey(order.id), JSON.stringify(record), { httpMetadata: { contentType: 'application/json' } });
+    await ordersBucket(env).put(orderKey(order.id), JSON.stringify(record), { httpMetadata: { contentType: 'application/json' } });
     return json({ order: publicOrder(record), token: record.token }, 201);
   }
 
@@ -413,8 +426,12 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
   }
 
   function pricing(env) {
-    const markup = Number(env.PRICE_MARKUP_PERCENT ?? 0);
-    return { markupPercent: Number.isFinite(markup) && markup >= 0 ? markup : 0 };
+    const raw = String(env.PRICE_MARKUP_PERCENT ?? '').trim();
+    const markup = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(markup) || markup < 0) {
+      throw new HttpError(503, `PRICE_MARKUP_PERCENT must be a number of at least 0, not ${JSON.stringify(raw)}`);
+    }
+    return { markupPercent: markup };
   }
 
   function stripeFor(env) {
@@ -422,6 +439,15 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
   }
 
   const orderKey = (id) => `orders/${id}.json`;
+
+  // Orders live in their own bucket, apart from the STL cache, so clearing
+  // the cache can't lose a paid order.
+  function ordersBucket(env) {
+    if (!env.ORDERS) {
+      throw new HttpError(503, 'orders are not configured: bind the ORDERS bucket');
+    }
+    return env.ORDERS;
+  }
 
   function randomToken() {
     return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -432,14 +458,14 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     if (!ORDER_RE.test(id ?? '')) {
       return null;
     }
-    const obj = await env.STL.get(orderKey(id));
+    const obj = await ordersBucket(env).get(orderKey(id));
     return obj ? { record: await obj.json(), etag: obj.etag } : null;
   }
 
   // Writes `record` only if the stored one still has `etag`. Returns the new
   // etag, or null when another request changed the record first.
   async function saveOrder(env, record, etag) {
-    const put = await env.STL.put(orderKey(record.id), JSON.stringify(record), {
+    const put = await ordersBucket(env).put(orderKey(record.id), JSON.stringify(record), {
       httpMetadata: { contentType: 'application/json' },
       onlyIf: { etagMatches: etag },
     });
@@ -460,6 +486,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       shipTo: { email: record.customer.email, ...record.customer.address },
       error: record.error ?? null,
       placedAt: record.placedAt ?? null,
+      slantStatus: record.slantStatus ?? null,
     };
   }
 
@@ -521,8 +548,10 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
           product_data: { name: '3D print from scad-print', description: `${names}, printed and shipped by Slant 3D (order ${id})`.slice(0, 500) },
         },
       }],
-      metadata: { slant_order: id },
-      payment_intent_data: { metadata: { slant_order: id } },
+      // The fee in chargeFor is a card's.
+      payment_method_types: ['card'],
+      metadata: { slant_order: id, scad_print_origin: origin },
+      payment_intent_data: { metadata: { slant_order: id, scad_print_origin: origin } },
       success_url: `${origin}/?order=${id}&session={CHECKOUT_SESSION_ID}`,
       cancel_url: `${origin}/?order=${id}&canceled=1`,
     }, pending.key);
@@ -553,14 +582,18 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
   }
 
   // What Slant 3D did with a paid order: { placed }, { refund: reason }, or
-  // { retry: error } when it can't be told yet.
+  // { retry: error } when it can't be told yet. `draft` on a retry says
+  // Slant 3D's last answer listed the order as a draft.
   async function placeOrder(slant, record) {
     let current;
     try {
       current = await slant.getOrder(record.id);
     } catch (err) {
       if (err instanceof SlantError && err.status === 404) {
-        return { refund: 'Slant 3D no longer has the order' };
+        const firstTry = record.claimedAt === record.firstClaimedAt;
+        if (firstTry || Date.now() - Date.parse(record.firstClaimedAt) > GONE_GRACE_MS) {
+          return { refund: 'Slant 3D no longer has the order' };
+        }
       }
       return { retry: err };
     }
@@ -572,44 +605,55 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     try {
       total = summarizeOrder(current).total;
     } catch (err) {
-      return { retry: err };
+      return { retry: err, draft: true };
     }
     if (Math.round(total * 100) > record.slantCents) {
       return { refund: `Slant 3D's price went up from $${(record.slantCents / 100).toFixed(2)} to $${total.toFixed(2)}` };
     }
+    if (Date.now() - Date.parse(record.claimedAt) > PROCESS_DEADLINE_MS) {
+      return { retry: new Error('the claim on the order got too old to place it'), draft: true };
+    }
+    let failure = null;
     try {
-      await slant.processOrder(record.id);
-      return { placed: true };
-    } catch (err) {
-      // The order may have gone through even though the answer was lost.
-      let after;
-      try {
-        after = await slant.getOrder(record.id);
-      } catch {
-        return { retry: err };
-      }
-      const outcome = settled(after);
-      if (outcome) {
+      const outcome = settled(await slant.processOrder(record.id));
+      if (outcome?.placed || outcome?.refund) {
         return outcome;
       }
-      if (err instanceof SlantError && err.status >= 400 && err.status < 500 && !RETRYABLE.has(err.status)) {
-        return { refund: `Slant 3D couldn't take the order: ${err.message}` };
-      }
-      return { retry: err };
+    } catch (err) {
+      failure = err;
     }
+    // The order may have gone through even though the answer was lost or
+    // unclear.
+    let after;
+    try {
+      after = await slant.getOrder(record.id);
+    } catch {
+      return { retry: failure ?? new SlantError('Slant 3D gave an unclear answer to placing the order') };
+    }
+    const outcome = settled(after);
+    if (outcome) {
+      return outcome;
+    }
+    if (failure instanceof SlantError && failure.status >= 400 && failure.status < 500 && !RETRYABLE.has(failure.status)) {
+      return { refund: `Slant 3D couldn't take the order: ${failure.message}` };
+    }
+    return { retry: failure ?? new SlantError('Slant 3D still lists the order as a draft'), draft: true };
   }
 
-  // The outcome a Slant 3D order's status already decides: null for a
-  // draft, and a retry for a reply without a status, which proves nothing.
+  // The outcome a Slant 3D order's status already decides, or null for a
+  // draft. A missing or unknown status proves nothing, so it's a retry.
   function settled(order) {
-    const status = order?.status;
-    if (typeof status !== 'string' || status === '') {
-      return { retry: new SlantError(`Slant 3D returned order ${order?.publicId ?? ''} without a status`) };
+    const status = typeof order?.status === 'string' ? order.status.toUpperCase() : '';
+    if (status === 'DRAFT') {
+      return null;
+    }
+    if (ACCEPTED.has(status)) {
+      return { placed: true, status };
     }
     if (REFUSED.has(status)) {
-      return { refund: `Slant 3D marked the order ${status.toLowerCase()}` };
+      return { refund: `Slant 3D marked the order ${status.toLowerCase().replace('_', ' ')}` };
     }
-    return status === 'DRAFT' ? null : { placed: true };
+    return { retry: new SlantError(`Slant 3D returned order ${order?.publicId ?? ''} with status ${JSON.stringify(order?.status ?? null)}`) };
   }
 
   // Saves the order as refunding before refunding it, so a retry can never
@@ -646,7 +690,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
 
   // Places the Slant 3D order for a paid checkout, at most once. A payment
   // that can't end in a placed order is refunded.
-  async function fulfill(env, session) {
+  async function fulfill(env, session, origin) {
     const paymentIntent = session.payment_intent;
     const id = session.metadata?.slant_order;
     if (!id) {
@@ -659,6 +703,13 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     }
     const loaded = await loadOrder(env, id);
     if (!loaded) {
+      if (session.metadata?.scad_print_origin === origin) {
+        // This Worker took the payment but lost the order, so nothing can
+        // be placed for it.
+        console.error(`paid checkout ${session.id} names order ${id}, which is gone; refunding`);
+        await refund(env, paymentIntent, 'unknown_order');
+        return json({ received: true, refunded: true });
+      }
       // Another deployment may share the Stripe account; leave its payment alone.
       console.error(`paid checkout ${session.id} names order ${id}, which this Worker doesn't have`);
       return json({ received: true, ignored: 'unknown order' });
@@ -697,9 +748,21 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       return json({ error: 'order changed; retry later' }, 503);
     }
 
+    // A payment refunded or disputed outside the Worker, such as while
+    // Slant 3D was down, must not buy a print.
+    const payment = await stripeFor(env).getPaymentIntent(paymentIntent);
+    const charge = payment.latest_charge;
+    if (charge?.refunded || charge?.disputed) {
+      record = { ...record, status: 'refunded', refundReason: charge.refunded ? 'refunded_outside' : 'disputed', error: 'the payment was refunded or disputed before the order was placed' };
+      if (!(await saveOrder(env, record, etag))) {
+        return json({ error: 'order changed; retry later' }, 503);
+      }
+      return json({ received: true, status: 'refunded' });
+    }
+
     const outcome = await placeOrder(slantFor(env), record);
     if (outcome.placed) {
-      record = { ...record, status: 'placed', placedAt: new Date().toISOString() };
+      record = { ...record, status: 'placed', placedAt: new Date().toISOString(), slantStatus: outcome.status ?? null };
       if (!(await saveOrder(env, record, etag))) {
         console.error(`order ${id} was placed but changed before it could be marked placed`);
       }
@@ -708,10 +771,13 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     if (outcome.refund) {
       return refundOrder(env, record, etag, 'slant_order_failed', outcome.refund);
     }
-    if (Date.now() - Date.parse(record.firstClaimedAt) > GIVE_UP_PLACING_MS) {
+    const waited = Date.now() - Date.parse(record.firstClaimedAt);
+    if (outcome.draft && waited > GIVE_UP_PLACING_MS) {
       return refundOrder(env, record, etag, 'slant_order_failed', `Slant 3D didn't take the order: ${outcome.retry.message}`);
     }
-    console.error(`placing ${id} is in doubt; Stripe will retry`, outcome.retry);
+    // Past the give-up time without a draft status, Slant 3D may be
+    // printing it; refunding could pay for the print twice.
+    console.error(waited > GIVE_UP_PLACING_MS ? `placing ${id} is in doubt and needs a person` : `placing ${id} is in doubt; Stripe will retry`, outcome.retry);
     // Let the next retry take over at once instead of waiting out the claim.
     await saveOrder(env, { ...record, claimedAt: new Date(0).toISOString() }, etag);
     return json({ error: 'Slant 3D is not answering; retry later' }, 503);
@@ -728,7 +794,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     if (!paid) {
       return json({ received: true, ignored: event.type });
     }
-    return fulfill(env, session);
+    return fulfill(env, session, new URL(request.url).origin);
   }
 
   // Estimates and quotes upload to Slant 3D, which allows 100 uploads a day,
@@ -796,7 +862,66 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     return env.ASSETS ? env.ASSETS.fetch(request) : new Response('not found', { status: 404 });
   }
 
-  return async function handle(request, env) {
+  // Orders the sweep reads on one run, and how long a placed order is
+  // watched for Slant 3D canceling it.
+  const SWEEP_LIMIT = 200;
+  const WATCH_PLACED_MS = 60 * 24 * 60 * 60 * 1000;
+  // Slant 3D states after which an order can't be canceled.
+  const DONE = new Set(['SHIPPED', 'DELIVERED', 'COMPLETED']);
+
+  // Runs from the cron trigger. Stripe retries a webhook for three days;
+  // this finishes orders whose webhooks stopped, and refunds placed orders
+  // that Slant 3D canceled later.
+  async function sweep(env) {
+    if (!payments(env) || !env.ORDERS) {
+      return;
+    }
+    let cursor;
+    let seen = 0;
+    do {
+      const page = await env.ORDERS.list({ prefix: 'orders/', cursor });
+      for (const { key } of page.objects) {
+        if (++seen > SWEEP_LIMIT) {
+          console.error(`the order sweep stopped after ${SWEEP_LIMIT} orders`);
+          return;
+        }
+        try {
+          await sweepOrder(env, key.slice('orders/'.length, -'.json'.length));
+        } catch (err) {
+          console.error(`sweeping ${key} failed`, err);
+        }
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+  }
+
+  async function sweepOrder(env, id) {
+    const loaded = await loadOrder(env, id);
+    if (!loaded) {
+      return;
+    }
+    let { record, etag } = loaded;
+    if (record.status === 'refunding' || (record.status === 'placing' && Date.now() - Date.parse(record.claimedAt) >= STALE_PLACING_MS)) {
+      // The same path a redelivered webhook takes for this payment.
+      await fulfill(env, { id: 'sweep', payment_intent: record.paymentIntent, metadata: { slant_order: id } }, null);
+      return;
+    }
+    if (record.status !== 'placed' || DONE.has(record.slantStatus) || Date.now() - Date.parse(record.placedAt) > WATCH_PLACED_MS) {
+      return;
+    }
+    const order = await slantFor(env).getOrder(id);
+    const status = typeof order?.status === 'string' ? order.status.toUpperCase() : '';
+    if (REFUSED.has(status)) {
+      await refundOrder(env, record, etag, 'slant_order_canceled', `Slant 3D marked the order ${status.toLowerCase().replace('_', ' ')} after taking it`);
+      return;
+    }
+    if (status && status !== record.slantStatus) {
+      record = { ...record, slantStatus: status };
+      await saveOrder(env, record, etag);
+    }
+  }
+
+  async function handle(request, env) {
     try {
       return await route(request, env);
     } catch (err) {
@@ -814,5 +939,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       }
       return json({ error: err.message }, 400);
     }
-  };
+  }
+  handle.scheduled = sweep;
+  return handle;
 }

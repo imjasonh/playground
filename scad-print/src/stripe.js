@@ -2,7 +2,13 @@
 // pays Slant 3D. Uses the REST API directly (form-encoded), so it runs in
 // Workers and Node without the Stripe SDK.
 
+import { timeout } from './timeout.js';
+
 export const STRIPE_API = 'https://api.stripe.com/v1';
+
+// Every call gives up after this long, so a hung request can't act after
+// another webhook took over its order.
+const REQUEST_TIMEOUT_MS = 20 * 1000;
 
 // Stripe's signature timestamps older than this are replays.
 const WEBHOOK_TOLERANCE_S = 300;
@@ -50,7 +56,7 @@ export class Stripe {
     if (idempotencyKey) {
       headers['idempotency-key'] = idempotencyKey;
     }
-    const resp = await this.fetch(`${this.base}${path}`, { method, headers, body });
+    const resp = await this.fetch(`${this.base}${path}`, { method, headers, body, signal: timeout(REQUEST_TIMEOUT_MS) });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const message = data?.error?.message ?? `HTTP ${resp.status}`;
@@ -65,6 +71,11 @@ export class Stripe {
 
   getCheckoutSession(id) {
     return this.request('GET', `/checkout/sessions/${encodeURIComponent(id)}`);
+  }
+
+  // The payment intent with its latest charge, to see refunds and disputes.
+  getPaymentIntent(id) {
+    return this.request('GET', `/payment_intents/${encodeURIComponent(id)}?expand[]=latest_charge`);
   }
 
   refund(paymentIntent, reason) {

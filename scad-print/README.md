@@ -46,7 +46,9 @@ A file with no `include` or `use` is keyed by the sha256 of its text, so
 `sha256sum model.scad` names its STL. Any other file is keyed by the sha256
 of a manifest of its path and the sha256 and path of every file it may pull
 in, because what an include finds depends on where the file is. The key doesn't include the OpenSCAD version; after an upgrade, old STLs
-are served from the cache until the bucket is cleared.
+are served from the cache until the `stl/` and `slant/` keys in the
+`scad-print` bucket are deleted. Orders are in their own bucket, which must
+never be cleared.
 
 ## Setup
 
@@ -73,7 +75,10 @@ Vars:
 - `SLANT_API_BASE` and `STRIPE_API_BASE` — other API hosts, which the
   end-to-end tests use for fakes.
 
-The R2 bucket `scad-print` is created on the first deploy.
+The first deploy creates two R2 buckets: `scad-print` for the STL cache and
+`scad-print-orders` for quotes and their payments. A cron trigger runs every
+15 minutes to finish orders whose webhooks stopped and to watch placed
+orders.
 
 ### Payments
 
@@ -88,7 +93,13 @@ Slant 3D charges the payment method on the account that owns
 3. When Stripe reports the payment, the webhook checks it against the quote
    and places the Slant 3D order. If Slant 3D's price went up, or Slant 3D
    refuses or cancels the order, the payment is refunded. While Slant 3D
-   doesn't answer, the webhook asks Stripe to retry, and refunds after a day.
+   doesn't answer, the webhook asks Stripe to retry. An order that Slant 3D
+   still lists as a draft after a day is refunded; one whose state can't be
+   read is left for a person, because Slant 3D may be printing it.
+4. The cron trigger retries orders whose webhooks stopped, and refunds a
+   placed order if Slant 3D cancels it before it ships. A payment refunded
+   or disputed in the Stripe dashboard before the order is placed buys no
+   print.
 
 To set it up:
 
@@ -97,7 +108,7 @@ To set it up:
    events `checkout.session.completed` and
    `checkout.session.async_payment_succeeded`.
 2. `wrangler secret put STRIPE_SECRET_KEY` with a secret or restricted key
-   that can write Checkout Sessions and Refunds.
+   that can write Checkout Sessions and Refunds and read PaymentIntents.
 3. `wrangler secret put STRIPE_WEBHOOK_SECRET` with the endpoint's signing
    secret (`whsec_...`).
 4. Keep a payment method on the Slant 3D account: Slant 3D charges it for

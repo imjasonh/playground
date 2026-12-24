@@ -86,4 +86,13 @@ export class FakeBucket {
       json: async () => JSON.parse(new TextDecoder().decode(o.bytes)),
     };
   }
+
+  // Pages of two keys, so callers have to follow the cursor.
+  async list({ prefix = '', cursor } = {}) {
+    const keys = [...this.objects.keys()].filter((k) => k.startsWith(prefix)).sort();
+    const start = cursor ? Number(cursor) : 0;
+    const objects = keys.slice(start, start + 2).map((key) => ({ key, ...this.meta(this.objects.get(key)) }));
+    const truncated = start + 2 < keys.length;
+    return { objects, truncated, cursor: truncated ? String(start + 2) : undefined };
+  }
 }

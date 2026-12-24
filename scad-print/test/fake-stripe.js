@@ -17,6 +17,8 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
   const err = (message, status = 400, code = undefined) => Response.json({ error: { message, code } }, { status });
   // Payment intents refunded outside the Worker, such as from the dashboard.
   const refundedElsewhere = new Set();
+  // Payment intents whose charge is disputed.
+  const disputed = new Set();
 
   function createSession(form) {
     if (form.get('mode') !== 'payment') {
@@ -34,7 +36,7 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
       currency: form.get('line_items[0][price_data][currency]'),
       customer_email: form.get('customer_email'),
       client_reference_id: form.get('client_reference_id'),
-      metadata: { slant_order: form.get('metadata[slant_order]') },
+      metadata: { slant_order: form.get('metadata[slant_order]'), scad_print_origin: form.get('metadata[scad_print_origin]') },
       success_url: form.get('success_url'),
       cancel_url: form.get('cancel_url'),
       product: form.get('line_items[0][price_data][product_data][name]'),
@@ -109,10 +111,15 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
     const form = new URLSearchParams(body);
     let resp;
     const get = u.pathname.match(/^\/v1\/checkout\/sessions\/(cs_test_\d+)$/);
+    const intent = u.pathname.match(/^\/v1\/payment_intents\/(pi_[\w]+)$/);
     if (method === 'POST' && u.pathname === '/v1/checkout/sessions') {
       resp = createSession(form);
     } else if (method === 'GET' && get) {
       resp = sessions.has(get[1]) ? Response.json(sessions.get(get[1])) : err('no such checkout session', 404);
+    } else if (method === 'GET' && intent) {
+      const pi = intent[1];
+      const refunded = refundedElsewhere.has(pi) || refunds.some((r) => r.payment_intent === pi);
+      resp = Response.json({ id: pi, object: 'payment_intent', latest_charge: { id: `ch_${pi}`, refunded, disputed: disputed.has(pi) } });
     } else if (method === 'POST' && u.pathname === '/v1/refunds' && refundedElsewhere.has(form.get('payment_intent'))) {
       resp = err('Charge has already been refunded.', 400, 'charge_already_refunded');
     } else if (method === 'POST' && u.pathname === '/v1/refunds') {
@@ -128,5 +135,5 @@ export function createFakeStripe({ origin = 'https://stripe.example', onWebhook 
     return resp;
   };
 
-  return { fetchFn, calls, sessions, refunds, refundedElsewhere, pay };
+  return { fetchFn, calls, sessions, refunds, refundedElsewhere, disputed, pay };
 }

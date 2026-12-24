@@ -30,12 +30,22 @@ run_worker_first = ["/api/*", "/stl/*"]
 [limits]
 cpu_ms = 120000
 
-# STLs by digest (stl/<sha256>.stl), the Slant 3D file id uploaded for
-# each (slant/<sha256>.json), and quotes and their payments
-# (orders/<SLANT_id>.json).
+# STLs by digest (stl/<sha256>.stl) and the Slant 3D file id uploaded for
+# each (slant/<sha256>.json). Safe to clear.
 [[r2_buckets]]
 binding = "STL"
 bucket_name = "scad-print"
+
+# Quotes and their payments (orders/<SLANT_id>.json). Never clear it: a
+# payment whose order is gone can only be refunded.
+[[r2_buckets]]
+binding = "ORDERS"
+bucket_name = "scad-print-orders"
+
+# Finishes orders whose Stripe webhooks stopped retrying, and refunds placed
+# orders that Slant 3D cancels.
+[triggers]
+crons = ["*/15 * * * *"]
 
 # Estimates, quotes, and checkouts per client address: each can upload to
 # Slant 3D, which allows 100 uploads a day.

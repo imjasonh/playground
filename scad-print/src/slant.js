@@ -5,6 +5,8 @@
 // then process the draft, which charges the Slant account's payment method
 // and queues the print.
 
+import { timeout } from './timeout.js';
+
 export const SLANT_API = 'https://slant3dapi.com/v2/api';
 
 export class SlantError extends Error {
@@ -13,6 +15,11 @@ export class SlantError extends Error {
     this.status = status;
   }
 }
+
+// Every call gives up after this long, so a hung request can't act after
+// another webhook took over its order. Uploads of large STLs get longer.
+const REQUEST_TIMEOUT_MS = 20 * 1000;
+const UPLOAD_TIMEOUT_MS = 60 * 1000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -37,6 +44,7 @@ export class Slant {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: timeout(REQUEST_TIMEOUT_MS),
     });
     const text = await resp.text();
     let payload = null;
@@ -77,7 +85,7 @@ export class Slant {
     const slot = await this.request('POST', '/files/direct-upload', { name, platformId, ownerId });
     const signed = new URL(slot.presignedUrl).searchParams.get('X-Amz-SignedHeaders') ?? '';
     const headers = signed.includes('content-type') ? { 'content-type': 'application/octet-stream' } : {};
-    const put = await this.fetch(slot.presignedUrl, { method: 'PUT', headers, body: bytes });
+    const put = await this.fetch(slot.presignedUrl, { method: 'PUT', headers, body: bytes, signal: timeout(UPLOAD_TIMEOUT_MS) });
     if (!put.ok) {
       throw new SlantError(`Slant 3D upload PUT: HTTP ${put.status}`);
     }

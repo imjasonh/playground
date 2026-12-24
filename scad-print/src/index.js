@@ -9,4 +9,5 @@ const handle = createApp({
 
 export default { // pasta:ignore js_no_default_export — Workers take their handlers from the default export
   fetch: (request, env) => handle(request, env),
+  scheduled: (controller, env, ctx) => ctx.waitUntil(handle.scheduled(env)),
 };
