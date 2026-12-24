@@ -21,8 +21,10 @@ import { STRIPE_API, Stripe, StripeError, chargeFor, timingSafeEqual, verifyWebh
 
 const MAX_BODY_BYTES = 10 << 20;
 const MAX_LOG_CHARS = 8000;
-// R2 custom metadata holds at most 2 KB in all.
-const MAX_WARNING_CHARS = 1500;
+// R2 custom metadata holds at most 2 KB in all, counted in UTF-8 bytes.
+const MAX_WARNING_BYTES = 1500;
+const MAX_NAME_BYTES = 200;
+const utf8 = new TextEncoder();
 // Each render can take seconds of CPU and most of an isolate's memory.
 const MAX_TARGETS = 20;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
@@ -69,6 +71,20 @@ function json(body, status = 200, headers = {}) {
 
 function trimLog(log) {
   return log.length > MAX_LOG_CHARS ? `…${log.slice(-MAX_LOG_CHARS)}` : log;
+}
+
+// `text` cut to at most `max` UTF-8 bytes, on a character boundary.
+function truncateBytes(text, max) {
+  let out = '';
+  let size = 0;
+  for (const ch of text) {
+    size += utf8.encode(ch).length;
+    if (size > max) {
+      break;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 function stlName(path) {
@@ -118,17 +134,35 @@ async function readText(request) {
   return new TextDecoder().decode(await readBody(request));
 }
 
+// A JSON object body.
 async function readJson(request) {
   const text = await readText(request);
+  let body;
   try {
-    return JSON.parse(text);
+    body = JSON.parse(text);
   } catch {
     throw new HttpError(400, 'body must be JSON');
   }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new HttpError(400, 'body must be a JSON object');
+  }
+  return body;
 }
 
-// A project from any of the request shapes /api/render accepts.
+// A project from any of the request shapes /api/render accepts. The
+// project code throws plain Errors for input it rejects, which become 400s.
 async function projectFromRequest(request, env, fetchFn) {
+  try {
+    return await readProject(request, env, fetchFn);
+  } catch (err) {
+    if (err instanceof HttpError || !(err instanceof Error) || err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError) {
+      throw err;
+    }
+    throw new HttpError(400, err.message);
+  }
+}
+
+async function readProject(request, env, fetchFn) {
   const type = (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
   const url = new URL(request.url);
 
@@ -146,8 +180,8 @@ async function projectFromRequest(request, env, fetchFn) {
       const parsed = parseGitHubInput(String(body.github));
       const project = await fetchGitHubProject({
         ...parsed,
-        ref: body.ref ?? parsed.ref,
-        path: body.path ?? parsed.path,
+        ref: body.ref == null ? parsed.ref : String(body.ref),
+        path: body.path == null ? parsed.path : String(body.path),
         token: env.GITHUB_TOKEN ?? '',
         fetchFn,
       });
@@ -174,6 +208,19 @@ async function projectFromRequest(request, env, fetchFn) {
   return { files, targets: Object.keys(files) };
 }
 
+// The rate-limit key for a client address. An IPv6 client usually holds a
+// whole /64, so the key is that prefix.
+export function addressKey(ip) {
+  if (!ip.includes(':')) {
+    return ip;
+  }
+  const [head, tail = ''] = ip.split('::');
+  const left = head ? head.split(':') : [];
+  const right = ip.includes('::') && tail ? tail.split(':') : [];
+  const groups = ip.includes('::') ? [...left, ...Array.from({ length: 8 - left.length - right.length }, () => '0'), ...right] : left;
+  return `${groups.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`;
+}
+
 export function createApp({ render, openscadVersion, fetchFn = (...args) => fetch(...args), slantOptions = {} }) {
   async function renderTarget(env, files, main) {
     const project = subsetFor(files, main);
@@ -194,14 +241,14 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     let kept = '';
     for (const line of warnings) {
       const next = kept ? `${kept}\n${line}` : line;
-      if (next.length > MAX_WARNING_CHARS) {
+      if (utf8.encode(next).length > MAX_WARNING_BYTES) {
         break;
       }
       kept = next;
     }
     await env.STL.put(key, result.stl, {
       httpMetadata: { contentType: 'model/stl' },
-      customMetadata: { name: base.name, openscad: openscadVersion, renderMs: String(result.ms), warnings: kept },
+      customMetadata: { name: truncateBytes(base.name, MAX_NAME_BYTES), openscad: openscadVersion, renderMs: String(result.ms), warnings: kept },
     });
     return { ...base, status: 'ok', cached: false, size: result.stl.length, log: trimLog(result.log), warnings, ms: result.ms };
   }
@@ -282,6 +329,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
 
   // The Slant file for an STL, uploading it the first time. Slant allows 100
   // uploads a day per platform, so the file id is remembered in R2.
+  // `uploaded` says whether this call uploaded it.
   async function slantFileId(env, slant, digest, name, { fresh = false } = {}) {
     if (!DIGEST_RE.test(digest ?? '')) {
       throw new HttpError(400, 'digest must be a sha256 hex string');
@@ -292,19 +340,19 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     if (rec) {
       const saved = await rec.json();
       if (saved.platformId === platformId) {
-        return saved.fileId;
+        return { fileId: saved.fileId, uploaded: false };
       }
     }
     const obj = await env.STL.get(`stl/${digest}.stl`);
     if (!obj) {
       throw new HttpError(404, 'no STL with that digest; render it first');
     }
-    const safe = String(name || 'model.stl').replace(/[^\w.-]/g, '_').replace(/\.stl$/i, '');
+    const safe = String(name || 'model.stl').replace(/[^\w.-]/g, '_').replace(/\.stl$/i, '').slice(0, 80);
     const file = await slant.uploadStl({ name: `${safe}-${digest.slice(0, 12)}.stl`, bytes: await obj.arrayBuffer() });
     await env.STL.put(recKey, JSON.stringify({ fileId: file.publicFileServiceId, platformId, name: safe, uploadedAt: new Date().toISOString() }), {
       httpMetadata: { contentType: 'application/json' },
     });
-    return file.publicFileServiceId;
+    return { fileId: file.publicFileServiceId, uploaded: true };
   }
 
   function checkQuantity(q) {
@@ -316,15 +364,29 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
   }
 
   // Runs `use` with the Slant file for an STL. A remembered file that Slant
-  // no longer has is uploaded again, once.
+  // no longer has is uploaded again, once. Other 404s, such as for an
+  // unknown filament, don't spend an upload.
   async function withSlantFile(env, slant, digest, name, use) {
+    const { fileId, uploaded } = await slantFileId(env, slant, digest, name);
     try {
-      return await use(await slantFileId(env, slant, digest, name));
+      return await use(fileId);
     } catch (err) {
-      if (!(err instanceof SlantError && err.status === 404)) {
+      if (uploaded || !(err instanceof SlantError && err.status === 404) || (await slantHasFile(slant, fileId))) {
         throw err;
       }
-      return use(await slantFileId(env, slant, digest, name, { fresh: true }));
+      return use((await slantFileId(env, slant, digest, name, { fresh: true })).fileId);
+    }
+  }
+
+  async function slantHasFile(slant, fileId) {
+    try {
+      await slant.getFile(fileId);
+      return true;
+    } catch (err) {
+      if (err instanceof SlantError && err.status === 404) {
+        return false;
+      }
+      throw err;
     }
   }
 
@@ -377,6 +439,9 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       throw new HttpError(400, 'an order needs 1 to 25 items');
     }
     const wanted = body.items.map((item) => {
+      if (typeof item !== 'object' || item === null) {
+        throw new HttpError(400, 'each item must be an object');
+      }
       if (!item.filamentId) {
         throw new HttpError(400, `pick a filament for ${item.name ?? item.digest}`);
       }
@@ -590,8 +655,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
       current = await slant.getOrder(record.id);
     } catch (err) {
       if (err instanceof SlantError && err.status === 404) {
-        const firstTry = record.claimedAt === record.firstClaimedAt;
-        if (firstTry || Date.now() - Date.parse(record.firstClaimedAt) > GONE_GRACE_MS) {
+        if (record.claims === 1 || Date.now() - Date.parse(record.firstClaimedAt) > GONE_GRACE_MS) {
           return { refund: 'Slant 3D no longer has the order' };
         }
       }
@@ -742,7 +806,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     }
 
     const now = new Date().toISOString();
-    record = { ...record, status: 'placing', claimedAt: now, firstClaimedAt: record.firstClaimedAt ?? now };
+    record = { ...record, status: 'placing', claimedAt: now, firstClaimedAt: record.firstClaimedAt ?? now, claims: (record.claims ?? 0) + 1 };
     etag = await saveOrder(env, record, etag);
     if (!etag) {
       return json({ error: 'order changed; retry later' }, 503);
@@ -803,7 +867,7 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
     if (!env[binding]) {
       return;
     }
-    const key = request.headers.get('cf-connecting-ip') ?? 'unknown';
+    const key = addressKey(request.headers.get('cf-connecting-ip') ?? 'unknown');
     const { success } = await env[binding].limit({ key });
     if (!success) {
       throw new HttpError(429, `too many ${what} from your address; wait a minute`);
@@ -932,12 +996,9 @@ export function createApp({ render, openscadVersion, fetchFn = (...args) => fetc
         const upstream = !(err instanceof HttpError) && err.status === 502;
         return json({ error: upstream ? `${err instanceof SlantError ? 'Slant 3D' : 'Stripe'} isn't answering; try again` : err.message }, err.status);
       }
-      // Input the shared project code rejects is a plain Error; anything
-      // else is a bug here, whose message means nothing to the caller.
-      if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError || !(err instanceof Error)) {
-        return json({ error: 'internal error' }, 500);
-      }
-      return json({ error: err.message }, 400);
+      // Anything else, such as an R2 failure, is no fault of the caller's,
+      // and its message is internal.
+      return json({ error: 'internal error' }, 500);
     }
   }
   handle.scheduled = sweep;

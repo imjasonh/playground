@@ -78,6 +78,9 @@ export function createFakeSlant({ uploadOrigin = 'https://s3.example', analysisP
       if (!file) {
         return Response.json({ success: false, message: 'no such file' }, { status: 404 });
       }
+      if (fileRoute[2] && method === 'POST' && json.options.filamentId === 'fil-missing') {
+        return Response.json({ success: false, message: 'no such filament' }, { status: 404 });
+      }
       if (fileRoute[2] && method === 'POST') {
         const quantity = json.options.quantity;
         return ok({ total: 4.5 * quantity, pricePerUnit: 4.5, quantity });

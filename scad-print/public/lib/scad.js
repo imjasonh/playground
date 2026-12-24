@@ -7,6 +7,8 @@
 
 export const MAX_FILES = 500;
 export const MAX_FILE_BYTES = 1 << 20;
+// All of a project's files together, however they arrived.
+export const MAX_PROJECT_BYTES = 16 << 20;
 
 const textEncoder = new TextEncoder();
 
@@ -210,6 +212,7 @@ export function validateProject(files) {
     throw new Error(`too many files (${entries.length} > ${MAX_FILES})`);
   }
   const clean = {};
+  let total = 0;
   for (const [rawPath, src] of entries) {
     const path = normalizePath(rawPath);
     if (!path || !isScadPath(path)) {
@@ -223,8 +226,13 @@ export function validateProject(files) {
     if (/\p{Surrogate}/u.test(src.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''))) {
       throw new Error(`${path}: not valid Unicode text`);
     }
-    if (textEncoder.encode(src).length > MAX_FILE_BYTES) {
+    const size = textEncoder.encode(src).length;
+    if (size > MAX_FILE_BYTES) {
       throw new Error(`${path}: larger than ${MAX_FILE_BYTES} bytes`);
+    }
+    total += size;
+    if (total > MAX_PROJECT_BYTES) {
+      throw new Error(`the project's files add up to more than ${MAX_PROJECT_BYTES} bytes`);
     }
     clean[path] = src;
   }

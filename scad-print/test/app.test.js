@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 
-import { createApp } from '../src/app.js';
+import { addressKey, createApp } from '../src/app.js';
 import { signWebhook } from '../src/stripe.js';
 import { createFakeSlant } from './fake-slant.js';
 import { FAKE_WEBHOOK_SECRET, createFakeStripe } from './fake-stripe.js';
@@ -210,6 +210,16 @@ test('an STL that Slant 3D no longer has is uploaded again', async () => {
   const draft = await post('/api/slant/orders', { customer: CUSTOMER, items: [{ ...body, quantity: 1 }] });
   assert.equal(draft.status, 201, await draft.clone().text());
   assert.equal(slant.calls.filter((c) => c.url.endsWith('/files/direct-upload')).length, 3);
+});
+
+test('a 404 that isn\'t about the file spends no upload', async () => {
+  const { call, post, slant } = setup({ secrets: { SLANT_API_KEY: 'sl-test' } });
+  const src = 'cube(8);';
+  await call('/api/stl', { method: 'POST', body: src });
+  const body = { digest: sha256(src), name: 'eight.stl', filamentId: 'fil-black' };
+  assert.equal((await post('/api/slant/estimate', body)).status, 200);
+  assert.equal((await post('/api/slant/estimate', { ...body, filamentId: 'fil-missing' })).status, 404);
+  assert.equal(slant.calls.filter((c) => c.url.endsWith('/files/direct-upload')).length, 1);
 });
 
 test('a quote drafts a Slant 3D order and prices it with Stripe fees', async () => {
@@ -789,4 +799,42 @@ test('names become safe file names, and ./ in a target is the same file', async 
   const render = await call('/api/render', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ files: { './a.scad': 'cube(1);' }, main: './a.scad' }) });
   assert.equal(render.status, 200, await render.clone().text());
   assert.equal((await render.json()).results[0].path, 'a.scad');
+});
+
+test('rate limits key IPv6 clients by their /64', () => {
+  assert.equal(addressKey('203.0.113.7'), '203.0.113.7');
+  assert.equal(addressKey('2001:DB8:0001:2:3:4:5:6'), '2001:db8:1:2::/64');
+  assert.equal(addressKey('2001:db8::1'), '2001:db8:0:0::/64');
+  assert.equal(addressKey('2001:db8:1:2::'), '2001:db8:1:2::/64');
+});
+
+test('zips together can\'t pass the project size limit', async () => {
+  const { call } = setup();
+  const big = 'x'.repeat(900 << 10);
+  const zip = makeZip(Array.from({ length: 10 }, (_, i) => ({ path: `m${i}.scad`, text: big })));
+  const form = new FormData();
+  for (let i = 0; i < 2; i++) {
+    form.append('file', new File([zip], `p${i}.zip`));
+  }
+  const resp = await call('/api/render', { method: 'POST', body: form });
+  assert.equal(resp.status, 400);
+  assert.match((await resp.json()).error, /add up to more than/);
+});
+
+test('malformed bodies are 400s, and internal errors don\'t leak', async () => {
+  const t = setup({ secrets: PAYMENTS });
+  for (const body of ['null', '[1]', '"x"']) {
+    const resp = await t.call('/api/render', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    assert.equal(resp.status, 400, body);
+  }
+  const src = 'cube(7);';
+  await t.call('/api/stl', { method: 'POST', body: src });
+  const draft = await t.post('/api/slant/orders', { customer: CUSTOMER, items: [null] });
+  assert.equal(draft.status, 400);
+  t.env.STL.head = async () => {
+    throw new Error('R2 internal detail');
+  };
+  const resp = await t.call('/api/stl', { method: 'POST', body: src });
+  assert.equal(resp.status, 500);
+  assert.equal((await resp.json()).error, 'internal error');
 });

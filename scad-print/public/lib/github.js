@@ -5,7 +5,7 @@
 // raw.githubusercontent.com, which isn't rate limited the same way and
 // allows CORS, so the browser can call this directly.
 
-import { MAX_FILES, MAX_FILE_BYTES, candidatePaths, findReferences, isScadPath, normalizePath, pickTargets } from './scad.js';
+import { MAX_FILES, MAX_FILE_BYTES, MAX_PROJECT_BYTES, candidatePaths, findReferences, isScadPath, normalizePath, pickTargets } from './scad.js';
 
 // decodeURIComponent throws on a stray "%", such as in a typed path.
 function decodeSegment(segment) {
@@ -94,6 +94,7 @@ export async function fetchGitHubProject({ owner, repo, ref = '', path = '', tok
   }
 
   const files = {};
+  let bytes = 0;
   let pending = [...blobs.keys()].filter(inScope);
   if (pending.length === 0) {
     throw new Error(`no .scad files under "${scope || '/'}" in ${owner}/${repo}@${treeRef}`);
@@ -106,11 +107,15 @@ export async function fetchGitHubProject({ owner, repo, ref = '', path = '', tok
       if (blobs.get(p) > MAX_FILE_BYTES) {
         throw new Error(`${p}: larger than ${MAX_FILE_BYTES} bytes`);
       }
+      bytes += blobs.get(p) ?? 0;
+    }
+    if (bytes > MAX_PROJECT_BYTES) {
+      throw new Error(`the project's files add up to more than ${MAX_PROJECT_BYTES} bytes; narrow the path`);
     }
     const texts = await mapLimit(pending, 8, async (p) => {
       const resp = await fetchFn(`https://raw.githubusercontent.com/${owner}/${repo}/${encodePath(treeRef)}/${encodePath(p)}`);
       if (!resp.ok) {
-        throw new Error(`GitHub raw ${p}: HTTP ${resp.status}`);
+        throw new Error(`GitHub couldn't serve a file from ${owner}/${repo}: HTTP ${resp.status}`);
       }
       return resp.text();
     });

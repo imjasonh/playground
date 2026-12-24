@@ -163,7 +163,5 @@ export function summarizeOrder(order) {
     printingCost: printing,
     deliveryCost: delivery,
     total: Math.round((printing + delivery) * 100) / 100,
-    arriveBy: order?.arriveByDate ?? null,
-    tracking: order?.fulfillment ?? null,
   };
 }
