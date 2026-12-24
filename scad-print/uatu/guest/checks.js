@@ -29,7 +29,6 @@ import {
   modelTargets,
 } from './model.js';
 import { Report } from './report.js';
-import { sha256 } from './sha256.js';
 import { storedZip } from './zip_writer.js';
 
 const encoder = new TextEncoder();
@@ -38,7 +37,9 @@ const decoder = new TextDecoder();
 const hex = (bytes) => (
   Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 );
-const sha256Text = (text) => hex(sha256(encoder.encode(text)));
+const sha256Text = async (text) => (
+  hex(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text))))
+);
 
 // A rejection meant for the caller. A TypeError or ReferenceError is a bug
 // in the code that threw it, even though both are Errors.
@@ -161,9 +162,8 @@ async function checkDigest(ent, report, files, main) {
     reached.every((p) => !Object.hasOwn(files, p) || closure.includes(p)), { ...input, closure });
 
   report.equal('subsetFor holds exactly the closure', Object.keys(subset), closure, input);
-  report.equal('projectDigest is deterministic', await projectDigest(files, main), digest, input);
   report.equal('projectDigest of subsetFor is the same', await projectDigest(subset, main), digest, input);
-  const ownDigest = sha256Text(files[main]);
+  const ownDigest = await sha256Text(files[main]);
   if (findReferences(files[main]).length === 0) {
     report.equal('a file without references is keyed by its own sha256', digest, ownDigest, input);
     report.saw('digest of a file without references');

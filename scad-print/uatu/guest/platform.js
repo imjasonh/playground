@@ -10,7 +10,7 @@ async function digest(algorithm, bytes) {
   if (algorithm !== 'SHA-256') {
     throw new Error(`the guest has no ${algorithm}`);
   }
-  const key = bytes.join();
+  const key = String.fromCharCode(...bytes);
   if (!digests.has(key)) {
     digests.set(key, sha256(bytes).buffer);
   }
