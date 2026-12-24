@@ -8,6 +8,10 @@
 // smallest value: [Intn] toward 0, [IntRange] toward lo, [Bool] and
 // [Chance] toward false, and [Pick] toward the first item.
 //
+// Don't loop until a draw passes a filter. A shrunk run's draws go to zero,
+// and a replay whose choices have run out draws zero every time, so such a
+// loop may never end. Use [PickWhere] or a bounded [Find].
+//
 // Without uatu, draws come from a pseudo-random generator seeded from the
 // UATU_SEED environment variable, or from a random seed that the package
 // logs, so plain go test runs each test once with random values.
@@ -77,6 +81,43 @@ func Pick[T any](items []T) T {
 		panic("uatu.Pick: no items")
 	}
 	return items[Intn(len(items))]
+}
+
+// PickWhere draws one of the items for which pred returns true, with one
+// draw. It returns false without drawing when none does. It shrinks toward
+// the first matching item.
+//
+// Use it instead of drawing until an item passes a filter. uatu shrinks a
+// run by lowering its draws toward zero, so a loop that retries until a
+// draw passes can draw the same failing value forever while shrinking.
+func PickWhere[T any](items []T, pred func(T) bool) (T, bool) {
+	var matching []T
+	for _, item := range items {
+		if pred(item) {
+			matching = append(matching, item)
+		}
+	}
+	if len(matching) == 0 {
+		var zero T
+		return zero, false
+	}
+	return matching[Intn(len(matching))], true
+}
+
+// Find calls draw up to tries times and returns the first value for which
+// pred returns true. It returns false when none does.
+//
+// Prefer drawing a value that can't fail the filter, or [PickWhere]. When
+// only a filter will do, Find bounds the retries: while uatu shrinks a run,
+// draw may keep returning the same value, and an unbounded loop never ends.
+func Find[T any](tries int, draw func() T, pred func(T) bool) (T, bool) {
+	for range tries {
+		if v := draw(); pred(v) {
+			return v, true
+		}
+	}
+	var zero T
+	return zero, false
 }
 
 // Bytes draws n bytes, one choice each. It panics if n < 0.

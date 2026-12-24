@@ -23,7 +23,8 @@ pub struct R2FaultConfig {
     pub permanent_permille: u32,
     /// Probability (per 1000) that a mutating write (`put`, `put_conditional`,
     /// `upload_complete`) COMMITS to R2 and then returns a transient `10001`
-    /// error (dropped reply / unknown outcome).
+    /// error (dropped reply / unknown outcome). Compare `abandoned_permille`,
+    /// where the request lands after the error, or never.
     pub unknown_outcome_permille: u32,
     /// Probability (per 1000) when healthy of entering a correlated R2 brownout
     /// (consecutive transient `10001` failures that can exhaust retry budgets).
@@ -38,6 +39,18 @@ pub struct R2FaultConfig {
     /// exercise stale list visibility handling.
     #[serde(default)]
     pub stale_list_permille: u32,
+    /// Probability (per 1000) that a mutating call (`put`, `put_conditional`,
+    /// `delete`, `upload_complete`) times out on the client and leaves its
+    /// request in flight. The call returns an error now, and the request is
+    /// parked: it may land on a later call, or never. See
+    /// [`SimR2::land_parked`].
+    #[serde(default)]
+    pub abandoned_permille: u32,
+    /// Probability (per 1000) that a mutating call's first attempt is
+    /// abandoned and a retry commits and returns success. The first attempt
+    /// is parked and may land later, for example after a delete of the key.
+    #[serde(default)]
+    pub abandoned_retry_permille: u32,
 }
 
 impl Default for R2FaultConfig {
@@ -50,6 +63,8 @@ impl Default for R2FaultConfig {
             brownout_len_range: (4, 10),
             corrupt_bitflip_permille: 0,
             stale_list_permille: 0,
+            abandoned_permille: 0,
+            abandoned_retry_permille: 0,
         }
     }
 }
@@ -64,9 +79,21 @@ impl R2FaultConfig {
             brownout_len_range: (0, 0),
             corrupt_bitflip_permille: 0,
             stale_list_permille: 0,
+            abandoned_permille: 0,
+            abandoned_retry_permille: 0,
         }
     }
+
+    fn abandons_requests(&self) -> bool {
+        self.abandoned_permille > 0 || self.abandoned_retry_permille > 0
+    }
 }
+
+/// Chance (per 1000), on each R2 call, that a parked request lands.
+const PARKED_LAND_PERMILLE: u32 = 200;
+/// Chance (per 1000), on each R2 call, that a parked request is dropped and
+/// never lands.
+const PARKED_DROP_PERMILLE: u32 = 50;
 
 /// Conditional write precondition for [`SimR2::put_conditional`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +126,7 @@ pub enum PutCasOutcome {
 
 /// Counters for simulated R2 operations and injected faults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct R2Stats {
     pub puts: u64,
     pub gets: u64,
@@ -113,12 +141,47 @@ pub struct R2Stats {
     pub brownouts_started: u64,
     pub brownout_faults: u64,
     pub bitflips_injected: u64,
+    /// Requests parked by `abandoned_permille` or `abandoned_retry_permille`.
+    pub abandoned_parked: u64,
+    /// Parked requests that landed and changed the bucket.
+    pub abandoned_landed: u64,
+    /// Parked requests whose precondition failed when they landed.
+    pub abandoned_precondition_failed: u64,
+    /// Parked requests dropped without landing.
+    pub abandoned_dropped: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct PendingUpload {
     pub key: String,
     pub buf: Vec<u8>,
+}
+
+/// The mutation a parked request applies when it lands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParkedOp {
+    /// A `put`, `put_conditional`, or `upload_complete`. The precondition is
+    /// checked against the bucket when the request lands.
+    Put {
+        data: Vec<u8>,
+        precondition: PutPrecondition,
+    },
+    Delete,
+    /// An `upload_complete`. It lands only while the upload still exists: a
+    /// multipart upload completes once, so a late duplicate changes nothing.
+    Complete {
+        upload_id: u64,
+    },
+}
+
+/// A request the client gave up on that R2 may still apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedMutation {
+    pub key: String,
+    pub op: ParkedOp,
+    /// The time the request was sent. A landed write's `last_modified_ms` is
+    /// never earlier than this.
+    pub sent_ms: i64,
 }
 
 /// Deterministic in-memory simulation of Cloudflare R2 (object store +
@@ -132,10 +195,139 @@ pub struct SimR2 {
     pub uploads: BTreeMap<u64, PendingUpload>,
     pub next_upload_id: u64,
     pub brownout_remaining: u32,
+    /// Abandoned requests that have not landed yet, oldest first.
+    pub parked: Vec<ParkedMutation>,
+    /// The latest time any call has passed in. A request that lands during a
+    /// call that passes no time lands at this time.
+    pub clock_ms: i64,
     pub stats: R2Stats,
 }
 
+const ABANDONED_ERR: &str = "R2 request timed out; the server may still apply it";
+
+fn precondition_matches(precondition: &PutPrecondition, current_etag: Option<&str>) -> bool {
+    match precondition {
+        PutPrecondition::Unconditional => true,
+        PutPrecondition::IfNoneMatchStar => current_etag.is_none(),
+        PutPrecondition::IfMatch(expected) => current_etag == Some(expected.as_str()),
+    }
+}
+
 impl SimR2 {
+    /// Gives each parked request a chance to land or to be dropped for good,
+    /// oldest first. Every R2 call does this before it runs. A harness can
+    /// also call it from its own scheduler so requests land between calls.
+    ///
+    /// When `faults` abandons no requests, every parked request settles as
+    /// in [`SimR2::settle_parked`], so a harness that turns faults off for a
+    /// quiet phase sees the bucket stop changing.
+    pub fn land_parked(&mut self, now_ms: i64, faults: &R2FaultConfig, choices: &mut Choices) {
+        let now_ms = self.advance_clock(now_ms);
+        if self.parked.is_empty() {
+            return;
+        }
+        if !faults.abandons_requests() {
+            self.settle_parked(now_ms, choices);
+            return;
+        }
+        for p in std::mem::take(&mut self.parked) {
+            if choices.chance(PARKED_LAND_PERMILLE, 1000) {
+                self.apply_parked(p, now_ms);
+            } else if choices.chance(PARKED_DROP_PERMILLE, 1000) {
+                self.stats.abandoned_dropped += 1;
+            } else {
+                self.parked.push(p);
+            }
+        }
+    }
+
+    /// Resolves every parked request now, oldest first: each one lands or is
+    /// dropped, by one draw each. A draw of 0 drops it.
+    pub fn settle_parked(&mut self, now_ms: i64, choices: &mut Choices) {
+        let now_ms = self.advance_clock(now_ms);
+        for p in std::mem::take(&mut self.parked) {
+            if choices.chance(1, 2) {
+                self.apply_parked(p, now_ms);
+            } else {
+                self.stats.abandoned_dropped += 1;
+            }
+        }
+    }
+
+    fn advance_clock(&mut self, now_ms: i64) -> i64 {
+        self.clock_ms = self.clock_ms.max(now_ms);
+        self.clock_ms
+    }
+
+    fn apply_parked(&mut self, p: ParkedMutation, now_ms: i64) {
+        match p.op {
+            ParkedOp::Delete => {
+                if self.objects.contains_key(&p.key) {
+                    self.remove_object(&p.key);
+                    self.stats.abandoned_landed += 1;
+                }
+            }
+            ParkedOp::Complete { upload_id } => {
+                if let Some(u) = self.uploads.remove(&upload_id) {
+                    self.stats.uploads_completed += 1;
+                    self.record_write(&u.key, u.buf, now_ms.max(p.sent_ms));
+                    self.stats.abandoned_landed += 1;
+                }
+            }
+            ParkedOp::Put { data, precondition } => {
+                let current_etag = self.current_etag(&p.key);
+                if precondition_matches(&precondition, current_etag.as_deref()) {
+                    self.record_write(&p.key, data, now_ms.max(p.sent_ms));
+                    self.stats.abandoned_landed += 1;
+                } else {
+                    self.stats.abandoned_precondition_failed += 1;
+                }
+            }
+        }
+    }
+
+    /// Parks the request when the client abandons it. Returns `Err` when the
+    /// caller sees the timeout, and `Ok` when a retry goes on to run the call.
+    fn maybe_abandon(
+        &mut self,
+        key: &str,
+        op: impl FnOnce() -> ParkedOp,
+        now_ms: i64,
+        faults: &R2FaultConfig,
+        choices: &mut Choices,
+    ) -> Result<(), String> {
+        let retried = if choices.chance(faults.abandoned_permille, 1000) {
+            false
+        } else if choices.chance(faults.abandoned_retry_permille, 1000) {
+            true
+        } else {
+            return Ok(());
+        };
+        self.parked.push(ParkedMutation {
+            key: key.to_string(),
+            op: op(),
+            sent_ms: now_ms,
+        });
+        self.stats.abandoned_parked += 1;
+        if retried {
+            Ok(())
+        } else {
+            Err(ABANDONED_ERR.into())
+        }
+    }
+
+    fn current_etag(&self, key: &str) -> Option<String> {
+        self.objects
+            .get(key)
+            .map(|bytes| self.meta_for(key, bytes).etag)
+    }
+
+    fn remove_object(&mut self, key: &str) {
+        self.objects.remove(key);
+        self.etags.remove(key);
+        self.modified_at_ms.remove(key);
+    }
+
     fn alloc_etag(&mut self) -> String {
         self.next_etag_seq += 1;
         format!("etag-{}", self.next_etag_seq)
@@ -190,9 +382,11 @@ impl SimR2 {
 
     fn maybe_pre_fault(
         &mut self,
+        now_ms: i64,
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<(), String> {
+        self.land_parked(now_ms, faults, choices);
         // A config without brownouts also ends the one in progress, so a
         // harness that turns faults off sees R2 recover on the next call.
         if faults.brownout_start_permille == 0 {
@@ -245,7 +439,12 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<(), String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
+        let op = || ParkedOp::Put {
+            data: data.clone(),
+            precondition: PutPrecondition::Unconditional,
+        };
+        self.maybe_abandon(key, op, 0, faults, choices)?;
         self.stats.puts += 1;
         self.record_write(key, data, 0);
         if choices.chance(faults.unknown_outcome_permille, 1000) {
@@ -264,19 +463,14 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<PutCasOutcome, String> {
-        self.maybe_pre_fault(faults, choices)?;
-        let current_etag = self
-            .objects
-            .get(key)
-            .map(|bytes| self.meta_for(key, bytes).etag);
-        let matches = match precondition {
-            PutPrecondition::Unconditional => true,
-            PutPrecondition::IfNoneMatchStar => current_etag.is_none(),
-            PutPrecondition::IfMatch(expected) => {
-                current_etag.as_deref() == Some(expected.as_str())
-            }
+        self.maybe_pre_fault(now_ms, faults, choices)?;
+        let op = || ParkedOp::Put {
+            data: data.clone(),
+            precondition: precondition.clone(),
         };
-        if !matches {
+        self.maybe_abandon(key, op, now_ms, faults, choices)?;
+        let current_etag = self.current_etag(key);
+        if !precondition_matches(precondition, current_etag.as_deref()) {
             self.stats.cas_conflicts += 1;
             return Ok(PutCasOutcome::PreconditionFailed { current_etag });
         }
@@ -295,7 +489,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         self.stats.gets += 1;
         Ok(self
             .objects
@@ -310,7 +504,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<Option<(Vec<u8>, R2ObjectMeta)>, String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         self.stats.gets += 1;
         let Some(raw) = self.objects.get(key).cloned() else {
             return Ok(None);
@@ -326,7 +520,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<Option<R2ObjectMeta>, String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         Ok(self.objects.get(key).map(|bytes| self.meta_for(key, bytes)))
     }
 
@@ -338,7 +532,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         self.stats.gets += 1;
         let Some(bytes) = self.objects.get(key) else {
             return Ok(None);
@@ -355,7 +549,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<Vec<R2ObjectMeta>, String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         self.stats.lists += 1;
         let mut items: Vec<R2ObjectMeta> = self
             .objects
@@ -378,7 +572,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<Option<u64>, String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         Ok(self.objects.get(key).map(|b| b.len() as u64))
     }
 
@@ -388,11 +582,10 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<(), String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
+        self.maybe_abandon(key, || ParkedOp::Delete, 0, faults, choices)?;
         self.stats.deletes += 1;
-        self.objects.remove(key);
-        self.etags.remove(key);
-        self.modified_at_ms.remove(key);
+        self.remove_object(key);
         Ok(())
     }
 
@@ -402,7 +595,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<u64, String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         self.stats.uploads_started += 1;
         self.next_upload_id += 1;
         let id = self.next_upload_id;
@@ -423,7 +616,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<(), String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         if let Some(u) = self.uploads.get_mut(&upload_id) {
             u.buf.extend_from_slice(chunk);
             Ok(())
@@ -438,11 +631,18 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<u64, String> {
-        self.maybe_pre_fault(faults, choices)?;
-        if let Some(u) = self.uploads.remove(&upload_id) {
+        self.maybe_pre_fault(0, faults, choices)?;
+        if let Some(key) = self.uploads.get(&upload_id).map(|u| u.key.clone()) {
+            let op = || ParkedOp::Complete { upload_id };
+            self.maybe_abandon(&key, op, 0, faults, choices)?;
+            let u = self
+                .uploads
+                .remove(&upload_id)
+                .expect("upload checked above");
             self.stats.uploads_completed += 1;
             let len = u.buf.len() as u64;
-            self.record_write(&u.key, u.buf, 0);
+            let now_ms = self.clock_ms;
+            self.record_write(&u.key, u.buf, now_ms);
             if choices.chance(faults.unknown_outcome_permille, 1000) {
                 self.stats.transient_injected += 1;
                 return Err(
@@ -462,7 +662,7 @@ impl SimR2 {
         faults: &R2FaultConfig,
         choices: &mut Choices,
     ) -> Result<(), String> {
-        self.maybe_pre_fault(faults, choices)?;
+        self.maybe_pre_fault(0, faults, choices)?;
         self.stats.uploads_aborted += 1;
         self.uploads.remove(&upload_id);
         Ok(())
@@ -815,6 +1015,369 @@ mod tests {
             Some(b"v2".to_vec())
         );
         assert_eq!(r2.stats.bitflips_injected, 1);
+    }
+
+    /// Choices that answer yes to every `chance` below certainty.
+    fn yes() -> Choices {
+        Choices::replay(vec![999; 16])
+    }
+
+    /// Choices that answer no to every `chance` below certainty.
+    fn no() -> Choices {
+        Choices::replay(Vec::new())
+    }
+
+    fn committed(outcome: PutCasOutcome) -> R2ObjectMeta {
+        match outcome {
+            PutCasOutcome::Committed(m) => m,
+            other => panic!("expected Committed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r2_abandoned_put_lands_after_delete() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+
+        let err = r2
+            .put("k", b"v1".to_vec(), &faults, &mut yes())
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert_eq!(r2.objects.get("k"), None);
+        assert_eq!(r2.parked.len(), 1);
+
+        // The client gives up on the put and deletes the key.
+        r2.delete("k", &faults, &mut no()).unwrap();
+        assert_eq!(r2.parked.len(), 1);
+
+        // The abandoned put lands at the start of the next call.
+        assert_eq!(
+            r2.get("k", &faults, &mut yes()).unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert!(r2.parked.is_empty());
+        assert_eq!(r2.stats.abandoned_parked, 1);
+        assert_eq!(r2.stats.abandoned_landed, 1);
+    }
+
+    #[test]
+    fn r2_abandoned_delete_and_upload_complete_land_late() {
+        let mut r2 = SimR2::default();
+        let none = R2FaultConfig::none();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+
+        r2.put("k", b"v1".to_vec(), &none, &mut no()).unwrap();
+        r2.delete("k", &faults, &mut yes()).unwrap_err();
+        r2.put("k", b"v2".to_vec(), &faults, &mut no()).unwrap();
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(r2.objects.get("k"), None);
+
+        let id = r2.upload_start("pack", &none, &mut no()).unwrap();
+        r2.upload_write(id, b"PACK", &none, &mut no()).unwrap();
+        r2.upload_complete(id, &faults, &mut yes()).unwrap_err();
+        assert_eq!(r2.objects.get("pack"), None);
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(
+            r2.objects.get("pack").map(Vec::as_slice),
+            Some(b"PACK".as_slice())
+        );
+    }
+
+    #[test]
+    fn r2_abandoned_upload_complete_can_be_retried_and_lands_once() {
+        let mut r2 = SimR2::default();
+        let none = R2FaultConfig::none();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        let id = r2.upload_start("pack", &none, &mut no()).unwrap();
+        r2.upload_write(id, b"PACK", &none, &mut no()).unwrap();
+        r2.upload_complete(id, &faults, &mut yes()).unwrap_err();
+
+        // The upload is still open, so the client can complete it again.
+        assert_eq!(r2.upload_complete(id, &faults, &mut no()).unwrap(), 4);
+        r2.delete("pack", &none, &mut no()).unwrap();
+
+        // The first request lands after the retry finished the upload.
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(r2.objects.get("pack"), None);
+        assert_eq!(r2.stats.abandoned_landed, 0);
+    }
+
+    #[test]
+    fn r2_retried_upload_complete_does_not_resurrect_a_deleted_object() {
+        let mut r2 = SimR2::default();
+        let none = R2FaultConfig::none();
+        let faults = R2FaultConfig {
+            abandoned_retry_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        let id = r2.upload_start("pack", &none, &mut no()).unwrap();
+        r2.upload_write(id, b"PACK", &none, &mut no()).unwrap();
+        r2.upload_complete(id, &faults, &mut yes()).unwrap();
+        r2.delete("pack", &none, &mut no()).unwrap();
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(r2.objects.get("pack"), None);
+    }
+
+    #[test]
+    fn r2_landed_write_is_never_dated_before_the_bucket_clock() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        let cas = |r2: &mut SimR2, now_ms, choices: &mut Choices| {
+            r2.put_conditional(
+                "k",
+                b"v".to_vec(),
+                &PutPrecondition::Unconditional,
+                now_ms,
+                &faults,
+                choices,
+            )
+        };
+        cas(&mut r2, 100, &mut yes()).unwrap_err();
+        cas(&mut r2, 5000, &mut no()).unwrap();
+        // A call that passes no time lands the parked request.
+        r2.head("k", &faults, &mut yes()).unwrap();
+        assert_eq!(
+            r2.head("k", &faults, &mut no())
+                .unwrap()
+                .unwrap()
+                .last_modified_ms,
+            5000
+        );
+    }
+
+    #[test]
+    fn r2_parked_delete_of_an_absent_key_is_not_counted_as_landed() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        r2.delete("k", &faults, &mut yes()).unwrap_err();
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(r2.stats.abandoned_landed, 0);
+    }
+
+    #[test]
+    fn r2_parked_if_none_match_is_checked_when_it_lands() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        let create = |r2: &mut SimR2, data: &[u8], choices: &mut Choices| {
+            r2.put_conditional(
+                "lock",
+                data.to_vec(),
+                &PutPrecondition::IfNoneMatchStar,
+                100,
+                &faults,
+                choices,
+            )
+        };
+
+        // The key is absent when the first create is sent.
+        create(&mut r2, b"a", &mut yes()).unwrap_err();
+        let meta = committed(create(&mut r2, b"b", &mut no()).unwrap());
+
+        r2.land_parked(200, &faults, &mut yes());
+        assert!(r2.parked.is_empty());
+        assert_eq!(
+            r2.objects.get("lock").map(Vec::as_slice),
+            Some(b"b".as_slice())
+        );
+        assert_eq!(r2.etags.get("lock"), Some(&meta.etag));
+        assert_eq!(r2.stats.abandoned_precondition_failed, 1);
+        assert_eq!(r2.stats.abandoned_landed, 0);
+    }
+
+    #[test]
+    fn r2_parked_if_match_compares_the_etag_at_landing() {
+        let mut r2 = SimR2::default();
+        let none = R2FaultConfig::none();
+        let faults = R2FaultConfig {
+            abandoned_permille: 500,
+            ..R2FaultConfig::none()
+        };
+        let put_if_match = |r2: &mut SimR2, data: &[u8], etag: &str, choices: &mut Choices| {
+            r2.put_conditional(
+                "ref",
+                data.to_vec(),
+                &PutPrecondition::IfMatch(etag.to_string()),
+                100,
+                &faults,
+                choices,
+            )
+        };
+        let e1 = committed(
+            r2.put_conditional(
+                "ref",
+                b"v1".to_vec(),
+                &PutPrecondition::Unconditional,
+                0,
+                &none,
+                &mut no(),
+            )
+            .unwrap(),
+        )
+        .etag;
+
+        // The etag matches when the request is sent, but not when it lands.
+        put_if_match(&mut r2, b"stale", &e1, &mut yes()).unwrap_err();
+        let e2 = committed(put_if_match(&mut r2, b"v2", &e1, &mut no()).unwrap()).etag;
+        r2.land_parked(200, &faults, &mut yes());
+        assert_eq!(
+            r2.objects.get("ref").map(Vec::as_slice),
+            Some(b"v2".as_slice())
+        );
+        assert_eq!(r2.stats.abandoned_precondition_failed, 1);
+
+        // A parked request whose etag still matches at landing commits then.
+        put_if_match(&mut r2, b"v3", &e2, &mut yes()).unwrap_err();
+        r2.land_parked(300, &faults, &mut yes());
+        assert_eq!(
+            r2.objects.get("ref").map(Vec::as_slice),
+            Some(b"v3".as_slice())
+        );
+        assert_ne!(r2.etags.get("ref"), Some(&e2));
+        assert_eq!(r2.modified_at_ms.get("ref"), Some(&300));
+        assert_eq!(r2.stats.abandoned_landed, 1);
+    }
+
+    #[test]
+    fn r2_abandoned_retry_acks_and_first_attempt_lands_later() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_retry_permille: 500,
+            ..R2FaultConfig::none()
+        };
+
+        r2.put("k", b"v1".to_vec(), &faults, &mut yes()).unwrap();
+        assert_eq!(
+            r2.objects.get("k").map(Vec::as_slice),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(r2.parked.len(), 1);
+
+        r2.delete("k", &faults, &mut no()).unwrap();
+        assert_eq!(r2.objects.get("k"), None);
+
+        r2.land_parked(0, &faults, &mut yes());
+        assert_eq!(
+            r2.objects.get("k").map(Vec::as_slice),
+            Some(b"v1".as_slice())
+        );
+    }
+
+    #[test]
+    fn r2_parked_requests_can_be_dropped() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 1000,
+            ..R2FaultConfig::none()
+        };
+        r2.put("k", b"v1".to_vec(), &faults, &mut no()).unwrap_err();
+        // No landing, then a drop.
+        r2.land_parked(0, &faults, &mut Choices::replay(vec![0, 999]));
+        assert!(r2.parked.is_empty());
+        assert_eq!(r2.objects.get("k"), None);
+        assert_eq!(r2.stats.abandoned_dropped, 1);
+    }
+
+    #[test]
+    fn r2_abandoned_requests_are_deterministic() {
+        let faults = R2FaultConfig {
+            abandoned_permille: 200,
+            abandoned_retry_permille: 200,
+            ..R2FaultConfig::default()
+        };
+        let run = |seed: u64| {
+            let mut r2 = SimR2::default();
+            let mut choices = Choices::from_seed(seed);
+            for i in 0..300u32 {
+                let key = format!("k{}", i % 5);
+                let _ = match i % 3 {
+                    0 => r2.put(&key, i.to_le_bytes().to_vec(), &faults, &mut choices),
+                    1 => r2.delete(&key, &faults, &mut choices),
+                    _ => r2
+                        .put_conditional(
+                            &key,
+                            i.to_le_bytes().to_vec(),
+                            &PutPrecondition::IfNoneMatchStar,
+                            i64::from(i),
+                            &faults,
+                            &mut choices,
+                        )
+                        .map(|_| ()),
+                };
+            }
+            (
+                r2.objects,
+                r2.parked,
+                format!("{:?}", r2.stats),
+                choices.record().to_vec(),
+                (r2.stats.abandoned_parked, r2.stats.abandoned_landed),
+            )
+        };
+        let a = run(5);
+        assert_eq!(a, run(5));
+        let (parked, landed) = a.4;
+        assert!(parked > 0 && landed > 0, "parked={parked} landed={landed}");
+    }
+
+    #[test]
+    fn r2_parked_requests_settle_when_faults_turn_off() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 1000,
+            ..R2FaultConfig::none()
+        };
+        let mut choices = Choices::from_seed(3);
+        for i in 0..8u8 {
+            r2.put(&format!("k{i}"), vec![i], &faults, &mut no())
+                .unwrap_err();
+        }
+        assert_eq!(r2.parked.len(), 8);
+
+        let none = R2FaultConfig::none();
+        r2.list_prefix("k", &none, &mut choices).unwrap();
+        assert!(r2.parked.is_empty());
+        assert_eq!(r2.stats.abandoned_landed + r2.stats.abandoned_dropped, 8);
+        assert_eq!(r2.objects.len() as u64, r2.stats.abandoned_landed);
+
+        // A quiet phase makes no more draws for parked requests.
+        let before = choices.len();
+        r2.get("k0", &none, &mut choices).unwrap();
+        assert_eq!(choices.len(), before);
+    }
+
+    #[test]
+    fn r2_settle_parked_resolves_everything() {
+        let mut r2 = SimR2::default();
+        let faults = R2FaultConfig {
+            abandoned_permille: 1000,
+            ..R2FaultConfig::none()
+        };
+        r2.put("a", b"1".to_vec(), &faults, &mut no()).unwrap_err();
+        r2.put("b", b"2".to_vec(), &faults, &mut no()).unwrap_err();
+        r2.settle_parked(0, &mut Choices::replay(vec![1, 0]));
+        assert!(r2.parked.is_empty());
+        assert_eq!(
+            r2.objects.get("a").map(Vec::as_slice),
+            Some(b"1".as_slice())
+        );
+        assert_eq!(r2.objects.get("b"), None);
     }
 
     #[test]

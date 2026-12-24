@@ -36,6 +36,8 @@ func TestStack(t *testing.T) {
 | `Chance(num, den)` | `true` with probability `num`/`den` | `false` |
 | `Float64()` | a float64 in [0, 1) | 0 |
 | `Pick(items)` | one of `items` | the first item |
+| `PickWhere(items, pred)` | one of the `items` that pass `pred` | the first matching item |
+| `Find(tries, draw, pred)` | the first of up to `tries` calls of `draw` that passes `pred` | what `draw` shrinks toward |
 | `Bytes(n)` | `n` bytes | zero bytes |
 | `Uint64()` | any uint64 | 0 |
 
@@ -51,6 +53,15 @@ lets the shrinker drop one step by deleting its draws. A count drawn up
 front changes every later draw when it shrinks. A narrow range shrinks in
 fewer replays than a wide one, so draw a 16-bit seed rather than a 64-bit
 one when 16 bits is enough.
+
+Don't loop on draws. A generator that draws until a value passes a
+filter works on random draws, but uatu shrinks by lowering draws toward
+zero, and a replay that runs out of choices draws zero every time, so the
+loop may never end. Draw from the values that pass instead: a range that
+can't fail the filter, `PickWhere`, or, when only a filter will do,
+`Find`, which gives up after a number of tries. uatu ends a shrink replay
+that makes 10 times the failing run's draws, at least 1000, counts it as
+passing, and says how many replays did.
 
 ## Run the tests
 
@@ -71,12 +82,17 @@ GOOS=wasip1 GOARCH=wasm go test -exec "$PWD/../uatu/target/release/uatu exec" ./
 
 The [uatu README](../README.md#go-tests) lists the environment variables
 that set the number of runs, the seed, and the fuel, and the limits on
-what a test can do under uatu. A failing run prints a `UATU_REPLAY=...`
-command that replays it.
+what a test can do under uatu. The test sees no environment variables
+with `os.Getenv` unless `UATU_GUEST_ENV` names them. A failing run prints
+a `UATU_REPLAY=...` command that replays it, and a `UATU_EXPORT=...`
+command that writes the values its draws returned to a `.choices` file,
+one per line.
 
 Plain `go test` runs each test once. The draws come from a pseudo-random
 generator seeded from `UATU_SEED`, or from a random seed that the package
-logs, and `Sometimes` does nothing.
+logs, and `Sometimes` does nothing. When `UATU_CHOICES` names a
+`.choices` file, draws return its values in order instead, across all
+tests, so run only the one test with `go test -run '^TestName$'`.
 
 ## Test
 

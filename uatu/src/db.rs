@@ -5,7 +5,9 @@
 //! saves each new finding there. `uatu exec` does the same with `UATU_DB`
 //! for the recipes that carry its program's name in `argv`. A recipe's file
 //! name is the property it failed and a hash of the recipe, so saving the
-//! same failure twice writes one file.
+//! same failure twice writes one file. A recipe that carries its `choices`
+//! replays without its seed and forks, so the hash leaves them out, and
+//! runs from different seeds that shrink to the same choices share a file.
 
 use crate::rng::{fnv, FNV_OFFSET};
 use crate::sim::ReplayRecipe;
@@ -26,7 +28,13 @@ pub fn save(dir: &Path, property: &str, recipe: &ReplayRecipe) -> Result<PathBuf
             }
         })
         .collect();
-    let file = format!("{name}-{:016x}.json", fnv(FNV_OFFSET, json.as_bytes()));
+    let mut key = recipe.clone();
+    if key.choices.is_some() {
+        key.root_seed = 0;
+        key.branch_path.clear();
+    }
+    let key = serde_json::to_string_pretty(&key).map_err(|e| e.to_string())?;
+    let file = format!("{name}-{:016x}.json", fnv(FNV_OFFSET, key.as_bytes()));
     let path = dir.join(&file);
     // `load` fails on a recipe it can't parse, so write the whole file
     // before it gets its `.json` name.

@@ -1,10 +1,25 @@
-//! Draws from a seeded pseudo-random generator outside uatu.
+//! Draws from a seeded pseudo-random generator outside uatu, or from the
+//! values in the file that `UATU_CHOICES` names.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::Mutex;
 
-static STATE: Mutex<Option<u64>> = Mutex::new(None);
+enum Source {
+    Seed(u64),
+    Choices(crate::Choices),
+}
+
+static STATE: Mutex<Option<Source>> = Mutex::new(None);
+
+fn source() -> Source {
+    let Some(path) = std::env::var_os("UATU_CHOICES").filter(|p| !p.is_empty()) else {
+        return Source::Seed(seed());
+    };
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("uatu: UATU_CHOICES={}: {e}", path.to_string_lossy()));
+    Source::Choices(crate::Choices::new(crate::parse_choices(&text)))
+}
 
 fn seed() -> u64 {
     if let Some(seed) = std::env::var("UATU_SEED").ok().and_then(|s| s.parse().ok()) {
@@ -26,7 +41,10 @@ fn next(state: &mut u64) -> u64 {
 
 pub fn draw(bound: u64) -> u64 {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.get_or_insert_with(seed);
+    let state = match guard.get_or_insert_with(source) {
+        Source::Seed(state) => state,
+        Source::Choices(choices) => return choices.draw(bound),
+    };
     let v = next(state);
     if bound == 0 {
         return v;

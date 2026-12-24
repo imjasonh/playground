@@ -24,9 +24,10 @@ use crate::choices::Choices;
 use crate::instrument::{instrument_wasm, FuncCovInfo, InstrumentedWasm};
 use crate::wasi::{self, ProcExit, WasiState};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wasmtime::{
-    Caller, Config, Engine, Global, Linker, Memory, Module, Store, Trap, TypedFunc, Val,
+    Caller, Config, Engine, FuncType, Global, Linker, Memory, Module, Store, Trap, TypedFunc, Val,
     WasmBacktraceDetails,
 };
 
@@ -90,6 +91,77 @@ pub struct GuestAssertion {
 /// Longest assertion name or detail the host keeps, in bytes.
 const MAX_ASSERT_TEXT: usize = 4096;
 
+/// Defines the `env` and `uatu` host functions, and returns their
+/// `(module, name)` pairs.
+fn define_host(
+    linker: &mut Linker<VmStoreData>,
+) -> Result<Vec<(&'static str, &'static str)>, String> {
+    let mut defined = Vec::new();
+    let err = |module: &str, name: &str, e: wasmtime::Error| format!("link {module}.{name}: {e}");
+    let (m, n) = ("env", "host_now_ms");
+    linker
+        .func_wrap(m, n, |caller: Caller<'_, VmStoreData>| caller.data().now_ms)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "cov_hit");
+    linker
+        .func_wrap(m, n, |mut caller: Caller<'_, VmStoreData>, site_id: i32| {
+            caller.data_mut().record_site(site_id as u32);
+        })
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "call");
+    linker
+        .func_wrap(m, n, uatu_call)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "read_response");
+    linker
+        .func_wrap(m, n, uatu_read_response)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "draw");
+    linker
+        .func_wrap(m, n, uatu_draw)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    let (m, n) = ("uatu", "assert");
+    linker
+        .func_wrap(m, n, uatu_assert)
+        .map_err(|e| err(m, n, e))?;
+    defined.push((m, n));
+    Ok(defined)
+}
+
+/// The `(module, name)` imports that a guest VM implements: the `env` and
+/// `uatu` host functions and the implemented part of the WASI shim. A guest
+/// VM answers other `wasi_snapshot_preview1` functions with `ENOSYS` and
+/// traps on any other import when it is called. Each maps to its function
+/// type in `engine`.
+pub fn defined_imports(
+    engine: &Engine,
+) -> Result<BTreeMap<(&'static str, &'static str), FuncType>, String> {
+    let mut linker = Linker::new(engine);
+    let mut names: BTreeSet<_> = define_host(&mut linker)?.into_iter().collect();
+    names.extend(
+        wasi::define_shim(&mut linker)?
+            .into_iter()
+            .map(|name| (wasi::MODULE, name)),
+    );
+    let mut store = Store::new(engine, VmStoreData::new(0.0, 0));
+    names
+        .into_iter()
+        .map(|(m, n)| {
+            let ty = linker
+                .get(&mut store, m, n)
+                .and_then(|e| e.into_func())
+                .ok_or_else(|| format!("{m}.{n} is not a defined function"))?
+                .ty(&store);
+            Ok(((m, n), ty))
+        })
+        .collect()
+}
+
 /// Shared, immutable deterministic Wasm engine and compiled guest module.
 #[derive(Clone)]
 pub struct DetEngine {
@@ -99,6 +171,7 @@ pub struct DetEngine {
     abi: GuestAbi,
     asyncify: bool,
     args: Arc<[Vec<u8>]>,
+    env: Arc<[Vec<u8>]>,
     pub num_cov_sites: u32,
     pub cov_funcs: Arc<Vec<FuncCovInfo>>,
 }
@@ -176,32 +249,7 @@ impl DetEngine {
         }
 
         let mut linker: Linker<VmStoreData> = Linker::new(&engine);
-        linker
-            .func_wrap("env", "host_now_ms", |caller: Caller<'_, VmStoreData>| {
-                caller.data().now_ms
-            })
-            .map_err(|e| format!("link host_now_ms: {e}"))?;
-        linker
-            .func_wrap(
-                "uatu",
-                "cov_hit",
-                |mut caller: Caller<'_, VmStoreData>, site_id: i32| {
-                    caller.data_mut().record_site(site_id as u32);
-                },
-            )
-            .map_err(|e| format!("link cov_hit: {e}"))?;
-        linker
-            .func_wrap("uatu", "call", uatu_call)
-            .map_err(|e| format!("link uatu.call: {e}"))?;
-        linker
-            .func_wrap("uatu", "read_response", uatu_read_response)
-            .map_err(|e| format!("link uatu.read_response: {e}"))?;
-        linker
-            .func_wrap("uatu", "draw", uatu_draw)
-            .map_err(|e| format!("link uatu.draw: {e}"))?;
-        linker
-            .func_wrap("uatu", "assert", uatu_assert)
-            .map_err(|e| format!("link uatu.assert: {e}"))?;
+        define_host(&mut linker)?;
         wasi::add_to_linker(&mut linker, &module)?;
         linker
             .define_unknown_imports_as_traps(&module)
@@ -214,6 +262,7 @@ impl DetEngine {
             abi,
             asyncify,
             args: Arc::new([]),
+            env: Arc::new([]),
             num_cov_sites: num_sites,
             cov_funcs: Arc::new(funcs),
         })
@@ -226,16 +275,26 @@ impl DetEngine {
     /// Sets the command-line arguments that guests see. The first is the
     /// program name; with none, guests see the name `guest` alone.
     pub fn with_args(mut self, args: &[String]) -> Self {
-        self.args = args
-            .iter()
-            .map(|a| {
-                let mut arg = a.as_bytes().to_vec();
-                arg.push(0);
-                arg
-            })
-            .collect();
+        self.args = nul_terminated(args);
         self
     }
+
+    /// Sets the environment that guests see, as `NAME=VALUE` entries.
+    pub fn with_env(mut self, env: &[String]) -> Self {
+        self.env = nul_terminated(env);
+        self
+    }
+}
+
+fn nul_terminated(strings: &[String]) -> Arc<[Vec<u8>]> {
+    strings
+        .iter()
+        .map(|s| {
+            let mut b = s.as_bytes().to_vec();
+            b.push(0);
+            b
+        })
+        .collect()
 }
 
 /// Where a command guest is in its one operation.
@@ -283,6 +342,12 @@ pub struct VmStoreData {
     assertions: Vec<GuestAssertion>,
     /// `uatu.draw` calls since the last `drain_guest_events()`.
     draws: u64,
+    /// How many `uatu.draw` calls may run before the next drain; the next
+    /// one traps with [`VmTrap::DrawLimit`].
+    draw_limit: u64,
+    /// The values `uatu.draw` returned, when [`GuestVm::log_draws`] asked
+    /// for them.
+    drawn: Option<Vec<u64>>,
     /// Edges hit since the last `drain_edges()` call.
     cov_bitmap: Vec<u8>,
     /// Indices of non-zero entries in `cov_bitmap` for O(touched) draining.
@@ -304,6 +369,8 @@ impl VmStoreData {
             choices: None,
             assertions: Vec::new(),
             draws: 0,
+            draw_limit: u64::MAX,
+            drawn: None,
             cov_bitmap: vec![0u8; COV_MAP_SIZE],
             touched_edges: Vec::new(),
             hit_sites: vec![false; num_sites as usize + 1],
@@ -424,9 +491,12 @@ fn uatu_read_response(mut caller: Caller<'_, VmStoreData>, dst: i32) -> wasmtime
 /// `uatu.draw(bound) -> u64`: a value in `[0, bound)`, or any `u64` when
 /// `bound` is 0, drawn from the universe's choices so that the shrinker
 /// can make it smaller. A VM run outside a universe draws from its WASI
-/// generator.
-fn uatu_draw(mut caller: Caller<'_, VmStoreData>, bound: i64) -> i64 {
+/// generator. Traps once the VM's draw limit is spent.
+fn uatu_draw(mut caller: Caller<'_, VmStoreData>, bound: i64) -> wasmtime::Result<i64> {
     let data = caller.data_mut();
+    if data.draws >= data.draw_limit {
+        return Err(wasmtime::Error::new(DrawLimit));
+    }
     data.draws += 1;
     let bound = bound as u64;
     let v = match data.choices.as_mut() {
@@ -440,8 +510,23 @@ fn uatu_draw(mut caller: Caller<'_, VmStoreData>, bound: i64) -> i64 {
             }
         }
     };
-    v as i64
+    if let Some(drawn) = data.drawn.as_mut() {
+        drawn.push(v);
+    }
+    Ok(v as i64)
 }
+
+/// The error `uatu.draw` traps with when the VM's draw limit is spent.
+#[derive(Debug)]
+struct DrawLimit;
+
+impl std::fmt::Display for DrawLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "uatu.draw passed the draw limit")
+    }
+}
+
+impl std::error::Error for DrawLimit {}
 
 /// `uatu.assert(kind, name_ptr, name_len, ok, detail_ptr, detail_len)`:
 /// records an `always` (kind 0) or `sometimes` (kind 1) assertion.
@@ -509,6 +594,9 @@ pub struct GuestSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmTrap {
     OutOfFuel,
+    /// The guest called `uatu.draw` more times than
+    /// [`GuestVm::set_draw_limit`] allowed.
+    DrawLimit,
     Trap(String),
 }
 
@@ -516,6 +604,7 @@ impl std::fmt::Display for VmTrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VmTrap::OutOfFuel => write!(f, "guest out of fuel (CPU limit)"),
+            VmTrap::DrawLimit => write!(f, "guest passed the draw limit"),
             VmTrap::Trap(s) => write!(f, "guest trap: {s}"),
         }
     }
@@ -575,6 +664,7 @@ impl GuestVm {
             VmStoreData::new(now_ms, engine.num_cov_sites),
         );
         store.data_mut().wasi.args = engine.args.clone();
+        store.data_mut().wasi.env = engine.env.clone();
         store
             .set_fuel(DEFAULT_STEP_FUEL)
             .map_err(|e| format!("set_fuel: {e}"))?;
@@ -733,6 +823,30 @@ impl GuestVm {
     /// Takes back the choices that [`Self::lend_choices`] lent.
     pub fn take_choices(&mut self) -> Option<Choices> {
         self.store.data_mut().choices.take()
+    }
+
+    /// Lets the guest call `uatu.draw` `limit` more times before the next
+    /// [`Self::drain_guest_events`]. The call after that traps with
+    /// [`VmTrap::DrawLimit`].
+    pub fn set_draw_limit(&mut self, limit: u64) {
+        self.store.data_mut().draw_limit = limit;
+    }
+
+    /// Makes the VM keep the values `uatu.draw` returns, for
+    /// [`Self::take_drawn`].
+    pub fn log_draws(&mut self) {
+        self.store.data_mut().drawn.get_or_insert_with(Vec::new);
+    }
+
+    /// Takes the values `uatu.draw` returned since the last call, when
+    /// [`Self::log_draws`] asked for them.
+    pub fn take_drawn(&mut self) -> Vec<u64> {
+        self.store
+            .data_mut()
+            .drawn
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Seeds the generator behind the guest's WASI `random_get`.
@@ -948,6 +1062,9 @@ fn classify_trap(err: wasmtime::Error) -> VmTrap {
         if *trap == Trap::OutOfFuel {
             return VmTrap::OutOfFuel;
         }
+    }
+    if err.downcast_ref::<DrawLimit>().is_some() {
+        return VmTrap::DrawLimit;
     }
     let cause = err.root_cause().to_string();
     let top = err.to_string();

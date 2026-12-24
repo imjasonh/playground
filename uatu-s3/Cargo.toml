@@ -1,0 +1,14 @@
+[package]
+name = "uatu-s3"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Simulated S3-compatible object storage with faults, drawn from the uatu Rust SDK inside the guest"
+publish = false
+rust-version = "1.82"
+
+[dependencies]
+uatu = { package = "uatu-sdk", path = "../uatu/rust" }
+
+[lints.rust]
+unused = "deny"

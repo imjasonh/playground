@@ -125,6 +125,8 @@ pub fn soak_r2_faults() -> R2FaultConfig {
         brownout_len_range: (2, 3),
         corrupt_bitflip_permille: 1,
         stale_list_permille: 5,
+        abandoned_permille: 0,
+        abandoned_retry_permille: 0,
     }
 }
 

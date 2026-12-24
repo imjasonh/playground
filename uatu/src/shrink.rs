@@ -14,13 +14,27 @@
 //! 2. Delete blocks of 8, 4, 2, and 1 choices.
 //! 3. Set blocks of 8, 4, 2, and 1 choices to zero.
 //! 4. Lower each choice: to zero, then by binary search.
+//!
+//! Lowering choices can send a guest into a loop: a generator that draws
+//! until a value passes a filter draws zeros forever once its choices run
+//! out. So each replay after the first runs under [`ReplayLimits`] taken
+//! from the failing run: [`LIMIT_FACTOR`] times its draws and fuel, and at
+//! least [`MIN_DRAW_LIMIT`] draws and [`MIN_FUEL_LIMIT`] fuel. A replay that
+//! reaches a limit doesn't count as failing, and the report counts them.
 
 use crate::choices::trim_zeros;
 use crate::properties::Violation;
-use crate::sim::{ReplayRecipe, Universe};
+use crate::sim::{LimitHit, ReplayLimits, ReplayRecipe, Universe};
 use crate::target::Target;
 use crate::vm::DetEngine;
 use serde::{Deserialize, Serialize};
+
+/// How many times the failing run's draws and fuel a replay may use.
+pub const LIMIT_FACTOR: u64 = 10;
+/// The fewest draws a replay may make.
+pub const MIN_DRAW_LIMIT: u64 = 1000;
+/// The least fuel a replay may use, about a third of a second.
+pub const MIN_FUEL_LIMIT: u64 = 1_000_000_000;
 
 /// The outcome of [`shrink`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,12 +49,49 @@ pub struct ShrinkReport {
     pub runs: usize,
     pub original_choices: usize,
     pub original_steps: u64,
+    /// `uatu.draw` calls in the original run.
+    pub original_draws: u64,
+    /// `uatu.draw` calls in the shrunk run.
+    pub draws: u64,
+    /// The limits each replay ran under.
+    pub limits: ReplayLimits,
+    /// Replays that reached the draw limit.
+    pub draw_limit_hits: usize,
+    /// Replays that reached the fuel limit.
+    pub fuel_limit_hits: usize,
+}
+
+impl ShrinkReport {
+    /// Lines that explain replays that reached a limit, which usually means
+    /// the guest loops on draws.
+    pub fn limit_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.draw_limit_hits > 0 {
+            notes.push(format!(
+                "{} replays reached the limit of {} draws and counted as passing; \
+                 a generator may be looping on draws, such as one that draws until a \
+                 value passes a filter, which draws zeros forever when shrunk",
+                self.draw_limit_hits,
+                self.limits.draws.unwrap_or(0)
+            ));
+        }
+        if self.fuel_limit_hits > 0 {
+            notes.push(format!(
+                "{} replays reached the limit of {} fuel and counted as passing; \
+                 the program may loop when its draws shrink toward zero",
+                self.fuel_limit_hits,
+                self.limits.fuel.unwrap_or(0)
+            ));
+        }
+        notes
+    }
 }
 
 #[derive(Clone)]
 struct Candidate {
     choices: Vec<u64>,
     steps: u64,
+    draws: u64,
     tick_starts: Vec<usize>,
     violation: Violation,
     trace: Vec<String>,
@@ -60,6 +111,9 @@ struct Shrinker<'a, T: Target> {
     property: String,
     runs: usize,
     max_runs: usize,
+    limits: ReplayLimits,
+    draw_limit_hits: usize,
+    fuel_limit_hits: usize,
     best: Candidate,
 }
 
@@ -95,6 +149,20 @@ pub fn shrink<T: Target>(
     trim_zeros(&mut choices);
     let original_choices = choices.len();
     let original_steps = first.step;
+    let limits = ReplayLimits {
+        draws: Some(
+            first
+                .guest_draws
+                .saturating_mul(LIMIT_FACTOR)
+                .max(MIN_DRAW_LIMIT),
+        ),
+        fuel: Some(
+            first
+                .guest_fuel
+                .saturating_mul(LIMIT_FACTOR)
+                .max(MIN_FUEL_LIMIT),
+        ),
+    };
 
     let mut s = Shrinker {
         engine,
@@ -103,9 +171,13 @@ pub fn shrink<T: Target>(
         property: violation.property.clone(),
         runs: 1,
         max_runs,
+        limits,
+        draw_limit_hits: 0,
+        fuel_limit_hits: 0,
         best: Candidate {
             choices,
             steps: first.step,
+            draws: first.guest_draws,
             tick_starts: first.tick_starts.clone(),
             violation,
             trace: first.trace.clone(),
@@ -130,6 +202,11 @@ pub fn shrink<T: Target>(
         runs: s.runs,
         original_choices,
         original_steps,
+        original_draws: first.guest_draws,
+        draws: s.best.draws,
+        limits,
+        draw_limit_hits: s.draw_limit_hits,
+        fuel_limit_hits: s.fuel_limit_hits,
     })
 }
 
@@ -149,6 +226,7 @@ impl<T: Target> Shrinker<'_, T> {
             drain_from_step: self.base.drain_from_step.filter(|&s| s < steps),
             total_steps: steps,
             argv: self.base.argv.clone(),
+            env: self.base.env.clone(),
             test: self.base.test.clone(),
         }
     }
@@ -165,13 +243,26 @@ impl<T: Target> Shrinker<'_, T> {
         self.runs += 1;
         let recipe = self.recipe_for(choices);
         let property = self.property.as_str();
-        let Ok(u) =
-            Universe::replay_until(self.engine.clone(), self.target.clone(), &recipe, |u| {
-                u.ledger.violations.iter().any(|v| v.property == property)
-            })
-        else {
+        let Ok(u) = Universe::replay_limited(
+            self.engine.clone(),
+            self.target.clone(),
+            &recipe,
+            self.limits,
+            |u| u.ledger.violations.iter().any(|v| v.property == property),
+        ) else {
             return false;
         };
+        match u.limit_hit {
+            Some(LimitHit::Draws) => {
+                self.draw_limit_hits += 1;
+                return false;
+            }
+            Some(LimitHit::Fuel) => {
+                self.fuel_limit_hits += 1;
+                return false;
+            }
+            None => {}
+        }
         let Some(violation) = u
             .ledger
             .violations
@@ -186,6 +277,7 @@ impl<T: Target> Shrinker<'_, T> {
         let candidate = Candidate {
             choices: record,
             steps: u.step,
+            draws: u.guest_draws,
             tick_starts: u.tick_starts.clone(),
             violation,
             trace: u.trace.clone(),

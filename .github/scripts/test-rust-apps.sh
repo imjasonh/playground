@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Format-check, lint, build, and test the Rust apps listed in RUST_APPS as JSON.
 #
-# Each app's toolchain comes from its rust-toolchain.toml (rustup honors it).
+# Each app's toolchain comes from its rust-toolchain.toml (rustup honors it),
+# or is the stable default when it has none. A crate without one that sets
+# `rust-version` in its Cargo.toml is also checked with that release.
 # Cloudflare Worker apps (those with a wrangler.toml) additionally get clippy
 # and a release build for the wasm32-unknown-unknown target.
 #
@@ -67,6 +69,22 @@ for app in "${apps[@]}"; do
   else
     echo "::error title=Rust tests failed::${app}: cargo test --locked"
     result=1
+  fi
+
+  # A crate that declares its minimum supported Rust version instead of
+  # pinning a toolchain must keep building with that release.
+  msrv=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' "$app/Cargo.toml")
+  if [ -n "$msrv" ] && [ ! -f "$app/rust-toolchain.toml" ]; then
+    if (
+      cd "$app"
+      rustup toolchain install "$msrv" --profile minimal --no-self-update
+      cargo "+$msrv" check --locked --all-targets
+    ); then
+      echo "${app}: builds with Rust ${msrv}"
+    else
+      echo "::error title=Rust MSRV check failed::${app}: cargo +${msrv} check --locked --all-targets"
+      result=1
+    fi
   fi
 
   # An app with checks that the commands above don't reach, such as builds

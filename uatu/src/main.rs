@@ -1,4 +1,4 @@
-//! The `uatu` command: instrument a guest, fuzz a WASI program, or run a
+//! The `uatu` command: instrument or check a guest, fuzz a WASI program, or run a
 //! Go test binary. A harness crate in `<app>/uatu/` is its own binary.
 
 use clap::{Parser, Subcommand};
@@ -20,6 +20,9 @@ struct Cli {
 enum Command {
     /// Adds edge coverage to a Wasm module.
     Instrument { input: PathBuf, output: PathBuf },
+    /// Lists the imports of a Wasm module that uatu doesn't implement, such
+    /// as WASI calls that return ENOSYS. Exits 1 when there are any.
+    Check { wasm: PathBuf },
     /// Explores a WASI program with drawn stdin, like a harness explores its
     /// target.
     Fuzz {
@@ -54,6 +57,7 @@ fn main() -> ExitCode {
     }
     match Cli::parse().command {
         Command::Instrument { input, output } => cmd_instrument(&input, &output),
+        Command::Check { wasm } => cmd_check(&wasm),
         Command::Fuzz { guest, command } => {
             uatu::cli::run_target_command("wasi", &guest, command, |_| {
                 CommandTarget::new(Mode::Fuzz)
@@ -61,6 +65,36 @@ fn main() -> ExitCode {
         }
         Command::Exec { program, args } => uatu::exec::run(&program, args),
     }
+}
+
+fn cmd_check(wasm: &Path) -> ExitCode {
+    let raw = match std::fs::read(wasm) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("failed to read {}: {e}", wasm.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let (gaps, total) = match uatu::check::unsupported_imports(&raw) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{}: {e}", wasm.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if gaps.is_empty() {
+        println!("{}: uatu implements all {total} imports", wasm.display());
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{}: uatu doesn't implement {} of {total} imports:",
+        wasm.display(),
+        gaps.len()
+    );
+    for g in gaps {
+        println!("  {}.{}: {}", g.module, g.name, g.gap);
+    }
+    ExitCode::FAILURE
 }
 
 fn cmd_instrument(input: &Path, output: &Path) -> ExitCode {

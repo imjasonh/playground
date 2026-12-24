@@ -2,6 +2,7 @@
 name = "uatu-sdk"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.82"
 license = "MIT"
 description = "Draws values that the uatu simulator chooses and reports properties to it from Rust tests"
 repository = "https://github.com/imjasonh/playground"
@@ -10,3 +11,11 @@ publish = false
 
 [lints.rust]
 unused = "deny"
+
+[features]
+# `spawn_blocking`, which runs blocking work on tokio's pool natively and
+# inline on WASI.
+tokio = ["dep:tokio"]
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt"], optional = true }

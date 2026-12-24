@@ -52,6 +52,7 @@ playground/
 ├── tank-commander/        # Rust CLI: Tank Commander balance/fun simulator (skirmish/platoon/combined)
 ├── uatu/                  # Rust: deterministic Wasm hypervisor + explorer; harnesses in <app>/uatu/, Go SDK in uatu/go/, Rust SDK in uatu/rust/
 ├── uatu-cf/               # Rust library: simulated R2, KV, and Durable Object faults for uatu harnesses
+├── uatu-s3/               # Rust library: simulated S3 bucket with faults, drawn from the uatu Rust SDK in the guest
 ├── uatu-pg/               # Rust library: deterministic SQLite-backed PostgreSQL v3 simulator for uatu clusters
 ├── uatu-k8s/              # Go library: deterministic in-memory Kubernetes API server (k8s.io/apiserver) for uatu clusters
 ├── testtrace/             # Go library: parent OpenTelemetry spans on the running test's span
@@ -161,6 +162,7 @@ its root. This is the same rule used by deploy and preview workflows.
 | `tank-commander/` | no | Rust CLI (Tank Commander balance/fun simulator); no `index.html` |
 | `uatu/` | no | Rust CLI and library (deterministic Wasm hypervisor and explorer); no `index.html` |
 | `uatu-cf/` | no | Rust library (Cloudflare models for uatu harnesses); no `index.html` |
+| `uatu-s3/` | no | Rust library (S3 model for tests that use the uatu Rust SDK); no `index.html` |
 | `uatu-pg/` | no | Rust library (PostgreSQL v3 simulator for uatu clusters); no `index.html` |
 | `uatu-k8s/` | no | Go library (deterministic in-memory Kubernetes API server for uatu clusters); no `index.html` |
 | `mapvelopes/` | no | Rust Cloudflare Worker; no `index.html` |
@@ -228,7 +230,11 @@ Each Rust app is an isolated crate. Keep its sources, tests, `Cargo.toml`, and
 `Cargo.lock` inside its own top-level directory; do not add a repo-root crate or
 Cargo workspace. Pin the toolchain with a `rust-toolchain.toml` (channel,
 components, and any extra targets such as `wasm32-unknown-unknown`) so local
-builds and CI agree.
+builds and CI agree. Library crates that other projects build, such as
+`uatu`, `uatu/rust`, and `uatu-cf`, don't pin one. They declare the oldest
+Rust they build with as `rust-version` in `Cargo.toml` instead, so a project
+on an older toolchain can use them without an override, and CI checks that
+they still build with it.
 
 A top-level directory that is not a Rust app can hold a Rust library crate in
 its `rust/` subdirectory. `wehadababyitsaboy/rust` is one. CI discovers it by
@@ -533,7 +539,7 @@ pinned Wrangler version) selects every Cloudflare Worker app, and a change to
 |----------|---------------------------|--------------------------|
 | Browser | `index.html` **and** `package.json` with a `test` script | `npm ci` → `npm test` → `npm run test:e2e` (if defined; installs Playwright Chromium first) |
 | Go | `go.mod` | `gofmt` (`.github/scripts/check-gofmt.sh` fails the Go job when `gofmt` would change a `.go` file outside `vendor` and `testdata`) → `go build ./...` → `go test -race ./...`. `cloudrun-sqlite` builds and tests with `GOFLAGS=-tags=vfs`, and `litestream` runs the packages that upstream's CI unit-tests, with `-tags vfs` for the root package |
-| Rust | `Cargo.toml` | `cargo fmt --check` → `cargo clippy --locked --all-targets -D warnings` → `cargo test --locked`; Cloudflare Worker apps (with `wrangler.toml`) also run wasm clippy + a release `wasm32-unknown-unknown` build, then `wrangler deploy --dry-run` with the Wrangler version pinned in `.github/wrangler/package.json` (`.github/scripts/check-worker-deploy-build.sh`, with a decoy `package.json` like wrangler-action creates) so Test covers the deploy artifact path. It fails when that Wrangler doesn't recognize a `wrangler.toml` key. An app with a `scripts/ci.sh` also runs it after the tests, for checks such as builds with other Cargo features or targets. Crates set `[lints.rust] unused = "deny"` so unused methods fail even without clippy. |
+| Rust | `Cargo.toml` | `cargo fmt --check` → `cargo clippy --locked --all-targets -D warnings` → `cargo test --locked`; Cloudflare Worker apps (with `wrangler.toml`) also run wasm clippy + a release `wasm32-unknown-unknown` build, then `wrangler deploy --dry-run` with the Wrangler version pinned in `.github/wrangler/package.json` (`.github/scripts/check-worker-deploy-build.sh`, with a decoy `package.json` like wrangler-action creates) so Test covers the deploy artifact path. It fails when that Wrangler doesn't recognize a `wrangler.toml` key. A crate with no `rust-toolchain.toml` that sets `rust-version` also gets `cargo +<rust-version> check --locked --all-targets`. An app with a `scripts/ci.sh` also runs it after the tests, for checks such as builds with other Cargo features or targets. Crates set `[lints.rust] unused = "deny"` so unused methods fail even without clippy. |
 | uatu | `<app>/uatu/Cargo.toml`, a `go.mod` that requires `github.com/imjasonh/playground/uatu/go`, or a `Cargo.toml` path dependency on `../uatu/rust` (or any change under `uatu/`, `uatu-cf/`, or `.github/scripts/*uatu*`) via `discover-uatu-apps.sh` | `test-uatu-app.sh`. A harness: `cargo fmt --check` and `cargo clippy --locked` on `guest/` (wasm32) and the harness → `cargo test --locked --release` → `check-determinism` → `explore`. A Go app: build `uatu` → `UATU_SEED=1 GOOS=wasip1 GOARCH=wasm go test -exec 'uatu exec'` on the packages that import the SDK. A Rust SDK app: build `uatu` → `UATU_SEED=1 CARGO_TARGET_WASM32_WASIP1_RUNNER='uatu exec' cargo test --target wasm32-wasip1` on the integration tests that call the SDK. Uploads replay recipes as an artifact on failure |
 | pasta | `pasta/` / `.pasta/` / lintable sources (`.go`, `.js`, `.ts`, `.tsx`, `.jsx`, `.rs`, `.swift`, `.sh`, `.yml`, `.yaml`, `.html`, `.css`, `.toml`, `.tf`, `.tfvars`, `.hcl`, …) via `discover-pasta.sh` | `go build ./pasta/cmd/pasta` → `pasta test .pasta` → `pasta -fail-on=warning ./...` |
 | posts | any file under `posts/`, or `.github/scripts/build-blog*` / `test-blog.sh` / `discover-blog*` / the blog page templates, via `discover-blog.sh` | `python3 .github/scripts/build-blog_test.py` and `bash .github/scripts/discover-blog_test.sh` |
@@ -543,7 +549,9 @@ Go is the only ecosystem here with a stable, first-class data-race detector (`go
 
 Browser apps without a `test` script (e.g. `hello/`) are never tested. Each Rust
 app's toolchain comes from its `rust-toolchain.toml` (defaulting to stable),
-which the daily dependency update raises to the newest stable release. Worker
+which the daily dependency update raises to the newest stable release. A
+crate without one that sets `rust-version` builds with stable, and the Rust
+job also runs `cargo +<rust-version> check --locked --all-targets` on it. Worker
 apps' `[build]` command installs the `worker-build` release that matches the
 locked `worker` crate.
 
@@ -1005,7 +1013,7 @@ bundle exec fastlane test
   a CLI whose README tells people to run `go install ...@latest`, because `go
   install` rejects a module with a `replace` directive. A test binary sends
   nothing, so tests need no setup.
-- **Rust apps are independent crates**: each app owns its `Cargo.toml`, `Cargo.lock`, and `rust-toolchain.toml`; avoid cross-app imports. Each crate sets `[lints.rust] unused = "deny"` so unused methods, imports, and variables fail `cargo test` / `cargo build` (CI clippy also uses `-D warnings`, which includes rustc `dead_code` and clippy unused-* lints). Do not `#[allow(dead_code)]` to keep dead methods.
+- **Rust apps are independent crates**: each app owns its `Cargo.toml`, `Cargo.lock`, and `rust-toolchain.toml` (or, for a library that other projects build, a `rust-version`); avoid cross-app imports. Each crate sets `[lints.rust] unused = "deny"` so unused methods, imports, and variables fail `cargo test` / `cargo build` (CI clippy also uses `-D warnings`, which includes rustc `dead_code` and clippy unused-* lints). Do not `#[allow(dead_code)]` to keep dead methods.
 - **Rust usage tracking**: every Rust command-line program that people run by
   hand records its use with
   [`wehadababyitsaboy/rust`](wehadababyitsaboy/rust/README.md) (crate
@@ -1177,6 +1185,7 @@ bundle exec fastlane test
 | `tank-commander/` | Monte Carlo simulator for [Tank Commander](https://github.com/imjasonh/tank-commander) — skirmish 1v1, platoon 3v3, combined arms (drama + stalemate metrics) | `cargo test` + clippy |
 | `uatu/` | Deterministic Wasm hypervisor and coverage-guided explorer. Runs many instances of a guest with fuel limits, a virtual clock, edge coverage, and exact snapshots, and checks `always`, `sometimes`, and `eventually` properties. Guests speak a poll ABI or are WASI commands, with host calls through Asyncify (`uatu.call`); `uatu fuzz` fuzzes any WASI program. Every run records its choices, so failures replay, shrink, and go to a failure database. `uatu exec` runs a `GOOS=wasip1` Go test binary (`go test -exec 'uatu exec'`) or a `wasm32-wasip1` libtest binary (Cargo's runner) many times per test, with draws and properties from the Go SDK in `uatu/go` or the Rust SDK in `uatu/rust`, and shrinks the first failing run. Harnesses live in `<app>/uatu/` (`git-server/uatu` and `rails-server/uatu`) | `cargo test` + clippy (WAT fixtures, including a hand-asyncified guest and a guest that draws through `uatu.draw`) |
 | `uatu-cf/` | Library of simulated Cloudflare services for uatu harnesses: an R2 bucket and a KV namespace with fault injection, and Durable Object storage faults | `cargo test` + clippy |
+| `uatu-s3/` | Library of a simulated S3 bucket for tests that run under uatu. It answers as S3 does (`412`, `404` for `If-Match` on a missing key, `409 ConditionalRequestConflict`, strongly consistent `ListObjectsV2`, and per-key `DeleteObjects` results) and draws each fault from the uatu Rust SDK inside the guest: transient errors, lost responses, and abandoned or retried writes that land later with their preconditions evaluated at landing | `cargo test` + clippy; the uatu job runs `tests/uatu.rs` (a revalidating cache and an `If-Match` counter over the model) under uatu. Builds with Rust 1.82 or later and pins no toolchain |
 | `mapvelopes/` | envelope PDFs with the sender-to-recipient route as the background (requires a Google Maps key; sizes #10, #9, Monarch, #6¾, A7) | `cargo test` + clippy + wasm build |
 | `y/` | One-user microblog (D1 + R2); 260-char posts, images, RSS, passkeys | `cargo test` + clippy + wasm build |
 | `app-attest/` | App Attest handshake + assertion verifier for the Playground iOS experiment — Cloudflare Worker | `cargo test` + clippy + wasm build |
