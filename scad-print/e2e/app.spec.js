@@ -263,3 +263,53 @@ test('a quote that comes back after an address edit is stale and can’t be paid
   await expect(page.locator('#pay-button')).toBeEnabled();
 });
 
+// An order as GET /api/orders/:id returns it, for pages that mock that call.
+const mockOrder = (status, extra = {}) => ({
+  order: {
+    id: 'SLANT_900',
+    status,
+    items: [{ name: 'cube.stl', quantity: 1, filamentId: 'fil-black' }],
+    printingCost: 4.5,
+    deliveryCost: 5.75,
+    slantTotal: 10.25,
+    total: 10.99,
+    serviceFee: 0.74,
+    shipTo: { name: 'Ada Lovelace', line1: '1 Analytical Way', city: 'Brooklyn', state: 'NY', zip: '11201', country: 'US', email: 'ada@example.com' },
+    error: null,
+    placedAt: null,
+  },
+  ...extra,
+});
+
+// Answers each status poll with the next reply; the last one repeats.
+async function mockStatus(page, replies) {
+  let n = 0;
+  await page.route('**/api/orders/SLANT_900?session=cs_test_mock', (route) => {
+    const reply = replies[Math.min(n++, replies.length - 1)];
+    return reply.status ? route.fulfill({ status: reply.status, json: { error: reply.error } }) : route.fulfill({ json: reply });
+  });
+}
+
+test('back from Stripe before the webhook, the paid quote waits without a Pay button', async ({ page }) => {
+  await mockStatus(page, [
+    mockOrder('quoted'),
+    mockOrder('quoted'),
+    mockOrder('placed', {
+      shipping: {
+        status: 'SHIPPED',
+        arriveBy: null,
+        tracking: { trackingNumber: '1Z999', trackingUrl: 'https://carrier.example/track/1Z999', carrier: 'UPS' },
+      },
+    }),
+  ]);
+  await page.goto('/?order=SLANT_900&session=cs_test_mock');
+  await expect(page.locator('#print-heading')).toHaveText('Thanks for your order');
+
+  await expect(page.locator('#order-state')).toHaveText('Payment received. Waiting for Stripe to confirm it…', { timeout: 10_000 });
+  await expect(page.locator('#pay-button')).toBeHidden();
+  await expect(page.locator('#order-ref-label')).toHaveText('Order');
+
+  await expect(page.locator('#order-state')).toHaveText('Shipped. Tracking number 1Z999 (UPS).', { timeout: 10_000 });
+  await expect(page.locator('#order-state').getByRole('link', { name: 'Tracking number 1Z999' })).toHaveAttribute('href', 'https://carrier.example/track/1Z999');
+  await expect(page.locator('#pay-button')).toBeHidden();
+});

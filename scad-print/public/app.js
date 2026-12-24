@@ -590,8 +590,11 @@ async function quote(event) {
   }
 }
 
+// `confirming` isn't a server status: it's a quote whose checkout came back
+// paid before Stripe's webhook reached the Worker.
 const ORDER_STATES = {
   quoted: ['Your quote', '', ''],
+  confirming: ['Your order', 'Payment received. Waiting for Stripe to confirm it…', ''],
   placing: ['Your order', 'Payment received. Placing the order with Slant 3D…', ''],
   placed: ['Your order', 'Paid and placed with Slant 3D.', 'ok'],
   refunding: ['Your order', 'The order couldn’t be placed, so your payment is being refunded.', 'error'],
@@ -729,21 +732,24 @@ async function resumeCheckout(params) {
   }
   $('print-heading').textContent = 'Thanks for your order';
   if (saved) {
-    showOrder({ ...saved.order, status: 'placing' });
+    showOrder({ ...saved.order, status: 'confirming' });
   }
   for (let attempt = 0; attempt < 40; attempt++) {
     try {
       const body = await api(`/api/orders/${id}?session=${encodeURIComponent(session)}`);
-      showOrder(body.order, body);
-      if (body.order.status === 'placed' || body.order.status === 'refunded') {
-        setReceiptStatus(body.order.status === 'placed' ? 'Keep this page’s link to check on the order later.' : 'Stripe is returning the payment to your card.');
+      // Stripe sent the buyer back, so the quote is paid even before the
+      // webhook says so.
+      const order = body.order.status === 'quoted' ? { ...body.order, status: 'confirming' } : body.order;
+      showOrder(order, body);
+      if (order.status === 'placed' || order.status === 'refunded') {
+        setReceiptStatus(order.status === 'placed' ? 'Keep this page’s link to check on the order later.' : 'Stripe is returning the payment to your card.');
         return;
       }
     } catch (err) {
       setPrintStatus(err.message, 'error');
       return;
     }
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await sleep(1500);
   }
   setReceiptStatus('Still waiting for the payment to go through. Reload this page to check again.');
 }
