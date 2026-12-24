@@ -16,12 +16,21 @@ import (
 
 func TestDoctorCommand_FileReplicaURL(t *testing.T) {
 	tests := []struct {
+<<<<<<< HEAD
 		name           string
 		replicaYAML    string
 		wantStatus     string
 		wantMsgSubstrs []string
 		wantSugSubstrs []string
 		wantDeprecated bool
+=======
+		name                   string
+		replicaYAML            string
+		wantDeprecatedReplicas bool
+		wantStatus             string
+		wantMsgSubstrs         []string
+		wantSugSubstrs         []string
+>>>>>>> 4b0a088fbf6404df759813c8f022654b76709c49
 	}{
 		{
 			name: "CanonicalAbsoluteFileURL",
@@ -112,18 +121,31 @@ func TestDoctorCommand_FileReplicaURL(t *testing.T) {
 			name: "LegacyReplicasArrayWithLegacyFileURL",
 			replicaYAML: `    replicas:
       - url: file://var/backups/app`,
+<<<<<<< HEAD
 			wantStatus:     "warn",
 			wantMsgSubstrs: []string{"legacy file:// URL layout", "file://var/backups/app", "/var/backups/app"},
 			wantSugSubstrs: []string{"file:///var/backups/app", "path: /var/backups/app"},
 			wantDeprecated: true,
+=======
+			wantDeprecatedReplicas: true,
+			wantStatus:             "warn",
+			wantMsgSubstrs:         []string{"legacy file:// URL layout", "file://var/backups/app", "/var/backups/app"},
+			wantSugSubstrs:         []string{"file:///var/backups/app", "path: /var/backups/app"},
+>>>>>>> 4b0a088fbf6404df759813c8f022654b76709c49
 		},
 		{
 			name: "LegacyReplicasArrayWithCanonicalFileURL",
 			replicaYAML: `    replicas:
       - url: file:///var/backups/app`,
+<<<<<<< HEAD
 			wantStatus:     "ok",
 			wantMsgSubstrs: []string{"non-S3 replica"},
 			wantDeprecated: true,
+=======
+			wantDeprecatedReplicas: true,
+			wantStatus:             "ok",
+			wantMsgSubstrs:         []string{"non-S3 replica"},
+>>>>>>> 4b0a088fbf6404df759813c8f022654b76709c49
 		},
 	}
 
@@ -146,6 +168,7 @@ func TestDoctorCommand_FileReplicaURL(t *testing.T) {
 			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 				t.Fatalf("unmarshal report: %v\noutput: %s", err, stdout.String())
 			}
+<<<<<<< HEAD
 			wantFindings := 1
 			if tt.wantDeprecated {
 				wantFindings = 2
@@ -157,6 +180,25 @@ func TestDoctorCommand_FileReplicaURL(t *testing.T) {
 			got := report.Findings[len(report.Findings)-1]
 			if tt.wantDeprecated && !strings.Contains(report.Findings[0].Message, "deprecated 'replicas' list") {
 				t.Errorf("first finding = %q, want deprecated replicas warning", report.Findings[0].Message)
+=======
+			wantCount := 1
+			if tt.wantDeprecatedReplicas {
+				wantCount = 2
+			}
+			if len(report.Findings) != wantCount {
+				t.Fatalf("findings count = %d, want %d: %+v", len(report.Findings), wantCount, report.Findings)
+			}
+
+			var got DoctorFinding
+			if tt.wantDeprecatedReplicas {
+				dep := report.Findings[0]
+				if dep.Status != "warn" || !strings.Contains(dep.Message, "deprecated 'replicas' list") {
+					t.Errorf("findings[0] = %+v, want deprecated 'replicas' list warning", dep)
+				}
+				got = report.Findings[1]
+			} else {
+				got = report.Findings[0]
+>>>>>>> 4b0a088fbf6404df759813c8f022654b76709c49
 			}
 			if got.DBPath != "/tmp/app.db" {
 				t.Errorf("db_path = %q, want %q", got.DBPath, "/tmp/app.db")
