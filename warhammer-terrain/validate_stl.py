@@ -29,6 +29,9 @@ import trimesh
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
+# Larger than weld_short_edges' tolerance, so a reload doesn't weld the copies back.
+SPLIT_NUDGE = 0.01
+
 
 # A sealed void under this volume (mm^3) is a hairline crack that a slicer drops: 0.1 to 0.5 mm
 # wide and a few mm tall. A bigger one prints as a hollow with a bridged ceiling.
@@ -122,6 +125,116 @@ def weld_short_edges(tm, tol: float = 1e-3):
     return out
 
 
+def split_edge_contacts(tm):
+    """Makes a mesh 2-manifold where two solids touch along an edge.
+
+    OpenSCAD 2021's CGAL union keeps such an edge with four faces on it, which slicers
+    flag as non-manifold. Around each such edge, the faces that bound one solid wedge
+    become neighbours, and every vertex gets one copy for each surface fan around it.
+    The shape is unchanged. Returns the new mesh and the number of edges split.
+    """
+    # A triangle listed twice with opposite winding is a zero-volume fin; drop both.
+    faces = np.asarray(tm.faces)
+    _, inv_f, count_f = np.unique(np.sort(faces, axis=1), axis=0, return_inverse=True, return_counts=True)
+    keep = count_f[inv_f.ravel()] == 1
+    if not keep.all():
+        tm = trimesh.Trimesh(tm.vertices, faces[keep], process=False)
+    faces = np.asarray(tm.faces)
+    verts = np.asarray(tm.vertices, dtype=np.float64)
+    nf = len(faces)
+    he = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    he_face = np.tile(np.arange(nf), 3)
+    he_corner = np.concatenate([np.arange(nf) * 3 + k for k in range(3)])
+    he_third = np.concatenate([faces[:, 2], faces[:, 0], faces[:, 1]])
+    _, inv, counts = np.unique(np.sort(he, axis=1), axis=0, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    groups = np.split(np.argsort(inv, kind="stable"), np.cumsum(counts)[:-1])
+    normals = tm.face_normals
+
+    twin = np.full(len(he), -1)
+    n_split = 0
+    for g in groups:
+        if len(g) == 2:
+            twin[g[0]], twin[g[1]] = g[1], g[0]
+        elif len(g) > 2 and len(g) % 2 == 0:
+            n_split += 1
+            a, b = sorted(he[g[0]])
+            u = verts[b] - verts[a]
+            u /= np.linalg.norm(u)
+            e1 = np.cross(u, [1.0, 0.0, 0.0] if abs(u[0]) < 0.9 else [0.0, 1.0, 0.0])
+            e1 /= np.linalg.norm(e1)
+            e2 = np.cross(u, e1)
+            w = verts[he_third[g]] - verts[a]
+            ang = np.arctan2(w @ e2, w @ e1)
+            ring = g[np.argsort(ang)]
+            k = len(ring)
+            # Angles grow toward the outward normal of a face whose half-edge runs a->b,
+            # so a face running b->a has its solid between it and the next face.
+            start = next(i for i in range(k) if he[ring[i]][0] == b)
+            for i in range(start, start + k, 2):
+                h1, h2 = ring[i % k], ring[(i + 1) % k]
+                twin[h1], twin[h2] = h2, h1
+
+    parent = np.arange(nf * 3)
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x, y):
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[max(rx, ry)] = min(rx, ry)
+
+    def end_corner(h):
+        c = he_corner[h]
+        return c - c % 3 + (c % 3 + 1) % 3
+
+    for h in np.nonzero(twin > np.arange(len(he)))[0]:
+        t = twin[h]
+        h0, h1 = he_corner[h], end_corner(h)
+        t0, t1 = he_corner[t], end_corner(t)
+        if he[h][0] == he[t][1]:
+            union(h0, t1)
+            union(h1, t0)
+        else:
+            union(h0, t0)
+            union(h1, t1)
+
+    roots = np.array([find(c) for c in range(nf * 3)])
+    _, new_index = np.unique(roots, return_inverse=True)
+    new_index = new_index.ravel()
+    new_verts = np.zeros((new_index.max() + 1, 3))
+    new_verts[new_index] = verts[faces.ravel()]
+
+    # STL has no vertex indices, so readers merge copies that share a position. Move
+    # each copy of a split vertex into its own solid, along its fan's inward normal.
+    copies = np.bincount(np.unique(np.stack([new_index, faces.ravel()], 1), axis=0)[:, 1], minlength=len(verts))
+    split = np.nonzero(copies[faces.ravel()] > 1)[0]
+    if len(split):
+        fan_n = np.zeros_like(new_verts)
+        np.add.at(fan_n, new_index[split], (normals * tm.area_faces[:, None])[split // 3])
+        moved = np.unique(new_index[split])
+        d = fan_n[moved]
+        d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+        new_verts[moved] -= d * SPLIT_NUDGE
+    out = trimesh.Trimesh(new_verts, new_index.reshape(-1, 3), process=False)
+    return out, n_split
+
+
+def repair_stl(path: str) -> int:
+    """Welds and splits edge contacts in an OpenSCAD STL, then rewrites it as binary STL.
+
+    Binary STL keeps float32 coordinates; OpenSCAD 2021's ASCII STL keeps six significant
+    digits, which can snap two nearby edges onto each other. Returns the edges split.
+    """
+    tm, n_split = split_edge_contacts(weld_short_edges(trimesh.load(path, force="mesh")))
+    tm.export(path, file_type="stl")
+    return n_split
+
+
 def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max_oh_pct: float = 2.5) -> dict:
     tm = weld_short_edges(trimesh.load(path, force="mesh"))
     v = np.asarray(tm.vertices, dtype=np.float64)
@@ -204,6 +317,7 @@ def run_suite():
             *defines,
             "terrain_generator.scad",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        repair_stl(stl)
         res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed)
         res["tag"] = tag
         res["dt"] = time.time() - t0
@@ -360,6 +474,7 @@ def run_severity_suite():
             "-D", "INCLUDE_FOOTPRINT_PREVIEW=false",
             "terrain_generator.scad",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        repair_stl(stl)
         res = validate_stl(stl, expected_parts=exp_parts, max_bed=max_bed)
         res["tag"] = tag
         res["dt"] = time.time() - t0
@@ -390,6 +505,8 @@ def main():
     ap.add_argument("stl", nargs="?", help="Path to STL file to validate")
     ap.add_argument("--expected-parts", type=int, default=1)
     ap.add_argument("--max-bed", type=float, default=220.0)
+    ap.add_argument("--repair", action="store_true",
+                    help="Rewrite the STL first as binary STL, with zero-volume fins removed and edge contacts split")
     ap.add_argument("--suite", action="store_true", help="Run 28-model OpenSCAD validation suite across all 6 archetypes")
     ap.add_argument("--severity-suite", action="store_true", help="Run 18-model OpenSCAD sweep across RUIN_SEVERITY 0.0, 0.5, 1.0")
     ap.add_argument("--footprint-suite", action="store_true",
@@ -404,6 +521,8 @@ def main():
         sys.exit(run_severity_suite())
     if not args.stl:
         ap.error("Provide an STL path or pass --suite / --severity-suite")
+    if args.repair:
+        repair_stl(args.stl)
     r = validate_stl(args.stl, expected_parts=args.expected_parts, max_bed=args.max_bed)
     print(r)
     sys.exit(0 if r["ok"] else 1)

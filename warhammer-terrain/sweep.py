@@ -62,6 +62,7 @@ def render(case, layout, part, seed, sev, out):
     res = subprocess.run(cmd + [SCAD], capture_output=True, text=True)
     if res.returncode != 0 or not os.path.exists(out):
         raise RuntimeError(f"openscad {layout}/{part} failed: {res.stderr.strip()[-300:]}")
+    vs.repair_stl(out)
 
 
 def layer_issues(path):

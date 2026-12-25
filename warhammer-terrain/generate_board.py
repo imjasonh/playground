@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import trimesh
 
-from validate_stl import connected_components_uf, validate_stl
+from validate_stl import connected_components_uf, repair_stl, validate_stl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCAD = os.path.join(HERE, "terrain_generator.scad")
@@ -118,6 +118,8 @@ def render(job, args):
         t0 = time.time()
         proc = subprocess.run(cmd + [SCAD], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         issues = [] if proc.returncode == 0 else ["openscad_failed"]
+        if not issues:
+            repair_stl(stl)
         if not issues and args.validate:
             issues = check(stl, job, args.layout)
         result = {**job, "seed": seed, "file": os.path.basename(stl), "issues": issues,

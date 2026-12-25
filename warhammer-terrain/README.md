@@ -53,6 +53,9 @@ python3 generate_board.py --vary-seeds --dry-run
 # Validate a single STL (expected-parts=2 for flat_pack ruins with slide-in deck, 1 otherwise)
 python3 validate_stl.py --expected-parts 2 large_L_42.stl
 
+# Repair an OpenSCAD 2021 export first, then validate it
+python3 validate_stl.py --repair --expected-parts 2 large_L_42.stl
+
 # Export & validate all 6 OpenSCAD archetypes across 4 seeds (28 STLs, both light wall sizes)
 python3 validate_stl.py --suite
 
@@ -63,6 +66,16 @@ python3 validate_stl.py --severity-suite
 # pieces sharing an area stay apart (56 cases, 72 checks)
 python3 validate_stl.py --footprint-suite
 ```
+
+OpenSCAD 2021's CGAL backend can leave a few non-manifold edges in a ruin: a
+triangle listed twice with opposite winding (a zero-volume fin), or two solids that
+touch along an edge. Its ASCII STL also keeps only six significant digits, which can
+snap nearby edges together. `--repair`, `generate_board.py`, `sweep.py`, and the
+suites rewrite each STL as binary STL with the fins removed and each contact split,
+moving the copies 0.01 mm apart; the shape doesn't otherwise change. A part that
+only hung on by such an edge then counts as a separate part, so the validator still
+fails it. OpenSCAD's Manifold backend (in development snapshots from 2024) is built to
+write manifold meshes, but these scripts haven't been run against it.
 
 ### Deck fit
 
