@@ -26,8 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import trimesh
+import shapely
 from shapely.geometry import Polygon
-from shapely.ops import unary_union
 
 # Larger than weld_short_edges' tolerance, so a reload doesn't weld the copies back.
 SPLIT_NUDGE = 0.01
@@ -128,8 +128,9 @@ def weld_short_edges(tm, tol: float = 1e-3):
 def _quad_fin_faces(tm) -> list:
     """Returns the faces of quads that appear twice, once facing each way."""
     adj = tm.face_adjacency
-    # STL rounding tilts thin coplanar triangles by up to about 1e-3 radians.
-    flat = adj[tm.face_adjacency_angles < 0.01]
+    # STL rounding tilts the triangles of a fin 0.05 mm wide by about 0.012 radians. Four
+    # faces on four vertices could also close a real tetrahedron, but not one this flat.
+    flat = adj[tm.face_adjacency_angles < 0.1]
     quads = {}
     for f1, f2 in flat:
         key = tuple(np.unique(np.concatenate([tm.faces[f1], tm.faces[f2]])))
@@ -409,7 +410,8 @@ def footprint_clearance(tm: trimesh.Trimesh, polygon) -> float:
 def plan_outline(meshes):
     """Top-down outline of one or more meshes as a shapely geometry."""
     tris = [Polygon(t) for tm in meshes for t in np.asarray(tm.vertices)[np.asarray(tm.faces)][:, :, :2]]
-    return unary_union([t for t in tris if t.area > 1e-6])
+    # Snapping to a grid keeps GEOS from failing on near-degenerate slivers.
+    return shapely.union_all([t for t in tris if t.area > 1e-6], grid_size=1e-3)
 
 
 def render_assembled(case, part, seed, sev, out_dir):
