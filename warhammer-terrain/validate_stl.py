@@ -125,6 +125,26 @@ def weld_short_edges(tm, tol: float = 1e-3):
     return out
 
 
+def _quad_fin_faces(tm) -> list:
+    """Returns the faces of quads that appear twice, once facing each way."""
+    adj = tm.face_adjacency
+    # STL rounding tilts thin coplanar triangles by up to about 1e-3 radians.
+    flat = adj[tm.face_adjacency_angles < 0.01]
+    quads = {}
+    for f1, f2 in flat:
+        key = tuple(np.unique(np.concatenate([tm.faces[f1], tm.faces[f2]])))
+        if len(key) == 4:
+            quads.setdefault(key, []).append((f1, f2))
+    normals = tm.face_normals
+    drop = []
+    for pairs in quads.values():
+        for i, p in enumerate(pairs):
+            for q in pairs[i + 1:]:
+                if normals[p[0]] @ normals[q[0]] < -0.99:
+                    drop += [*p, *q]
+    return sorted(set(drop))
+
+
 def split_edge_contacts(tm):
     """Makes a mesh 2-manifold where two solids touch along an edge.
 
@@ -139,6 +159,12 @@ def split_edge_contacts(tm):
     keep = count_f[inv_f.ravel()] == 1
     if not keep.all():
         tm = trimesh.Trimesh(tm.vertices, faces[keep], process=False)
+    # A fin can also be a flat quad whose two sides are split along different diagonals.
+    quad_fins = _quad_fin_faces(tm)
+    if len(quad_fins):
+        keep = np.ones(len(tm.faces), dtype=bool)
+        keep[quad_fins] = False
+        tm = trimesh.Trimesh(tm.vertices, np.asarray(tm.faces)[keep], process=False)
     faces = np.asarray(tm.faces)
     verts = np.asarray(tm.vertices, dtype=np.float64)
     nf = len(faces)
