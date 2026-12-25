@@ -4,7 +4,9 @@ Automated STL Geometry & Floating-Island Validator for Warhammer 40k Terrain.
 
 Checks every STL for:
   1. Watertight 2-manifoldness (zero open/non-manifold edges)
-  2. Exact connected-component count (ZERO floating islands & ZERO sealed internal air cavities!)
+  2. Exact count of solid parts, ZERO floating islands, and no sealed internal air
+     cavity big enough to print (over VOID_MAX_MM3; hairline slits below that are
+     counted but pass, because no slicer prints them)
   3. Every connected component seated flat on Z = 0 build plate (z_min <= 0.02mm)
   4. Zero hanging stalactites / local downward unsupported tips above the build plate
   5. FDM overhang area (>48 deg) and optional 220x220mm print-bed envelope check
@@ -26,6 +28,11 @@ import numpy as np
 import trimesh
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
+
+
+# A sealed void under this volume (mm^3) is a hairline crack that a slicer drops: 0.1 to 0.5 mm
+# wide and a few mm tall. A bigger one prints as a hollow with a bridged ceiling.
+VOID_MAX_MM3 = 0.5
 
 
 def connected_components_uf(tm: trimesh.Trimesh):
@@ -57,8 +64,11 @@ def connected_components_uf(tm: trimesh.Trimesh):
     for fis in groups.values():
         vs = tm.vertices[np.unique(tm.faces[fis])]
         bmin, bmax = vs.min(axis=0), vs.max(axis=0)
+        t = tm.triangles[fis]
+        volume = float(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6.0)
         comps.append({
             "tris": len(fis),
+            "volume": volume,
             "bmin": bmin,
             "bmax": bmax,
             "size": bmax - bmin,
@@ -83,8 +93,37 @@ def count_hanging_tips(tm: trimesh.Trimesh, z_thresh: float = 1.5, eps: float = 
     return int(hanging.sum())
 
 
+def weld_short_edges(tm, tol: float = 1e-3):
+    """Collapses edges shorter than tol, as slicers do when they import an STL.
+
+    OpenSCAD 2021 rounds CGAL's exact coordinates when it writes an STL, which can split
+    one vertex into two a fraction of a micron apart and leave a mesh open along that edge.
+    """
+    short = tm.edges_unique[tm.edges_unique_length < tol]
+    if len(short) == 0:
+        return tm
+    parent = np.arange(len(tm.vertices))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in short:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    root = np.array([find(i) for i in range(len(parent))])
+    f = root[tm.faces]
+    keep = (f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])
+    out = trimesh.Trimesh(tm.vertices, f[keep], process=False)
+    out.remove_unreferenced_vertices()
+    return out
+
+
 def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max_oh_pct: float = 2.5) -> dict:
-    tm = trimesh.load(path, force="mesh")
+    tm = weld_short_edges(trimesh.load(path, force="mesh"))
     v = np.asarray(tm.vertices, dtype=np.float64)
     f = np.asarray(tm.faces, dtype=np.int64)
     v0, v1, v2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
@@ -94,7 +133,10 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
     zmin_tri = np.minimum(np.minimum(v0[:, 2], v1[:, 2]), v2[:, 2])
     oh_pct = 100.0 * float(areas[(zmin_tri > 0.35) & (nz < -0.743)].sum()) / max(1e-6, float(areas.sum()))
 
-    comps = connected_components_uf(tm)
+    all_comps = connected_components_uf(tm)
+    voids = [c for c in all_comps if c["volume"] < 0]
+    comps = [c for c in all_comps if c["volume"] >= 0]
+    big_voids = [c for c in voids if -c["volume"] > VOID_MAX_MM3]
     floating = [c for c in comps if c["bmin"][2] > 0.05]
     hanging_tips = count_hanging_tips(tm)
     dx, dy, dz = tm.bounds[1] - tm.bounds[0]
@@ -105,6 +147,9 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
         issues.append("not_watertight")
     if len(floating) > 0:
         issues.append(f"{len(floating)}_floating_islands")
+    if big_voids:
+        worst = max(-c["volume"] for c in big_voids)
+        issues.append(f"{len(big_voids)}_sealed_voids_up_to_{worst:.1f}mm3")
     if len(comps) != expected_parts:
         issues.append(f"parts={len(comps)}_expected={expected_parts}")
     if not (-0.02 <= z0 <= 0.02):
@@ -120,6 +165,8 @@ def validate_stl(path: str, expected_parts: int = 1, max_bed: float = 220.0, max
         "watertight": bool(tm.is_watertight),
         "parts": len(comps),
         "floating": floating,
+        "voids": len(voids),
+        "big_voids": big_voids,
         "hanging_tips": hanging_tips,
         "dx": float(dx), "dy": float(dy), "dz": float(dz),
         "z0": z0,

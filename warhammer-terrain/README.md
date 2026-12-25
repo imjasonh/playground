@@ -14,7 +14,8 @@ Procedural, support-free FDM (≤45° overhangs), watertight Gothic terrain gene
 - **`generate_terrain.py`** — Experimental Python (`manifold3d` + `numpy` + `trimesh`) prototype that adds post-boolean triangle refinement and organic per-vertex ferrocrete stone displacement/edge-chipping.
 - **`generate_board.py`** — Renders every piece one board needs, with a `manifest.json` that lists each STL, its seed, and how many copies to print.
 - **`validate_stl.py`** — Automated STL mesh validator that checks 2-manifold watertightness, exact connected-component count (catching both floating islands and sealed internal cavities), `Z = 0` bed seating, ≤220×220 mm flat-pack envelope, and >48° FDM overhang area across all 6 archetypes.
-- **`check_fit.py`** — Checks that each two-story ruin's printed deck fits its walls with no sanding: no overlap, at least 0.15 mm clearance, resting on the ledger, held down by its tabs, and a clear drop-in and slide-in path.
+- **`check_fit.py`** — Checks that each two-story ruin's printed deck fits its walls with no sanding: no overlap, at least 0.15 mm clearance, resting on the ledger, held down by its tabs, a drop-in and slide-in path that keeps the clearance at every step, and enough ledger contact on each wing for a glue joint. `--animate DIR` renders the assembly to a video.
+- **`sweep.py`** — Renders many random pieces of every type at random ruin severities and seeds, runs the validator's checks, a slicer-style layer check, and the deck fit check on each, and writes a `results.json`. `--rerun` repeats only the failures of an earlier run.
 
 ## Usage
 
@@ -75,7 +76,14 @@ with `manifold3d`:
 python3 check_fit.py
 
 python3 check_fit.py --piece angled_center_ruin --seeds 42 --severities 1.0
+
+# Also render the assembly to /tmp/asm/<piece>_s42_v50.mp4
+python3 check_fit.py --piece large_L_ruin --seeds 42 --severities 0.5 --animate /tmp/asm
 ```
+
+The check fails a deck that loses 0.15 mm of clearance anywhere on the drop and slide,
+or that bears on the ledger over less than 300 mm² on either wing. The deck has 0.35 mm of vertical play
+between the ledger and the pocket roofs, and slides at the middle of it.
 
 ### Python Prototype (with Mesh-Level Organic Weathering)
 ```bash

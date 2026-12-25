@@ -96,6 +96,9 @@ DECK_POSE = "print"; // [print, installed]
 
 // --- INTERNAL CONSTANTS ---
 EPS = 0.05;
+// How far an opening's through-cut reaches past each wall face. It must clear every trim,
+// so no sliver of a hood or frame is left standing in front of the opening.
+THRU_CUT = 12.0;
 COURSE_H = 6.5;        // Primary ashlar masonry course height
 RUIN_STEP_H = 3.25;    // Half-course fracture quantization for jagged masonry
 BAY_W = 40.0;          // Nominal bay pitch (barricades/fallback)
@@ -702,18 +705,48 @@ module build_long_wall_strip() {
     }
 }
 
+// Rubble, barricades and pipe manifolds added after the bay cuts, so the cuts never hollow them.
+module arcade_post_cut_fills(len_x, max_h, bay_edges, heights, order, seed_off) {
+    n_bays = len(bay_edges) - 1;
+    if (ADD_EXTERIOR_RUBBLE) {
+        correlated_bay_rubble(bay_edges, heights, max_h, len_x, SEED + 421, max_out = 9.0, max_h = 11.5);
+        translate([0, WALL_T, 0]) mirror([0, 1, 0])
+            correlated_bay_rubble(bay_edges, heights, max_h, len_x, SEED + 433, max_out = 8.0, max_h = 11.0);
+    }
+
+    for (i = [0 : n_bays - 1]) {
+        x0 = bay_edges[i];
+        x1 = bay_edges[i + 1];
+        bw_bay = x1 - x0;
+        wx = (x0 + x1) / 2.0;
+        inner_w = min(23.0, max(14.0, bw_bay - 14.0));
+        h_min = min(
+            height_at_x(heights, len_x, wx - inner_w * 0.45),
+            height_at_x(heights, len_x, wx),
+            height_at_x(heights, len_x, wx + inner_w * 0.45)
+        );
+        is_br = (h_min <= BREACH_MAX_H + 2.0);
+        role = resolve_bay_role(i, bw_bay, is_br, order, seed_off);
+        h_sp = is_br ? 11.0 : 22.0;
+        h_pt = inner_w * 1.24;
+
+        if (role == 1 && h_min > 24) {
+            barricaded_breach_fill(wx, inner_w, h_sp, h_pt, seed_off + i * 31, h_min = h_min);
+        } else if (role == 2 && h_min > 30) {
+            mechanicus_bay_hardware(wx, bw_bay, min(h_min - 12.0, max_h - 10.0));
+        }
+    }
+}
+
 module gothic_linear_arcade_raw(len_x, max_h, bay_edges, heights, order, seed_off=451) {
     cornice_z = 66.5;
     n_bays = len(bay_edges) - 1;
-    union() {
+    difference() {
+      union() {
         difference() {
-            union() {
-                difference() {
-                    ashlar_wall_core_x(len_x, max_h, double_sided = true);
-                    if (SURFACE_DETAIL) {
-                        wall_vertical_joints_x(len_x, max_h, seed_off + 11, both_sides = true);
-                    }
-                }
+            joints_clear_of_trim(len_x, max_h, seed_off + 11) {
+                ashlar_wall_core_x(len_x, max_h, double_sided = true);
+              union() {
                 if (SURFACE_DETAIL) {
                     ashlar_stone_relief_x(len_x, max_h, bay_edges, seed_off + 19, both_sides = true);
                 }
@@ -774,10 +807,8 @@ module gothic_linear_arcade_raw(len_x, max_h, bay_edges, heights, order, seed_of
                             exterior_buttress_ordered(max_h * 0.78, order = order, compact = true, cap_z = cornice_z);
                     }
                 }
-            }
-
-            if (SURFACE_DETAIL) {
-                battle_scars_x(len_x, max_h, seed_off + 37, both_sides = true, pier_xs = bay_edges, heights = heights);
+              }
+                arcade_post_cut_fills(len_x, max_h, bay_edges, heights, order, seed_off);
             }
 
             // Bay-role cutouts (open Gothic windows by default!)
@@ -805,34 +836,10 @@ module gothic_linear_arcade_raw(len_x, max_h, bay_edges, heights, order, seed_of
             }
         }
 
-        // POST-CUT STRUCTURAL FILLS: rubble spills, half-barricades & Mechanicus pipe manifolds (never carved hollow by dado cuts!)
-        if (ADD_EXTERIOR_RUBBLE) {
-            correlated_bay_rubble(bay_edges, heights, max_h, len_x, SEED + 421, max_out = 9.0, max_h = 11.5);
-            translate([0, WALL_T, 0]) mirror([0, 1, 0])
-                correlated_bay_rubble(bay_edges, heights, max_h, len_x, SEED + 433, max_out = 8.0, max_h = 11.0);
-        }
-
-        for (i = [0 : n_bays - 1]) {
-            x0 = bay_edges[i];
-            x1 = bay_edges[i + 1];
-            bw_bay = x1 - x0;
-            wx = (x0 + x1) / 2.0;
-            inner_w = min(23.0, max(14.0, bw_bay - 14.0));
-            h_min = min(
-                height_at_x(heights, len_x, wx - inner_w * 0.45),
-                height_at_x(heights, len_x, wx),
-                height_at_x(heights, len_x, wx + inner_w * 0.45)
-            );
-            is_br = (h_min <= BREACH_MAX_H + 2.0);
-            role = resolve_bay_role(i, bw_bay, is_br, order, seed_off);
-            h_sp = is_br ? 11.0 : 22.0;
-            h_pt = inner_w * 1.24;
-
-            if (role == 1 && h_min > 24) {
-                barricaded_breach_fill(wx, inner_w, h_sp, h_pt, seed_off + i * 31, h_min = h_min);
-            } else if (role == 2 && h_min > 30) {
-                mechanicus_bay_hardware(wx, bw_bay, min(h_min - 12.0, max_h - 10.0));
-            }
+        arcade_post_cut_fills(len_x, max_h, bay_edges, heights, order, seed_off);
+      }
+        if (SURFACE_DETAIL) {
+            battle_scars_x(len_x, max_h, seed_off + 37, both_sides = true, pier_xs = bay_edges, heights = heights, reach = 14);
         }
     }
 }
@@ -871,14 +878,9 @@ module low_wall_wing(L_X, h_peak, macro, pier_xs, bay_xs, order, s) {
     union() {
         intersection() {
             difference() {
-                union() {
-                    difference() {
-                        ashlar_wall_core_x(L_X, h_peak, double_sided = true);
-                        if (SURFACE_DETAIL) {
-                            wall_vertical_joints_x(L_X, h_peak, s + 541, both_sides = true);
-                        }
-                    }
-
+                joints_clear_of_trim(L_X, h_peak, s + 541) {
+                    ashlar_wall_core_x(L_X, h_peak, double_sided = true);
+                  union() {
                     for (px = pier_xs) {
                         translate([px, 0, 0]) low_barricade_pier(h_peak, order = order);
                         translate([px, WALL_T, 0]) mirror([0, 1, 0]) low_barricade_pier(h_peak, order = order);
@@ -887,6 +889,7 @@ module low_wall_wing(L_X, h_peak, macro, pier_xs, bay_xs, order, s) {
                     for (bx = bay_xs) {
                         gothic_sill_x(bx, 33, 8.2, both_sides = true);
                     }
+                  }
                 }
 
                 if (SURFACE_DETAIL) {
@@ -1009,13 +1012,9 @@ module gothic_wall_segment(len_x, h_start, h_ceil, h_end, prot_x, prot_h, breach
     intersection() {
         union() {
             difference() {
-                union() {
-                    difference() {
-                        ashlar_wall_core_x(len_x, h_ceil, double_sided = false);
-                        if (SURFACE_DETAIL) {
-                            wall_vertical_joints_x(len_x, h_ceil, seed_off + 31, both_sides = true);
-                        }
-                    }
+                joints_clear_of_trim(len_x, h_ceil, seed_off + 31) {
+                    ashlar_wall_core_x(len_x, h_ceil, double_sided = false);
+                  union() {
                     if (SURFACE_DETAIL) {
                         ashlar_stone_relief_x(len_x, h_ceil, bay_edges, seed_off + 37, both_sides = false);
                     }
@@ -1090,6 +1089,7 @@ module gothic_wall_segment(len_x, h_start, h_ceil, h_end, prot_x, prot_h, breach
                                 exterior_buttress_ordered(h_ceil, order = order, cap_z = (h_ceil > FLOOR_Z ? cornice_z : -1));
                         }
                     }
+                  }
                 }
 
                 if (SURFACE_DETAIL) {
@@ -1290,8 +1290,11 @@ module casemate_bay_trim(cx, w, h_min) {
             rotate([90, 0, 0])
                 linear_extrude(height = 3.2)
                     difference() {
-                        polygon([[-fw/2, 0], [fw/2, 0], [fw/2, tot_h - fw*0.30], [0, tot_h + 3.4], [-fw/2, tot_h - fw*0.30]]);
-                        polygon([[-w/2, -1], [w/2, -1], [w/2, tot_h - w*0.30 - 1], [0, tot_h + 0.2], [-w/2, tot_h - w*0.30 - 1]]);
+                        polygon([[-fw/2, 0], [fw/2, 0], [fw/2, tot_h - fw*0.30], [0, tot_h + 4.4], [-fw/2, tot_h - fw*0.30]]);
+                        // The opening clears the firing slits by 0.5 mm at the sides and 1.4 mm at
+                        // the apex; a slit edge on the frame edge shaves it into unprintable slivers.
+                        fi = w + 1.0;
+                        polygon([[-fi/2, -1], [fi/2, -1], [fi/2, tot_h - fi*0.30 - 1], [0, tot_h + 1.9], [-fi/2, tot_h - fi*0.30 - 1]]);
                     }
     }
 }
@@ -1389,6 +1392,26 @@ module ashlar_wall_core_x(len_x, max_h, double_sided=false) {
             polygon(pts);
 }
 
+// Unions children(0), the bare wall, with children(1), everything mounted on its faces,
+// and cuts the vertical joints only where nothing mounted covers the face. A trim laid
+// over a joint groove would seal part of the groove and leave a void inside the wall.
+// The keep-out is the mounted parts shifted 0.4 mm sideways and 0.6 mm deep, past the
+// groove depth, so a slanted flank can't trap a wedge of groove behind it. Any further
+// children are parts the caller adds after its own cuts. The joints keep clear of them
+// too, but this module doesn't union them.
+module joints_clear_of_trim(len_x, max_h, seed_off) {
+    difference() {
+        children(0);
+        if (SURFACE_DETAIL) {
+            difference() {
+                wall_vertical_joints_x(len_x, max_h, seed_off, both_sides = true);
+                for (dx = [-0.4, 0.4], dy = [-0.6, 0.6]) translate([dx, dy, 0]) children([1 : $children - 1]);
+            }
+        }
+    }
+    children(1);
+}
+
 module wall_vertical_joints_x(len_x, max_h, seed_off, both_sides=true) {
     block_w = 17.5;
     translate([0, 0.48, 0])
@@ -1432,7 +1455,9 @@ module wall_vertical_joints_x(len_x, max_h, seed_off, both_sides=true) {
 }
 
 // Sculpted <=40-deg self-supporting battle-scar craters strictly below roofline & clear of piers and cornices!
-module battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[], heights=[]) {
+// reach lengthens each crater outward past the face, so that it also cuts through anything mounted
+// on the face after the wall's own cuts, which would otherwise seal the crater into a hidden void.
+module battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[], heights=[], reach=0) {
     sev = max(0.0, min(1.0, RUIN_SEVERITY));
     if (sev > 0.08) {
         n_scars = max(2, floor(len_x / 22 * (0.20 + 1.65 * sev * sev)));
@@ -1446,7 +1471,7 @@ module battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[], heig
                 // Pointed Gothic-diamond spall crater (<=40 deg top edges, ZERO overhanging ceilings or corner slivers!)
                 translate([sx, 1.0, sz])
                     rotate([90, 0, 0])
-                        linear_extrude(height = 1.9)
+                        linear_extrude(height = 1.9 + reach)
                             gothic_oculus_2d(sr * 1.45, sr * 1.95);
             }
             if (both_sides) {
@@ -1456,9 +1481,9 @@ module battle_scars_x(len_x, max_h, seed_off, both_sides=false, pier_xs=[], heig
                 sr2 = (1.5 + h01(i * 7.7, seed_off + 67) * 2.4) * (0.45 + 0.65 * sev);
                 in_cornice2 = (sz2 > 64.0 && sz2 < 84.0);
                 if (!in_cornice2 && sz2 < h_loc2 - 8.5 && (len(pier_xs) == 0 || _dist_to_nearest_pier(sx2, pier_xs) > 13.0)) {
-                    translate([sx2, WALL_T + 0.9, sz2])
+                    translate([sx2, WALL_T + 0.9 + reach, sz2])
                         rotate([90, 0, 0])
-                            linear_extrude(height = 1.9)
+                            linear_extrude(height = 1.9 + reach)
                                 gothic_oculus_2d(sr2 * 1.45, sr2 * 1.95);
                 }
             }
@@ -1495,7 +1520,12 @@ module gothic_rose_2d(w, h) {
             gothic_oculus_2d(w * 0.62, h);
             gothic_oculus_2d(w, h * 0.64);
         }
-        gothic_oculus_2d(w * 0.28, h * 0.28);
+        // Clip the boss to the V under the spokes: a boss point below the crossing would
+        // start in mid-air when printed upright.
+        intersection() {
+            gothic_oculus_2d(w * 0.28, h * 0.28);
+            polygon([[-w, w - 1.3], [0, -1.3], [w, w - 1.3]]);
+        }
         for (a = [45, -45]) {
             rotate([0, 0, a]) square([w * 1.4, 1.9], center = true);
         }
@@ -1705,21 +1735,21 @@ module gothic_bay_trim_ordered(cx, w, h_spring, h_point, sill_z=11.5, order=0, s
             translate([cx, 1.0, sill_z - 0.8])
                 rotate([90, 0, 0])
                     linear_extrude(height = hood_out + 1.0)
-                        union() {
-                            difference() {
+                        difference() {
+                            union() {
                                 polygon([
                                     [-gw/2, 0], [gw/2, 0],
                                     [gw/2, g_base],
                                     [0, g_apex],
                                     [-gw/2, g_base]
                                 ]);
-                                translate([0, -1])
-                                    gothic_arch_2d(w + 3.6, h_spring + 1.35, h_point + 1.8);
+                                if (h_min >= sill_z + g_apex + 6.5) {
+                                    translate([0, g_apex - 1.5])
+                                        gothic_oculus_2d(4.4, 7.0);
+                                }
                             }
-                            if (h_min >= sill_z + g_apex + 6.5) {
-                                translate([0, g_apex - 1.5])
-                                    gothic_oculus_2d(4.4, 7.0);
-                            }
+                            translate([0, -1])
+                                gothic_arch_2d(w + 3.6, h_spring + 1.35, h_point + 1.8);
                         }
         }
     } else {
@@ -1727,16 +1757,18 @@ module gothic_bay_trim_ordered(cx, w, h_spring, h_point, sill_z=11.5, order=0, s
             translate([cx, 1.0, sill_z - 0.8])
                 rotate([90, 0, 0])
                     linear_extrude(height = hood_out + 1.0)
-                        union() {
-                            difference() {
+                        // The boss's lower point reaches into the arch opening, so cut the
+                        // opening after adding it; otherwise the point dangles in the hole.
+                        difference() {
+                            union() {
                                 gothic_arch_2d(w + 7.6, h_spring + 0.35, h_point + 4.8);
-                                translate([0, -1])
-                                    gothic_arch_2d(w + 3.6, h_spring + 1.35, h_point + 1.8);
+                                if (h_min >= sill_z + h_spring + h_point + 11.0) {
+                                    translate([0, h_spring + h_point + 3.75])
+                                        gothic_oculus_2d(4.6, 6.2);
+                                }
                             }
-                            if (h_min >= sill_z + h_spring + h_point + 11.0) {
-                                translate([0, h_spring + h_point + 3.75])
-                                    gothic_oculus_2d(4.6, 6.2);
-                            }
+                            translate([0, -1])
+                                gothic_arch_2d(w + 3.6, h_spring + 1.35, h_point + 1.8);
                         }
         }
     }
@@ -1813,13 +1845,13 @@ module ground_bay_cutout(cx, w, h_spring, h_point, h_min, max_h, order=0, role=0
                     rotate([90, 0, 0])
                         linear_extrude(height = 1.9)
                             gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
-                translate([cx, WALL_T + 3.0, 8.4])
+                translate([cx, WALL_T + THRU_CUT, 8.4])
                     rotate([90, 0, 0])
-                        linear_extrude(height = WALL_T + 6.0)
+                        linear_extrude(height = WALL_T + 2 * THRU_CUT)
                             gothic_arch_2d(w, h_spring, h_point);
             } else {
-                translate([cx - w / 2, -3.0, 8.4])
-                    cube([w, WALL_T + 6.0, max_h + 10.0]);
+                translate([cx - w / 2, -THRU_CUT, 8.4])
+                    cube([w, WALL_T + 2 * THRU_CUT, max_h + 10.0]);
             }
         }
     } else if (role == 3) {
@@ -1838,9 +1870,9 @@ module ground_bay_cutout(cx, w, h_spring, h_point, h_min, max_h, order=0, role=0
                                 gothic_bastion_slits_2d(w, tot_h, n_slits = 3);
                 }
             } else {
-                translate([cx, WALL_T + 3.0, 20.0])
+                translate([cx, WALL_T + THRU_CUT, 20.0])
                     rotate([90, 0, 0])
-                        linear_extrude(height = WALL_T + 6.0)
+                        linear_extrude(height = WALL_T + 2 * THRU_CUT)
                             gothic_bastion_slits_2d(w, tot_h, n_slits = 3);
             }
         }
@@ -1866,9 +1898,9 @@ module ground_bay_cutout(cx, w, h_spring, h_point, h_min, max_h, order=0, role=0
                     rotate([90, 0, 0])
                         linear_extrude(height = 1.9)
                             gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
-                translate([cx, WALL_T + 3.0, sill_z + 0.5])
+                translate([cx, WALL_T + THRU_CUT, sill_z + 0.5])
                     rotate([90, 0, 0])
-                        linear_extrude(height = WALL_T + 6.0)
+                        linear_extrude(height = WALL_T + 2 * THRU_CUT)
                             gothic_shrine_cross_cutout_2d(w, h_spring - 0.6, h_point - 0.6);
             }
         }
@@ -1888,13 +1920,13 @@ module ground_bay_cutout(cx, w, h_spring, h_point, h_min, max_h, order=0, role=0
                                 gothic_arch_2d(bw_br, 10.0, bw_br * 1.22);
                 }
             } else if (h_min >= 8.4 + 10.0 + bw_br * 1.22 + 5.5) {
-                translate([cx, WALL_T + 3.0, 8.4])
+                translate([cx, WALL_T + THRU_CUT, 8.4])
                     rotate([90, 0, 0])
-                        linear_extrude(height = WALL_T + 6.0)
+                        linear_extrude(height = WALL_T + 2 * THRU_CUT)
                             gothic_arch_2d(bw_br, 10.0, bw_br * 1.22);
             } else {
-                translate([cx - bw_br / 2, -3.0, 8.4])
-                    cube([bw_br, WALL_T + 6.0, max_h + 10.0]);
+                translate([cx - bw_br / 2, -THRU_CUT, 8.4])
+                    cube([bw_br, WALL_T + 2 * THRU_CUT, max_h + 10.0]);
             }
         }
     } else {
@@ -1932,16 +1964,16 @@ module ground_bay_cutout(cx, w, h_spring, h_point, h_min, max_h, order=0, role=0
                         linear_extrude(height = 1.9)
                             gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
             }
-            translate([cx, WALL_T + 3.0, sill_z + 0.6])
+            translate([cx, WALL_T + THRU_CUT, sill_z + 0.6])
                 rotate([90, 0, 0])
-                    linear_extrude(height = WALL_T + 6.0)
+                    linear_extrude(height = WALL_T + 2 * THRU_CUT)
                         gothic_tracery_cutout_2d(w, h_spring - 0.6, h_point - 0.6, order = order);
         } else if (h_min > sill_z + 9.0) {
             // Breached low Gothic window with snapped stone mullion stump (zero floating arch beaks!)
             stump_h = 6.5 + h01(cx, seed_off) * 9.0;
             difference() {
-                translate([cx - w / 2, -3.0, sill_z + 0.6])
-                    cube([w, WALL_T + 6.0, max_h + 12.0]);
+                translate([cx - w / 2, -THRU_CUT, sill_z + 0.6])
+                    cube([w, WALL_T + 2 * THRU_CUT, max_h + 12.0]);
                 if (h_min > sill_z + 15.0) {
                     translate([cx, WALL_T / 2, sill_z + 0.4])
                         rotate([90, 0, 0])
@@ -1966,9 +1998,9 @@ module upper_window_smart(cx, w, h_spring, h_point, sill_z, h_min, max_h, order=
                     linear_extrude(height = 1.2)
                         gothic_arch_2d(w + 2.0, h_spring, h_point + 1.2);
         }
-        translate([cx, WALL_T + 2, sill_z])
+        translate([cx, WALL_T + THRU_CUT, sill_z])
             rotate([90, 0, 0])
-                linear_extrude(height = WALL_T + 4)
+                linear_extrude(height = WALL_T + 2 * THRU_CUT)
                     gothic_tracery_cutout_2d(w, h_spring, h_point, order = order);
     } else if (h_min > sill_z + 6) {
         translate([cx - (w + 3.0)/2, -2, sill_z])
@@ -1978,8 +2010,8 @@ module upper_window_smart(cx, w, h_spring, h_point, sill_z, h_min, max_h, order=
 
         stump_h = (h_min > sill_z + 13) ? (6.5 + h01(cx, seed_off) * 10.5) : 0;
         difference() {
-            translate([cx - w/2, -2, sill_z])
-                cube([w, WALL_T + 4, max_h - sill_z + 10]);
+            translate([cx - w/2, -THRU_CUT, sill_z])
+                cube([w, WALL_T + 2 * THRU_CUT, max_h - sill_z + 10]);
             if (stump_h > 4) {
                 if (order == 1 || order == 2) {
                     for (sx = [-w * 0.18, w * 0.18]) {
@@ -2049,14 +2081,16 @@ module gothic_cornice_ordered(len_x, order=0, both_sides=false) {
         }
     } else if (order == 1 || order == 3) {
         for (dx = [6.0 : 10.0 : len_x - 6.0]) {
-            translate([dx, -1.2, 4.2])
+            // Each diamond runs back into the cornice core, so its bottom point grows out of
+            // the wall instead of starting in mid-air in front of the stepped underside.
+            translate([dx, 0.5, 4.2])
                 rotate([90, 0, 0])
-                    linear_extrude(height = 1.4)
+                    linear_extrude(height = 3.1)
                         gothic_oculus_2d(4.4, 5.2);
             if (both_sides) {
                 translate([dx, WALL_T + 2.6, 4.2])
                     rotate([90, 0, 0])
-                        linear_extrude(height = 1.4)
+                        linear_extrude(height = 3.1)
                             gothic_oculus_2d(4.4, 5.2);
             }
         }
@@ -2151,17 +2185,19 @@ module interior_pilaster_rib(lower_h, has_upper=false, upper_top=148) {
                 [7.2, 2.0], [5.8, 3.2],
                 [1.4, 3.2], [0, 2.0]
             ]);
-    if (has_upper && upper_top > FLOOR_Z + 6) {
+    // The upper rib flares out above the deck tab pockets, whose roofs reach FLOOR_Z + 2.95
+    // at the wall face; a flare starting lower would begin inside a pocket with nothing under it.
+    if (has_upper && upper_top > FLOOR_Z + 9) {
         hull() {
-            translate([-3.6, 0, FLOOR_Z + 0.8])
+            translate([-3.6, 0, FLOOR_Z + 3.2])
                 linear_extrude(height = 0.4)
                     polygon([[0, 0], [7.2, 0], [7.2, 0.4], [0, 0.4]]);
-            translate([-3.6, 0, FLOOR_Z + 4.0])
+            translate([-3.6, 0, FLOOR_Z + 6.4])
                 linear_extrude(height = 0.4)
                     polygon([[0, 0], [7.2, 0], [7.2, 2.0], [5.8, 3.2], [1.4, 3.2], [0, 2.0]]);
         }
-        translate([-3.6, 0, FLOOR_Z + 4.0])
-            linear_extrude(height = upper_top - (FLOOR_Z + 4.0))
+        translate([-3.6, 0, FLOOR_Z + 6.4])
+            linear_extrude(height = upper_top - (FLOOR_Z + 6.4))
                 polygon([
                     [0, 0], [7.2, 0],
                     [7.2, 2.0], [5.8, 3.2],
