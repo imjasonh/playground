@@ -1547,7 +1547,9 @@ module gothic_transom_brace_2d(w, z_mid, bar_h=3.0) {
 }
 
 module gothic_triple_lancet_2d(w, h_spring, h_point) {
-    mull = 3.4;
+    // Same rule as the bastion slits: narrow windows thin the mullions so the outer
+    // lancets stay inside w, past the ends of the transom brace.
+    mull = max(2.0, min(3.4, (w - 3 * 3.2) / 2));
     sw = max(3.2, (w - 2 * mull) / 3);
     sh_pt = sw * 1.32;
     total_h = h_spring + h_point;
@@ -1566,7 +1568,9 @@ module gothic_triple_lancet_2d(w, h_spring, h_point) {
 }
 
 module gothic_bastion_slits_2d(w, total_h, n_slits=3) {
-    rib = 3.6;
+    // Narrow bays thin the ribs rather than push the outer slits past w, where the
+    // through-cut would notch the neighbouring buttress and leave a hanging tooth.
+    rib = max(2.0, min(3.6, (w - n_slits * 3.0) / (n_slits - 1)));
     sw = max(3.0, (w - (n_slits - 1) * rib) / n_slits);
     difference() {
         union() {
@@ -1706,8 +1710,13 @@ module gothic_bay_trim_ordered(cx, w, h_spring, h_point, sill_z=11.5, order=0, s
 
     hood_out = 2.0;
     if (order == 2) {
-        tot_h = h_spring + h_point * 0.90;
-        bw = w + 4.4;
+        // The triple slits' tips rise up to 2.05 mm above the height the gable
+        // opening was drawn for, and the window cut behind the hood would leave its
+        // face hanging there. The lift clears them with 0.55 mm to spare.
+        tot_h = h_spring + h_point * 0.90 + 2.6;
+        // Wider than w + 4.4: at that width the hood's sides land exactly on the order-2
+        // buttress spire's sides, and the coincident faces pinch the course grooves open.
+        bw = w + 5.0;
         if (h_min >= sill_z + tot_h + 7.5) {
             translate([cx, 1.0, sill_z - 0.8])
                 rotate([90, 0, 0])
@@ -2228,14 +2237,16 @@ module exterior_buttress_ordered(max_h, order=0, compact=false, cap_z=-1) {
     difference() {
         union() {
             // 1.0mm <=43-deg bottom chamfer plinth (z=4.2 avoids z=3.8 wall-plinth coplanar seam!)
+            // It flares no wider than the z=46.8 band: on the angled wall a wider plinth
+            // reaches into the 0.5" edge margin.
             hull() {
                 linear_extrude(height = 0.05) chamfered_pier_2d(w0 + 0.4, d0 + 0.6, ch = 2.0);
                 translate([0, 0, BOT_CH + 0.12])
-                    linear_extrude(height = 3.08) chamfered_pier_2d(w0 + 2.4, d0 + 1.6, ch = 2.4);
+                    linear_extrude(height = 3.08) chamfered_pier_2d(w0 + 1.4, d0 + 1.0, ch = 2.2);
             }
             hull() {
                 translate([0, 0, 4.0])
-                    linear_extrude(height = 0.25) chamfered_pier_2d(w0 + 2.4, d0 + 1.6, ch = 2.4);
+                    linear_extrude(height = 0.25) chamfered_pier_2d(w0 + 1.4, d0 + 1.0, ch = 2.2);
                 translate([0, 0, 6.4])
                     linear_extrude(height = 0.5) chamfered_pier_2d(w0 + 0.6, d0 + 0.4, ch = 2.0);
             }
@@ -2334,11 +2345,11 @@ module low_barricade_pier(h, order=0) {
             hull() {
                 linear_extrude(height = 0.05) chamfered_pier_2d(w - 0.2, d + 0.2, ch = 1.4);
                 translate([0, 0, BOT_CH + 0.12])
-                    linear_extrude(height = 3.08) chamfered_pier_2d(w + 1.8, d + 1.2, ch = 1.8);
+                    linear_extrude(height = 3.08) chamfered_pier_2d(w + 1.4, d + 0.8, ch = 1.8);
             }
             hull() {
                 translate([0, 0, 4.0])
-                    linear_extrude(height = 0.25) chamfered_pier_2d(w + 1.8, d + 1.2, ch = 1.8);
+                    linear_extrude(height = 0.25) chamfered_pier_2d(w + 1.4, d + 0.8, ch = 1.8);
                 translate([0, 0, 5.8])
                     linear_extrude(height = 0.5) chamfered_pier_2d(w, d, ch = 1.6);
             }
@@ -2590,11 +2601,15 @@ module fused_rubble_clusters(len_x, x_min, seed_off, max_out=8.5, max_h=11.0) {
                     for (b = [0 : n_b - 1]) {
                         frac = b / max(1, n_b - 1);
                         bx = cx + (h01(i * 11 + b * 3.7, seed_off + 29) - 0.5) * mw * 0.66;
-                        by = -1.8 - h01(i * 13 + b * 4.1, seed_off + 37) * (md * (0.20 + 0.38 * frac));
                         bsx = 3.8 + h01(i * 17 + b * 5.1, seed_off + 43) * 3.8;
                         bsy = 2.8 + h01(i * 19 + b * 6.1, seed_off + 47) * 2.6;
                         bsz = min(mh - 0.4, (1.0 - 0.36 * frac) * (2.8 + h01(i * 23 + b * 7.1, seed_off + 53) * (mh * 0.68)));
                         rot_z = (h01(i * 29 + b * 8.3, seed_off + 59) - 0.5) * 75;
+                        // Keeps the rotated boulder within max_out + 2.5 of the wall line, the
+                        // reach that LIGHT_OUTWARD_REACH allows for max_out = 6.5.
+                        reach_y = abs(bsx / 2 * sin(rot_z)) + abs(bsy / 2 * cos(rot_z));
+                        by = max(-(max_out + 2.5) + reach_y,
+                                 -1.8 - h01(i * 13 + b * 4.1, seed_off + 37) * (md * (0.20 + 0.38 * frac)));
                         tx = (h01(i * 31 + b * 9.7, seed_off + 61) - 0.5) * 1.2;
                         ty = (h01(i * 37 + b * 11.3, seed_off + 67) - 0.5) * 0.9;
                         hull() {
