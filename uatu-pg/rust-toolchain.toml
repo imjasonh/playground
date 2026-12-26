@@ -1,4 +1,4 @@
 # Toolchain pin for uatu-pg (matches uatu's channel).
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]

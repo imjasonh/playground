@@ -141,7 +141,7 @@ mod tests {
             rx_b.await.unwrap();
             with(|f| f.ray.clone())
         });
-        let mut both = Box::pin(join(a, b));
+        let mut both = std::pin::pin!(join(a, b));
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(both.as_mut().poll(&mut cx).is_pending());
