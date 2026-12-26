@@ -11,10 +11,10 @@ const wasmPath = path.join(root, "vendor", "fabio_wasm.wasm");
 test("fabio_wasm.wasm evaluates all 9 models into watertight single-shell meshes", async () => {
   const bytes = fs.readFileSync(wasmPath);
   const exports = await initFabioWasmFromBytes(bytes);
-  assert.equal(exports.fabio_version(), 1);
+  assert.equal(exports.fabio_version(), 2);
 
   for (const [name, id] of Object.entries(MODEL_ID_MAP)) {
-    const out = buildWasmModel(id, 1, exports);
+    const out = buildWasmModel(id, 1, null, exports);
     assert.ok(out, `${name} returned null`);
     assert.ok(out.verts.length >= 36, `${name} verts too small`);
     assert.ok(out.indices.length >= 36, `${name} indices too small`);
@@ -23,4 +23,20 @@ test("fabio_wasm.wasm evaluates all 9 models into watertight single-shell meshes
     assert.equal(out.meta.passed, true, `${name} checks failed: ${JSON.stringify(out.meta.checks)}`);
     assert.ok(out.meta.choice_label.length > 0, `${name} missing choice_label`);
   }
+});
+
+test("fabio_wasm.wasm evaluates live JSON parameter overrides directly in manifold-rust", async () => {
+  const bytes = fs.readFileSync(wasmPath);
+  const exports = await initFabioWasmFromBytes(bytes);
+
+  const edited = buildWasmModel("drawer_handle", 1, { spacing: 160, standoff: 40 }, exports);
+  assert.ok(edited);
+  assert.equal(edited.meta.shells, 1);
+  assert.ok(edited.meta.bounds[0] > 165, `expected width > 165mm, got ${edited.meta.bounds}`);
+  assert.match(edited.meta.choice_label, /span=160mm/);
+
+  const bigBin = buildWasmModel("gridfinity_bin", 1, { ux: 3, uy: 1, magnets: true }, exports);
+  assert.ok(bigBin);
+  assert.equal(bigBin.meta.shells, 1);
+  assert.ok(bigBin.meta.bounds[0] > 120, `expected 3U bin width > 120mm, got ${bigBin.meta.bounds}`);
 });

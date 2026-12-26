@@ -8,7 +8,7 @@ use fabio_core::{
     Aabb3, Align, Bed, BuildOutput, OnBed, Plate, Shape, Solid, UnitExt, cuboid, cuboid_void,
     cylinder, cylinder_tapered, extrude, hole,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 
 struct WasmOutput {
@@ -18,6 +18,8 @@ struct WasmOutput {
     indices: Vec<u32>,
     /// UTF-8 JSON report containing bounds, volume, shells, choice summary, and checks.
     meta_json: Vec<u8>,
+    /// Scratch input buffer for JSON parameter overrides from JS.
+    input_buf: Vec<u8>,
 }
 
 thread_local! {
@@ -26,8 +28,58 @@ thread_local! {
             verts: Vec::new(),
             indices: Vec::new(),
             meta_json: Vec::new(),
+            input_buf: Vec::new(),
         })
     };
+}
+
+/// Optional live parameter overrides passed as JSON from `fabio-web`'s editor.
+#[derive(Default, Deserialize)]
+struct ParamOverrides {
+    spacing: Option<f64>,
+    standoff: Option<f64>,
+    #[serde(rename = "gripT")]
+    grip_t: Option<f64>,
+    screw: Option<f64>,
+    ux: Option<i64>,
+    uy: Option<i64>,
+    uz: Option<i64>,
+    #[serde(rename = "divX")]
+    div_x: Option<i64>,
+    magnets: Option<bool>,
+    #[serde(rename = "labelTab")]
+    label_tab: Option<bool>,
+    slots: Option<i64>,
+    #[serde(rename = "cableDia")]
+    cable_dia: Option<f64>,
+    wall: Option<f64>,
+    #[serde(rename = "backH")]
+    back_h: Option<f64>,
+    #[serde(rename = "phoneT")]
+    phone_t: Option<f64>,
+    width: Option<f64>,
+    reach: Option<f64>,
+    #[serde(rename = "lipH")]
+    lip_h: Option<f64>,
+    #[serde(rename = "sdSlots")]
+    sd_slots: Option<i64>,
+    #[serde(rename = "microSlots")]
+    micro_slots: Option<i64>,
+    height: Option<f64>,
+    sides: Option<i32>,
+    #[serde(rename = "baseR")]
+    base_r: Option<f64>,
+    #[serde(rename = "drainHoles")]
+    drain_holes: Option<i64>,
+    #[serde(rename = "cradleW")]
+    cradle_w: Option<f64>,
+    #[serde(rename = "dropH")]
+    drop_h: Option<f64>,
+    #[serde(rename = "bandD")]
+    band_d: Option<f64>,
+    radius: Option<f64>,
+    fluted: Option<bool>,
+    divided: Option<bool>,
 }
 
 /// Deterministic Mulberry32 PRNG matching `fabio-web/src/dsl.js`.
@@ -89,15 +141,27 @@ struct MetaDto {
     checks: Vec<CheckDto>,
 }
 
-fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
+fn clamp_f64(v: Option<f64>, fallback: f64, lo: f64, hi: f64) -> f64 {
+    match v {
+        Some(x) if x.is_finite() => x.clamp(lo, hi),
+        _ => fallback,
+    }
+}
+
+fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, String, Vec<CheckDto>) {
     let mut rng = Rng::new(seed);
     match model_id {
         0 => {
             // drawer_handle
-            let spacing = rng.pick_choice(&[64.0, 96.0, 128.0]);
-            let standoff = rng.pick_step(24.0, 32.0, 4.0);
-            let grip_t = rng.pick_step(8.0, 12.0, 2.0);
-            let screw = rng.pick_choice(&[3.4, 4.2]);
+            let spacing = clamp_f64(
+                ov.spacing,
+                rng.pick_choice(&[64.0, 96.0, 128.0]),
+                16.0,
+                320.0,
+            );
+            let standoff = clamp_f64(ov.standoff, rng.pick_step(24.0, 32.0, 4.0), 12.0, 100.0);
+            let grip_t = clamp_f64(ov.grip_t, rng.pick_step(8.0, 12.0, 2.0), 4.0, 30.0);
+            let screw = clamp_f64(ov.screw, rng.pick_choice(&[3.4, 4.2]), 2.0, 10.0);
             let leg_r = screw * 0.5 + 3.8;
             let bar_w = spacing + 2.0 * leg_r;
             let bar_d = 2.0 * leg_r;
@@ -145,12 +209,12 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
         }
         1 => {
             // gridfinity_bin
-            let ux = rng.pick_int(1, 2);
-            let uy = rng.pick_int(1, 2);
-            let uz = rng.pick_int(3, 4);
-            let div_x = rng.pick_int(0, 2);
-            let magnets = rng.next_bool();
-            let label_tab = rng.next_bool();
+            let ux = ov.ux.unwrap_or_else(|| rng.pick_int(1, 2)).clamp(1, 6);
+            let uy = ov.uy.unwrap_or_else(|| rng.pick_int(1, 2)).clamp(1, 6);
+            let uz = ov.uz.unwrap_or_else(|| rng.pick_int(3, 4)).clamp(2, 12);
+            let div_x = ov.div_x.unwrap_or_else(|| rng.pick_int(0, 2)).clamp(0, 6);
+            let magnets = ov.magnets.unwrap_or_else(|| rng.next_bool());
+            let label_tab = ov.label_tab.unwrap_or_else(|| rng.next_bool());
 
             let outer_w = ux as f64 * 42.0 - 0.5;
             let outer_d = uy as f64 * 42.0 - 0.5;
@@ -226,10 +290,9 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
         }
         2 => {
             // cable_clip
-            let slots = rng.pick_int(1, 3);
-            let cable_dia = rng.pick_step(4.0, 7.0, 1.0);
-            let wall_layers = rng.pick_int(5, 7);
-            let wall = wall_layers as f64 * 0.4;
+            let slots = ov.slots.unwrap_or_else(|| rng.pick_int(1, 3)).clamp(1, 10);
+            let cable_dia = clamp_f64(ov.cable_dia, rng.pick_step(4.0, 7.0, 1.0), 2.5, 20.0);
+            let wall = clamp_f64(ov.wall, rng.pick_int(5, 7) as f64 * 0.4, 1.2, 8.0);
             let pitch = cable_dia + wall;
             let width = slots as f64 * pitch + wall;
             let depth = 16.0;
@@ -252,9 +315,9 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
         }
         3 => {
             // phone_stand
-            let back_h = rng.pick_choice(&[60.0, 72.0, 84.0]);
-            let phone_t = rng.pick_step(10.0, 14.0, 2.0);
-            let width = rng.pick_step(56.0, 76.0, 10.0);
+            let back_h = clamp_f64(ov.back_h, rng.pick_choice(&[60.0, 72.0, 84.0]), 30.0, 180.0);
+            let phone_t = clamp_f64(ov.phone_t, rng.pick_step(10.0, 14.0, 2.0), 6.0, 30.0);
+            let width = clamp_f64(ov.width, rng.pick_step(56.0, 76.0, 10.0), 30.0, 180.0);
             let depth = 70.0;
             let sec = manifold_rust::cross_section::CrossSection::new(vec![vec![
                 manifold_rust::linalg::Vec2::new(0.0, 0.0),
@@ -278,10 +341,10 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
         }
         4 => {
             // wall_hook
-            let width = rng.pick_step(14.0, 26.0, 6.0);
-            let reach = rng.pick_step(28.0, 44.0, 8.0);
-            let lip_h = rng.pick_step(14.0, 22.0, 4.0);
-            let wall = rng.pick_int(12, 15) as f64 * 0.4;
+            let width = clamp_f64(ov.width, rng.pick_step(14.0, 26.0, 6.0), 8.0, 60.0);
+            let reach = clamp_f64(ov.reach, rng.pick_step(28.0, 44.0, 8.0), 16.0, 120.0);
+            let lip_h = clamp_f64(ov.lip_h, rng.pick_step(14.0, 22.0, 4.0), 8.0, 60.0);
+            let wall = clamp_f64(ov.wall, rng.pick_int(12, 15) as f64 * 0.4, 2.4, 14.0);
             let back = cuboid(wall.mm(), 46.mm(), width.mm())
                 .align(Align::Left, 0.mm())
                 .align(Align::Front, 0.mm())
@@ -291,7 +354,7 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
                 .align(Align::Front, 6.mm())
                 .align(Align::Bottom, Bed::z0());
             let tip = cuboid(wall.mm(), (lip_h + 0.4).mm(), width.mm())
-                .align(Align::Left, (reach).mm())
+                .align(Align::Left, reach.mm())
                 .align(Align::Front, (6.0 + wall - 0.4).mm())
                 .align(Align::Bottom, Bed::z0());
             let gusset = cuboid(6.mm(), 6.mm(), width.mm())
@@ -314,9 +377,15 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
         }
         5 => {
             // sd_card_holder
-            let sd_slots = rng.pick_int(0, 6);
-            let micro_slots = rng.pick_int(2, 6);
-            let height = rng.pick_step(10.0, 14.0, 2.0);
+            let sd_slots = ov
+                .sd_slots
+                .unwrap_or_else(|| rng.pick_int(0, 6))
+                .clamp(0, 12);
+            let micro_slots = ov
+                .micro_slots
+                .unwrap_or_else(|| rng.pick_int(2, 6))
+                .clamp(1, 14);
+            let height = clamp_f64(ov.height, rng.pick_step(10.0, 14.0, 2.0), 6.0, 40.0);
             let cols = sd_slots.max(micro_slots).max(2);
             let width = (cols as f64 * 5.6 + 12.0).max(if sd_slots > 0 { 36.0 } else { 28.0 });
             let depth = if sd_slots > 0 { 48.0 } else { 24.0 };
@@ -350,10 +419,16 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
         }
         6 => {
             // herb_planter
-            let sides = rng.pick_choice(&[6, 8, 32]);
-            let base_r = rng.pick_step(24.0, 36.0, 6.0);
-            let height = rng.pick_step(44.0, 68.0, 12.0);
-            let drains = rng.pick_int(1, 3);
+            let sides = ov
+                .sides
+                .unwrap_or_else(|| rng.pick_choice(&[6, 8, 32]))
+                .clamp(3, 64);
+            let base_r = clamp_f64(ov.base_r, rng.pick_step(24.0, 36.0, 6.0), 12.0, 100.0);
+            let height = clamp_f64(ov.height, rng.pick_step(44.0, 68.0, 12.0), 20.0, 180.0);
+            let drains = ov
+                .drain_holes
+                .unwrap_or_else(|| rng.pick_int(1, 3))
+                .clamp(1, 5);
             let top_r = base_r + 8.0;
             let wall = 3.2;
             let floor = 4.0;
@@ -405,9 +480,9 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
         }
         7 => {
             // headphone_hook
-            let cradle_w = rng.pick_step(34.0, 50.0, 8.0);
-            let drop_h = rng.pick_step(26.0, 42.0, 8.0);
-            let band_d = rng.pick_step(24.0, 36.0, 6.0);
+            let cradle_w = clamp_f64(ov.cradle_w, rng.pick_step(34.0, 50.0, 8.0), 20.0, 120.0);
+            let drop_h = clamp_f64(ov.drop_h, rng.pick_step(26.0, 42.0, 8.0), 14.0, 120.0);
+            let band_d = clamp_f64(ov.band_d, rng.pick_step(24.0, 36.0, 6.0), 14.0, 90.0);
             let thick = 5.6;
             let mount = cuboid(34.mm(), thick.mm(), band_d.mm())
                 .align(Align::Left, 0.mm())
@@ -442,11 +517,14 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
         }
         _ => {
             // pen_cup
-            let sides = rng.pick_choice(&[8, 32]);
-            let radius = rng.pick_step(26.0, 34.0, 4.0);
-            let height = rng.pick_step(64.0, 88.0, 12.0);
-            let fluted = rng.next_bool();
-            let divided = rng.next_bool();
+            let sides = ov
+                .sides
+                .unwrap_or_else(|| rng.pick_choice(&[8, 32]))
+                .clamp(3, 64);
+            let radius = clamp_f64(ov.radius, rng.pick_step(26.0, 34.0, 4.0), 12.0, 90.0);
+            let height = clamp_f64(ov.height, rng.pick_step(64.0, 88.0, 12.0), 24.0, 200.0);
+            let fluted = ov.fluted.unwrap_or_else(|| rng.next_bool());
+            let divided = ov.divided.unwrap_or_else(|| rng.next_bool());
             let wall = 4.8;
             let floor = 4.0;
             let outer = cylinder_tapered(radius.mm(), radius.mm(), height.mm(), sides)
@@ -490,15 +568,11 @@ fn evaluate_model(model_id: u32, seed: u32) -> (Solid, String, Vec<CheckDto>) {
     }
 }
 
-/// Evaluates `model_id` (`0..=8`) at `seed` using `fabio-core` (`manifold-rust`),
-/// stores the resulting mesh + JSON metadata in thread-local buffers, and returns
-/// `1` on pass or `0` on check failure.
-#[unsafe(no_mangle)]
-pub extern "C" fn fabio_build_model(model_id: u32, seed: u32) -> u32 {
+fn build_model_inner(model_id: u32, seed: u32, ov: &ParamOverrides) -> u32 {
     let mut choice_label = String::new();
     let mut extra_checks = Vec::new();
     let out = BuildOutput::eval(vec![], || {
-        let (solid, label, checks) = evaluate_model(model_id, seed);
+        let (solid, label, checks) = evaluate_model(model_id, seed, ov);
         choice_label = label;
         extra_checks = checks;
         BuildOutput::from_plate(Plate::new().place(solid, OnBed))
@@ -536,6 +610,7 @@ pub extern "C" fn fabio_build_model(model_id: u32, seed: u32) -> u32 {
     let bed_area = m.slice(0.05).area();
     let vol = m.volume();
     let area = m.surface_area();
+    let bed_margin = (250.0 - size[0]).min(250.0 - size[1]).min(250.0 - size[2]);
 
     let mut checks = vec![
         CheckDto {
@@ -556,6 +631,16 @@ pub extern "C" fn fabio_build_model(model_id: u32, seed: u32) -> u32 {
             unit: "mm2",
             message: format!("bed contact {bed_area:.1} mm²"),
         },
+        CheckDto {
+            name: "fits_bed",
+            pass: bed_margin >= -1e-6,
+            margin: bed_margin,
+            unit: "mm",
+            message: format!(
+                "size {:.1}×{:.1}×{:.1} mm vs 250³ bed",
+                size[0], size[1], size[2]
+            ),
+        },
     ];
     checks.extend(extra_checks);
 
@@ -575,19 +660,48 @@ pub extern "C" fn fabio_build_model(model_id: u32, seed: u32) -> u32 {
     let meta_json = serde_json::to_vec(&meta).unwrap_or_default();
 
     LAST.with(|slot| {
-        *slot.borrow_mut() = WasmOutput {
-            verts,
-            indices,
-            meta_json,
-        };
+        let mut s = slot.borrow_mut();
+        s.verts = verts;
+        s.indices = indices;
+        s.meta_json = meta_json;
     });
 
     u32::from(passed)
 }
 
+/// Evaluates `model_id` (`0..=8`) at `seed` using `fabio-core` (`manifold-rust`),
+/// stores the resulting mesh + JSON metadata in thread-local buffers, and returns
+/// `1` on pass or `0` on check failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabio_build_model(model_id: u32, seed: u32) -> u32 {
+    build_model_inner(model_id, seed, &ParamOverrides::default())
+}
+
+/// Allocates/resizes the WASM JSON input buffer to `len` bytes and returns its pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabio_input_alloc(len: usize) -> *mut u8 {
+    LAST.with(|slot| {
+        let mut s = slot.borrow_mut();
+        s.input_buf.resize(len, 0);
+        s.input_buf.as_mut_ptr()
+    })
+}
+
+/// Evaluates `model_id` at `seed` applying UTF-8 JSON parameter overrides previously
+/// written into `fabio_input_alloc(json_len)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabio_build_model_with_params(model_id: u32, seed: u32, json_len: usize) -> u32 {
+    let ov: ParamOverrides = LAST.with(|slot| {
+        let s = slot.borrow();
+        let slice = &s.input_buf[..json_len.min(s.input_buf.len())];
+        serde_json::from_slice(slice).unwrap_or_default()
+    });
+    build_model_inner(model_id, seed, &ov)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn fabio_version() -> u32 {
-    1
+    2
 }
 
 #[unsafe(no_mangle)]
@@ -636,5 +750,23 @@ mod tests {
             assert_eq!(meta["shells"], 1, "model_id {id} must be 1 shell");
             assert!(meta["volume_mm3"].as_f64().unwrap() > 0.0);
         }
+    }
+
+    #[test]
+    fn wasm_parameter_overrides_drive_exact_manifold_geometry() {
+        let ov = ParamOverrides {
+            spacing: Some(160.0),
+            standoff: Some(40.0),
+            ..Default::default()
+        };
+        let ok = build_model_inner(0, 1, &ov);
+        assert_eq!(ok, 1);
+        let meta_bytes = LAST.with(|s| s.borrow().meta_json.clone());
+        let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+        let bounds = meta["bounds"].as_array().unwrap();
+        assert!(
+            bounds[0].as_f64().unwrap() > 165.0,
+            "expected overridden 160mm span handle width > 165mm, got {bounds:?}"
+        );
     }
 }
