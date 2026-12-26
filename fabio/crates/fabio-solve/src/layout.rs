@@ -81,6 +81,27 @@ pub struct LayoutConflict {
     pub core: Vec<ConflictRule>,
 }
 
+impl LayoutConflict {
+    /// Renders a multi-span compiler-style diagnostic citing all conflicting
+    /// layout rules with source excerpts when available on disk.
+    pub fn format_diagnostic(&self) -> String {
+        let mut out = format!(
+            "error[LAYOUT]: conflicting layout constraints ({} rule(s) in minimal core)\n",
+            self.core.len()
+        );
+        for rule in &self.core {
+            out.push_str(&fabio_core::format_span_excerpt(
+                &rule.file,
+                rule.line,
+                rule.column,
+                &rule.label,
+            ));
+            out.push('\n');
+        }
+        out
+    }
+}
+
 fn format_core(core: &[ConflictRule]) -> String {
     core.iter()
         .map(|r| format!("{} ({})", r.label, r.display_loc()))
@@ -283,6 +304,21 @@ impl LayoutSolver {
         }
     }
 
+    /// Constrains `inner` to be centered on `outer` along `axis`.
+    #[track_caller]
+    pub fn require_centered_on(&mut self, inner: LayoutBox, outer: LayoutBox, axis: Axis) {
+        let inn = self.names[inner.id].clone();
+        let out = self.names[outer.id].clone();
+        let expr: Expression = (inner.min_var(axis) + inner.max_var(axis))
+            - (outer.min_var(axis) + outer.max_var(axis));
+        self.push_rule(
+            expr | EQ(Strength::REQUIRED) | 0.0,
+            format!("{inn}.{axis:?}_center == {out}.{axis:?}_center"),
+            true,
+            Location::caller(),
+        );
+    }
+
     fn push_implicit_rule(
         &mut self,
         constraint: Constraint,
@@ -317,6 +353,23 @@ impl LayoutSolver {
             column: loc.column(),
             required,
         });
+    }
+
+    /// Probes whether `var` has a genuine unconstrained degree of freedom by
+    /// adding a temporary `WEAK` target at `+10_000` vs `-10_000` on top of all
+    /// active rules. Returns `true` if the solved value shifts by `> 1e-3 mm`.
+    fn is_variable_free(&self, var: Variable) -> bool {
+        let probe = |target: f64| -> f64 {
+            let mut s = Solver::new();
+            for rule in &self.rules {
+                let _ = s.add_constraint(rule.constraint.clone());
+            }
+            let _ = s.add_constraint(var | EQ(Strength::WEAK) | target);
+            s.get_value(var)
+        };
+        let hi = probe(10_000.0);
+        let lo = probe(-10_000.0);
+        (hi - lo).abs() > 1e-3
     }
 
     /// Solves the constraint system. On an unsatisfiable conflict, runs a greedy
@@ -383,7 +436,7 @@ impl LayoutSolver {
                 ("z_min", b.z_min),
                 ("z_max", b.z_max),
             ] {
-                if !self.constrained_vars.contains(&var) {
+                if !self.constrained_vars.contains(&var) || self.is_variable_free(var) {
                     free_warnings.push(format!("{name}.{axis_name} is unconstrained"));
                 }
             }

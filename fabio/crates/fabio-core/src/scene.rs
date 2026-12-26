@@ -39,6 +39,13 @@ impl RigidTransform {
         }
     }
 
+    pub fn rotation(rx: Angle, ry: Angle, rz: Angle) -> Self {
+        Self {
+            translate: [0.0; 3],
+            rotate_deg: [rx.as_deg_f64(), ry.as_deg_f64(), rz.as_deg_f64()],
+        }
+    }
+
     pub fn apply(&self, m: &Manifold) -> Manifold {
         let mut out = m.clone();
         if self.rotate_deg[0] != 0.0 || self.rotate_deg[1] != 0.0 || self.rotate_deg[2] != 0.0 {
@@ -77,6 +84,7 @@ pub const OnBed: Placement = Placement::OnBed;
 pub struct PlacedSolid {
     pub name: String,
     pub node_id: NodeId,
+    pub call_site: crate::provenance::CallSiteId,
     pub manifold: Arc<Manifold>,
     pub transform: RigidTransform,
 }
@@ -86,6 +94,7 @@ impl std::fmt::Debug for PlacedSolid {
         f.debug_struct("PlacedSolid")
             .field("name", &self.name)
             .field("node_id", &self.node_id)
+            .field("call_site", &self.call_site)
             .field("transform", &self.transform)
             .finish()
     }
@@ -96,6 +105,7 @@ impl std::fmt::Debug for PlacedSolid {
 pub struct PlacedKeepOut {
     pub name: String,
     pub node_id: NodeId,
+    pub call_site: crate::provenance::CallSiteId,
     pub manifold: Arc<Manifold>,
     pub transform: RigidTransform,
 }
@@ -105,6 +115,7 @@ impl std::fmt::Debug for PlacedKeepOut {
         f.debug_struct("PlacedKeepOut")
             .field("name", &self.name)
             .field("node_id", &self.node_id)
+            .field("call_site", &self.call_site)
             .field("transform", &self.transform)
             .finish()
     }
@@ -124,18 +135,20 @@ impl Assembly {
     }
 
     pub fn add_solid(mut self, solid: Solid, transform: RigidTransform) -> Self {
-        let (manifold, name) = with_active_ctx(|ctx| {
+        let (manifold, name, call_site) = with_active_ctx(|ctx| {
             let n = ctx.node(solid.0);
             (
                 Arc::new(transform.apply(&n.manifold)),
                 n.name
                     .clone()
                     .unwrap_or_else(|| format!("part_{}", self.solids.len() + 1)),
+                n.call_site,
             )
         });
         self.solids.push(PlacedSolid {
             name,
             node_id: solid.0,
+            call_site,
             manifold,
             transform,
         });
@@ -143,18 +156,20 @@ impl Assembly {
     }
 
     pub fn add_keepout(mut self, keepout: KeepOut, transform: RigidTransform) -> Self {
-        let (manifold, name) = with_active_ctx(|ctx| {
+        let (manifold, name, call_site) = with_active_ctx(|ctx| {
             let n = ctx.node(keepout.0);
             (
                 Arc::new(transform.apply(&n.manifold)),
                 n.name
                     .clone()
                     .unwrap_or_else(|| format!("keepout_{}", self.keepouts.len() + 1)),
+                n.call_site,
             )
         });
         self.keepouts.push(PlacedKeepOut {
             name,
             node_id: keepout.0,
+            call_site,
             manifold,
             transform,
         });
@@ -190,13 +205,14 @@ impl Plate {
     }
 
     pub fn place(mut self, solid: Solid, placement: Placement) -> Self {
-        let (raw, name) = with_active_ctx(|ctx| {
+        let (raw, name, call_site) = with_active_ctx(|ctx| {
             let n = ctx.node(solid.0);
             (
                 Arc::clone(&n.manifold),
                 n.name
                     .clone()
                     .unwrap_or_else(|| format!("part_{}", self.items.len() + 1)),
+                n.call_site,
             )
         });
 
@@ -240,6 +256,7 @@ impl Plate {
         self.items.push(PlacedSolid {
             name,
             node_id: solid.0,
+            call_site,
             manifold: placed,
             transform,
         });

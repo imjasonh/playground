@@ -98,4 +98,31 @@ mod tests {
             .expect("duplicate constraint should not conflict");
         assert!((sol.boxes["dup"].min[2] - 0.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn layout_solver_detects_floating_fixed_size_box_and_centers_boxes() {
+        let mut layout = LayoutSolver::new();
+        let outer = layout.add_box("outer", Some([80.mm(), 40.mm(), 20.mm()]));
+        let inner = layout.add_box("inner", Some([20.mm(), 10.mm(), 10.mm()]));
+        layout.fix_min(outer, Axis::X, 0.mm());
+        layout.fix_min(outer, Axis::Y, 0.mm());
+        layout.fix_min(outer, Axis::Z, 0.mm());
+        layout.require_centered_on(inner, outer, Axis::X);
+        layout.require_centered_on(inner, outer, Axis::Y);
+        // Intentionally leave `inner` floating along Z.
+        let sol = layout.solve().expect("should solve");
+        let ib = sol.boxes["inner"];
+        assert!((ib.min[0] - 30.0).abs() < 1e-6);
+        assert!((ib.max[0] - 50.0).abs() < 1e-6);
+        assert!(
+            sol.free_warnings.iter().any(|w| w.contains("inner.z_min")),
+            "expected free warning on inner.z_min, got {:?}",
+            sol.free_warnings
+        );
+        assert!(
+            !sol.free_warnings.iter().any(|w| w.contains("inner.x_min")),
+            "inner.x_min should be fully constrained, got {:?}",
+            sol.free_warnings
+        );
+    }
 }

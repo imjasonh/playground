@@ -11,18 +11,20 @@ pub mod scene;
 pub mod units;
 
 pub use check_spec::{
-    CheckKind, CheckRequest, keepout_disjoint, max_overhang, min_bed_contact, min_clearance,
-    min_wall_thickness, no_floating_shells, no_hanging_islands, register_checks, single_shell,
+    CheckKind, CheckRequest, fits_bed, keepout_disjoint, max_overhang, min_bed_contact,
+    min_clearance, min_wall_thickness, no_floating_shells, no_hanging_islands, register_checks,
+    single_shell,
 };
 pub use geometry::{
     Aabb3, Align, Bed, Context, Datum, EvalWarning, FaceCell, FaceDir, FaceRef, KeepOut, NodeId,
     SceneNode, Shape, ShapeRole, Solid, Void, allow_check, circle_section, clear_part_cache, cube,
-    cuboid, cuboid_void, cylinder, cylinder_tapered, default_clearance, extrude, hole, keepout_box,
-    part, part_cache_len, random_part, rect_section, revolve, spacer, sphere, with_active_ctx,
+    cuboid, cuboid_void, cylinder, cylinder_tapered, default_clearance, extrude, extrude_options,
+    hole, keepout_box, manifold_center_of_mass, part, part_cache_len, polygon_section, random_part,
+    rect_section, revolve, rounded_rect_section, spacer, sphere, with_active_ctx,
     with_active_ctx_mut, with_context,
 };
 pub use printer::{Printer, fdm, with_printer};
-pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression};
+pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, format_span_excerpt};
 pub use rand::{ChoiceRecord, ChoiceTape};
 pub use scene::{
     Assembly, BuildOutput, OnBed, PlacedKeepOut, PlacedSolid, Placement, Plate, RigidTransform,
@@ -142,5 +144,50 @@ mod tests {
             );
             BuildOutput::from_plate(Plate::new().place(panel, OnBed))
         });
+    }
+
+    #[test]
+    fn cached_composite_part_preserves_leaf_provenance_across_evals() {
+        clear_part_cache();
+        let make = || {
+            BuildOutput::eval(vec![], || {
+                let p = part("composite_prov_test", 99u64, || {
+                    let a = cuboid(20.mm(), 10.mm(), 6.mm()).named("left_wing");
+                    let b = cuboid(6.mm(), 10.mm(), 18.mm())
+                        .translate(7.mm(), 0.mm(), 6.mm())
+                        .named("right_tower");
+                    a.union(b)
+                });
+                BuildOutput::from_plate(Plate::new().place(p, OnBed))
+            })
+        };
+        let _first = make();
+        let second = make(); // cache hit in fresh Context
+        let mesh = second.plate.combined_manifold().get_mesh_gl64(0);
+        let tri_sites = second.provenance.map_mesh_triangles(&mesh, CallSiteId(0));
+        let labels: std::collections::HashSet<String> = tri_sites
+            .iter()
+            .filter_map(|&id| second.provenance.get(id)?.label.clone())
+            .collect();
+        assert!(
+            labels.contains("left_wing") && labels.contains("right_tower"),
+            "expected leaf provenance labels to survive cache hit, got {labels:?}"
+        );
+    }
+
+    #[test]
+    fn polygon_section_normalizes_cw_winding_and_rounded_rect_extrudes() {
+        let out = BuildOutput::eval(vec![], || {
+            // Clockwise square should still extrude to positive volume.
+            let cw = polygon_section(&[[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]]);
+            let a = extrude(&cw, 5.mm());
+            let rr = rounded_rect_section(20.mm(), 12.mm(), 3.mm(), 6);
+            let b = extrude(&rr, 4.mm()).translate(20.mm(), 0.mm(), 0.mm());
+            let body = Solid::union_all(&[a, b]);
+            assert!(a.volume().as_mm3() > 499.0);
+            assert!(b.volume().as_mm3() > 800.0);
+            BuildOutput::from_plate(Plate::new().place(body, OnBed))
+        });
+        assert!(out.plate.combined_manifold().volume() > 1300.0);
     }
 }
