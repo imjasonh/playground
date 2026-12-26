@@ -17,6 +17,7 @@ pub enum CheckKind {
     MinClearance { other: NodeId, min: Length },
     KeepoutDisjoint,
     MinWallThickness(Length),
+    FitsBed,
 }
 
 impl CheckKind {
@@ -30,6 +31,7 @@ impl CheckKind {
             CheckKind::MinClearance { .. } => "min_clearance",
             CheckKind::KeepoutDisjoint => "keepout_disjoint",
             CheckKind::MinWallThickness(_) => "min_wall_thickness",
+            CheckKind::FitsBed => "fits_bed",
         }
     }
 }
@@ -95,6 +97,10 @@ pub const fn keepout_disjoint() -> CheckKind {
 
 pub const fn min_wall_thickness(mm: Length) -> CheckKind {
     CheckKind::MinWallThickness(mm)
+}
+
+pub const fn fits_bed() -> CheckKind {
+    CheckKind::FitsBed
 }
 
 /// Ergonomic macro matching the design doc:

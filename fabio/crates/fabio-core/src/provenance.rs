@@ -71,19 +71,23 @@ pub struct ProvenanceTable {
     suppressed_sites: HashMap<(String, CallSiteId), String>,
 }
 
+/// Snapshotted `OriginalID` provenance entry (`original_id`, `span`, optional `aabb`).
+pub type OriginalEntry = (i32, SourceSpan, Option<([f64; 3], [f64; 3])>);
+
 impl ProvenanceTable {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Interns a `std::panic::Location` with an optional human label.
-    pub fn intern(&mut self, loc: &'static Location<'static>, label: Option<String>) -> CallSiteId {
-        let key = (
-            loc.file().to_string(),
-            loc.line(),
-            loc.column(),
-            label.clone(),
-        );
+    /// Interns an explicit `file:line:column` location with an optional label.
+    pub fn intern_raw(
+        &mut self,
+        file: String,
+        line: u32,
+        column: u32,
+        label: Option<String>,
+    ) -> CallSiteId {
+        let key = (file, line, column, label.clone());
         if let Some(&id) = self.by_loc.get(&key) {
             return id;
         }
@@ -98,29 +102,17 @@ impl ProvenanceTable {
         id
     }
 
+    /// Interns a `std::panic::Location` with an optional human label.
+    pub fn intern(&mut self, loc: &'static Location<'static>, label: Option<String>) -> CallSiteId {
+        self.intern_raw(loc.file().to_string(), loc.line(), loc.column(), label)
+    }
+
     /// Updates or attaches a semantic label on a call site, returning a new ID
     /// when a label is added so existing unlabeled sites remain intact.
     pub fn with_label(&mut self, id: CallSiteId, label: impl Into<String>) -> CallSiteId {
         let label = label.into();
         if let Some(span) = self.spans.get(id.0 as usize).cloned() {
-            let key = (
-                span.file.clone(),
-                span.line,
-                span.column,
-                Some(label.clone()),
-            );
-            if let Some(&existing) = self.by_loc.get(&key) {
-                return existing;
-            }
-            let new_id = CallSiteId(self.spans.len() as u32);
-            self.spans.push(SourceSpan {
-                file: span.file,
-                line: span.line,
-                column: span.column,
-                label: Some(label),
-            });
-            self.by_loc.insert(key, new_id);
-            new_id
+            self.intern_raw(span.file, span.line, span.column, Some(label))
         } else {
             id
         }
@@ -138,6 +130,38 @@ impl ProvenanceTable {
         if let Some(b) = aabb {
             self.original_aabbs.insert(original_id, b);
         }
+    }
+
+    /// Updates the stored AABB for an existing `OriginalID` after rigid transforms.
+    pub fn update_original_aabb(&mut self, original_id: i32, aabb: ([f64; 3], [f64; 3])) {
+        if self.original_to_site.contains_key(&original_id) {
+            self.original_aabbs.insert(original_id, aabb);
+        }
+    }
+
+    /// Snapshots all registered `OriginalID` entries (used by pure-part memoization
+    /// so cache hits restore full leaf provenance in new evaluation contexts).
+    pub fn snapshot_originals(&self) -> Vec<OriginalEntry> {
+        let mut out = Vec::with_capacity(self.original_to_site.len());
+        for (&orig_id, &site_id) in &self.original_to_site {
+            if let Some(span) = self.get(site_id).cloned() {
+                let aabb = self.original_aabbs.get(&orig_id).copied();
+                out.push((orig_id, span, aabb));
+            }
+        }
+        out
+    }
+
+    /// Re-registers a snapshotted `OriginalID -> SourceSpan` mapping into this table.
+    pub fn restore_original(
+        &mut self,
+        original_id: i32,
+        span: SourceSpan,
+        aabb: Option<([f64; 3], [f64; 3])>,
+    ) -> CallSiteId {
+        let site = self.intern_raw(span.file, span.line, span.column, span.label);
+        self.register_original(original_id, site, aabb);
+        site
     }
 
     pub fn get(&self, id: CallSiteId) -> Option<&SourceSpan> {
@@ -233,4 +257,23 @@ impl ProvenanceTable {
         }
         best.map(|(_, s)| s)
     }
+}
+
+/// Renders a concise compiler-style source snippet (`file:line:col` + line + `^`)
+/// when `file` exists on disk, falling back to a single-line location header.
+pub fn format_span_excerpt(file: &str, line: u32, col: u32, note: &str) -> String {
+    let header = format!("  --> {file}:{line}:{col}");
+    let Ok(contents) = std::fs::read_to_string(file) else {
+        return format!("{header}\n   = {note}");
+    };
+    let line_idx = line.saturating_sub(1) as usize;
+    let Some(src_line) = contents.lines().nth(line_idx) else {
+        return format!("{header}\n   = {note}");
+    };
+    let width = line.to_string().len().max(2);
+    let caret_pad = col.saturating_sub(1) as usize;
+    format!(
+        "{header}\n{:>width$} |\n{:>width$} | {src_line}\n{:>width$} | {:caret_pad$}^ {note}",
+        "", line, "", ""
+    )
 }

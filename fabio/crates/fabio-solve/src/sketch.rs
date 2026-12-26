@@ -1,9 +1,8 @@
 //! Layer B: 2D nonlinear geometric sketch solver backed by `sketch-solver`,
 //! lowering solved closed loops into Manifold `CrossSection` polygons.
 
-use fabio_core::Length;
+use fabio_core::{Angle, Length, polygon_section};
 use manifold_rust::cross_section::CrossSection;
-use manifold_rust::linalg::Vec2;
 use serde::{Deserialize, Serialize};
 use sketch_solver::{Along, Constraint, ConstraintId, EntityId, ModelError, Pair, Sketch, Status};
 use std::panic::Location;
@@ -24,20 +23,21 @@ pub struct SketchSolution {
     pub status: String,
     pub dof: usize,
     pub free_count: usize,
+    pub free_params: Vec<String>,
     pub conflict_rules: Vec<SketchRuleSpan>,
     pub redundant_rules: Vec<SketchRuleSpan>,
     pub points: Vec<[f64; 2]>,
 }
 
 impl SketchSolution {
-    /// Lowers a closed ordered loop of solved point indices into a Manifold
-    /// [`CrossSection`] ready for `extrude` or `revolve`.
+    /// Lowers a closed ordered loop of solved point indices into a CCW-normalized
+    /// Manifold [`CrossSection`] ready for `extrude` or `revolve`.
     pub fn to_cross_section(&self, loop_ids: &[usize]) -> CrossSection {
-        let poly: Vec<Vec2> = loop_ids
+        let poly: Vec<[f64; 2]> = loop_ids
             .iter()
-            .filter_map(|&idx| self.points.get(idx).map(|p| Vec2::new(p[0], p[1])))
+            .filter_map(|&idx| self.points.get(idx).copied())
             .collect();
-        CrossSection::new(vec![poly])
+        polygon_section(&poly)
     }
 }
 
@@ -83,6 +83,16 @@ impl Sketch2d {
         self.inner.circle(center, radius.map(|r| r.as_mm_f64()))
     }
 
+    pub fn arc(
+        &mut self,
+        center: EntityId,
+        start: EntityId,
+        end: EntityId,
+        clockwise: bool,
+    ) -> Result<EntityId, ModelError> {
+        self.inner.arc(center, start, end, clockwise)
+    }
+
     #[track_caller]
     pub fn add(
         &mut self,
@@ -114,6 +124,11 @@ impl Sketch2d {
             },
             "fix",
         )
+    }
+
+    #[track_caller]
+    pub fn coincident(&mut self, a: EntityId, b: EntityId) -> Result<(), ModelError> {
+        self.add(Constraint::Coincident(a, b), "coincident")
     }
 
     #[track_caller]
@@ -166,6 +181,39 @@ impl Sketch2d {
         self.add(Constraint::Parallel(a, b), "parallel")
     }
 
+    #[track_caller]
+    pub fn tangent(&mut self, a: EntityId, b: EntityId) -> Result<(), ModelError> {
+        self.add(Constraint::Tangent(a, b), "tangent")
+    }
+
+    #[track_caller]
+    pub fn equal(&mut self, a: EntityId, b: EntityId) -> Result<(), ModelError> {
+        self.add(Constraint::Equal(a, b), "equal")
+    }
+
+    #[track_caller]
+    pub fn radius(&mut self, curve: EntityId, value: Length) -> Result<(), ModelError> {
+        self.add(
+            Constraint::Radius {
+                curve,
+                value: value.as_mm_f64(),
+            },
+            format!("radius == {:.2} mm", value.as_mm_f64()),
+        )
+    }
+
+    #[track_caller]
+    pub fn angle(&mut self, from: EntityId, to: EntityId, angle: Angle) -> Result<(), ModelError> {
+        self.add(
+            Constraint::Angle {
+                from,
+                to,
+                degrees: angle.as_deg_f64(),
+            },
+            format!("angle == {:.2}°", angle.as_deg_f64()),
+        )
+    }
+
     fn rule_for(&self, cid: ConstraintId) -> Option<SketchRuleSpan> {
         self.rules
             .iter()
@@ -195,6 +243,7 @@ impl Sketch2d {
                 sketch_solver::Source::Arc(_) => None,
             })
             .collect();
+        let free_params = sol.free.iter().map(|p| format!("{p:?}")).collect();
         let points = self
             .point_ids
             .iter()
@@ -205,6 +254,7 @@ impl Sketch2d {
             status,
             dof: sol.dof,
             free_count: sol.free.len(),
+            free_params,
             conflict_rules,
             redundant_rules,
             points,

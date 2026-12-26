@@ -31,6 +31,15 @@ impl Printer {
         self.hash(&mut h);
         h.finish()
     }
+
+    /// Returns the build volume extents `[x_mm, y_mm, z_mm]`.
+    pub fn bed_size_mm(&self) -> [f64; 3] {
+        [
+            self.bed_size[0].as_mm_f64(),
+            self.bed_size[1].as_mm_f64(),
+            self.bed_size[2].as_mm_f64(),
+        ]
+    }
 }
 
 impl Default for Printer {
@@ -45,10 +54,18 @@ thread_local! {
 
 /// Runs `f` with `printer` set as the ambient target profile on this thread.
 pub fn with_printer<R>(printer: Printer, f: impl FnOnce() -> R) -> R {
+    struct PrinterGuard(Option<Printer>);
+    impl Drop for PrinterGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                CURRENT_PRINTER.with(|c| c.replace(prev));
+            }
+        }
+    }
+
     let prev = CURRENT_PRINTER.with(|c| c.replace(printer));
-    let out = f();
-    CURRENT_PRINTER.with(|c| c.replace(prev));
-    out
+    let _guard = PrinterGuard(Some(prev));
+    f()
 }
 
 /// Built-in FDM printer profiles.

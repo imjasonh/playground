@@ -112,6 +112,9 @@ pub struct SceneNode {
     pub role: ShapeRole,
     pub name: Option<String>,
     pub call_site: CallSiteId,
+    /// Original ID of a single leaf primitive tracked through rigid/affine transforms.
+    /// Zero for composite CSG results whose triangles carry multiple original IDs.
+    pub leaf_original_id: i32,
 }
 
 /// Thread-local model evaluation arena holding geometry handles, provenance,
@@ -139,16 +142,19 @@ impl Context {
         register_original: bool,
     ) -> NodeId {
         let mut m = manifold;
-        if register_original {
+        let leaf_original_id = if register_original {
             m = m.as_original();
+            let orig_id = m.original_id();
             let aabb = if m.is_empty() {
                 None
             } else {
                 Some(Aabb3::from_manifold(&m).to_tuple())
             };
-            self.provenance
-                .register_original(m.original_id(), call_site, aabb);
-        }
+            self.provenance.register_original(orig_id, call_site, aabb);
+            orig_id
+        } else {
+            0
+        };
         // Attach any currently active `allow_check` suppressions to this call site.
         for (check_name, reason) in self.active_suppressions.clone() {
             self.provenance
@@ -160,6 +166,23 @@ impl Context {
             role,
             name,
             call_site,
+            leaf_original_id,
+        });
+        id
+    }
+
+    pub fn insert_transformed_node(&mut self, prev: &SceneNode, m: Manifold) -> NodeId {
+        if prev.leaf_original_id != 0 && !m.is_empty() {
+            self.provenance
+                .update_original_aabb(prev.leaf_original_id, Aabb3::from_manifold(&m).to_tuple());
+        }
+        let id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(SceneNode {
+            manifold: Arc::new(m),
+            role: prev.role,
+            name: prev.name.clone(),
+            call_site: prev.call_site,
+            leaf_original_id: prev.leaf_original_id,
         });
         id
     }
@@ -176,15 +199,15 @@ impl Context {
         let name = name.into();
         let prev = self.nodes[id.0 as usize].clone();
         let new_site = self.provenance.with_label(prev.call_site, name.clone());
-        // If this node was a leaf original primitive, update its provenance label mapping.
-        if prev.manifold.original_id() != 0 {
+        // If this node descends from a single leaf original primitive, update its provenance label.
+        if prev.leaf_original_id != 0 {
             let aabb = if prev.manifold.is_empty() {
                 None
             } else {
                 Some(Aabb3::from_manifold(&prev.manifold).to_tuple())
             };
             self.provenance
-                .register_original(prev.manifold.original_id(), new_site, aabb);
+                .register_original(prev.leaf_original_id, new_site, aabb);
         }
         let new_id = NodeId(self.nodes.len() as u32);
         self.nodes.push(SceneNode {
@@ -192,6 +215,7 @@ impl Context {
             role: prev.role,
             name: Some(name),
             call_site: new_site,
+            leaf_original_id: prev.leaf_original_id,
         });
         new_id
     }
@@ -236,6 +260,15 @@ pub fn with_active_ctx_mut<R>(f: impl FnOnce(&mut Context) -> R) -> R {
 /// always reports it transparently.
 #[track_caller]
 pub fn allow_check<R>(check_name: &str, reason: &str, f: impl FnOnce() -> R) -> R {
+    struct SuppressGuard;
+    impl Drop for SuppressGuard {
+        fn drop(&mut self) {
+            with_active_ctx_mut(|ctx| {
+                ctx.active_suppressions.pop();
+            });
+        }
+    }
+
     let loc = Location::caller();
     with_active_ctx_mut(|ctx| {
         let site = ctx
@@ -245,16 +278,15 @@ pub fn allow_check<R>(check_name: &str, reason: &str, f: impl FnOnce() -> R) -> 
         ctx.active_suppressions
             .push((check_name.to_string(), reason.to_string()));
     });
-    let out = f();
-    with_active_ctx_mut(|ctx| {
-        ctx.active_suppressions.pop();
-    });
-    out
+    let _guard = SuppressGuard;
+    f()
 }
 
+type CachedPartEntry = (Arc<Manifold>, Vec<crate::provenance::OriginalEntry>);
+
 /// Global pure-part cache keyed by `(name, args_hash, printer_hash)`.
-fn pure_part_cache() -> &'static DashMap<(String, u64, u64), Arc<Manifold>> {
-    static CACHE: OnceLock<DashMap<(String, u64, u64), Arc<Manifold>>> = OnceLock::new();
+fn pure_part_cache() -> &'static DashMap<(String, u64, u64), CachedPartEntry> {
+    static CACHE: OnceLock<DashMap<(String, u64, u64), CachedPartEntry>> = OnceLock::new();
     CACHE.get_or_init(DashMap::new)
 }
 
@@ -281,16 +313,27 @@ pub fn part<K: Hash>(name: &str, args: K, f: impl FnOnce() -> Solid) -> Solid {
         Printer::current().profile_hash(),
     );
     if let Some(hit) = pure_part_cache().get(&key) {
-        let m = Arc::clone(&hit);
+        let m = Arc::clone(&hit.0);
+        let orig_entries = hit.1.clone();
+        drop(hit);
         let loc = Location::caller();
         let id = with_active_ctx_mut(|ctx| {
             let site = ctx.provenance.intern(loc, Some(name.to_string()));
-            let aabb = if m.is_empty() {
-                None
-            } else {
-                Some(Aabb3::from_manifold(&m).to_tuple())
-            };
-            if m.original_id() != 0 {
+            // Restore all leaf `OriginalID -> SourceSpan` entries produced inside
+            // this cached part so triangle-level provenance survives cache hits.
+            for (orig_id, span, aabb) in orig_entries {
+                let restored_site = ctx.provenance.restore_original(orig_id, span, aabb);
+                for (check_name, reason) in ctx.active_suppressions.clone() {
+                    ctx.provenance
+                        .record_suppression(&check_name, &reason, restored_site);
+                }
+            }
+            if m.original_id() != 0 && ctx.provenance.site_for_original(m.original_id()).is_none() {
+                let aabb = if m.is_empty() {
+                    None
+                } else {
+                    Some(Aabb3::from_manifold(&m).to_tuple())
+                };
                 ctx.provenance
                     .register_original(m.original_id(), site, aabb);
             }
@@ -299,11 +342,13 @@ pub fn part<K: Hash>(name: &str, args: K, f: impl FnOnce() -> Solid) -> Solid {
                     .record_suppression(&check_name, &reason, site);
             }
             let id = NodeId(ctx.nodes.len() as u32);
+            let leaf_original_id = m.original_id();
             ctx.nodes.push(SceneNode {
                 manifold: m,
                 role: ShapeRole::Solid,
                 name: Some(name.to_string()),
                 call_site: site,
+                leaf_original_id,
             });
             id
         });
@@ -317,13 +362,29 @@ pub fn part<K: Hash>(name: &str, args: K, f: impl FnOnce() -> Solid) -> Solid {
         }
     }
 
+    let before_ids: std::collections::HashSet<i32> = with_active_ctx(|ctx| {
+        ctx.provenance
+            .snapshot_originals()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect()
+    });
     rand::push_pure_scope(name);
     let solid = {
         let _guard = ScopeGuard;
         f()
     };
-    let manifold = with_active_ctx(|ctx| Arc::clone(&ctx.node(solid.0).manifold));
-    pure_part_cache().insert(key, manifold);
+    let (manifold, new_originals) = with_active_ctx(|ctx| {
+        let m = Arc::clone(&ctx.node(solid.0).manifold);
+        let new_origs = ctx
+            .provenance
+            .snapshot_originals()
+            .into_iter()
+            .filter(|(id, _, _)| !before_ids.contains(id))
+            .collect();
+        (m, new_origs)
+    });
+    pure_part_cache().insert(key, (manifold, new_originals));
     solid
 }
 
@@ -375,46 +436,12 @@ pub trait Shape: Copy {
         with_active_ctx(|ctx| ctx.node(self.node_id()).manifold.is_empty())
     }
 
+    fn provenance(self) -> Option<crate::provenance::SourceSpan> {
+        with_active_ctx(|ctx| ctx.provenance.get(self.call_site()).cloned())
+    }
+
     fn center_of_mass(self) -> [f64; 3] {
-        let m = self.manifold();
-        let mesh = m.get_mesh_gl64(0);
-        let num_prop = mesh.num_prop as usize;
-        let num_tris = mesh.tri_verts.len() / 3;
-        if num_tris == 0 || num_prop < 3 {
-            return self.bounds().center();
-        }
-        let mut total_vol = 0.0f64;
-        let mut com = [0.0f64; 3];
-        for t in 0..num_tris {
-            let b = t * 3;
-            let p = |k: usize| -> [f64; 3] {
-                let i = mesh.tri_verts[b + k] as usize * num_prop;
-                [
-                    mesh.vert_properties[i],
-                    mesh.vert_properties[i + 1],
-                    mesh.vert_properties[i + 2],
-                ]
-            };
-            let a = p(0);
-            let b_pt = p(1);
-            let c = p(2);
-            let cross = [
-                b_pt[1] * c[2] - b_pt[2] * c[1],
-                b_pt[2] * c[0] - b_pt[0] * c[2],
-                b_pt[0] * c[1] - b_pt[1] * c[0],
-            ];
-            let v6 = a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2];
-            total_vol += v6;
-            com[0] += v6 * (a[0] + b_pt[0] + c[0]);
-            com[1] += v6 * (a[1] + b_pt[1] + c[1]);
-            com[2] += v6 * (a[2] + b_pt[2] + c[2]);
-        }
-        if total_vol.abs() < 1e-12 {
-            self.bounds().center()
-        } else {
-            let s = 1.0 / (4.0 * total_vol);
-            [com[0] * s, com[1] * s, com[2] * s]
-        }
+        manifold_center_of_mass(&self.manifold())
     }
 
     fn named(self, name: impl Into<String>) -> Self {
@@ -424,15 +451,12 @@ pub trait Shape: Copy {
 
     #[track_caller]
     fn translate(self, dx: Length, dy: Length, dz: Length) -> Self {
-        let loc = Location::caller();
         let id = with_active_ctx_mut(|ctx| {
             let prev = ctx.node(self.node_id()).clone();
-            let site = prev.call_site;
-            let _ = loc;
             let m =
                 prev.manifold
                     .translate(Vec3::new(dx.as_mm_f64(), dy.as_mm_f64(), dz.as_mm_f64()));
-            ctx.insert_node(m, prev.role, prev.name, site, false)
+            ctx.insert_transformed_node(&prev, m)
         });
         Self::from_node_id(id)
     }
@@ -444,7 +468,7 @@ pub trait Shape: Copy {
             let m = prev
                 .manifold
                 .rotate(rx.as_deg_f64(), ry.as_deg_f64(), rz.as_deg_f64());
-            ctx.insert_node(m, prev.role, prev.name, prev.call_site, false)
+            ctx.insert_transformed_node(&prev, m)
         });
         Self::from_node_id(id)
     }
@@ -454,7 +478,18 @@ pub trait Shape: Copy {
         let id = with_active_ctx_mut(|ctx| {
             let prev = ctx.node(self.node_id()).clone();
             let m = prev.manifold.scale(Vec3::new(sx, sy, sz));
-            ctx.insert_node(m, prev.role, prev.name, prev.call_site, false)
+            ctx.insert_transformed_node(&prev, m)
+        });
+        Self::from_node_id(id)
+    }
+
+    /// Applies a [`crate::scene::RigidTransform`] (Euler rotation then translation).
+    #[track_caller]
+    fn transform(self, xform: &crate::scene::RigidTransform) -> Self {
+        let id = with_active_ctx_mut(|ctx| {
+            let prev = ctx.node(self.node_id()).clone();
+            let m = xform.apply(&prev.manifold);
+            ctx.insert_transformed_node(&prev, m)
         });
         Self::from_node_id(id)
     }
@@ -819,6 +854,7 @@ impl Solid {
                 role: ShapeRole::Void,
                 name: prev.name,
                 call_site: prev.call_site,
+                leaf_original_id: prev.leaf_original_id,
             });
             id
         });
@@ -835,6 +871,7 @@ impl Solid {
                 role: ShapeRole::KeepOut,
                 name: prev.name,
                 call_site: prev.call_site,
+                leaf_original_id: prev.leaf_original_id,
             });
             id
         });
@@ -910,6 +947,80 @@ impl Solid {
             ctx.insert_node(m, ShapeRole::Solid, None, site, false)
         });
         Solid(id)
+    }
+
+    /// Unions a slice of `Solid`s into one solid handle.
+    #[track_caller]
+    pub fn union_all(solids: &[Solid]) -> Solid {
+        let loc = Location::caller();
+        if solids.is_empty() {
+            let id = with_active_ctx_mut(|ctx| {
+                let site = ctx.provenance.intern(loc, Some("empty_solid".to_string()));
+                ctx.insert_node(Manifold::empty(), ShapeRole::Solid, None, site, false)
+            });
+            return Solid(id);
+        }
+        let mut acc = solids[0];
+        for &s in &solids[1..] {
+            acc = acc.union(s);
+        }
+        acc
+    }
+
+    /// Mirrors this solid across the plane through the origin with normal `normal`.
+    #[track_caller]
+    pub fn mirror(self, normal: [f64; 3]) -> Solid {
+        let id = with_active_ctx_mut(|ctx| {
+            let prev = ctx.node(self.0).clone();
+            let m = prev
+                .manifold
+                .mirror(Vec3::new(normal[0], normal[1], normal[2]));
+            ctx.insert_transformed_node(&prev, m)
+        });
+        Solid(id)
+    }
+}
+
+/// Computes the exact volumetric center of mass of a closed manifold mesh in mm,
+/// falling back to AABB center for empty or degenerate geometry.
+pub fn manifold_center_of_mass(m: &Manifold) -> [f64; 3] {
+    let mesh = m.get_mesh_gl64(0);
+    let num_prop = mesh.num_prop as usize;
+    let num_tris = mesh.tri_verts.len() / 3;
+    if num_tris == 0 || num_prop < 3 {
+        return Aabb3::from_manifold(m).center();
+    }
+    let mut total_vol = 0.0f64;
+    let mut com = [0.0f64; 3];
+    for t in 0..num_tris {
+        let b = t * 3;
+        let p = |k: usize| -> [f64; 3] {
+            let i = mesh.tri_verts[b + k] as usize * num_prop;
+            [
+                mesh.vert_properties[i],
+                mesh.vert_properties[i + 1],
+                mesh.vert_properties[i + 2],
+            ]
+        };
+        let a = p(0);
+        let b_pt = p(1);
+        let c = p(2);
+        let cross = [
+            b_pt[1] * c[2] - b_pt[2] * c[1],
+            b_pt[2] * c[0] - b_pt[0] * c[2],
+            b_pt[0] * c[1] - b_pt[1] * c[0],
+        ];
+        let v6 = a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2];
+        total_vol += v6;
+        com[0] += v6 * (a[0] + b_pt[0] + c[0]);
+        com[1] += v6 * (a[1] + b_pt[1] + c[1]);
+        com[2] += v6 * (a[2] + b_pt[2] + c[2]);
+    }
+    if total_vol.abs() < 1e-12 {
+        Aabb3::from_manifold(m).center()
+    } else {
+        let s = 1.0 / (4.0 * total_vol);
+        [com[0] * s, com[1] * s, com[2] * s]
     }
 }
 
@@ -1042,6 +1153,19 @@ pub fn sphere(radius: Length) -> Solid {
 /// Extrudes a 2D [`CrossSection`] vertically along `+Z` by `height`.
 #[track_caller]
 pub fn extrude(section: &CrossSection, height: Length) -> Solid {
+    extrude_options(section, height, 0, Angle::ZERO, [1.0, 1.0])
+}
+
+/// Extrudes a 2D [`CrossSection`] along `+Z` with optional Z divisions, twist angle,
+/// and top XY scale factor (for drafts, bevels, and twisted flutes).
+#[track_caller]
+pub fn extrude_options(
+    section: &CrossSection,
+    height: Length,
+    divisions: i32,
+    twist: Angle,
+    scale_top: [f64; 2],
+) -> Solid {
     let loc = Location::caller();
     let id = with_active_ctx_mut(|ctx| {
         let site = ctx.provenance.intern(loc, Some("extrude".to_string()));
@@ -1049,9 +1173,9 @@ pub fn extrude(section: &CrossSection, height: Length) -> Solid {
         let imp = manifold_rust::constructors::extrude(
             &polys,
             height.as_mm_f64(),
-            0,
-            0.0,
-            Vec2::new(1.0, 1.0),
+            divisions,
+            twist.as_deg_f64(),
+            Vec2::new(scale_top[0], scale_top[1]),
         );
         let m = Manifold::from_impl(imp);
         ctx.insert_node(m, ShapeRole::Solid, None, site, true)
@@ -1078,9 +1202,71 @@ pub fn rect_section(width: Length, height: Length) -> CrossSection {
     CrossSection::square_vec2(Vec2::new(width.as_mm_f64(), height.as_mm_f64()), true)
 }
 
-/// Creates a rounded-rectangle / stadium 2D cross section.
+/// Creates a circular 2D cross section centered at the origin.
 pub fn circle_section(radius: Length, segments: i32) -> CrossSection {
     CrossSection::circle(radius.as_mm_f64(), segments)
+}
+
+/// Creates a centered rounded-rectangle 2D cross section with corner radius `radius`.
+pub fn rounded_rect_section(
+    width: Length,
+    height: Length,
+    radius: Length,
+    corner_segments: i32,
+) -> CrossSection {
+    let w = width.as_mm_f64().max(0.1);
+    let h = height.as_mm_f64().max(0.1);
+    let r = radius.as_mm_f64().clamp(0.0, 0.5 * w.min(h) - 1e-4);
+    if r <= 1e-4 {
+        return rect_section(width, height);
+    }
+    let segs = corner_segments.max(2) as usize;
+    let hx = 0.5 * w - r;
+    let hy = 0.5 * h - r;
+    let corners = [
+        (hx, hy, 0.0, std::f64::consts::FRAC_PI_2),
+        (-hx, hy, std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
+        (
+            -hx,
+            -hy,
+            std::f64::consts::PI,
+            3.0 * std::f64::consts::FRAC_PI_2,
+        ),
+        (
+            hx,
+            -hy,
+            3.0 * std::f64::consts::FRAC_PI_2,
+            std::f64::consts::TAU,
+        ),
+    ];
+    let mut pts = Vec::with_capacity(corners.len() * (segs + 1));
+    for (cx, cy, a0, a1) in corners {
+        for i in 0..=segs {
+            let t = i as f64 / segs as f64;
+            let a = a0 + (a1 - a0) * t;
+            pts.push(Vec2::new(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    CrossSection::new(vec![pts])
+}
+
+/// Creates a 2D [`CrossSection`] from millimeter XY polygon vertices, normalizing
+/// winding to CCW so extrusions always produce positive outward-wound solids.
+pub fn polygon_section(points_mm: &[[f64; 2]]) -> CrossSection {
+    if points_mm.len() < 3 {
+        return CrossSection::new(vec![]);
+    }
+    let mut signed_area2 = 0.0f64;
+    for i in 0..points_mm.len() {
+        let a = points_mm[i];
+        let b = points_mm[(i + 1) % points_mm.len()];
+        signed_area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let mut pts: Vec<Vec2> = points_mm.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    if signed_area2 < 0.0 {
+        pts.reverse();
+    }
+    CrossSection::new(vec![pts])
 }
 
 /// Ensures `UnitExt` stays convenient for callers constructing default gaps.
