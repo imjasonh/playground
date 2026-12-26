@@ -47,6 +47,9 @@ pub struct ExportReport {
 pub struct SlicerCheckResult {
     pub slicer: String,
     pub ok: bool,
+    pub estimated_time: Option<String>,
+    pub filament_grams: Option<f64>,
+    pub warnings: Vec<String>,
     pub stdout_tail: String,
     pub stderr_tail: String,
 }
@@ -62,21 +65,25 @@ fn manifold_to_3mf_mesh(m: &Manifold) -> Mesh {
     mesh.vertices.reserve(num_verts);
     for v in 0..num_verts {
         let base = v * num_prop;
+        let x = gl.vert_properties[base] as f32;
+        let y = gl.vert_properties[base + 1] as f32;
+        let z = gl.vert_properties[base + 2] as f32;
         mesh.add_vertex(
-            gl.vert_properties[base] as f32,
-            gl.vert_properties[base + 1] as f32,
-            gl.vert_properties[base + 2] as f32,
+            if x.is_finite() { x } else { 0.0 },
+            if y.is_finite() { y } else { 0.0 },
+            if z.is_finite() { z } else { 0.0 },
         );
     }
     let num_tris = gl.tri_verts.len() / 3;
     mesh.triangles.reserve(num_tris);
     for t in 0..num_tris {
         let base = t * 3;
-        mesh.add_triangle(
-            gl.tri_verts[base] as u32,
-            gl.tri_verts[base + 1] as u32,
-            gl.tri_verts[base + 2] as u32,
-        );
+        let a = gl.tri_verts[base] as u32;
+        let b = gl.tri_verts[base + 1] as u32;
+        let c = gl.tri_verts[base + 2] as u32;
+        if a != b && b != c && c != a {
+            mesh.add_triangle(a, b, c);
+        }
     }
     mesh
 }
@@ -257,20 +264,149 @@ pub fn export_3mf(
     })
 }
 
+/// Exports a [`Plate`] as a watertight binary STL file in millimeters.
+pub fn export_stl(plate: &Plate, path: impl AsRef<Path>) -> Result<ExportReport, ExportError> {
+    use std::io::Write;
+
+    if plate.items.is_empty() {
+        return Err(ExportError::EmptyPlate);
+    }
+    let m = plate.combined_manifold();
+    if m.is_empty() {
+        return Err(ExportError::EmptyPlate);
+    }
+    let gl = m.get_mesh_gl64(0);
+    let np = gl.num_prop as usize;
+    let num_tris = gl.tri_verts.len() / 3;
+    if np < 3 || num_tris == 0 {
+        return Err(ExportError::EmptyPlate);
+    }
+
+    let path = path.as_ref().to_path_buf();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut buf = Vec::with_capacity(84 + num_tris * 50);
+    let mut header = [0u8; 80];
+    let tag = b"fabio binary STL (millimeters)";
+    header[..tag.len()].copy_from_slice(tag);
+    buf.extend_from_slice(&header);
+    buf.extend_from_slice(&(num_tris as u32).to_le_bytes());
+
+    let vert = |idx: usize| -> [f32; 3] {
+        let base = idx * np;
+        [
+            gl.vert_properties[base] as f32,
+            gl.vert_properties[base + 1] as f32,
+            gl.vert_properties[base + 2] as f32,
+        ]
+    };
+
+    for t in 0..num_tris {
+        let b = t * 3;
+        let a = vert(gl.tri_verts[b] as usize);
+        let bv = vert(gl.tri_verts[b + 1] as usize);
+        let c = vert(gl.tri_verts[b + 2] as usize);
+        let e1 = [bv[0] - a[0], bv[1] - a[1], bv[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let mut n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len > 1e-12 {
+            n[0] /= len;
+            n[1] /= len;
+            n[2] /= len;
+        }
+        for v in [n, a, bv, c] {
+            for comp in v {
+                buf.extend_from_slice(&comp.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    let mut f = File::create(&path)?;
+    f.write_all(&buf)?;
+    let bytes = buf.len() as u64;
+
+    Ok(ExportReport {
+        path,
+        bytes,
+        object_count: plate.items.len(),
+        triangle_count: num_tris,
+        validation_level: "BinarySTL".to_string(),
+        validation_errors: 0,
+        validation_warnings: 0,
+        slicer_check: None,
+    })
+}
+
+fn parse_slicer_output(stdout: &str, stderr: &str) -> (Option<String>, Option<f64>, Vec<String>) {
+    let mut est_time = None;
+    let mut grams = None;
+    let mut warnings = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let lower = line.to_ascii_lowercase();
+        if (lower.contains("warning") || lower.contains("floating")) && warnings.len() < 10 {
+            warnings.push(line.trim().to_string());
+        }
+        if est_time.is_none()
+            && (lower.contains("estimated printing time") || lower.contains("print time"))
+            && let Some((_, rhs)) = line.split_once(':')
+        {
+            let val = rhs.trim();
+            if !val.is_empty() {
+                est_time = Some(val.to_string());
+            }
+        }
+        if grams.is_none()
+            && (lower.contains("filament used [g]") || lower.contains("total filament weight"))
+            && let Some((_, rhs)) = line.split_once(':')
+        {
+            let num: String = rhs
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit() && *c != '.')
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(g) = num.parse::<f64>() {
+                grams = Some(g);
+            }
+        }
+    }
+    (est_time, grams, warnings)
+}
+
 /// Attempts to invoke a local headless slicer CLI (`orca-slicer` or `prusa-slicer`)
 /// against `three_mf_path`. Returns `None` if no supported slicer binary is on `PATH`.
 pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<SlicerCheckResult> {
     for bin in ["orca-slicer", "prusa-slicer"] {
         let mut cmd = Command::new(bin);
-        cmd.arg("--slice").arg("0");
+        if bin == "orca-slicer" {
+            cmd.arg("--slice")
+                .arg("1")
+                .arg("--arrange")
+                .arg("0")
+                .arg("--export-statistics");
+        } else {
+            cmd.arg("--export-gcode").arg("--dont-arrange");
+        }
         if let Some(prof) = profile {
             cmd.arg("--load").arg(prof);
         }
         cmd.arg(three_mf_path);
         match cmd.output() {
             Ok(out) => {
-                let tail = |bytes: &[u8]| -> String {
-                    let s = String::from_utf8_lossy(bytes);
+                let stdout_s = String::from_utf8_lossy(&out.stdout);
+                let stderr_s = String::from_utf8_lossy(&out.stderr);
+                let (estimated_time, filament_grams, warnings) =
+                    parse_slicer_output(&stdout_s, &stderr_s);
+                let tail = |s: &str| -> String {
                     s.lines()
                         .rev()
                         .take(15)
@@ -283,8 +419,11 @@ pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<
                 return Some(SlicerCheckResult {
                     slicer: bin.to_string(),
                     ok: out.status.success(),
-                    stdout_tail: tail(&out.stdout),
-                    stderr_tail: tail(&out.stderr),
+                    estimated_time,
+                    filament_grams,
+                    warnings,
+                    stdout_tail: tail(&stdout_s),
+                    stderr_tail: tail(&stderr_s),
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -292,6 +431,9 @@ pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<
                 return Some(SlicerCheckResult {
                     slicer: bin.to_string(),
                     ok: false,
+                    estimated_time: None,
+                    filament_grams: None,
+                    warnings: vec![e.to_string()],
                     stdout_tail: String::new(),
                     stderr_tail: e.to_string(),
                 });
@@ -323,6 +465,19 @@ mod tests {
         // Two mesh objects + one composite parent object.
         assert_eq!(rep.object_count, 3);
         assert_eq!(rep.validation_errors, 0);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn exports_valid_binary_stl() {
+        let out = BuildOutput::eval(vec![], || {
+            let b = cuboid(20.mm(), 10.mm(), 5.mm()).named("block");
+            BuildOutput::from_plate(Plate::new().place(b, OnBed))
+        });
+        let tmp = std::env::temp_dir().join("fabio_test_block.stl");
+        let rep = export_stl(&out.plate, &tmp).expect("STL export should succeed");
+        assert_eq!(rep.triangle_count, 12);
+        assert_eq!(rep.bytes, 84 + 12 * 50);
         let _ = std::fs::remove_file(&tmp);
     }
 }

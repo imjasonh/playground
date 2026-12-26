@@ -1,13 +1,14 @@
 //! Dynamic `ChoiceTape` Deterministic Simulation Testing (DST) replay engine.
 //!
-//! Executes boundary corners first, expands the discrete choice tree in parallel
-//! with `rayon`, and enforces a cardinality budget warning when the reachable
-//! state space exceeds `--budget`.
+//! Executes boundary corners first, expands conditional and dependent discrete
+//! choice trees dynamically in parallel waves with `rayon`, and enforces a
+//! cardinality budget warning when the reachable state space exceeds `--budget`.
 
 use crate::checks::{VerifyReport, verify_build};
 use fabio_core::{BuildOutput, Printer};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
 
 /// Coverage mode for a procedural part verification run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +40,157 @@ pub struct DstReport {
     pub first_failure: Option<DstFailure>,
 }
 
-/// Runs boundary-first parallel DST verification across discrete `fabio::rand` states.
+struct EvalResult {
+    chosen: Vec<usize>,
+    domains: Vec<usize>,
+    labels: Vec<String>,
+    hottest_draw: Option<(String, usize)>,
+    report: VerifyReport,
+}
+
+fn eval_prefix<F>(prefix: &[usize], builder: &F, printer: &Printer) -> EvalResult
+where
+    F: Fn() -> BuildOutput + Sync + Send,
+{
+    let out = BuildOutput::eval(prefix.to_vec(), builder);
+    let chosen = out.choices.chosen_indices();
+    let domains = out.choices.domain_lengths();
+    let labels = out
+        .choices
+        .records
+        .iter()
+        .map(|r| format!("{}={}", r.label, r.display_value))
+        .collect();
+    let hottest_draw = out
+        .choices
+        .records
+        .iter()
+        .max_by_key(|r| r.domain_len)
+        .map(|r| (r.label.clone(), r.domain_len));
+    let report = verify_build(&out, printer);
+    EvalResult {
+        chosen,
+        domains,
+        labels,
+        hottest_draw,
+        report,
+    }
+}
+
+struct ExplorerState {
+    visited: HashSet<Vec<usize>>,
+    queued: HashSet<Vec<usize>>,
+    corner_queue: VecDeque<Vec<usize>>,
+    interior_queue: VecDeque<Vec<usize>>,
+    warnings: Vec<String>,
+    suppressions: Vec<String>,
+    worst_margin: Option<(String, f64, String)>,
+    first_failure: Option<DstFailure>,
+    states_verified: usize,
+    hottest_draw: Option<(String, usize)>,
+    max_branch_card: u128,
+}
+
+impl ExplorerState {
+    fn new() -> Self {
+        Self {
+            visited: HashSet::new(),
+            queued: HashSet::new(),
+            corner_queue: VecDeque::new(),
+            interior_queue: VecDeque::new(),
+            warnings: Vec::new(),
+            suppressions: Vec::new(),
+            worst_margin: None,
+            first_failure: None,
+            states_verified: 0,
+            hottest_draw: None,
+            max_branch_card: 1,
+        }
+    }
+
+    fn absorb(&mut self, res: EvalResult, corners_only: bool) {
+        if !self.visited.insert(res.chosen.clone()) {
+            return;
+        }
+        self.states_verified += 1;
+
+        let card = res
+            .domains
+            .iter()
+            .fold(1u128, |acc, &d| acc.saturating_mul(d.max(1) as u128));
+        if card > self.max_branch_card {
+            self.max_branch_card = card;
+        }
+        if let Some((lbl, dom)) = res.hottest_draw
+            && self.hottest_draw.as_ref().is_none_or(|(_, cur)| dom > *cur)
+        {
+            self.hottest_draw = Some((lbl, dom));
+        }
+
+        for w in &res.report.warnings {
+            if !self.warnings.contains(w) {
+                self.warnings.push(w.clone());
+            }
+        }
+        for s in &res.report.suppressions {
+            if !self.suppressions.contains(s) {
+                self.suppressions.push(s.clone());
+            }
+        }
+        if let Some(wm) = &res.report.worst_margin
+            && self.worst_margin.as_ref().is_none_or(|cur| wm.1 < cur.1)
+        {
+            self.worst_margin = Some(wm.clone());
+        }
+        if !res.report.passed && self.first_failure.is_none() {
+            self.first_failure = Some(DstFailure {
+                choices: res.chosen.clone(),
+                labels: res.labels,
+                report: res.report,
+            });
+        }
+
+        // Dynamically enqueue sibling branches along every decision observed on this path.
+        // Boundary choices (0 and domain_len - 1) go into `corner_queue` so extreme
+        // combinations are always explored first even on conditional choice trees.
+        for depth in 0..res.chosen.len() {
+            let domain = res.domains[depth];
+            if domain <= 1 {
+                continue;
+            }
+            let max_idx = domain - 1;
+            let cur_idx = res.chosen[depth];
+
+            for boundary_idx in [0usize, max_idx] {
+                if boundary_idx == cur_idx {
+                    continue;
+                }
+                let mut sib = res.chosen[..depth].to_vec();
+                sib.push(boundary_idx);
+                if self.queued.insert(sib.clone()) {
+                    self.corner_queue.push_back(sib);
+                }
+            }
+
+            if !corners_only && domain > 2 {
+                for alt in 1..max_idx {
+                    if alt == cur_idx {
+                        continue;
+                    }
+                    let mut sib = res.chosen[..depth].to_vec();
+                    sib.push(alt);
+                    if self.queued.insert(sib.clone()) {
+                        self.interior_queue.push_back(sib);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs boundary-first parallel dynamic `ChoiceTape` DST verification across
+/// discrete `fabio::rand` states, including conditional branches and dependent
+/// parameter domains.
 pub fn verify_procedural<F>(
     builder: F,
     printer: &Printer,
@@ -49,45 +200,77 @@ pub fn verify_procedural<F>(
 where
     F: Fn() -> BuildOutput + Sync + Send,
 {
-    let probe = BuildOutput::eval(vec![], &builder);
-    let domains = probe.choices.domain_lengths();
+    let budget = budget.max(1);
+    let root = eval_prefix(&[], &builder, printer);
 
-    if domains.is_empty() {
-        let rep = verify_build(&probe, printer);
+    if root.domains.is_empty() {
         return DstReport {
             mode: DstMode::Pure,
-            passed: rep.passed,
+            passed: root.report.passed,
             states_verified: 1,
             estimated_cardinality: 1,
             budget,
-            warnings: rep.warnings.clone(),
-            suppressions: rep.suppressions.clone(),
-            worst_margin: rep.worst_margin.clone(),
-            first_failure: if rep.passed {
+            warnings: root.report.warnings.clone(),
+            suppressions: root.report.suppressions.clone(),
+            worst_margin: root.report.worst_margin.clone(),
+            first_failure: if root.report.passed {
                 None
             } else {
                 Some(DstFailure {
                     choices: vec![],
                     labels: vec![],
-                    report: rep,
+                    report: root.report,
                 })
             },
         };
     }
 
-    let estimated_cardinality = probe.choices.cardinality();
-    let mut warnings = Vec::new();
-    let mode = if corners_only || estimated_cardinality > budget as u128 {
-        if estimated_cardinality > budget as u128 && !corners_only {
-            let hottest = probe
-                .choices
-                .records
-                .iter()
-                .max_by_key(|r| r.domain_len)
-                .map(|r| format!("`{}` (domain={})", r.label, r.domain_len))
+    let mut ex = ExplorerState::new();
+    ex.queued.insert(vec![]);
+    ex.absorb(root, corners_only);
+
+    // Parallel wave expansion: drain boundary corners first, then interior states.
+    let wave_limit = rayon::current_num_threads().clamp(4, 32);
+
+    while ex.states_verified < budget {
+        let remaining = budget - ex.states_verified;
+        let take = remaining.min(wave_limit);
+        let mut wave: Vec<Vec<usize>> = Vec::with_capacity(take);
+        while wave.len() < take {
+            if let Some(p) = ex.corner_queue.pop_front() {
+                wave.push(p);
+            } else if !corners_only && let Some(p) = ex.interior_queue.pop_front() {
+                wave.push(p);
+            } else {
+                break;
+            }
+        }
+        if wave.is_empty() {
+            break;
+        }
+
+        let batch: Vec<EvalResult> = wave
+            .par_iter()
+            .map(|prefix| eval_prefix(prefix, &builder, printer))
+            .collect();
+
+        for res in batch {
+            ex.absorb(res, corners_only);
+        }
+    }
+
+    let hit_budget =
+        !ex.corner_queue.is_empty() || (!corners_only && !ex.interior_queue.is_empty());
+    let estimated_cardinality = ex.max_branch_card.max(ex.states_verified as u128);
+    let mode = if corners_only || hit_budget {
+        if hit_budget && !corners_only {
+            let hottest = ex
+                .hottest_draw
+                .map(|(l, d)| format!("`{l}` (domain={d})"))
                 .unwrap_or_default();
-            warnings.push(format!(
-                "state space cardinality {estimated_cardinality} exceeds budget {budget}; highest-cardinality draw is {hottest}. Checking boundary corners + deterministic sample."
+            ex.warnings.push(format!(
+                "state space exceeds budget {budget} (explored {}, est >= {estimated_cardinality}); highest-cardinality draw is {hottest}.",
+                ex.states_verified
             ));
         }
         DstMode::Bounded
@@ -95,141 +278,15 @@ where
         DstMode::Exhaustive
     };
 
-    let tuples = generate_tuples(&domains, budget, mode == DstMode::Bounded, corners_only);
-
-    let results: Vec<(Vec<usize>, Vec<String>, VerifyReport)> = tuples
-        .par_iter()
-        .map(|choice| {
-            let out = BuildOutput::eval(choice.clone(), &builder);
-            let labels = out
-                .choices
-                .records
-                .iter()
-                .map(|r| format!("{}={}", r.label, r.display_value))
-                .collect();
-            let rep = verify_build(&out, printer);
-            (choice.clone(), labels, rep)
-        })
-        .collect();
-
-    let mut worst_margin: Option<(String, f64, String)> = None;
-    let mut first_failure: Option<DstFailure> = None;
-    let mut suppressions = Vec::new();
-
-    for (choice, labels, rep) in results {
-        for s in &rep.suppressions {
-            if !suppressions.contains(s) {
-                suppressions.push(s.clone());
-            }
-        }
-        if let Some(wm) = &rep.worst_margin
-            && worst_margin.as_ref().is_none_or(|cur| wm.1 < cur.1)
-        {
-            worst_margin = Some(wm.clone());
-        }
-        if !rep.passed && first_failure.is_none() {
-            first_failure = Some(DstFailure {
-                choices: choice,
-                labels,
-                report: rep,
-            });
-        }
-    }
-
     DstReport {
         mode,
-        passed: first_failure.is_none(),
-        states_verified: tuples.len(),
+        passed: ex.first_failure.is_none(),
+        states_verified: ex.states_verified,
         estimated_cardinality,
         budget,
-        warnings,
-        suppressions,
-        worst_margin,
-        first_failure,
+        warnings: ex.warnings,
+        suppressions: ex.suppressions,
+        worst_margin: ex.worst_margin,
+        first_failure: ex.first_failure,
     }
-}
-
-/// Generates choice tuples in boundary-first order (all extreme 0 / max-1 corners first).
-fn generate_tuples(
-    domains: &[usize],
-    budget: usize,
-    bounded: bool,
-    corners_only: bool,
-) -> Vec<Vec<usize>> {
-    use std::collections::HashSet;
-
-    let mut seen: HashSet<Vec<usize>> = HashSet::new();
-    let mut out = Vec::new();
-    let n = domains.len();
-    let corner_count = 1usize
-        .checked_shl(n as u32)
-        .unwrap_or(usize::MAX)
-        .min(budget);
-    for mask in 0..corner_count {
-        let tuple: Vec<usize> = domains
-            .iter()
-            .enumerate()
-            .map(|(bit, &len)| {
-                if ((mask >> bit) & 1) == 1 {
-                    len.saturating_sub(1)
-                } else {
-                    0
-                }
-            })
-            .collect();
-        if seen.insert(tuple.clone()) {
-            out.push(tuple);
-        }
-    }
-
-    if corners_only {
-        return out;
-    }
-
-    if !bounded {
-        let mut cur = vec![0usize; n];
-        loop {
-            if out.len() >= budget {
-                break;
-            }
-            if seen.insert(cur.clone()) {
-                out.push(cur.clone());
-            }
-            // Increment odometer.
-            let mut pos = n;
-            while pos > 0 {
-                pos -= 1;
-                cur[pos] += 1;
-                if cur[pos] < domains[pos] {
-                    break;
-                }
-                cur[pos] = 0;
-                if pos == 0 {
-                    return out;
-                }
-            }
-        }
-    } else {
-        // Deterministic interior stride sample filling up to budget with a
-        // retry cap so sparse/dependent domains can never spin indefinitely.
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let max_attempts = budget.saturating_mul(16).max(64);
-        let mut attempts = 0usize;
-        while out.len() < budget && attempts < max_attempts {
-            attempts += 1;
-            let tuple: Vec<usize> = domains
-                .iter()
-                .map(|&len| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    (state as usize) % len.max(1)
-                })
-                .collect();
-            if seen.insert(tuple.clone()) {
-                out.push(tuple);
-            }
-        }
-    }
-    out
 }
