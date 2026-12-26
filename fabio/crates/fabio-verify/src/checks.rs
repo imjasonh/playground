@@ -1295,6 +1295,7 @@ pub fn check_no_hanging_tips(
     let eps = 0.05;
 
     let mut min_nbr_z = vec![f64::INFINITY; num_verts];
+    let mut vert_nz_sum = vec![0.0f64; num_verts];
     let mut vert_tri: Vec<Option<usize>> = vec![None; num_verts];
 
     for t in 0..num_tris {
@@ -1306,11 +1307,24 @@ pub fn check_no_hanging_tips(
         if idx.iter().any(|&v| v >= num_verts) {
             continue;
         }
-        let zs = [
+        let p0 = [
+            gl.vert_properties[idx[0] * num_prop],
+            gl.vert_properties[idx[0] * num_prop + 1],
             gl.vert_properties[idx[0] * num_prop + 2],
+        ];
+        let p1 = [
+            gl.vert_properties[idx[1] * num_prop],
+            gl.vert_properties[idx[1] * num_prop + 1],
             gl.vert_properties[idx[1] * num_prop + 2],
+        ];
+        let p2 = [
+            gl.vert_properties[idx[2] * num_prop],
+            gl.vert_properties[idx[2] * num_prop + 1],
             gl.vert_properties[idx[2] * num_prop + 2],
         ];
+        // Area-weighted Z component of outward triangle normal (2 * signed XY area).
+        let nz_2a = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+        let zs = [p0[2], p1[2], p2[2]];
         for (a, b) in [(0, 1), (1, 2), (2, 0)] {
             if zs[b] < min_nbr_z[idx[a]] {
                 min_nbr_z[idx[a]] = zs[b];
@@ -1320,6 +1334,7 @@ pub fn check_no_hanging_tips(
             }
         }
         for &v in &idx {
+            vert_nz_sum[v] += nz_2a;
             if vert_tri[v].is_none() {
                 vert_tri[v] = Some(t);
             }
@@ -1333,7 +1348,13 @@ pub fn check_no_hanging_tips(
 
     for v in 0..num_verts {
         let z = gl.vert_properties[v * num_prop + 2];
-        if z > z_thresh && min_nbr_z[v].is_finite() && (z + eps) < min_nbr_z[v] {
+        // True downward stalactite tips have z strictly below every neighbor AND
+        // downward-facing incident triangles (air underneath, not a concave valley).
+        if z > z_thresh
+            && min_nbr_z[v].is_finite()
+            && (z + eps) < min_nbr_z[v]
+            && vert_nz_sum[v] < -1e-4
+        {
             hanging += 1;
             let x = gl.vert_properties[v * num_prop];
             let y = gl.vert_properties[v * num_prop + 1];

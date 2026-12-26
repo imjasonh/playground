@@ -5,11 +5,12 @@
 //! `cargo build --release --target wasm32-unknown-unknown -p fabio-wasm`.
 
 use fabio_core::{
-    Aabb3, Align, Angle, Bed, BuildOutput, OnBed, Plate, Shape, Solid, UnitExt, chamfered_cuboid,
-    cuboid, cuboid_void, cylinder, cylinder_segments, cylinder_tapered, extrude, extrude_options,
+    Aabb3, Align, Bed, BuildOutput, CrossSection, OnBed, Plate, Shape, Solid, UnitExt,
+    chamfered_cuboid, cuboid, cuboid_void, cylinder, cylinder_tapered, diamond_section, extrude,
     extrude_void, hex_grid_points, hole, pointed_arch_section, polygon_section, rect_section,
-    regular_polygon_section, rounded_rect_section, sdf_rounded_rect, section_with_holes,
-    square_grid_points, stadium_section, translate_section,
+    regular_polygon_section, rotate_section, rounded_rect_section, sdf_rounded_rect,
+    section_difference, section_union, section_with_holes, square_grid_points, stadium_section,
+    translate_section,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -720,7 +721,7 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             (body, label, checks)
         }
         10 => {
-            // warhammer_terrain (11th Ed Gothic ruin + flat-pack floor deck)
+            // warhammer_terrain (11th Ed ornate Gothic ruin + fractured flat-pack floor deck)
             let arch_idx = ov
                 .archetype
                 .unwrap_or_else(|| rng.pick_int(0, 2))
@@ -729,6 +730,7 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             let shattered = ov.shattered.unwrap_or_else(|| rng.next_bool());
             let wall_t = 7.2;
             let floor_z = 52.0;
+            let course_h = 9.5;
 
             let (len_a, len_b, angle_deg, h_corner, h_end_a, h_end_b, arch_tag) = match arch_idx {
                 0 => (
@@ -745,67 +747,247 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
                     104.0,
                     120.0,
                     if shattered { 106.0 } else { 118.0 },
-                    if shattered { 48.0 } else { 96.0 },
-                    if shattered { 44.0 } else { 86.0 },
+                    if shattered { 46.0 } else { 96.0 },
+                    if shattered { 42.0 } else { 86.0 },
                     "angled",
                 ),
                 _ => (
                     94.0,
-                    66.0,
+                    62.0,
                     90.0,
-                    if shattered { 72.0 } else { 86.0 },
-                    if shattered { 34.0 } else { 62.0 },
-                    if shattered { 32.0 } else { 54.0 },
+                    if shattered { 74.0 } else { 88.0 },
+                    if shattered { 34.0 } else { 64.0 },
+                    if shattered { 32.0 } else { 56.0 },
                     "corner",
                 ),
             };
             let has_deck = arch_idx != 2;
             let bastion = order_idx == 1;
 
-            let build_wing = |len_x: f64, h0: f64, h1: f64| -> Solid {
+            let slice_solid = |sec: &CrossSection, z: f64, dz: f64| -> Solid {
+                extrude(sec, dz.mm()).translate(0.mm(), 0.mm(), z.mm())
+            };
+            let buttress_sec = |w: f64, d: f64, ch: f64| -> CrossSection {
+                let hw = 0.5 * w;
+                let c = ch.min(hw * 0.65).min(d * 0.65);
+                polygon_section(&[
+                    [-hw, 1.4],
+                    [hw, 1.4],
+                    [hw, -(d - c)],
+                    [hw - c, -d],
+                    [-(hw - c), -d],
+                    [-hw, -(d - c)],
+                ])
+            };
+            let roofline_h = |x: f64, len_x: f64, h0: f64, h1: f64| -> f64 {
+                let t = (x / len_x).clamp(0.0, 1.0);
+                if !shattered {
+                    return h0 * (1.0 - t) + h1 * t;
+                }
+                let base = h0 * (1.0 - t).powf(1.25) + h1 * (1.0 - (1.0 - t).powf(1.25));
+                ((base / course_h).floor() * course_h).max(h1).min(h0)
+            };
+            let make_chevron = |w: f64, z_base: f64, thick: f64| -> CrossSection {
+                let hw = 0.5 * w + 2.0;
+                let rise = hw * 0.80;
+                polygon_section(&[
+                    [-hw, z_base],
+                    [0.0, z_base + rise],
+                    [hw, z_base],
+                    [hw, z_base + thick],
+                    [0.0, z_base + rise + thick],
+                    [-hw, z_base + thick],
+                ])
+            };
+            let gothic_tracery = |w: f64,
+                                  h_spring: f64,
+                                  h_point: f64,
+                                  compact: bool|
+             -> CrossSection {
+                let total_h = h_spring + h_point;
+                let n_lancets = if bastion && !compact { 3usize } else { 2usize };
+                let mullion = if n_lancets == 3 { 1.7 } else { 2.0 };
+                let lw = (w - (n_lancets as f64 - 1.0) * mullion) / n_lancets as f64;
+                let sh_pt = (lw * 0.78).max(4.6);
+                let sub_spring = (h_spring * 0.82).max(7.5);
+                let mut parts = Vec::with_capacity(n_lancets);
+                for i in 0..n_lancets {
+                    let cx = -0.5 * w + 0.5 * lw + i as f64 * (lw + mullion);
+                    parts.push(translate_section(
+                        &pointed_arch_section(lw.mm(), sub_spring.mm(), sh_pt.mm(), 6),
+                        cx.mm(),
+                        0.mm(),
+                    ));
+                }
+                let mut lancets = section_union(&parts);
+                if sub_spring >= 11.0 {
+                    let brace = make_chevron(w, sub_spring * 0.66 + 2.4, 2.8);
+                    lancets = section_difference(&lancets, &[brace]);
+                }
+                let oc_bot = sub_spring + sh_pt + 2.0;
+                let oc_top = total_h - 1.4;
+                let oc_h = oc_top - oc_bot;
+                if oc_h >= 6.5 {
+                    let oc_w = (w * 0.56).min(oc_h * 0.88);
+                    let oc_cy = oc_bot + 0.5 * oc_h;
+                    let rose = if oc_h >= 10.0 {
+                        let oculus = diamond_section(oc_w.mm(), oc_h.mm());
+                        let sa =
+                            rotate_section(&rect_section((oc_w * 1.4).mm(), 1.8.mm()), 45.deg());
+                        let sb =
+                            rotate_section(&rect_section((oc_w * 1.4).mm(), 1.8.mm()), (-45).deg());
+                        translate_section(
+                            &section_difference(&oculus, &[sa, sb]),
+                            0.mm(),
+                            oc_cy.mm(),
+                        )
+                    } else {
+                        translate_section(
+                            &diamond_section(oc_w.mm(), oc_h.mm()),
+                            0.mm(),
+                            oc_cy.mm(),
+                        )
+                    };
+                    return section_union(&[lancets, rose]);
+                }
+                lancets
+            };
+            let gothic_door = |w: f64, h_spring: f64, h_point: f64| -> CrossSection {
+                let arch =
+                    pointed_arch_section((w * 0.94).mm(), (h_spring + 2.0).mm(), h_point.mm(), 8);
+                let cbar = translate_section(
+                    &rect_section(3.2.mm(), (h_spring + h_point + 4.0).mm()),
+                    0.mm(),
+                    (0.5 * (h_spring + h_point + 4.0)).mm(),
+                );
+                let cy = h_spring * 0.62;
+                let ba = translate_section(
+                    &rotate_section(&rect_section((w * 1.9).mm(), 2.8.mm()), 45.deg()),
+                    0.mm(),
+                    cy.mm(),
+                );
+                let bb = translate_section(
+                    &rotate_section(&rect_section((w * 1.9).mm(), 2.8.mm()), (-45).deg()),
+                    0.mm(),
+                    cy.mm(),
+                );
+                let med = translate_section(&diamond_section(6.0.mm(), 7.2.mm()), 0.mm(), cy.mm());
+                section_difference(&arch, &[cbar, ba, bb, med])
+            };
+
+            let build_wing = |len_x: f64, h0: f64, h1: f64, seed: u32| -> Solid {
                 let n_bays = ((len_x - 16.0) / 34.0).round().clamp(2.0, 4.0) as usize;
                 let bay_w = (len_x - 12.0) / n_bays as f64;
-                let prof = if shattered {
-                    let mid_x = len_x * 0.52;
-                    let h_mid = (0.55 * h0 + 0.45 * h1).max(38.0);
-                    polygon_section(&[
-                        [0.0, 0.0],
-                        [len_x, 0.0],
-                        [len_x, h1],
-                        [mid_x + 12.0, h1 + 8.0],
-                        [mid_x, h_mid],
-                        [mid_x - 14.0, h0 - 8.0],
-                        [18.0, h0],
-                        [0.0, h0],
-                    ])
+                let max_h = h0.max(h1) + 8.0;
+
+                // Ashlar horizontal V-groove slab intersected with roofline silhouette.
+                let n_courses = (max_h / course_h).ceil() as usize;
+                let mut yz = Vec::with_capacity(n_courses * 6 + 4);
+                yz.push([0.0, 0.0]);
+                yz.push([wall_t, 0.0]);
+                for i in 1..n_courses {
+                    let zc = i as f64 * course_h;
+                    if zc + 0.62 >= max_h - 1.0 {
+                        break;
+                    }
+                    yz.push([wall_t, zc - 0.62]);
+                    yz.push([wall_t - 0.55, zc]);
+                    yz.push([wall_t, zc + 0.62]);
+                }
+                yz.push([wall_t, max_h + 1.0]);
+                yz.push([0.0, max_h + 1.0]);
+                for i in (1..n_courses).rev() {
+                    let zc = i as f64 * course_h;
+                    if zc + 0.62 >= max_h - 1.0 {
+                        continue;
+                    }
+                    yz.push([0.0, zc + 0.62]);
+                    yz.push([0.55, zc]);
+                    yz.push([0.0, zc - 0.62]);
+                }
+                let sil = if !shattered {
+                    if !bastion && len_x > 110.0 {
+                        polygon_section(&[
+                            [0.0, 0.0],
+                            [len_x, 0.0],
+                            [len_x, h1],
+                            [len_x * 0.36, h0 + 6.0],
+                            [14.0, h0],
+                            [0.0, h0],
+                        ])
+                    } else {
+                        polygon_section(&[[0.0, 0.0], [len_x, 0.0], [len_x, h1], [0.0, h0]])
+                    }
                 } else {
-                    polygon_section(&[[0.0, 0.0], [len_x, 0.0], [len_x, h1], [0.0, h0]])
+                    let steps = 10usize;
+                    let dx = len_x / steps as f64;
+                    let mut pts = vec![[0.0, 0.0], [len_x, 0.0], [len_x, h1]];
+                    let mut prev = h1;
+                    for i in (1..steps).rev() {
+                        let x = i as f64 * dx;
+                        let base = roofline_h(x, len_x, h0, h1);
+                        let h_raw =
+                            (((i as u32).wrapping_mul(2654435761) ^ seed) & 255) as f64 / 255.0;
+                        let target = (base + (h_raw - 0.35) * course_h * 0.85).clamp(h1, h0);
+                        let hh = target.clamp(prev - 0.85 * dx, prev + 0.85 * dx);
+                        pts.push([x, hh]);
+                        prev = hh;
+                    }
+                    pts.push([0.0, h0]);
+                    polygon_section(&pts)
                 };
-                let core = extrude(&prof, wall_t.mm())
+                let slab =
+                    extrude(&polygon_section(&yz), len_x.mm()).rotate(90.deg(), 0.deg(), 90.deg());
+                let mask = extrude(&sil, (wall_t + 6.0).mm())
                     .rotate(90.deg(), 0.deg(), 0.deg())
-                    .translate(0.mm(), wall_t.mm(), 0.mm());
+                    .translate(0.mm(), (wall_t + 3.0).mm(), 0.mm());
+                let core = slab.intersect(mask);
+
+                let plinth_yz = polygon_section(&[
+                    [-1.3, 0.0],
+                    [wall_t + 1.3, 0.0],
+                    [wall_t + 1.3, 3.2],
+                    [wall_t, 4.6],
+                    [0.0, 4.6],
+                    [-1.3, 3.2],
+                ]);
                 let mut adds = vec![
                     core,
-                    cuboid(len_x.mm(), (wall_t + 1.8).mm(), 4.4.mm()).translate(
-                        (0.5 * len_x).mm(),
-                        (0.5 * wall_t).mm(),
-                        2.2.mm(),
-                    ),
+                    extrude(&plinth_yz, len_x.mm()).rotate(90.deg(), 0.deg(), 90.deg()),
                 ];
-                if h0 > 58.0 && h1 > 54.0 {
-                    let cl = if shattered { len_x * 0.55 } else { len_x - 2.0 };
-                    adds.push(
-                        chamfered_cuboid(cl.mm(), (wall_t + 2.4).mm(), 3.6.mm(), 1.2.mm())
-                            .translate((0.5 * cl + 1.0).mm(), (0.5 * wall_t).mm(), 49.5.mm()),
-                    );
+
+                // Profiled Gothic stringcourse cornice clamped to intact height >= 60 mm.
+                if h0 > 60.0 {
+                    let mut cl = 0.0;
+                    let mut sx = 1.0;
+                    while sx < len_x - 2.0 {
+                        if roofline_h(sx, len_x, h0, h1) < 60.0 {
+                            break;
+                        }
+                        cl = sx - 1.0;
+                        sx += 2.0;
+                    }
+                    if cl >= 18.0 {
+                        let band = polygon_section(&[
+                            [1.2, 46.2],
+                            [-2.6, 49.4],
+                            [-2.6, 52.4],
+                            [-1.4, 53.6],
+                            [1.2, 53.6],
+                        ]);
+                        adds.push(
+                            extrude(&band, cl.mm())
+                                .rotate(90.deg(), 0.deg(), 90.deg())
+                                .translate(1.0.mm(), 0.mm(), 0.mm()),
+                        );
+                    }
                 }
                 if has_deck && h0 > floor_z + 12.0 {
                     let ll = (len_x * 0.65).min(len_x - 18.0);
-                    let reach = 3.8;
                     let corbel = polygon_section(&[
-                        [wall_t - 0.8, floor_z - reach - 2.6],
-                        [wall_t + reach, floor_z - 1.4],
-                        [wall_t + reach, floor_z],
+                        [wall_t - 0.8, floor_z - 6.4],
+                        [wall_t + 3.8, floor_z - 1.4],
+                        [wall_t + 3.8, floor_z],
                         [wall_t - 0.8, floor_z],
                     ]);
                     adds.push(
@@ -814,104 +996,282 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
                             .translate(10.mm(), 0.mm(), 0.mm()),
                     );
                 }
-                let bw = if bastion { 11.4 } else { 10.0 };
-                let bd = if bastion { 8.4 } else { 7.4 };
+
+                // Multi-tier 5-sided chamfered Gothic buttresses + pointed finials.
+                let (bw, bd) = if bastion { (11.2, 8.2) } else { (9.8, 7.2) };
                 for i in 1..=n_bays {
                     let bx = 6.0 + i as f64 * bay_w;
                     if bx > len_x - 6.0 {
                         continue;
                     }
-                    let frac = (bx / len_x).clamp(0.0, 1.0);
-                    let lh = (h0 * (1.0 - frac) + h1 * frac - 3.0).max(28.0);
-                    adds.push(cuboid(bw.mm(), (bd + 1.2).mm(), lh.mm()).translate(
-                        bx.mm(),
-                        (-0.5 * bd + 0.4).mm(),
-                        (0.5 * lh).mm(),
-                    ));
+                    let lh = (roofline_h(bx, len_x, h0, h1) - 2.0).max(26.0);
+                    let mid_z = (lh * 0.50).clamp(24.0, 50.0);
+                    let s_plinth = buttress_sec(bw + 2.2, bd + 1.8, 2.2);
+                    let s_lo = buttress_sec(bw, bd, 1.8);
+                    let s_up = buttress_sec(bw * 0.78, bd * 0.72, 1.4);
+                    let mut bp = vec![
+                        extrude(&s_plinth, 4.4.mm()),
+                        Solid::hull(&[
+                            slice_solid(&s_plinth, 4.0, 0.4),
+                            slice_solid(&s_lo, 6.6, 0.4),
+                        ]),
+                        extrude(&s_lo, (mid_z - 4.0).mm()).translate(0.mm(), 0.mm(), 4.0.mm()),
+                        Solid::hull(&[
+                            slice_solid(&s_lo, mid_z - 0.4, 0.4),
+                            slice_solid(&s_up, mid_z + 3.2, 0.4),
+                        ]),
+                    ];
+                    if lh > mid_z + 6.0 {
+                        let uh = lh - (mid_z + 2.6);
+                        bp.push(extrude(&s_up, uh.mm()).translate(
+                            0.mm(),
+                            0.mm(),
+                            (mid_z + 2.6).mm(),
+                        ));
+                        if !shattered {
+                            let s_tip = buttress_sec(1.4, 1.4, 0.35);
+                            let sh = if bastion { 7.5 } else { 11.5 };
+                            bp.push(Solid::hull(&[
+                                slice_solid(&s_up, lh - 0.4, 0.4),
+                                slice_solid(&s_tip, lh + sh, 0.4),
+                            ]));
+                        }
+                    }
+                    adds.push(Solid::union_all(&bp).translate(bx.mm(), 0.mm(), 0.mm()));
                 }
+
+                // Crenellated Bastion battlements with chamfered caps.
                 if bastion && !shattered {
-                    let count = ((len_x - 16.0) / 19.0).floor() as usize;
+                    let mw = 10.8;
+                    let mt = wall_t - 1.2;
+                    let count = ((len_x - 16.0) / 18.5).floor() as usize;
                     for i in 0..count {
-                        let mx = 12.0 + i as f64 * 19.0;
-                        let f_hi = ((mx - 5.5) / len_x).clamp(0.0, 1.0);
-                        let f_lo = ((mx + 5.5) / len_x).clamp(0.0, 1.0);
-                        let zt = h0 * (1.0 - f_hi) + h1 * f_hi + 6.5;
-                        let zb = h0 * (1.0 - f_lo) + h1 * f_lo - 3.0;
+                        let mx = 12.0 + i as f64 * 18.5;
+                        let zt = roofline_h(mx - 0.5 * mw, len_x, h0, h1) + 6.8;
+                        let zb = roofline_h(mx + 0.5 * mw, len_x, h0, h1) - 3.0;
                         let mh = (zt - zb).max(2.0);
-                        adds.push(cuboid(11.mm(), wall_t.mm(), mh.mm()).translate(
+                        adds.push(cuboid(mw.mm(), mt.mm(), mh.mm()).translate(
                             mx.mm(),
                             (0.5 * wall_t).mm(),
                             (zb + 0.5 * mh).mm(),
                         ));
-                    }
-                }
-                if shattered {
-                    for i in 0..3 {
-                        let rx = 20.0 + i as f64 * ((len_x - 36.0) / 2.5);
-                        let rh = 6.0 + ((i + 1) % 2) as f64 * 3.0;
                         adds.push(
-                            extrude_options(
-                                &rect_section((11.0 + i as f64 * 1.5).mm(), 6.5.mm()),
-                                rh.mm(),
-                                1,
-                                Angle::ZERO,
-                                [0.45, 0.45],
-                            )
-                            .translate(rx.mm(), (-2.2).mm(), 0.mm()),
+                            chamfered_cuboid((mw + 1.2).mm(), (mt + 1.2).mm(), 2.2.mm(), 0.7.mm())
+                                .translate(mx.mm(), (0.5 * wall_t).mm(), (zt + 0.9).mm()),
                         );
                     }
                 }
-                let solid = Solid::union_all(&adds);
+
+                // Gothic window hood moldings + sills + tracery cutouts.
+                let add_bay_trim = |adds: &mut Vec<Solid>,
+                                    cx: f64,
+                                    ww: f64,
+                                    h_sp: f64,
+                                    h_pt: f64,
+                                    sill_z: f64,
+                                    lh: f64| {
+                    let apex_z = sill_z + h_sp + h_pt + 5.8;
+                    if lh < apex_z + 5.0 {
+                        return;
+                    }
+                    let sill_w = ww + 8.0;
+                    let sill_yz = polygon_section(&[
+                        [-2.1, 0.0],
+                        [0.8, -3.0],
+                        [1.2, -3.0],
+                        [1.2, 1.8],
+                        [-1.85, 1.8],
+                        [-2.1, 1.4],
+                    ]);
+                    adds.push(
+                        extrude(&sill_yz, sill_w.mm())
+                            .rotate(90.deg(), 0.deg(), 90.deg())
+                            .translate((cx - 0.5 * sill_w).mm(), 0.mm(), (sill_z - 1.4).mm()),
+                    );
+                    let gw = ww + 6.4;
+                    let g_base = h_sp + h_pt * 0.30;
+                    let g_apex = h_sp + h_pt + 5.8;
+                    let outer = polygon_section(&[
+                        [-0.5 * gw, 0.0],
+                        [0.5 * gw, 0.0],
+                        [0.5 * gw, g_base],
+                        [0.0, g_apex],
+                        [-0.5 * gw, g_base],
+                    ]);
+                    let iw = ww + 1.2;
+                    let inner = polygon_section(&[
+                        [-0.5 * iw, -1.0],
+                        [0.5 * iw, -1.0],
+                        [0.5 * iw, g_base - 1.2],
+                        [0.0, h_sp + h_pt + 2.2],
+                        [-0.5 * iw, g_base - 1.2],
+                    ]);
+                    let frame = section_difference(&outer, &[inner]);
+                    adds.push(
+                        extrude(&frame, 3.0.mm())
+                            .rotate(90.deg(), 0.deg(), 0.deg())
+                            .translate(cx.mm(), 1.2.mm(), sill_z.mm()),
+                    );
+                };
+
                 let mut cuts = Vec::new();
                 for i in 0..n_bays {
                     let cx = 6.0 + (i as f64 + 0.5) * bay_w;
-                    let frac = (cx / len_x).clamp(0.0, 1.0);
-                    let lh = h0 * (1.0 - frac) + h1 * frac - if shattered { 10.0 } else { 4.0 };
-                    let ww = (bay_w * 0.44).clamp(11.0, 16.0);
-                    let pt = ww * 0.78;
-                    if lh > 11.0 + 14.0 + pt + 6.0 {
-                        let a = pointed_arch_section(ww.mm(), 14.mm(), pt.mm(), 8);
-                        cuts.push(
-                            extrude_void(&a, (wall_t + 8.0).mm())
-                                .rotate(90.deg(), 0.deg(), 0.deg())
-                                .translate(cx.mm(), (wall_t + 4.0).mm(), 11.mm()),
-                        );
+                    let lh = roofline_h(cx - bay_w * 0.36, len_x, h0, h1).min(roofline_h(
+                        cx + bay_w * 0.36,
+                        len_x,
+                        h0,
+                        h1,
+                    ));
+                    let ww = (bay_w * 0.54).clamp(13.5, 19.0);
+                    let pt = ww * 0.72;
+                    let compact = ww < 15.0;
+
+                    if lh > 10.5 + 15.0 + pt + 7.5 {
+                        if bastion && i == 0 && !shattered {
+                            let d = gothic_door(ww, 18.0, pt);
+                            cuts.push(
+                                extrude_void(&d, (wall_t + 8.0).mm())
+                                    .rotate(90.deg(), 0.deg(), 0.deg())
+                                    .translate(cx.mm(), (wall_t + 4.0).mm(), 4.2.mm()),
+                            );
+                        } else {
+                            let tr = gothic_tracery(ww, 15.0, pt, compact);
+                            cuts.push(
+                                extrude_void(&tr, (wall_t + 8.0).mm())
+                                    .rotate(90.deg(), 0.deg(), 0.deg())
+                                    .translate(cx.mm(), (wall_t + 4.0).mm(), 10.5.mm()),
+                            );
+                            add_bay_trim(&mut adds, cx, ww, 15.0, pt, 10.5, lh);
+                        }
                     }
-                    if h0.max(h1) > 95.0 && lh > 62.0 + 16.0 + pt + 8.0 {
-                        let a = pointed_arch_section(ww.mm(), 16.mm(), pt.mm(), 8);
+                    if h0.max(h1) > 95.0 && lh > 62.0 + 16.0 + pt + 8.5 {
+                        let tr = gothic_tracery(ww, 16.0, pt, compact);
                         cuts.push(
-                            extrude_void(&a, (wall_t + 8.0).mm())
+                            extrude_void(&tr, (wall_t + 8.0).mm())
                                 .rotate(90.deg(), 0.deg(), 0.deg())
-                                .translate(cx.mm(), (wall_t + 4.0).mm(), 62.mm()),
+                                .translate(cx.mm(), (wall_t + 4.0).mm(), 62.0.mm()),
                         );
+                        add_bay_trim(&mut adds, cx, ww, 16.0, pt, 62.0, lh);
                     }
                 }
-                solid.subtract_all(&cuts)
+                Solid::union_all(&adds).subtract_all(&cuts)
             };
 
-            let wing_a = build_wing(len_a, h_corner, h_end_a);
-            let wing_b = build_wing(len_b, h_corner, h_end_b)
+            let wing_a = build_wing(len_a, h_corner, h_end_a, 42);
+            let wing_b = build_wing(len_b, h_corner, h_end_b, 137)
                 .mirror([0.0, 1.0, 0.0])
                 .rotate(0.deg(), 0.deg(), angle_deg.deg());
-            let tower_r = if bastion { 10.5 } else { 9.2 };
-            let tower_h = h_corner + if bastion { 8.0 } else { 4.0 };
-            let tower = cylinder_segments(tower_r.mm(), tower_h.mm(), 8)
-                .align(Align::Bottom, Bed::z0())
-                .translate((0.5 * wall_t).mm(), (0.5 * wall_t).mm(), 0.mm());
+
+            // Hero corner tower: spired octagonal belfry (Cathedral) or machicolated watchtower (Bastion).
+            let tower = if !bastion {
+                let s_pl = regular_polygon_section(8, 10.6.mm(), 22.5.deg());
+                let s_lo = regular_polygon_section(8, 9.2.mm(), 22.5.deg());
+                let s_bt = regular_polygon_section(8, 10.2.mm(), 22.5.deg());
+                let s_up = regular_polygon_section(8, 8.2.mm(), 22.5.deg());
+                let mz = (h_corner * 0.48).min(50.0);
+                let mut tp = vec![
+                    extrude(&s_pl, 4.2.mm()),
+                    Solid::hull(&[slice_solid(&s_pl, 3.8, 0.4), slice_solid(&s_lo, 6.2, 0.4)]),
+                    extrude(&s_lo, (mz - 3.6).mm()).translate(0.mm(), 0.mm(), 3.6.mm()),
+                    Solid::hull(&[
+                        slice_solid(&s_lo, mz - 2.8, 0.4),
+                        slice_solid(&s_bt, mz - 0.4, 2.4),
+                        slice_solid(&s_up, mz + 4.4, 0.4),
+                    ]),
+                    extrude(&s_up, (h_corner - (mz + 3.8)).mm()).translate(
+                        0.mm(),
+                        0.mm(),
+                        (mz + 3.8).mm(),
+                    ),
+                ];
+                if !shattered {
+                    let s_cr = regular_polygon_section(8, 9.2.mm(), 22.5.deg());
+                    let s_tip = regular_polygon_section(8, 1.2.mm(), 22.5.deg());
+                    tp.push(Solid::hull(&[
+                        slice_solid(&s_up, h_corner - 2.2, 0.4),
+                        slice_solid(&s_cr, h_corner, 2.2),
+                    ]));
+                    tp.push(Solid::hull(&[
+                        slice_solid(&s_cr, h_corner + 1.8, 0.4),
+                        slice_solid(&s_tip, h_corner + 12.2, 0.4),
+                    ]));
+                }
+                Solid::union_all(&tp)
+            } else {
+                let oct_sq = |s: f64, c: f64| -> CrossSection {
+                    let hs = 0.5 * s;
+                    polygon_section(&[
+                        [-hs + c, -hs],
+                        [hs - c, -hs],
+                        [hs, -hs + c],
+                        [hs, hs - c],
+                        [hs - c, hs],
+                        [-hs + c, hs],
+                        [-hs, hs - c],
+                        [-hs, -hs + c],
+                    ])
+                };
+                let s_pl = oct_sq(18.6, 3.2);
+                let s_lo = oct_sq(16.4, 2.8);
+                let s_bt = oct_sq(18.2, 3.0);
+                let s_up = oct_sq(14.8, 2.4);
+                let mz = (h_corner * 0.48).min(50.0);
+                let top_h = h_corner + if shattered { 2.0 } else { 6.0 };
+                let mut tp = vec![
+                    extrude(&s_pl, 4.2.mm()),
+                    Solid::hull(&[slice_solid(&s_pl, 3.8, 0.4), slice_solid(&s_lo, 6.2, 0.4)]),
+                    extrude(&s_lo, (mz - 3.6).mm()).translate(0.mm(), 0.mm(), 3.6.mm()),
+                    Solid::hull(&[
+                        slice_solid(&s_lo, mz - 2.8, 0.4),
+                        slice_solid(&s_bt, mz - 0.4, 2.4),
+                        slice_solid(&s_up, mz + 4.4, 0.4),
+                    ]),
+                    extrude(&s_up, (top_h - (mz + 3.8)).mm()).translate(
+                        0.mm(),
+                        0.mm(),
+                        (mz + 3.8).mm(),
+                    ),
+                ];
+                if !shattered {
+                    let s_cr = oct_sq(16.8, 2.8);
+                    tp.push(Solid::hull(&[
+                        slice_solid(&s_up, top_h - 3.0, 0.4),
+                        slice_solid(&s_cr, top_h - 0.8, 2.2),
+                    ]));
+                    for sx in [-3.8, 3.8] {
+                        for sy in [-3.8, 3.8] {
+                            tp.push(cuboid(4.2.mm(), 4.2.mm(), 5.2.mm()).translate(
+                                sx.mm(),
+                                sy.mm(),
+                                (top_h + 3.2).mm(),
+                            ));
+                        }
+                    }
+                }
+                Solid::union_all(&tp)
+            }
+            .translate((0.5 * wall_t).mm(), (0.5 * wall_t).mm(), 0.mm());
+
             let mut body = Solid::union_all(&[wing_a, wing_b, tower]);
 
             if has_deck {
                 let ang = angle_deg.to_radians();
-                let inset = wall_t + 0.5;
-                let a_len = len_a * 0.62;
-                let b_len = len_b * 0.60;
+                let inset = wall_t + 0.6;
+                let a_len = len_a * 0.60;
+                let b_len = len_b * 0.58;
                 let deck_sec = polygon_section(&[
                     [inset, inset],
                     [a_len, inset],
-                    [a_len, inset + 26.0],
+                    [a_len, inset + 22.0],
+                    [a_len - 14.0, inset + 29.0],
                     [
-                        inset + 26.0 + b_len * 0.45 * ang.cos(),
-                        inset + 26.0 + b_len * 0.45 * ang.sin(),
+                        inset + 34.0 + b_len * 0.30 * ang.cos(),
+                        inset + 34.0 + b_len * 0.30 * ang.sin(),
+                    ],
+                    [
+                        inset + 22.0 + b_len * 0.56 * ang.cos(),
+                        inset + 22.0 + b_len * 0.56 * ang.sin(),
                     ],
                     [inset + b_len * ang.cos(), inset + b_len * ang.sin()],
                 ]);
@@ -920,7 +1280,7 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
                 } else {
                     (18.0, 18.0)
                 };
-                let deck = extrude(&deck_sec, 4.mm()).translate(dx.mm(), dy.mm(), 0.mm());
+                let deck = extrude(&deck_sec, 4.2.mm()).translate(dx.mm(), dy.mm(), 0.mm());
                 body = body.union(deck);
             }
 
@@ -1171,11 +1531,11 @@ mod tests {
     fn all_eleven_wasm_models_produce_watertight_meshes() {
         for id in 0..11 {
             let ok = fabio_build_model(id, 1);
-            assert_eq!(ok, 1, "model_id {id} should pass checks");
-            assert!(fabio_verts_len() >= 12);
-            assert!(fabio_indices_len() >= 12);
             let meta_bytes = LAST.with(|s| s.borrow().meta_json.clone());
             let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+            assert_eq!(ok, 1, "model_id {id} should pass checks: {meta}");
+            assert!(fabio_verts_len() >= 12);
+            assert!(fabio_indices_len() >= 12);
             let shells = meta["shells"].as_u64().unwrap();
             assert!(
                 (id == 10 && (shells == 1 || shells == 2)) || shells == 1,

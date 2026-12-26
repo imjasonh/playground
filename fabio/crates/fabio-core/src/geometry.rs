@@ -1395,6 +1395,14 @@ pub fn polygon_section(points_mm: &[[f64; 2]]) -> CrossSection {
     CrossSection::new(vec![pts])
 }
 
+/// Creates a centered diamond / Gothic oculus 2D cross section (`width × height`)
+/// whose 4 edges stay strictly <= 45° when `height >= width`.
+pub fn diamond_section(width: Length, height: Length) -> CrossSection {
+    let hw = 0.5 * width.as_mm_f64().max(0.1);
+    let hh = 0.5 * height.as_mm_f64().max(0.1);
+    polygon_section(&[[0.0, -hh], [hw, 0.0], [0.0, hh], [-hw, 0.0]])
+}
+
 /// Translates a 2D [`CrossSection`] by `(dx, dy)`.
 pub fn translate_section(section: &CrossSection, dx: Length, dy: Length) -> CrossSection {
     section.translate(Vec2::new(dx.as_mm_f64(), dy.as_mm_f64()))
@@ -1403,6 +1411,16 @@ pub fn translate_section(section: &CrossSection, dx: Length, dy: Length) -> Cros
 /// Rotates a 2D [`CrossSection`] counter-clockwise by `angle`.
 pub fn rotate_section(section: &CrossSection, angle: Angle) -> CrossSection {
     section.rotate(angle.as_deg_f64())
+}
+
+/// Offsets (inflates for positive `delta`, erodes for negative `delta`) a 2D [`CrossSection`].
+pub fn section_offset(section: &CrossSection, delta: Length) -> CrossSection {
+    section.offset(delta.as_mm_f64())
+}
+
+/// Intersects two 2D [`CrossSection`]s (`a ∩ b`).
+pub fn section_intersection(a: &CrossSection, b: &CrossSection) -> CrossSection {
+    a.intersection(b)
 }
 
 /// Unions a slice of 2D [`CrossSection`]s via balanced batch booleans.

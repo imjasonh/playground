@@ -487,4 +487,50 @@ mod tests {
             "22 mm pill slot should fail 15 mm bridge limit"
         );
     }
+
+    #[test]
+    fn concave_valley_passes_no_hanging_tips_while_stalactite_fails() {
+        let p = fdm::default_04mm();
+
+        // A solid block with a V-shaped concave bowl carved into its top face creates a
+        // vertex whose Z is strictly below all of its graph neighbors — yet it is solid
+        // underneath (upward-facing area-weighted normal), NOT a hanging stalactite!
+        let concave_bowl = BuildOutput::eval(vec![], || {
+            let base = cuboid(24.mm(), 24.mm(), 14.mm()).align(Align::Bottom, Bed::z0());
+            let notch = fabio_core::cylinder_tapered(0.mm(), 8.mm(), 8.mm(), 4)
+                .align(Align::Bottom, Bed::z0())
+                .translate(0.mm(), 0.mm(), 7.mm());
+            let body = base.subtract(notch);
+            check!(body, [no_hanging_tips()]);
+            BuildOutput::from_plate(Plate::new().place(body, OnBed))
+        });
+        let bowl_rep = verify_build(&concave_bowl, &p);
+        assert!(
+            bowl_rep.passed,
+            "concave valley on solid stone should not trigger no_hanging_tips: {:?}",
+            bowl_rep.outcomes
+        );
+
+        // Conversely, an inverted pyramid hanging off a cantilevered arm has a true
+        // downward-pointing stalactite vertex with negative Z normal and MUST fail.
+        let stalactite = BuildOutput::eval(vec![], || {
+            let post = cuboid(10.mm(), 10.mm(), 24.mm())
+                .align(Align::Bottom, Bed::z0())
+                .translate((-12).mm(), 0.mm(), 0.mm());
+            let arm = cuboid(24.mm(), 10.mm(), 4.mm())
+                .align(Align::Bottom, Bed::z0())
+                .translate(0.mm(), 0.mm(), 20.mm());
+            let tip = fabio_core::cylinder_tapered(0.mm(), 4.mm(), 8.mm(), 4)
+                .align(Align::Bottom, Bed::z0())
+                .translate(8.mm(), 0.mm(), 13.mm());
+            let body = fabio_core::Solid::union_all(&[post, arm, tip]);
+            check!(body, [no_hanging_tips()]);
+            BuildOutput::from_plate(Plate::new().place(body, OnBed))
+        });
+        let tip_rep = verify_build(&stalactite, &p);
+        assert!(
+            !tip_rep.passed,
+            "downward stalactite tip must fail no_hanging_tips"
+        );
+    }
 }

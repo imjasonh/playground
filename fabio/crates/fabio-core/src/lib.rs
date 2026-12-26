@@ -20,12 +20,13 @@ pub use geometry::{
     Aabb3, Align, Bed, Context, CrossSection, Datum, EvalWarning, FaceCell, FaceDir, FaceRef,
     KeepOut, NodeId, SceneNode, Shape, ShapeRole, Solid, Void, allow_check, chamfered_cuboid,
     circle_section, clear_part_cache, cube, cuboid, cuboid_void, cylinder, cylinder_segments,
-    cylinder_tapered, default_clearance, extrude, extrude_options, extrude_void, hex_grid_points,
-    hole, hole_segments, keepout_box, manifold_center_of_mass, part, part_cache_len,
-    pointed_arch_section, polygon_section, random_part, rect_section, regular_polygon_section,
-    revolve, rotate_section, rounded_rect_section, sdf_rounded_rect, section_difference,
-    section_union, section_with_holes, spacer, sphere, square_grid_points, stadium_section,
-    translate_section, with_active_ctx, with_active_ctx_mut, with_context,
+    cylinder_tapered, default_clearance, diamond_section, extrude, extrude_options, extrude_void,
+    hex_grid_points, hole, hole_segments, keepout_box, manifold_center_of_mass, part,
+    part_cache_len, pointed_arch_section, polygon_section, random_part, rect_section,
+    regular_polygon_section, revolve, rotate_section, rounded_rect_section, sdf_rounded_rect,
+    section_difference, section_intersection, section_offset, section_union, section_with_holes,
+    spacer, sphere, square_grid_points, stadium_section, translate_section, with_active_ctx,
+    with_active_ctx_mut, with_context,
 };
 pub use printer::{Printer, fdm, with_printer};
 pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, format_span_excerpt};
