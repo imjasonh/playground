@@ -1,0 +1,483 @@
+//! Strict Core 3MF v1.4.0 exporter backed by `lib3mf-core`, plus optional
+//! headless OrcaSlicer / PrusaSlicer CLI validation.
+
+use fabio_core::Plate;
+use lib3mf_core::model::{
+    BuildItem, Component, Components, Geometry, Mesh, Model, Object, ObjectType, ResourceId, Unit,
+};
+pub use lib3mf_core::validation::ValidationLevel;
+use manifold_rust::manifold::Manifold;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Error returned during 3MF conversion, validation, or archive writing.
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("plate is empty; nothing to export")]
+    EmptyPlate,
+    #[error("lib3mf error: {0}")]
+    Lib3mf(#[from] lib3mf_core::error::Lib3mfError),
+    #[error("3MF validation failed at {level:?} with {error_count} error(s): {summary}")]
+    ValidationFailed {
+        level: ValidationLevel,
+        error_count: usize,
+        summary: String,
+    },
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Summary of an exported `.3mf` artifact and validation checks.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportReport {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub object_count: usize,
+    pub triangle_count: usize,
+    pub validation_level: String,
+    pub validation_errors: usize,
+    pub validation_warnings: usize,
+    pub slicer_check: Option<SlicerCheckResult>,
+}
+
+/// Optional result from invoking a local headless slicer CLI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlicerCheckResult {
+    pub slicer: String,
+    pub ok: bool,
+    pub estimated_time: Option<String>,
+    pub filament_grams: Option<f64>,
+    pub warnings: Vec<String>,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+}
+
+fn manifold_to_3mf_mesh(m: &Manifold) -> Mesh {
+    let gl = m.get_mesh_gl64(0);
+    let num_prop = gl.num_prop as usize;
+    let mut mesh = Mesh::new();
+    if num_prop < 3 {
+        return mesh;
+    }
+    let num_verts = gl.vert_properties.len() / num_prop;
+    mesh.vertices.reserve(num_verts);
+    for v in 0..num_verts {
+        let base = v * num_prop;
+        let x = gl.vert_properties[base] as f32;
+        let y = gl.vert_properties[base + 1] as f32;
+        let z = gl.vert_properties[base + 2] as f32;
+        mesh.add_vertex(
+            if x.is_finite() { x } else { 0.0 },
+            if y.is_finite() { y } else { 0.0 },
+            if z.is_finite() { z } else { 0.0 },
+        );
+    }
+    let num_tris = gl.tri_verts.len() / 3;
+    mesh.triangles.reserve(num_tris);
+    for t in 0..num_tris {
+        let base = t * 3;
+        let a = gl.tri_verts[base] as u32;
+        let b = gl.tri_verts[base + 1] as u32;
+        let c = gl.tri_verts[base + 2] as u32;
+        if a != b && b != c && c != a {
+            mesh.add_triangle(a, b, c);
+        }
+    }
+    mesh
+}
+
+/// Builds a `lib3mf_core::model::Model` from a [`Plate`] in millimeters.
+///
+/// Multi-body plates export each sub-body as its own mesh `Object` grouped as
+/// `<components>` inside a single composite parent `Object` referenced by one
+/// `<build><item>`, preserving locked assembly positions in slicers.
+pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
+    if plate.items.is_empty() {
+        return Err(ExportError::EmptyPlate);
+    }
+
+    let mut model = Model {
+        unit: Unit::Millimeter,
+        ..Default::default()
+    };
+    model
+        .metadata
+        .insert("Application".to_string(), "fabio 0.1.0".to_string());
+
+    let mut next_id: u32 = 1;
+    let mut child_ids = Vec::new();
+    let mut total_tris = 0usize;
+
+    for item in &plate.items {
+        let shells = item.manifold.decompose();
+        let bodies = if shells.is_empty() {
+            vec![(*item.manifold).clone()]
+        } else {
+            shells
+        };
+
+        for (shell_idx, body) in bodies.iter().enumerate() {
+            if body.is_empty() {
+                continue;
+            }
+            let mesh = manifold_to_3mf_mesh(body);
+            total_tris += mesh.triangles.len();
+            let id = ResourceId(next_id);
+            next_id += 1;
+            let obj_name = if bodies.len() == 1 {
+                item.name.clone()
+            } else {
+                format!("{}_shell{}", item.name, shell_idx + 1)
+            };
+            model.resources.add_object(Object {
+                id,
+                object_type: ObjectType::Model,
+                name: Some(obj_name),
+                part_number: None,
+                uuid: None,
+                pid: None,
+                pindex: None,
+                thumbnail: None,
+                geometry: Geometry::Mesh(mesh),
+            })?;
+            child_ids.push(id);
+        }
+    }
+
+    if child_ids.is_empty() {
+        return Err(ExportError::EmptyPlate);
+    }
+
+    if child_ids.len() == 1 {
+        model.build.items.push(BuildItem {
+            object_id: child_ids[0],
+            uuid: None,
+            path: None,
+            part_number: None,
+            transform: Default::default(),
+            printable: Some(true),
+        });
+    } else {
+        let parent_id = ResourceId(next_id);
+        let components = Components {
+            components: child_ids
+                .iter()
+                .map(|&object_id| Component {
+                    object_id,
+                    path: None,
+                    uuid: None,
+                    transform: Default::default(),
+                })
+                .collect(),
+        };
+        model.resources.add_object(Object {
+            id: parent_id,
+            object_type: ObjectType::Model,
+            name: Some("fabio_plate".to_string()),
+            part_number: None,
+            uuid: None,
+            pid: None,
+            pindex: None,
+            thumbnail: None,
+            geometry: Geometry::Components(components),
+        })?;
+        model.build.items.push(BuildItem {
+            object_id: parent_id,
+            uuid: None,
+            path: None,
+            part_number: None,
+            transform: Default::default(),
+            printable: Some(true),
+        });
+    }
+
+    Ok((model, total_tris))
+}
+
+/// Converts, validates, and writes a [`Plate`] to a `.3mf` archive at `path`.
+pub fn export_3mf(
+    plate: &Plate,
+    path: impl AsRef<Path>,
+    level: ValidationLevel,
+) -> Result<ExportReport, ExportError> {
+    let path = path.as_ref().to_path_buf();
+    let (model, triangle_count) = build_3mf_model(plate)?;
+    let report = model.validate(level);
+
+    if report.has_errors() {
+        let errors: Vec<_> = report
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.severity,
+                    lib3mf_core::validation::ValidationSeverity::Error
+                )
+            })
+            .collect();
+        let summary = errors
+            .iter()
+            .take(5)
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ExportError::ValidationFailed {
+            level,
+            error_count: errors.len(),
+            summary,
+        });
+    }
+
+    let warning_count = report
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.severity,
+                lib3mf_core::validation::ValidationSeverity::Warning
+            )
+        })
+        .count();
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut file = File::create(&path)?;
+    model.write(&mut file)?;
+    let bytes = std::fs::metadata(&path)?.len();
+    let object_count = model.resources.iter_objects().count();
+
+    Ok(ExportReport {
+        path,
+        bytes,
+        object_count,
+        triangle_count,
+        validation_level: format!("{level:?}"),
+        validation_errors: 0,
+        validation_warnings: warning_count,
+        slicer_check: None,
+    })
+}
+
+/// Exports a [`Plate`] as a watertight binary STL file in millimeters.
+pub fn export_stl(plate: &Plate, path: impl AsRef<Path>) -> Result<ExportReport, ExportError> {
+    use std::io::Write;
+
+    if plate.items.is_empty() {
+        return Err(ExportError::EmptyPlate);
+    }
+    let m = plate.combined_manifold();
+    if m.is_empty() {
+        return Err(ExportError::EmptyPlate);
+    }
+    let gl = m.get_mesh_gl64(0);
+    let np = gl.num_prop as usize;
+    let num_tris = gl.tri_verts.len() / 3;
+    if np < 3 || num_tris == 0 {
+        return Err(ExportError::EmptyPlate);
+    }
+
+    let path = path.as_ref().to_path_buf();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut buf = Vec::with_capacity(84 + num_tris * 50);
+    let mut header = [0u8; 80];
+    let tag = b"fabio binary STL (millimeters)";
+    header[..tag.len()].copy_from_slice(tag);
+    buf.extend_from_slice(&header);
+    buf.extend_from_slice(&(num_tris as u32).to_le_bytes());
+
+    let vert = |idx: usize| -> [f32; 3] {
+        let base = idx * np;
+        [
+            gl.vert_properties[base] as f32,
+            gl.vert_properties[base + 1] as f32,
+            gl.vert_properties[base + 2] as f32,
+        ]
+    };
+
+    for t in 0..num_tris {
+        let b = t * 3;
+        let a = vert(gl.tri_verts[b] as usize);
+        let bv = vert(gl.tri_verts[b + 1] as usize);
+        let c = vert(gl.tri_verts[b + 2] as usize);
+        let e1 = [bv[0] - a[0], bv[1] - a[1], bv[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let mut n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len > 1e-12 {
+            n[0] /= len;
+            n[1] /= len;
+            n[2] /= len;
+        }
+        for v in [n, a, bv, c] {
+            for comp in v {
+                buf.extend_from_slice(&comp.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    let mut f = File::create(&path)?;
+    f.write_all(&buf)?;
+    let bytes = buf.len() as u64;
+
+    Ok(ExportReport {
+        path,
+        bytes,
+        object_count: plate.items.len(),
+        triangle_count: num_tris,
+        validation_level: "BinarySTL".to_string(),
+        validation_errors: 0,
+        validation_warnings: 0,
+        slicer_check: None,
+    })
+}
+
+fn parse_slicer_output(stdout: &str, stderr: &str) -> (Option<String>, Option<f64>, Vec<String>) {
+    let mut est_time = None;
+    let mut grams = None;
+    let mut warnings = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let lower = line.to_ascii_lowercase();
+        if (lower.contains("warning") || lower.contains("floating")) && warnings.len() < 10 {
+            warnings.push(line.trim().to_string());
+        }
+        if est_time.is_none()
+            && (lower.contains("estimated printing time") || lower.contains("print time"))
+            && let Some((_, rhs)) = line.split_once(':')
+        {
+            let val = rhs.trim();
+            if !val.is_empty() {
+                est_time = Some(val.to_string());
+            }
+        }
+        if grams.is_none()
+            && (lower.contains("filament used [g]") || lower.contains("total filament weight"))
+            && let Some((_, rhs)) = line.split_once(':')
+        {
+            let num: String = rhs
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit() && *c != '.')
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(g) = num.parse::<f64>() {
+                grams = Some(g);
+            }
+        }
+    }
+    (est_time, grams, warnings)
+}
+
+/// Attempts to invoke a local headless slicer CLI (`orca-slicer` or `prusa-slicer`)
+/// against `three_mf_path`. Returns `None` if no supported slicer binary is on `PATH`.
+pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<SlicerCheckResult> {
+    for bin in ["orca-slicer", "prusa-slicer"] {
+        let mut cmd = Command::new(bin);
+        if bin == "orca-slicer" {
+            cmd.arg("--slice")
+                .arg("1")
+                .arg("--arrange")
+                .arg("0")
+                .arg("--export-statistics");
+        } else {
+            cmd.arg("--export-gcode").arg("--dont-arrange");
+        }
+        if let Some(prof) = profile {
+            cmd.arg("--load").arg(prof);
+        }
+        cmd.arg(three_mf_path);
+        match cmd.output() {
+            Ok(out) => {
+                let stdout_s = String::from_utf8_lossy(&out.stdout);
+                let stderr_s = String::from_utf8_lossy(&out.stderr);
+                let (estimated_time, filament_grams, warnings) =
+                    parse_slicer_output(&stdout_s, &stderr_s);
+                let tail = |s: &str| -> String {
+                    s.lines()
+                        .rev()
+                        .take(15)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                return Some(SlicerCheckResult {
+                    slicer: bin.to_string(),
+                    ok: out.status.success(),
+                    estimated_time,
+                    filament_grams,
+                    warnings,
+                    stdout_tail: tail(&stdout_s),
+                    stderr_tail: tail(&stderr_s),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Some(SlicerCheckResult {
+                    slicer: bin.to_string(),
+                    ok: false,
+                    estimated_time: None,
+                    filament_grams: None,
+                    warnings: vec![e.to_string()],
+                    stdout_tail: String::new(),
+                    stderr_tail: e.to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabio_core::{BuildOutput, OnBed, Placement, Plate, Shape, UnitExt, cuboid};
+
+    #[test]
+    fn exports_valid_strict_and_paranoid_3mf_for_two_part_plate() {
+        let out = BuildOutput::eval(vec![], || {
+            let base = cuboid(30.mm(), 20.mm(), 6.mm()).named("enclosure_base");
+            let lid = cuboid(30.mm(), 20.mm(), 3.mm()).named("enclosure_lid");
+            let plate = Plate::new()
+                .place(base, OnBed)
+                .place(lid, Placement::RightOf { gap: 5.mm() });
+            BuildOutput::from_plate(plate)
+        });
+        let tmp = std::env::temp_dir().join("fabio_test_two_part.3mf");
+        let rep = export_3mf(&out.plate, &tmp, ValidationLevel::Paranoid)
+            .expect("Paranoid 3MF export should succeed");
+        assert!(rep.bytes > 0);
+        // Two mesh objects + one composite parent object.
+        assert_eq!(rep.object_count, 3);
+        assert_eq!(rep.validation_errors, 0);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn exports_valid_binary_stl() {
+        let out = BuildOutput::eval(vec![], || {
+            let b = cuboid(20.mm(), 10.mm(), 5.mm()).named("block");
+            BuildOutput::from_plate(Plate::new().place(b, OnBed))
+        });
+        let tmp = std::env::temp_dir().join("fabio_test_block.stl");
+        let rep = export_stl(&out.plate, &tmp).expect("STL export should succeed");
+        assert_eq!(rep.triangle_count, 12);
+        assert_eq!(rep.bytes, 84 + 12 * 50);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

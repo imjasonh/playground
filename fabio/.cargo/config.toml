@@ -1,0 +1,8 @@
+# Optional faster linker configuration for local development.
+# On Linux with mold or lld installed, uncomment the matching target block:
+#
+# [target.x86_64-unknown-linux-gnu]
+# linker = "clang"
+# rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+#
+# On macOS, the system linker is already fast.

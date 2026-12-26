@@ -1,0 +1,14 @@
+[package]
+name = "fabio-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+manifold-rust.workspace = true
+dashmap.workspace = true
+serde.workspace = true
