@@ -7,9 +7,10 @@ use crate::provenance::{CallSiteId, ProvenanceTable};
 use crate::rand;
 use crate::units::{Angle, Area, Length, UnitExt, Volume};
 use dashmap::DashMap;
-use manifold_rust::cross_section::CrossSection;
+pub use manifold_rust::cross_section::CrossSection;
 use manifold_rust::linalg::{Vec2, Vec3};
 use manifold_rust::manifold::Manifold;
+use manifold_rust::types::OpType;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -949,7 +950,7 @@ impl Solid {
         Solid(id)
     }
 
-    /// Unions a slice of `Solid`s into one solid handle.
+    /// Unions a slice of `Solid`s into one solid handle using balanced batch booleans.
     #[track_caller]
     pub fn union_all(solids: &[Solid]) -> Solid {
         let loc = Location::caller();
@@ -960,11 +961,56 @@ impl Solid {
             });
             return Solid(id);
         }
-        let mut acc = solids[0];
-        for &s in &solids[1..] {
-            acc = acc.union(s);
+        if solids.len() == 1 {
+            return solids[0];
         }
-        acc
+        let id = with_active_ctx_mut(|ctx| {
+            let first = ctx.node(solids[0].0).clone();
+            let ms: Vec<Manifold> = solids
+                .iter()
+                .map(|s| (*ctx.node(s.0).manifold).clone())
+                .collect();
+            let m = Manifold::batch_boolean(&ms, OpType::Add);
+            ctx.insert_node(m, ShapeRole::Solid, first.name, first.call_site, false)
+        });
+        Solid(id)
+    }
+
+    /// Subtracts a slice of [`Void`] cutouts in a single batched boolean operation,
+    /// emitting an `UnusedCutout` warning if the combined cutouts remove zero volume.
+    #[track_caller]
+    pub fn subtract_all(self, voids: &[Void]) -> Solid {
+        if voids.is_empty() {
+            return self;
+        }
+        if voids.len() == 1 {
+            return self.subtract(voids[0]);
+        }
+        let loc = Location::caller();
+        let combined = Void::union_all(voids);
+        let id = with_active_ctx_mut(|ctx| {
+            let a = ctx.node(self.0).clone();
+            let b = ctx.node(combined.0).clone();
+            let vol_before = a.manifold.volume();
+            let m = a.manifold.difference(&b.manifold);
+            let removed = vol_before - m.volume();
+            if removed <= 1e-6 && !b.manifold.is_empty() {
+                let site = ctx.provenance.intern(
+                    loc,
+                    b.name.clone().or_else(|| Some("unused_cutout".to_string())),
+                );
+                let label = b.name.as_deref().unwrap_or("cutout_batch");
+                ctx.warnings.push(EvalWarning {
+                    code: "UnusedCutout".to_string(),
+                    message: format!(
+                        "subtracting Void batch `{label}` removed 0.000 mm³ (no overlap)"
+                    ),
+                    call_site: site,
+                });
+            }
+            ctx.insert_node(m, ShapeRole::Solid, a.name, a.call_site, false)
+        });
+        Solid(id)
     }
 
     /// Mirrors this solid across the plane through the origin with normal `normal`.
@@ -1037,7 +1083,7 @@ impl Void {
         Void(id)
     }
 
-    /// Unions a slice of `Void`s into one cutout handle.
+    /// Unions a slice of `Void`s into one cutout handle using balanced batch booleans.
     #[track_caller]
     pub fn union_all(voids: &[Void]) -> Void {
         let loc = Location::caller();
@@ -1048,11 +1094,19 @@ impl Void {
             });
             return Void(id);
         }
-        let mut acc = voids[0];
-        for &v in &voids[1..] {
-            acc = acc.union(v);
+        if voids.len() == 1 {
+            return voids[0];
         }
-        acc
+        let id = with_active_ctx_mut(|ctx| {
+            let first = ctx.node(voids[0].0).clone();
+            let ms: Vec<Manifold> = voids
+                .iter()
+                .map(|v| (*ctx.node(v.0).manifold).clone())
+                .collect();
+            let m = Manifold::batch_boolean(&ms, OpType::Add);
+            ctx.insert_node(m, ShapeRole::Void, first.name, first.call_site, false)
+        });
+        Void(id)
     }
 }
 
@@ -1108,6 +1162,12 @@ pub fn cylinder(radius: Length, height: Length) -> Solid {
     cylinder_tapered(radius, radius, height, 32)
 }
 
+/// Creates a centered cylinder along Z with an explicit circular segment count.
+#[track_caller]
+pub fn cylinder_segments(radius: Length, height: Length, segments: i32) -> Solid {
+    cylinder_tapered(radius, radius, height, segments.max(3))
+}
+
 /// Creates a centered tapered cylinder/cone along Z.
 #[track_caller]
 pub fn cylinder_tapered(
@@ -1138,6 +1198,12 @@ pub fn hole(radius: Length, height: Length) -> Void {
     cylinder(radius, height).as_void()
 }
 
+/// Creates a cylinder [`Void`] hole along Z with an explicit circular segment count.
+#[track_caller]
+pub fn hole_segments(radius: Length, height: Length, segments: i32) -> Void {
+    cylinder_segments(radius, height, segments).as_void()
+}
+
 /// Creates a sphere centered at the origin.
 #[track_caller]
 pub fn sphere(radius: Length) -> Solid {
@@ -1154,6 +1220,12 @@ pub fn sphere(radius: Length) -> Solid {
 #[track_caller]
 pub fn extrude(section: &CrossSection, height: Length) -> Solid {
     extrude_options(section, height, 0, Angle::ZERO, [1.0, 1.0])
+}
+
+/// Extrudes a 2D [`CrossSection`] vertically along `+Z` by `height` as a [`Void`] cutout.
+#[track_caller]
+pub fn extrude_void(section: &CrossSection, height: Length) -> Void {
+    extrude(section, height).as_void()
 }
 
 /// Extrudes a 2D [`CrossSection`] along `+Z` with optional Z divisions, twist angle,
@@ -1205,6 +1277,60 @@ pub fn rect_section(width: Length, height: Length) -> CrossSection {
 /// Creates a circular 2D cross section centered at the origin.
 pub fn circle_section(radius: Length, segments: i32) -> CrossSection {
     CrossSection::circle(radius.as_mm_f64(), segments)
+}
+
+/// Creates a centered regular `sides`-gon 2D cross section with the given
+/// circumradius and rotation angle.
+pub fn regular_polygon_section(sides: i32, circumradius: Length, rotation: Angle) -> CrossSection {
+    let n = sides.max(3) as usize;
+    let r = circumradius.as_mm_f64().max(1e-3);
+    let rot = rotation.as_rad_f64();
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = rot + (i as f64 / n as f64) * std::f64::consts::TAU;
+        pts.push(Vec2::new(r * a.cos(), r * a.sin()));
+    }
+    CrossSection::new(vec![pts])
+}
+
+/// Creates a centered stadium (pill/slot) 2D cross section with semicircular
+/// end-caps along the longer axis and zero duplicate vertices.
+pub fn stadium_section(width: Length, height: Length, arc_segments: i32) -> CrossSection {
+    let w = width.as_mm_f64().max(0.1);
+    let h = height.as_mm_f64().max(0.1);
+    let segs = arc_segments.max(4) as usize;
+    if (w - h).abs() < 1e-4 {
+        return CrossSection::circle(0.5 * w, (segs * 2) as i32);
+    }
+    let mut pts = Vec::with_capacity((segs + 1) * 2);
+    if w > h {
+        let r = 0.5 * h;
+        let dx = 0.5 * w - r;
+        // Right semicircle: -pi/2 -> +pi/2
+        for i in 0..=segs {
+            let a = -std::f64::consts::FRAC_PI_2 + (i as f64 / segs as f64) * std::f64::consts::PI;
+            pts.push(Vec2::new(dx + r * a.cos(), r * a.sin()));
+        }
+        // Left semicircle: +pi/2 -> +3pi/2
+        for i in 0..=segs {
+            let a = std::f64::consts::FRAC_PI_2 + (i as f64 / segs as f64) * std::f64::consts::PI;
+            pts.push(Vec2::new(-dx + r * a.cos(), r * a.sin()));
+        }
+    } else {
+        let r = 0.5 * w;
+        let dy = 0.5 * h - r;
+        // Top semicircle: 0 -> pi
+        for i in 0..=segs {
+            let a = (i as f64 / segs as f64) * std::f64::consts::PI;
+            pts.push(Vec2::new(r * a.cos(), dy + r * a.sin()));
+        }
+        // Bottom semicircle: pi -> 2pi
+        for i in 0..=segs {
+            let a = std::f64::consts::PI + (i as f64 / segs as f64) * std::f64::consts::PI;
+            pts.push(Vec2::new(r * a.cos(), -dy + r * a.sin()));
+        }
+    }
+    CrossSection::new(vec![pts])
 }
 
 /// Creates a centered rounded-rectangle 2D cross section with corner radius `radius`.
@@ -1265,6 +1391,208 @@ pub fn polygon_section(points_mm: &[[f64; 2]]) -> CrossSection {
     let mut pts: Vec<Vec2> = points_mm.iter().map(|p| Vec2::new(p[0], p[1])).collect();
     if signed_area2 < 0.0 {
         pts.reverse();
+    }
+    CrossSection::new(vec![pts])
+}
+
+/// Translates a 2D [`CrossSection`] by `(dx, dy)`.
+pub fn translate_section(section: &CrossSection, dx: Length, dy: Length) -> CrossSection {
+    section.translate(Vec2::new(dx.as_mm_f64(), dy.as_mm_f64()))
+}
+
+/// Rotates a 2D [`CrossSection`] counter-clockwise by `angle`.
+pub fn rotate_section(section: &CrossSection, angle: Angle) -> CrossSection {
+    section.rotate(angle.as_deg_f64())
+}
+
+/// Unions a slice of 2D [`CrossSection`]s via balanced batch booleans.
+pub fn section_union(sections: &[CrossSection]) -> CrossSection {
+    if sections.is_empty() {
+        return CrossSection::new(vec![]);
+    }
+    if sections.len() == 1 {
+        return sections[0].clone();
+    }
+    CrossSection::batch_boolean(sections, OpType::Add)
+}
+
+/// Subtracts a slice of 2D cutter [`CrossSection`]s from `base` via a single
+/// batched 2D boolean operation.
+pub fn section_difference(base: &CrossSection, cutters: &[CrossSection]) -> CrossSection {
+    if cutters.is_empty() {
+        return base.clone();
+    }
+    let combined = section_union(cutters);
+    base.difference(&combined)
+}
+
+/// Builds a perforated 2D [`CrossSection`] by embedding pairwise-disjoint interior
+/// hole contours directly as CW loops inside `outer`, avoiding 2D boolean overhead
+/// on high-hole-count grids (such as cross-stitch backplates or speaker grilles).
+pub fn section_with_holes(outer: &CrossSection, holes: &[CrossSection]) -> CrossSection {
+    let mut polys = outer.to_polygons();
+    for hole in holes {
+        for mut loop_pts in hole.to_polygons() {
+            if loop_pts.len() < 3 {
+                continue;
+            }
+            let mut signed_area2 = 0.0f64;
+            for i in 0..loop_pts.len() {
+                let a = loop_pts[i];
+                let b = loop_pts[(i + 1) % loop_pts.len()];
+                signed_area2 += a.x * b.y - b.x * a.y;
+            }
+            // Holes must be wound clockwise (negative signed area).
+            if signed_area2 > 0.0 {
+                loop_pts.reverse();
+            }
+            polys.push(loop_pts);
+        }
+    }
+    CrossSection::new(polys)
+}
+
+/// Exact 2D signed distance from point `(px, py)` to a rounded rectangle centered
+/// at `(cx, cy)` with total dimensions `(width, height)` and corner `radius`.
+///
+/// Negative values are strictly inside the rounded rectangle; positive values
+/// are outside. Useful for filtering perforated patterns with exact corner and
+/// keep-out margins so no razor-thin slivers are created.
+pub fn sdf_rounded_rect(
+    px: f64,
+    py: f64,
+    cx: f64,
+    cy: f64,
+    width: f64,
+    height: f64,
+    radius: f64,
+) -> f64 {
+    let r = radius.clamp(0.0, 0.5 * width.min(height));
+    let hx = (0.5 * width - r).max(0.0);
+    let hy = (0.5 * height - r).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    let outside = qx.max(0.0).hypot(qy.max(0.0));
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+/// Generates centered orthogonal square-lattice coordinates `[x, y]` in mm
+/// covering a `width × height` region at spacing `pitch`.
+pub fn square_grid_points(width: Length, height: Length, pitch: Length) -> Vec<[f64; 2]> {
+    let p = pitch.as_mm_f64();
+    if p <= 1e-4 {
+        return Vec::new();
+    }
+    let hw = 0.5 * width.as_mm_f64();
+    let hh = 0.5 * height.as_mm_f64();
+    let nx = (hw / p).floor() as i64;
+    let ny = (hh / p).floor() as i64;
+    let mut pts = Vec::with_capacity(((2 * nx + 1) * (2 * ny + 1)) as usize);
+    for iy in -ny..=ny {
+        let y = iy as f64 * p;
+        for ix in -nx..=nx {
+            let x = ix as f64 * p;
+            pts.push([x, y]);
+        }
+    }
+    pts
+}
+
+/// Generates centered hexagonal/triangular-lattice coordinates `[x, y]` in mm
+/// covering a `width × height` region with nearest-neighbor spacing `pitch`
+/// (`dx = pitch`, `dy = pitch * sqrt(3)/2`, alternating rows shifted by `pitch/2`).
+pub fn hex_grid_points(width: Length, height: Length, pitch: Length) -> Vec<[f64; 2]> {
+    let p = pitch.as_mm_f64();
+    if p <= 1e-4 {
+        return Vec::new();
+    }
+    let dy = p * 0.866_025_403_784_438_6; // sqrt(3) / 2
+    let hw = 0.5 * width.as_mm_f64();
+    let hh = 0.5 * height.as_mm_f64();
+    let ny = (hh / dy).floor() as i64;
+    let nx = (hw / p).floor() as i64 + 1;
+    let mut pts = Vec::new();
+    for iy in -ny..=ny {
+        let y = iy as f64 * dy;
+        let x_off = if iy.rem_euclid(2) != 0 { 0.5 * p } else { 0.0 };
+        for ix in -nx..=nx {
+            let x = ix as f64 * p + x_off;
+            if x.abs() <= hw + 1e-6 && y.abs() <= hh + 1e-6 {
+                pts.push([x, y]);
+            }
+        }
+    }
+    pts
+}
+
+/// Creates a centered cuboid with a 45° bottom chamfer of height `bot_chamfer`
+/// (preventing elephant-foot and keeping overhanging ledges/corbels support-free).
+/// Bottom face rests at `Z = -z/2` matching [`cuboid`].
+#[track_caller]
+pub fn chamfered_cuboid(x: Length, y: Length, z: Length, bot_chamfer: Length) -> Solid {
+    let sx = x.as_mm_f64().max(0.2);
+    let sy = y.as_mm_f64().max(0.2);
+    let sz = z.as_mm_f64().max(0.2);
+    let ch = bot_chamfer
+        .as_mm_f64()
+        .clamp(0.0, (0.5 * sx.min(sy) - 0.1).min(sz - 0.1).max(0.0));
+    if ch <= 1e-4 {
+        return cuboid(x, y, z);
+    }
+    let bot_w = (sx - 2.0 * ch).max(0.1);
+    let bot_d = (sy - 2.0 * ch).max(0.1);
+    let foot_h = (0.04_f64).min(ch * 0.25);
+    let bot_foot = cuboid(bot_w.mm(), bot_d.mm(), foot_h.mm()).translate(
+        0.mm(),
+        0.mm(),
+        (-0.5 * sz + 0.5 * foot_h).mm(),
+    );
+    let upper_h = (sz - ch).max(0.04);
+    let upper = cuboid(sx.mm(), sy.mm(), upper_h.mm()).translate(
+        0.mm(),
+        0.mm(),
+        (0.5 * sz - 0.5 * upper_h).mm(),
+    );
+    Solid::hull(&[bot_foot, upper])
+}
+
+/// Creates a 2D pointed Gothic lancet arch cross section (bottom at `y = 0`,
+/// centered in `X` of total width `width`, vertical spring height `spring_h`,
+/// and pointed ogive apex height `point_h` above `spring_h`).
+/// When `point_h >= 0.65 * width`, every upper facet stays <= 45° support-free.
+pub fn pointed_arch_section(
+    width: Length,
+    spring_h: Length,
+    point_h: Length,
+    arc_segments: i32,
+) -> CrossSection {
+    let w = width.as_mm_f64().max(0.2);
+    let hs = spring_h.as_mm_f64().max(0.0);
+    let hp = point_h.as_mm_f64().max(0.1);
+    let segs = arc_segments.max(4) as usize;
+    let hw = 0.5 * w;
+    // Circular ogive radius R passing through (±hw, hs) and (0, hs + hp).
+    let r = (w * 0.25) + (hp * hp) / w;
+    let dx = r - hw; // center of right arc is at (-dx, hs); left arc at (+dx, hs)
+    let a_max = (hp / r).clamp(-1.0, 1.0).asin();
+
+    let mut pts = Vec::with_capacity(2 * segs + 4);
+    pts.push(Vec2::new(-hw, 0.0));
+    pts.push(Vec2::new(hw, 0.0));
+    // Right side up to spring line then right ogive arc to apex (0, hs + hp).
+    for i in 0..=segs {
+        let a = (i as f64 / segs as f64) * a_max;
+        let px = -dx + r * a.cos();
+        let py = hs + r * a.sin();
+        pts.push(Vec2::new(px, py));
+    }
+    // Left ogive arc from apex back down to (-hw, hs).
+    for i in 1..=segs {
+        let a = ((segs - i) as f64 / segs as f64) * a_max;
+        let px = dx - r * a.cos();
+        let py = hs + r * a.sin();
+        pts.push(Vec2::new(px, py));
     }
     CrossSection::new(vec![pts])
 }

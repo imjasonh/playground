@@ -11,17 +11,21 @@ pub mod scene;
 pub mod units;
 
 pub use check_spec::{
-    CheckKind, CheckRequest, fits_bed, keepout_disjoint, max_overhang, min_bed_contact,
-    min_clearance, min_wall_thickness, no_floating_shells, no_hanging_islands, register_checks,
-    single_shell,
+    CheckKind, CheckRequest, expected_shells, fits_bed, keepout_disjoint, max_overhang,
+    min_bed_contact, min_clearance, min_plate_clearance, min_wall_thickness, no_floating_shells,
+    no_hanging_islands, no_hanging_tips, no_sealed_voids, register_checks, single_shell,
+    watertight, within_footprint,
 };
 pub use geometry::{
-    Aabb3, Align, Bed, Context, Datum, EvalWarning, FaceCell, FaceDir, FaceRef, KeepOut, NodeId,
-    SceneNode, Shape, ShapeRole, Solid, Void, allow_check, circle_section, clear_part_cache, cube,
-    cuboid, cuboid_void, cylinder, cylinder_tapered, default_clearance, extrude, extrude_options,
-    hole, keepout_box, manifold_center_of_mass, part, part_cache_len, polygon_section, random_part,
-    rect_section, revolve, rounded_rect_section, spacer, sphere, with_active_ctx,
-    with_active_ctx_mut, with_context,
+    Aabb3, Align, Bed, Context, CrossSection, Datum, EvalWarning, FaceCell, FaceDir, FaceRef,
+    KeepOut, NodeId, SceneNode, Shape, ShapeRole, Solid, Void, allow_check, chamfered_cuboid,
+    circle_section, clear_part_cache, cube, cuboid, cuboid_void, cylinder, cylinder_segments,
+    cylinder_tapered, default_clearance, extrude, extrude_options, extrude_void, hex_grid_points,
+    hole, hole_segments, keepout_box, manifold_center_of_mass, part, part_cache_len,
+    pointed_arch_section, polygon_section, random_part, rect_section, regular_polygon_section,
+    revolve, rotate_section, rounded_rect_section, sdf_rounded_rect, section_difference,
+    section_union, section_with_holes, spacer, sphere, square_grid_points, stadium_section,
+    translate_section, with_active_ctx, with_active_ctx_mut, with_context,
 };
 pub use printer::{Printer, fdm, with_printer};
 pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, format_span_excerpt};
@@ -189,5 +193,47 @@ mod tests {
             BuildOutput::from_plate(Plate::new().place(body, OnBed))
         });
         assert!(out.plate.combined_manifold().volume() > 1300.0);
+    }
+
+    #[test]
+    fn perforated_section_with_holes_grids_and_batch_subtract_work() {
+        let out = BuildOutput::eval(vec![], || {
+            let outer = rounded_rect_section(40.mm(), 30.mm(), 5.mm(), 6);
+            let outer_area = outer.area();
+            let pts = hex_grid_points(34.mm(), 24.mm(), 4.mm());
+            let mut holes = Vec::new();
+            let mut hole_area_sum = 0.0;
+            for [x, y] in pts {
+                if sdf_rounded_rect(x, y, 0.0, 0.0, 40.0, 30.0, 5.0) <= -2.5 {
+                    let h = translate_section(
+                        &regular_polygon_section(6, 1.0.mm(), 30.deg()),
+                        x.mm(),
+                        y.mm(),
+                    );
+                    hole_area_sum += h.area();
+                    holes.push(h);
+                }
+            }
+            assert!(holes.len() > 20, "expected dense hex hole grid");
+            let plate_sec = section_with_holes(&outer, &holes);
+            let plate = extrude(&plate_sec, 2.mm());
+            let expected_vol = (outer_area - hole_area_sum) * 2.0;
+            assert!(
+                (plate.volume().as_mm3() - expected_vol).abs() < 2.0,
+                "expected volume ~{expected_vol:.2}, got {:.2}",
+                plate.volume().as_mm3()
+            );
+
+            // Also test stadium_section + subtract_all.
+            let pill = stadium_section(10.mm(), 4.mm(), 8);
+            let cut1 = extrude_void(&pill, 4.mm()).translate((-12.0).mm(), 0.mm(), (-1.0).mm());
+            let cut2 = extrude_void(&pill, 4.mm()).translate(12.0.mm(), 0.mm(), (-1.0).mm());
+            let carved = cuboid(40.mm(), 10.mm(), 2.mm()).subtract_all(&[cut1, cut2]);
+            assert!(carved.volume().as_mm3() < 800.0 - 50.0);
+            assert!(!square_grid_points(20.mm(), 20.mm(), 4.mm()).is_empty());
+
+            BuildOutput::from_plate(Plate::new().place(plate, OnBed))
+        });
+        assert_eq!(out.plate.combined_manifold().decompose().len(), 1);
     }
 }

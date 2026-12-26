@@ -307,11 +307,19 @@ pub fn check_no_floating_shells(
         }
     }
 
-    let pass = floating == 0;
+    let overall_min_z = if m.is_empty() {
+        0.0
+    } else {
+        Aabb3::from_manifold(m).min[2]
+    };
+    let z0_ok = m.is_empty() || overall_min_z.abs() <= 0.05;
+    let pass = floating == 0 && z0_ok;
     let margin = if pass {
         0.0
-    } else if worst_min_z.is_finite() && worst_min_z > 0.0 {
+    } else if floating > 0 && worst_min_z.is_finite() && worst_min_z > 0.0 {
         -worst_min_z
+    } else if !z0_ok {
+        -overall_min_z.abs()
     } else {
         -(floating as f64)
     };
@@ -336,14 +344,16 @@ pub fn check_no_floating_shells(
         failing_tris: Vec::new(),
         message: if pass {
             format!(
-                "all {} shell(s) contact the build plate at z={probe_z:.2}mm",
+                "all {} shell(s) sit flat on the build plate (z0={overall_min_z:.3}mm)",
                 shells.len()
             )
-        } else {
+        } else if floating > 0 {
             format!(
                 "{floating} of {} shell(s) float above the build plate (lowest floating z={worst_min_z:.2}mm)",
                 shells.len()
             )
+        } else {
+            format!("plate base z0={overall_min_z:.3}mm is not seated at Z=0 (±0.05mm)")
         },
         help: if pass {
             None
@@ -355,8 +365,9 @@ pub fn check_no_floating_shells(
     out
 }
 
-/// 3. `no_hanging_islands`: bottom-up 2D `CrossSection` sweep catching mid-air
-///    keystones/stalactites even inside single-shell parts.
+/// 3. `no_hanging_islands`: bottom-up 2D `CrossSection` layer sweep at `printer.layer_h`
+///    catching empty layers and mid-air hanging islands not reached within a 45°
+///    step-out (`max_step = 1.25 * layer_h`) from the layer below.
 pub fn check_no_hanging_islands(
     m: &Manifold,
     printer: &Printer,
@@ -379,33 +390,64 @@ pub fn check_no_hanging_islands(
     }
 
     let b = Aabb3::from_manifold(m);
-    let step = (printer.layer_h.as_mm_f64() * 2.0).max(0.2);
-    let bed_probe = (printer.layer_h.as_mm_f64() * 0.5).max(0.05);
-    let z_end = b.max[2] - printer.layer_h.as_mm_f64() * 0.5;
+    let layer_h = printer.layer_h.as_mm_f64().max(0.1);
+    let step = if (b.max[2] - b.min[2]) > 80.0 {
+        (layer_h * 2.0).max(0.3)
+    } else {
+        layer_h
+    };
+    let max_step = (step * 1.25).max(0.25);
+    let bed_probe = (layer_h * 0.5).max(0.05);
+    let z_end = b.max[2] - layer_h * 0.5;
 
     let mut prev = m.slice(bed_probe);
     let mut islands = 0usize;
+    let mut empty_layers = 0usize;
     let mut region: Option<Aabb3> = None;
     let mut z = if b.min[2] > bed_probe + step {
-        // Jump straight to the object's first layer while keeping `prev` empty
-        // so the floating base contour is reported as an island immediately.
-        b.min[2] + printer.layer_h.as_mm_f64() * 0.5
+        b.min[2] + layer_h * 0.5
     } else {
         bed_probe + step
     };
 
     while z <= z_end {
         let cur = m.slice(z);
+        if cur.area() < 1e-3 {
+            empty_layers += 1;
+            let eb = Aabb3 {
+                min: [b.min[0], b.min[1], z - step * 0.5],
+                max: [b.max[0], b.max[1], z + step * 0.5],
+            };
+            region = Some(match region {
+                Some(existing) => existing.union(&eb),
+                None => eb,
+            });
+            prev = cur;
+            z += step;
+            continue;
+        }
         let contours = cur.decompose();
+        let prev_polys = if prev.num_contour() > 32 {
+            Some(prev.to_polygons())
+        } else {
+            None
+        };
+        let mut prev_reach: Option<manifold_rust::cross_section::CrossSection> = None;
         for c in &contours {
             let area = c.area();
-            if area < 0.05 {
+            if area < 0.01 {
                 continue;
             }
-            // Allow a small outward tolerance (1 layer) for steep overhangs; only
-            // flag contours that have ZERO overlap with the previous slice.
-            let overlap = c.intersection(&prev).area();
-            if overlap <= 1e-4 {
+            let directly_supported = cross_section_overlaps_fast(c, &prev, prev_polys.as_deref());
+            let supported = if directly_supported {
+                true
+            } else if prev.is_empty() {
+                false
+            } else {
+                let reach = prev_reach.get_or_insert_with(|| prev.offset(max_step));
+                c.intersection(reach).area() > 1e-4
+            };
+            if !supported {
                 islands += 1;
                 let r = c.bounds();
                 let ib = Aabb3 {
@@ -422,7 +464,8 @@ pub fn check_no_hanging_islands(
         z += step;
     }
 
-    let pass = islands == 0;
+    let total_faults = islands + empty_layers;
+    let pass = total_faults == 0;
     let culprits = vec![fallback_site];
     let mut out = CheckOutcome {
         check_name: "no_hanging_islands".to_string(),
@@ -431,14 +474,20 @@ pub fn check_no_hanging_islands(
         } else {
             CheckStatus::Fail
         },
-        margin: if pass { 0.0 } else { -(islands as f64) },
+        margin: if pass { 0.0 } else { -(total_faults as f64) },
         unit: "islands".to_string(),
         region,
         culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
         culprits,
         failing_tris: Vec::new(),
         message: if pass {
-            "no mid-air hanging islands detected across Z sweep".to_string()
+            "no empty layers or mid-air hanging islands detected across Z sweep".to_string()
+        } else if empty_layers > 0 && islands == 0 {
+            format!("found {empty_layers} empty layer gap(s) across Z sweep")
+        } else if empty_layers > 0 {
+            format!(
+                "found {islands} mid-air hanging island(s) and {empty_layers} empty layer gap(s)"
+            )
         } else {
             format!(
                 "found {islands} mid-air hanging island contour(s) with no support on layer below"
@@ -457,22 +506,101 @@ pub fn check_no_hanging_islands(
     out
 }
 
-/// Tests whether a horizontal downward-facing point `c` is supported on opposing
-/// sides (along X or Y) within `max_bridge` mm just below `c[2]`.
-fn is_supported_bridge(trimesh: &TriMesh, c: [f64; 3], layer_h: f64, max_bridge: f64) -> bool {
-    let probe_z = c[2] - (layer_h * 0.5).max(0.05);
+/// Even-odd point-in-multipolygon test handling outer CCW contours and CW holes.
+fn point_in_polygons(px: f64, py: f64, polys: &[Vec<manifold_rust::linalg::Vec2>]) -> bool {
+    let mut inside = false;
+    for ring in polys {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        let mut j = n - 1;
+        for i in 0..n {
+            let xi = ring[i].x;
+            let yi = ring[i].y;
+            let xj = ring[j].x;
+            let yj = ring[j].y;
+            if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+    }
+    inside
+}
+
+/// Sound overlap test between a single connected contour `c` and the previous
+/// layer `prev`. Uses an O(V) interior-point witness on dense perforated slices
+/// (>32 contours) before falling back to exact 2D `CrossSection::intersection`.
+fn cross_section_overlaps_fast(
+    c: &manifold_rust::cross_section::CrossSection,
+    prev: &manifold_rust::cross_section::CrossSection,
+    prev_polys: Option<&[Vec<manifold_rust::linalg::Vec2>]>,
+) -> bool {
+    if prev.is_empty() {
+        return false;
+    }
+    let cb = c.bounds();
+    let pb = prev.bounds();
+    if cb.max.x < pb.min.x || cb.min.x > pb.max.x || cb.max.y < pb.min.y || cb.min.y > pb.max.y {
+        return false;
+    }
+    if let Some(pp) = prev_polys {
+        let c_polys = c.to_polygons();
+        if let Some(outer) = c_polys.first() {
+            let n = outer.len();
+            if n >= 3 {
+                let stride = (n / 12).max(1);
+                for i in (0..n).step_by(stride) {
+                    let a = outer[i];
+                    let b = outer[(i + 1) % n];
+                    let ex = b.x - a.x;
+                    let ey = b.y - a.y;
+                    let len = ex.hypot(ey);
+                    if len < 1e-6 {
+                        continue;
+                    }
+                    let nx = -ey / len;
+                    let ny = ex / len;
+                    let mx = 0.5 * (a.x + b.x) + nx * 0.05;
+                    let my = 0.5 * (a.y + b.y) + ny * 0.05;
+                    if point_in_polygons(mx, my, &c_polys) && point_in_polygons(mx, my, pp) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    c.intersection(prev).area() > 1e-4
+}
+
+/// Tests whether a downward-facing overhang/arch/bridge point `c` (with outward
+/// normal `n`) is supported on both opposing sides along a horizontal axis
+/// within `max_span` mm just below `c[2]`.
+fn is_supported_bridge(
+    trimesh: &TriMesh,
+    c: [f64; 3],
+    n: [f64; 3],
+    layer_h: f64,
+    max_span: f64,
+) -> bool {
+    let dz = (layer_h * 0.5).max(0.05);
+    let probe_z = c[2] - dz;
     if probe_z <= 0.0 {
         return true;
     }
-    let origin = Vector::new(c[0], c[1], probe_z);
+    let origin = Vector::new(c[0] + n[0] * 0.04, c[1] + n[1] * 0.04, probe_z);
+    let diag = std::f64::consts::FRAC_1_SQRT_2;
     for axis in [
         (Vector::new(1.0, 0.0, 0.0), Vector::new(-1.0, 0.0, 0.0)),
         (Vector::new(0.0, 1.0, 0.0), Vector::new(0.0, -1.0, 0.0)),
+        (Vector::new(diag, diag, 0.0), Vector::new(-diag, -diag, 0.0)),
+        (Vector::new(diag, -diag, 0.0), Vector::new(-diag, diag, 0.0)),
     ] {
-        let hit_pos = trimesh.cast_local_ray(&Ray::new(origin, axis.0), max_bridge, false);
-        let hit_neg = trimesh.cast_local_ray(&Ray::new(origin, axis.1), max_bridge, false);
+        let hit_pos = trimesh.cast_local_ray(&Ray::new(origin, axis.0), max_span, false);
+        let hit_neg = trimesh.cast_local_ray(&Ray::new(origin, axis.1), max_span, false);
         if let (Some(d1), Some(d2)) = (hit_pos, hit_neg)
-            && d1 + d2 <= max_bridge + 1e-3
+            && d1 + d2 <= max_span + 1e-3
         {
             return true;
         }
@@ -482,7 +610,8 @@ fn is_supported_bridge(trimesh: &TriMesh, c: [f64; 3], layer_h: f64, max_bridge:
 
 /// 4. `max_overhang(deg)`: flags downward-facing triangles steeper than `max_angle`
 ///    from vertical above the first layer, grouped by `CallSiteId`, exempting
-///    horizontal bridges supported on opposing walls within `printer.max_bridge`.
+///    horizontal bridges and arched ceilings supported on opposing walls
+///    within `printer.max_bridge`.
 pub fn check_max_overhang(
     m: &Manifold,
     max_angle: Angle,
@@ -500,6 +629,8 @@ pub fn check_max_overhang(
     let mut bridge_trimesh: Option<Option<TriMesh>> = None;
 
     let mut worst_deg = 0.0f64;
+    let mut total_area = 0.0f64;
+    let mut failing_area = 0.0f64;
     let mut failing_tris = Vec::new();
     let mut culprit_set = HashSet::new();
     let mut region: Option<Aabb3> = None;
@@ -509,6 +640,19 @@ pub fn check_max_overhang(
             continue;
         };
         let (n, c) = tri_normal_and_centroid(pts);
+        let ux = pts[1][0] - pts[0][0];
+        let uy = pts[1][1] - pts[0][1];
+        let uz = pts[1][2] - pts[0][2];
+        let vx = pts[2][0] - pts[0][0];
+        let vy = pts[2][1] - pts[0][1];
+        let vz = pts[2][2] - pts[0][2];
+        let tri_area = 0.5
+            * ((uy * vz - uz * vy).powi(2)
+                + (uz * vx - ux * vz).powi(2)
+                + (ux * vy - uy * vx).powi(2))
+            .sqrt();
+        total_area += tri_area;
+
         if c[2] <= z_floor {
             continue;
         }
@@ -516,10 +660,10 @@ pub fn check_max_overhang(
         if n[2] < -1e-6 {
             let angle_from_vert = (-n[2]).clamp(0.0, 1.0).asin().to_degrees();
             if angle_from_vert > max_deg + 0.5 {
-                let supported_bridge = if angle_from_vert >= 85.0 && max_bridge > 0.0 {
+                let supported_bridge = if max_bridge > 0.0 {
                     let tm = bridge_trimesh.get_or_insert_with(|| manifold_to_trimesh(m));
                     tm.as_ref()
-                        .is_some_and(|mesh| is_supported_bridge(mesh, c, layer_h, max_bridge))
+                        .is_some_and(|mesh| is_supported_bridge(mesh, c, n, layer_h, max_bridge))
                 } else {
                     false
                 };
@@ -527,6 +671,7 @@ pub fn check_max_overhang(
                     if angle_from_vert > worst_deg {
                         worst_deg = angle_from_vert;
                     }
+                    failing_area += tri_area;
                     failing_tris.push(t as u32);
                     culprit_set.insert(site);
                     check_aabb_union(&mut region, pts);
@@ -537,6 +682,7 @@ pub fn check_max_overhang(
         }
     }
 
+    let oh_pct = 100.0 * failing_area / total_area.max(1e-6);
     let margin = max_deg - worst_deg;
     let pass = failing_tris.is_empty();
     let mut culprits: Vec<CallSiteId> = culprit_set.into_iter().collect();
@@ -559,9 +705,13 @@ pub fn check_max_overhang(
         culprits,
         failing_tris,
         message: if pass {
-            format!("worst overhang {worst_deg:.1}° <= limit {max_deg:.1}°")
+            format!(
+                "worst overhang {worst_deg:.1}° <= limit {max_deg:.1}° (0.00% unsupported area)"
+            )
         } else {
-            format!("overhang reaches {worst_deg:.1}° (limit {max_deg:.1}°)")
+            format!(
+                "overhang reaches {worst_deg:.1}° (limit {max_deg:.1}°, {oh_pct:.2}% of surface area)"
+            )
         },
         help: if pass {
             None
@@ -887,6 +1037,504 @@ pub fn check_fits_bed(
     out
 }
 
+/// 10. `watertight`: verifies manifold kernel status and strict 2-manifold closed
+///     half-edge pairing (every directed edge `(u, v)` has an exact opposite `(v, u)`).
+pub fn check_watertight(
+    m: &Manifold,
+    fallback_site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let gl = m.get_mesh_gl64(0);
+    let num_tris = gl.tri_verts.len() / 3;
+    let mut edges: std::collections::HashMap<(u64, u64), i32> =
+        std::collections::HashMap::with_capacity(num_tris * 3);
+    for t in 0..num_tris {
+        let a = gl.tri_verts[t * 3];
+        let b = gl.tri_verts[t * 3 + 1];
+        let c = gl.tri_verts[t * 3 + 2];
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if u < v {
+                *edges.entry((u, v)).or_insert(0) += 1;
+            } else {
+                *edges.entry((v, u)).or_insert(0) -= 1;
+            }
+        }
+    }
+    let open_or_nonmanifold = edges.values().filter(|&&cnt| cnt != 0).count();
+    let status_ok = matches!(m.status(), manifold_rust::types::Error::NoError);
+    let pass = status_ok && open_or_nonmanifold == 0;
+    let culprits = vec![fallback_site];
+    let mut out = CheckOutcome {
+        check_name: "watertight".to_string(),
+        status: if pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        margin: if pass {
+            0.0
+        } else {
+            -(open_or_nonmanifold.max(1) as f64)
+        },
+        unit: "edges".to_string(),
+        region: if m.is_empty() {
+            None
+        } else {
+            Some(Aabb3::from_manifold(m))
+        },
+        culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+        culprits,
+        failing_tris: Vec::new(),
+        message: if pass {
+            format!("watertight 2-manifold ({num_tris} triangles, 0 open/non-manifold edges)")
+        } else {
+            format!(
+                "mesh not watertight: status={:?}, {open_or_nonmanifold} unpaired/non-manifold edge(s)",
+                m.status()
+            )
+        },
+        help: if pass {
+            None
+        } else {
+            Some("avoid coplanar/tangent face contacts and ensure all 2D profiles are simple closed loops".to_string())
+        },
+    };
+    apply_suppression(&mut out, prov);
+    out
+}
+
+/// 11. `expected_shells(n)`: verifies a plate/part decomposes into exactly `expected`
+///     disconnected solid shells (e.g., 2 pieces for a flat-pack ruin + floor deck).
+pub fn check_expected_shells(
+    m: &Manifold,
+    expected: usize,
+    fallback_site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let shells = m.decompose();
+    let count = shells.len();
+    let pass = count == expected;
+    let margin = -((count as isize - expected as isize).abs() as f64);
+    let culprits = vec![fallback_site];
+    let mut out = CheckOutcome {
+        check_name: "expected_shells".to_string(),
+        status: if pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        margin,
+        unit: "shells".to_string(),
+        region: if m.is_empty() {
+            None
+        } else {
+            Some(Aabb3::from_manifold(m))
+        },
+        culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+        culprits,
+        failing_tris: Vec::new(),
+        message: if pass {
+            format!("exact shell count {count} == expected {expected}")
+        } else {
+            format!("found {count} shell(s), expected {expected}")
+        },
+        help: if pass {
+            None
+        } else {
+            Some("check for unintended detached fragments or fused flat-pack pieces".to_string())
+        },
+    };
+    apply_suppression(&mut out, prov);
+    out
+}
+
+/// 12. `no_sealed_voids(max_vol)`: detects closed internal negative-volume cavity
+///     shells larger than `max_void_mm3` via union-find connected components on raw
+///     mesh triangles (ported from `printcheck/mesh.py`).
+pub fn check_no_sealed_voids(
+    m: &Manifold,
+    max_void_mm3: f64,
+    fallback_site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let gl = m.get_mesh_gl64(0);
+    let num_prop = gl.num_prop as usize;
+    let num_verts = gl.vert_properties.len().checked_div(num_prop).unwrap_or(0);
+    let num_tris = gl.tri_verts.len() / 3;
+    let tri_sites = prov.map_mesh_triangles(&gl, fallback_site);
+
+    let mut parent: Vec<usize> = (0..num_verts).collect();
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = uf_find(parent, a);
+        let rb = uf_find(parent, b);
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    }
+
+    for t in 0..num_tris {
+        let a = gl.tri_verts[t * 3] as usize;
+        let b = gl.tri_verts[t * 3 + 1] as usize;
+        let c = gl.tri_verts[t * 3 + 2] as usize;
+        if a < num_verts && b < num_verts && c < num_verts {
+            uf_union(&mut parent, a, b);
+            uf_union(&mut parent, b, c);
+        }
+    }
+
+    let mut groups: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for t in 0..num_tris {
+        let a = gl.tri_verts[t * 3] as usize;
+        if a < num_verts {
+            let r = uf_find(&mut parent, a);
+            groups.entry(r).or_default().push(t);
+        }
+    }
+
+    let mut big_voids = 0usize;
+    let mut worst_void_vol = 0.0f64;
+    let mut failing_tris = Vec::new();
+    let mut culprit_set = HashSet::new();
+    let mut region: Option<Aabb3> = None;
+
+    for tris in groups.values() {
+        let mut vol6 = 0.0f64;
+        for &t in tris {
+            let Some(pts) = tri_positions(&gl, t) else {
+                continue;
+            };
+            let a = pts[0];
+            let b = pts[1];
+            let c = pts[2];
+            let cx = b[1] * c[2] - b[2] * c[1];
+            let cy = b[2] * c[0] - b[0] * c[2];
+            let cz = b[0] * c[1] - b[1] * c[0];
+            vol6 += a[0] * cx + a[1] * cy + a[2] * cz;
+        }
+        let vol = vol6 / 6.0;
+        if vol < -max_void_mm3 {
+            big_voids += 1;
+            let abs_v = -vol;
+            if abs_v > worst_void_vol {
+                worst_void_vol = abs_v;
+            }
+            for &t in tris {
+                failing_tris.push(t as u32);
+                culprit_set.insert(tri_sites[t]);
+                if let Some(pts) = tri_positions(&gl, t) {
+                    check_aabb_union(&mut region, pts);
+                }
+            }
+        }
+    }
+
+    let pass = big_voids == 0;
+    let margin = max_void_mm3 - worst_void_vol;
+    let mut culprits: Vec<CallSiteId> = if culprit_set.is_empty() {
+        vec![fallback_site]
+    } else {
+        culprit_set.into_iter().collect()
+    };
+    culprits.sort();
+    let mut out = CheckOutcome {
+        check_name: "no_sealed_voids".to_string(),
+        status: if pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        margin: if pass { margin.max(0.0) } else { margin },
+        unit: "mm3".to_string(),
+        region,
+        culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+        culprits,
+        failing_tris,
+        message: if pass {
+            format!("no sealed internal voids > {max_void_mm3:.2} mm³")
+        } else {
+            format!(
+                "found {big_voids} sealed internal void(s) up to {worst_void_vol:.2} mm³ (limit {max_void_mm3:.2} mm³)"
+            )
+        },
+        help: if pass {
+            None
+        } else {
+            Some("open the internal pocket to the exterior or ensure overlapping solids merge cleanly without air gaps".to_string())
+        },
+    };
+    apply_suppression(&mut out, prov);
+    out
+}
+
+/// 13. `no_hanging_tips`: O(V+F) vertex-adjacency stalactite detector catching any
+///     mesh vertex above `z_thresh` that is strictly lower in Z than every adjacent
+///     vertex (ported from `printcheck/mesh.py::count_hanging_tips`).
+pub fn check_no_hanging_tips(
+    m: &Manifold,
+    printer: &Printer,
+    fallback_site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let gl = m.get_mesh_gl64(0);
+    let num_prop = gl.num_prop as usize;
+    let num_verts = if num_prop >= 3 {
+        gl.vert_properties.len() / num_prop
+    } else {
+        0
+    };
+    let num_tris = gl.tri_verts.len() / 3;
+    let tri_sites = prov.map_mesh_triangles(&gl, fallback_site);
+    let z_thresh = (printer.layer_h.as_mm_f64() * 3.0).max(0.5);
+    let eps = 0.05;
+
+    let mut min_nbr_z = vec![f64::INFINITY; num_verts];
+    let mut vert_tri: Vec<Option<usize>> = vec![None; num_verts];
+
+    for t in 0..num_tris {
+        let idx = [
+            gl.tri_verts[t * 3] as usize,
+            gl.tri_verts[t * 3 + 1] as usize,
+            gl.tri_verts[t * 3 + 2] as usize,
+        ];
+        if idx.iter().any(|&v| v >= num_verts) {
+            continue;
+        }
+        let zs = [
+            gl.vert_properties[idx[0] * num_prop + 2],
+            gl.vert_properties[idx[1] * num_prop + 2],
+            gl.vert_properties[idx[2] * num_prop + 2],
+        ];
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            if zs[b] < min_nbr_z[idx[a]] {
+                min_nbr_z[idx[a]] = zs[b];
+            }
+            if zs[a] < min_nbr_z[idx[b]] {
+                min_nbr_z[idx[b]] = zs[a];
+            }
+        }
+        for &v in &idx {
+            if vert_tri[v].is_none() {
+                vert_tri[v] = Some(t);
+            }
+        }
+    }
+
+    let mut hanging = 0usize;
+    let mut failing_tris = Vec::new();
+    let mut culprit_set = HashSet::new();
+    let mut region: Option<Aabb3> = None;
+
+    for v in 0..num_verts {
+        let z = gl.vert_properties[v * num_prop + 2];
+        if z > z_thresh && min_nbr_z[v].is_finite() && (z + eps) < min_nbr_z[v] {
+            hanging += 1;
+            let x = gl.vert_properties[v * num_prop];
+            let y = gl.vert_properties[v * num_prop + 1];
+            let vb = Aabb3 {
+                min: [x - 0.5, y - 0.5, z - 0.5],
+                max: [x + 0.5, y + 0.5, z + 0.5],
+            };
+            region = Some(match region {
+                Some(r) => r.union(&vb),
+                None => vb,
+            });
+            if let Some(t) = vert_tri[v] {
+                failing_tris.push(t as u32);
+                culprit_set.insert(tri_sites[t]);
+            }
+        }
+    }
+
+    let pass = hanging == 0;
+    let mut culprits: Vec<CallSiteId> = if culprit_set.is_empty() {
+        vec![fallback_site]
+    } else {
+        culprit_set.into_iter().collect()
+    };
+    culprits.sort();
+    let mut out = CheckOutcome {
+        check_name: "no_hanging_tips".to_string(),
+        status: if pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        margin: if pass { 0.0 } else { -(hanging as f64) },
+        unit: "tips".to_string(),
+        region,
+        culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+        culprits,
+        failing_tris,
+        message: if pass {
+            "0 hanging stalactite vertices above bed".to_string()
+        } else {
+            format!("found {hanging} downward stalactite tip vertex(es) starting in mid-air")
+        },
+        help: if pass {
+            None
+        } else {
+            Some(
+                "clip downward bosses/keystones or add a 45° corbel support underneath".to_string(),
+            )
+        },
+    };
+    apply_suppression(&mut out, prov);
+    out
+}
+
+/// 14. `within_footprint(polygon_mm, min_margin)`: verifies every XY mesh vertex
+///     stays inside a CCW convex 2D footprint polygon with at least `min_margin`
+///     inward clearance (ported from `printcheck/footprint.py`).
+pub fn check_within_footprint(
+    m: &Manifold,
+    polygon_mm: &[[f64; 2]],
+    min_margin: Length,
+    fallback_site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let req_mm = min_margin.as_mm_f64();
+    if polygon_mm.len() < 3 || m.is_empty() {
+        return CheckOutcome {
+            check_name: "within_footprint".to_string(),
+            status: CheckStatus::Pass,
+            margin: 0.0,
+            unit: "mm".to_string(),
+            region: None,
+            culprits: vec![fallback_site],
+            culprit_spans: CheckOutcome::resolve_spans(&[fallback_site], prov),
+            failing_tris: Vec::new(),
+            message: "empty mesh or degenerate footprint".to_string(),
+            help: None,
+        };
+    }
+
+    // Ensure CCW winding so left-hand normals point inward.
+    let mut area2 = 0.0f64;
+    for i in 0..polygon_mm.len() {
+        let a = polygon_mm[i];
+        let b = polygon_mm[(i + 1) % polygon_mm.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let mut poly: Vec<[f64; 2]> = polygon_mm.to_vec();
+    if area2 < 0.0 {
+        poly.reverse();
+    }
+
+    let mut edges = Vec::with_capacity(poly.len());
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        let len = ex.hypot(ey);
+        if len > 1e-9 {
+            edges.push((a, [-ey / len, ex / len]));
+        }
+    }
+
+    let gl = m.get_mesh_gl64(0);
+    let num_prop = gl.num_prop as usize;
+    let num_verts = if num_prop >= 3 {
+        gl.vert_properties.len() / num_prop
+    } else {
+        0
+    };
+    let num_tris = gl.tri_verts.len() / 3;
+    let tri_sites = prov.map_mesh_triangles(&gl, fallback_site);
+
+    let mut vert_clearance = vec![f64::INFINITY; num_verts];
+    let mut worst_dist = f64::INFINITY;
+    let mut region: Option<Aabb3> = None;
+
+    for v in 0..num_verts {
+        let x = gl.vert_properties[v * num_prop];
+        let y = gl.vert_properties[v * num_prop + 1];
+        let z = gl.vert_properties[v * num_prop + 2];
+        let mut d = f64::INFINITY;
+        for &(a, inward) in &edges {
+            let dist = (x - a[0]) * inward[0] + (y - a[1]) * inward[1];
+            if dist < d {
+                d = dist;
+            }
+        }
+        vert_clearance[v] = d;
+        if d < worst_dist {
+            worst_dist = d;
+        }
+        if d < req_mm - 1e-3 {
+            let vb = Aabb3 {
+                min: [x - 0.5, y - 0.5, z - 0.5],
+                max: [x + 0.5, y + 0.5, z + 0.5],
+            };
+            region = Some(match region {
+                Some(r) => r.union(&vb),
+                None => vb,
+            });
+        }
+    }
+
+    let mut failing_tris = Vec::new();
+    let mut culprit_set = HashSet::new();
+    for t in 0..num_tris {
+        let a = gl.tri_verts[t * 3] as usize;
+        let b = gl.tri_verts[t * 3 + 1] as usize;
+        let c = gl.tri_verts[t * 3 + 2] as usize;
+        if (a < num_verts && vert_clearance[a] < req_mm - 1e-3)
+            || (b < num_verts && vert_clearance[b] < req_mm - 1e-3)
+            || (c < num_verts && vert_clearance[c] < req_mm - 1e-3)
+        {
+            failing_tris.push(t as u32);
+            culprit_set.insert(tri_sites[t]);
+        }
+    }
+
+    let margin = worst_dist - req_mm;
+    let pass = margin >= -1e-3;
+    let mut culprits: Vec<CallSiteId> = if culprit_set.is_empty() {
+        vec![fallback_site]
+    } else {
+        culprit_set.into_iter().collect()
+    };
+    culprits.sort();
+    let mut out = CheckOutcome {
+        check_name: "within_footprint".to_string(),
+        status: if pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        margin,
+        unit: "mm".to_string(),
+        region,
+        culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+        culprits,
+        failing_tris,
+        message: if pass {
+            format!(
+                "minimum footprint edge clearance {worst_dist:.2} mm >= required {req_mm:.2} mm"
+            )
+        } else {
+            format!(
+                "geometry reaches within {worst_dist:.2} mm of footprint edge (required {req_mm:.2} mm)"
+            )
+        },
+        help: if pass {
+            None
+        } else {
+            Some("clamp feature positions using their full rotated bounding extent, not just centers".to_string())
+        },
+    };
+    apply_suppression(&mut out, prov);
+    out
+}
+
 /// User-written custom validator closure signature.
 pub type CustomValidator<'a> = &'a dyn Fn(&BuildOutput, &Printer) -> CheckOutcome;
 
@@ -913,6 +1561,7 @@ pub fn verify_build_with_custom(
 
     if out.checks.is_empty() {
         // Run baseline printability invariants when no explicit check! list was given.
+        outcomes.push(check_watertight(&combined, default_site, &out.provenance));
         outcomes.push(check_no_floating_shells(
             &combined,
             printer,
@@ -941,27 +1590,56 @@ pub fn verify_build_with_custom(
                 .unwrap_or(&combined);
             let target_site = target_item.map(|i| i.call_site).unwrap_or(default_site);
 
-            let outcome = match req.kind {
+            let outcome = match &req.kind {
                 CheckKind::SingleShell => {
                     check_single_shell(target_manifold, target_site, &out.provenance)
                 }
+                CheckKind::ExpectedShells(expected) => {
+                    check_expected_shells(&combined, *expected, target_site, &out.provenance)
+                }
+                CheckKind::Watertight => {
+                    check_watertight(target_manifold, target_site, &out.provenance)
+                }
                 CheckKind::NoFloatingShells => {
                     check_no_floating_shells(&combined, printer, target_site, &out.provenance)
+                }
+                CheckKind::NoSealedVoids { max_void_mm3 } => check_no_sealed_voids(
+                    target_manifold,
+                    *max_void_mm3,
+                    target_site,
+                    &out.provenance,
+                ),
+                CheckKind::NoHangingTips => {
+                    check_no_hanging_tips(target_manifold, printer, target_site, &out.provenance)
                 }
                 CheckKind::NoHangingIslands => {
                     check_no_hanging_islands(target_manifold, printer, target_site, &out.provenance)
                 }
                 CheckKind::MaxOverhang(deg) => {
-                    check_max_overhang(target_manifold, deg, printer, target_site, &out.provenance)
+                    check_max_overhang(target_manifold, *deg, printer, target_site, &out.provenance)
                 }
                 CheckKind::MinBedContact(area) => {
-                    check_min_bed_contact(target_manifold, area, target_site, &out.provenance)
+                    check_min_bed_contact(target_manifold, *area, target_site, &out.provenance)
                 }
                 CheckKind::MinWallThickness(mm) => {
-                    check_min_wall_thickness(target_manifold, mm, target_site, &out.provenance)
+                    check_min_wall_thickness(target_manifold, *mm, target_site, &out.provenance)
                 }
                 CheckKind::FitsBed => {
-                    check_fits_bed(target_manifold, printer, target_site, &out.provenance)
+                    check_fits_bed(&combined, printer, target_site, &out.provenance)
+                }
+                CheckKind::WithinFootprint {
+                    polygon_mm,
+                    min_margin,
+                } => {
+                    // Footprint checks evaluate in Assembly space when declared there
+                    // (e.g. tabletop game footprint), falling back to Plate geometry.
+                    let asm_item = out.assembly.solids.iter().find(|s| s.node_id == req.target);
+                    let (fp_m, fp_site) = if let Some(s) = asm_item {
+                        (s.manifold.as_ref(), s.call_site)
+                    } else {
+                        (target_manifold, target_site)
+                    };
+                    check_within_footprint(fp_m, polygon_mm, *min_margin, fp_site, &out.provenance)
                 }
                 CheckKind::KeepoutDisjoint => {
                     let mut worst: Option<CheckOutcome> = None;
@@ -993,18 +1671,68 @@ pub fn verify_build_with_custom(
                         help: None,
                     })
                 }
+                CheckKind::MinPlateClearance(min) => {
+                    let mut worst: Option<CheckOutcome> = None;
+                    for i in 0..out.plate.items.len() {
+                        for j in (i + 1)..out.plate.items.len() {
+                            let a = &out.plate.items[i];
+                            let b = &out.plate.items[j];
+                            let mut res = check_min_clearance(
+                                &a.manifold,
+                                &b.manifold,
+                                *min,
+                                &a.name,
+                                &b.name,
+                                a.call_site,
+                                &out.provenance,
+                            );
+                            res.check_name = "min_plate_clearance".to_string();
+                            if worst.as_ref().is_none_or(|w| res.margin < w.margin) {
+                                worst = Some(res);
+                            }
+                        }
+                    }
+                    worst.unwrap_or(CheckOutcome {
+                        check_name: "min_plate_clearance".to_string(),
+                        status: CheckStatus::Pass,
+                        margin: min.as_mm_f64(),
+                        unit: "mm".to_string(),
+                        region: None,
+                        culprits: vec![],
+                        culprit_spans: vec![],
+                        failing_tris: vec![],
+                        message: "fewer than 2 parts on plate".to_string(),
+                        help: None,
+                    })
+                }
                 CheckKind::MinClearance { other, min } => {
-                    let targeted = out
+                    let asm_pair = out
                         .assembly
                         .solids
                         .iter()
                         .find(|s| s.node_id == req.target)
-                        .zip(out.assembly.solids.iter().find(|s| s.node_id == other));
-                    if let Some((a, b)) = targeted {
+                        .zip(out.assembly.solids.iter().find(|s| s.node_id == *other));
+                    let plate_pair = out
+                        .plate
+                        .items
+                        .iter()
+                        .find(|s| s.node_id == req.target)
+                        .zip(out.plate.items.iter().find(|s| s.node_id == *other));
+                    if let Some((a, b)) = asm_pair {
                         check_min_clearance(
                             &a.manifold,
                             &b.manifold,
-                            min,
+                            *min,
+                            &a.name,
+                            &b.name,
+                            a.call_site,
+                            &out.provenance,
+                        )
+                    } else if let Some((a, b)) = plate_pair {
+                        check_min_clearance(
+                            &a.manifold,
+                            &b.manifold,
+                            *min,
                             &a.name,
                             &b.name,
                             a.call_site,
@@ -1019,7 +1747,7 @@ pub fn verify_build_with_custom(
                                 let res = check_min_clearance(
                                     &a.manifold,
                                     &b.manifold,
-                                    min,
+                                    *min,
                                     &a.name,
                                     &b.name,
                                     a.call_site,

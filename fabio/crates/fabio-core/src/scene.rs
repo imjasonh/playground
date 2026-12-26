@@ -46,6 +46,22 @@ impl RigidTransform {
         }
     }
 
+    /// Creates a rigid transform applying Euler `rotate` followed by `translate`.
+    pub fn from_parts(translate: [Length; 3], rotate: [Angle; 3]) -> Self {
+        Self {
+            translate: [
+                translate[0].as_mm_f64(),
+                translate[1].as_mm_f64(),
+                translate[2].as_mm_f64(),
+            ],
+            rotate_deg: [
+                rotate[0].as_deg_f64(),
+                rotate[1].as_deg_f64(),
+                rotate[2].as_deg_f64(),
+            ],
+        }
+    }
+
     pub fn apply(&self, m: &Manifold) -> Manifold {
         let mut out = m.clone();
         if self.rotate_deg[0] != 0.0 || self.rotate_deg[1] != 0.0 || self.rotate_deg[2] != 0.0 {

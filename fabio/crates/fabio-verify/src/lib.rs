@@ -6,10 +6,11 @@ pub mod dst;
 pub mod inspect;
 
 pub use checks::{
-    CheckOutcome, CheckStatus, CustomValidator, VerifyReport, check_fits_bed,
-    check_keepout_disjoint, check_max_overhang, check_min_bed_contact, check_min_clearance,
-    check_min_wall_thickness, check_no_floating_shells, check_no_hanging_islands,
-    check_single_shell, verify_build, verify_build_with_custom,
+    CheckOutcome, CheckStatus, CustomValidator, VerifyReport, check_expected_shells,
+    check_fits_bed, check_keepout_disjoint, check_max_overhang, check_min_bed_contact,
+    check_min_clearance, check_min_wall_thickness, check_no_floating_shells,
+    check_no_hanging_islands, check_no_hanging_tips, check_no_sealed_voids, check_single_shell,
+    check_watertight, check_within_footprint, verify_build, verify_build_with_custom,
 };
 pub use dst::{DstFailure, DstMode, DstReport, verify_procedural};
 pub use inspect::{
@@ -22,9 +23,10 @@ mod tests {
     use super::*;
     use fabio_core::{
         Align, Assembly, Bed, BuildOutput, OnBed, Placement, Plate, RigidTransform, Shape, UnitExt,
-        check, cuboid, fdm, keepout_box, keepout_disjoint, max_overhang, min_clearance,
-        min_wall_thickness, no_floating_shells, no_hanging_islands, rand, random_part,
-        single_shell,
+        check, cuboid, cuboid_void, cylinder_tapered, expected_shells, extrude_void, fdm,
+        keepout_box, keepout_disjoint, max_overhang, min_clearance, min_wall_thickness,
+        no_floating_shells, no_hanging_islands, no_hanging_tips, no_sealed_voids, rand,
+        random_part, single_shell, stadium_section, watertight, within_footprint,
     };
 
     /// Golden fixture 1: detached floating shell fails `no_floating_shells`.
@@ -350,6 +352,139 @@ mod tests {
             (pd.distance_mm - 5.0).abs() < 1e-2,
             "expected 5.0 mm gap between x=20 and x=25, got {}",
             pd.distance_mm
+        );
+    }
+
+    #[test]
+    fn sealed_internal_void_fails_no_sealed_voids() {
+        let out = BuildOutput::eval(vec![], || {
+            let block = cuboid(20.mm(), 20.mm(), 20.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("hollow_block");
+            let pocket = cuboid_void(6.mm(), 6.mm(), 6.mm())
+                .translate(0.mm(), 0.mm(), 10.mm())
+                .named("trapped_air");
+            let body = block.subtract(pocket);
+            check!(body, [no_sealed_voids(0.5.mm3())]);
+            BuildOutput::from_plate(Plate::new().place(body, OnBed))
+        });
+        let rep = verify_build(&out, &fdm::default_04mm());
+        assert!(!rep.passed, "expected sealed 216 mm³ void to fail");
+        assert!(
+            rep.outcomes
+                .iter()
+                .any(|o| o.check_name == "no_sealed_voids" && o.is_fail())
+        );
+    }
+
+    #[test]
+    fn downward_stalactite_cone_fails_no_hanging_tips() {
+        let out = BuildOutput::eval(vec![], || {
+            let pillar = cuboid(10.mm(), 10.mm(), 20.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("pillar");
+            let arm = cuboid(20.mm(), 8.mm(), 4.mm())
+                .translate(10.mm(), 0.mm(), 18.mm())
+                .named("arm");
+            // Downward-pointing cone tip hanging in mid-air at z=10mm.
+            let stalactite = cylinder_tapered(0.0.mm(), 3.mm(), 6.mm(), 8)
+                .translate(15.mm(), 0.mm(), 13.mm())
+                .named("stalactite");
+            let body = pillar.union(arm).union(stalactite);
+            check!(body, [no_hanging_tips()]);
+            BuildOutput::from_plate(Plate::new().place(body, OnBed))
+        });
+        let rep = verify_build(&out, &fdm::default_04mm());
+        assert!(
+            !rep.passed,
+            "expected downward cone tip to fail no_hanging_tips"
+        );
+        assert!(
+            rep.outcomes
+                .iter()
+                .any(|o| o.check_name == "no_hanging_tips" && o.is_fail())
+        );
+    }
+
+    #[test]
+    fn footprint_escape_fails_within_footprint() {
+        let footprint = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]];
+        let out = BuildOutput::eval(vec![], || {
+            // Sits at x in [5, 25] -> only 5 mm from left edge, violating 12.7 mm rule.
+            let wall = cuboid(20.mm(), 20.mm(), 20.mm())
+                .translate(15.mm(), 30.mm(), 10.mm())
+                .named("ruin_wall");
+            let asm = Assembly::new().add_solid(wall, RigidTransform::IDENTITY);
+            let plate = Plate::new().place(wall, OnBed);
+            check!(wall, [within_footprint(footprint.clone(), 12.7.mm())]);
+            BuildOutput::new(asm, plate)
+        });
+        let rep = verify_build(&out, &fdm::default_04mm());
+        assert!(
+            !rep.passed,
+            "expected 5 mm edge clearance to fail 12.7 mm footprint rule"
+        );
+        let fp = rep
+            .outcomes
+            .iter()
+            .find(|o| o.check_name == "within_footprint")
+            .unwrap();
+        assert!(fp.is_fail());
+        assert!((fp.margin - (5.0 - 12.7)).abs() < 0.05);
+    }
+
+    #[test]
+    fn two_part_plate_passes_expected_shells_and_watertight() {
+        let out = BuildOutput::eval(vec![], || {
+            let a = cuboid(16.mm(), 16.mm(), 8.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("piece_a");
+            let b = cuboid(16.mm(), 16.mm(), 8.mm())
+                .translate(30.mm(), 0.mm(), 0.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("piece_b");
+            check!(a, [watertight(), expected_shells(2), no_floating_shells()]);
+            let plate = Plate::new()
+                .place(a, Placement::Exact(RigidTransform::IDENTITY))
+                .place(b, Placement::Exact(RigidTransform::IDENTITY));
+            BuildOutput::new(Assembly::new(), plate)
+        });
+        let rep = verify_build(&out, &fdm::default_04mm());
+        assert!(
+            rep.passed,
+            "expected 2-part watertight plate to pass: {:?}",
+            rep.outcomes
+        );
+    }
+
+    #[test]
+    fn pill_cutout_within_max_bridge_passes_while_wide_slot_fails() {
+        let make_wall_with_slot = |slot_w: f64| {
+            BuildOutput::eval(vec![], || {
+                let wall = cuboid(40.mm(), 3.mm(), 14.mm())
+                    .align(Align::Bottom, Bed::z0())
+                    .named("side_wall");
+                let slot = extrude_void(&stadium_section(slot_w.mm(), 4.mm(), 6), 8.mm())
+                    .translate(0.mm(), 0.mm(), (-4.0).mm())
+                    .rotate(90.deg(), 0.deg(), 0.deg())
+                    .translate(0.mm(), 0.mm(), 7.mm())
+                    .named("pill_slot");
+                let body = wall.subtract(slot);
+                check!(body, [max_overhang(45.deg())]);
+                BuildOutput::from_plate(Plate::new().place(body, OnBed))
+            })
+        };
+        let p = fdm::default_04mm(); // max_bridge = 15 mm
+        let ok = verify_build(&make_wall_with_slot(13.2), &p);
+        assert!(
+            ok.passed,
+            "13.2 mm pill slot should pass 15 mm bridge limit: {:?}",
+            ok.outcomes
+        );
+        let too_wide = verify_build(&make_wall_with_slot(22.0), &p);
+        assert!(
+            !too_wide.passed,
+            "22 mm pill slot should fail 15 mm bridge limit"
         );
     }
 }
