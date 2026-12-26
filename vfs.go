@@ -2225,7 +2225,7 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 	// concurrent shrink/eviction while FetchPage was in flight).
 	f.mu.Lock()
 	if cur, ok := f.index[pgno]; ok && cur == elem {
-		f.cache.Add(pgno, data)
+		f.cache.Add(pgno, compactPageData(data))
 	}
 	f.mu.Unlock()
 
@@ -2327,8 +2327,20 @@ func (f *VFSFile) readPageForWrite(pgno uint32, buf []byte) error {
 	}
 
 	copy(buf, data)
-	f.cache.Add(pgno, data)
+	f.cache.Add(pgno, compactPageData(data))
 	return nil
+}
+
+// compactPageData returns data unchanged when cap(data) == len(data), or a
+// freshly allocated exact-capacity copy so oversized backing arrays (e.g.,
+// 64 KiB buffers from ltx.DecodePageData) are not pinned in the LRU cache.
+func compactPageData(data []byte) []byte {
+	if cap(data) == len(data) {
+		return data
+	}
+	out := make([]byte, len(data))
+	copy(out, data)
+	return out
 }
 
 func (f *VFSFile) Truncate(size int64) error {
