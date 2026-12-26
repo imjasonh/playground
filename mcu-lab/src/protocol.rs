@@ -1284,7 +1284,7 @@ mod tests {
     fn pc_histogram_filters_invalid_addrs_and_sorts_hotspots() {
         assert!(is_esp_code_addr(0x4200_1a40)); // ESP32-C3 Flash XIP IROM
         assert!(is_esp_code_addr(0x4038_0100)); // ESP32-C3 IRAM
-        assert!(is_esp_code_addr(0x400D_1a40)); // ESP32 Xtensa Flash IROM
+        assert!(is_esp_code_addr(0x400D_1A40)); // ESP32 Xtensa Flash IROM
         assert!(is_esp_code_addr(0x4008_1000)); // ESP32 Xtensa IRAM
         assert!(is_esp_code_addr(0x4000_0400)); // ROM
         assert!(!is_esp_code_addr(0x0000_0000));
@@ -1293,9 +1293,9 @@ mod tests {
         let mut hist = PcHistogram::new();
         hist.record(0x3FC8_1000); // ignored
         hist.record(0x4200_3c18);
-        hist.record(0x400D_1a40);
-        hist.record(0x400D_1a40);
-        hist.record(0x400D_1a40);
+        hist.record(0x400D_1A40);
+        hist.record(0x400D_1A40);
+        hist.record(0x400D_1A40);
         hist.record(0x4200_3c18);
 
         let top = hist.top_samples(2);
@@ -1303,7 +1303,7 @@ mod tests {
             top,
             vec![
                 PcSample {
-                    pc: 0x400D_1a40,
+                    pc: 0x400D_1A40,
                     hits: 3,
                 },
                 PcSample {
