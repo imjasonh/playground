@@ -2,6 +2,6 @@
 # builds and CI agree). Not a Cloudflare Worker; wasm32-wasip1 runs
 # tests/uatu.rs under uatu.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]
 targets = ["wasm32-wasip1"]
