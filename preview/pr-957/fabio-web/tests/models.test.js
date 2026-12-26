@@ -3,8 +3,8 @@ import test from "node:test";
 import { parseCodeOverrides } from "../src/dsl.js";
 import { MODEL_LIST, MODELS } from "../src/models.js";
 
-test("all 9 procedural models produce valid bounded output across seeds 0..20", () => {
-  assert.equal(MODEL_LIST.length, 9);
+test("all 11 procedural models produce valid bounded output across seeds 0..20", () => {
+  assert.equal(MODEL_LIST.length, 11);
   for (const model of MODEL_LIST) {
     assert.ok(model.code.includes("random_part"), `${model.id} should include random_part`);
     for (let seed = 0; seed < 20; seed++) {
@@ -51,4 +51,15 @@ test("live code overrides change sampled parameters and bounds immediately", () 
     MODELS.cable_clip.validate(cpEdit).bounds[0] >
       MODELS.cable_clip.validate(MODELS.cable_clip.sample(0)).bounds[0]
   );
+
+  const caseOv = parseCodeOverrides(`
+    let phone_model = 3;
+    let pattern = 1;
+    let magsafe = true;
+  `);
+  const icEdit = MODELS.iphone_case.sample(0, caseOv);
+  assert.equal(icEdit.phoneModel, 3);
+  assert.equal(icEdit.pattern, 1);
+  assert.equal(icEdit.magsafe, true);
+  assert.ok(MODELS.iphone_case.validate(icEdit).bounds[1] > 160);
 });

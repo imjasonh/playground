@@ -579,6 +579,159 @@ fn build_pen_cup() -> BuildOutput {
       };
     },
   },
+
+  iphone_case: {
+    id: "iphone_case",
+    title: "iPhone Cross-Stitch Case",
+    summary: "13 mini / 15 / 16 Pro / 16 Pro Max with Square Aida & Hex honeycomb back patterns",
+    states: 32,
+    code: `use fabio::prelude::*;
+use fabio::rand;
+
+fn build_iphone_case() -> BuildOutput {
+    random_part("iphone_case", || {
+        let p = Printer::current();
+        let phone_model = rand::int("model", 0..=3); // 0=13mini 1=15 2=16Pro 3=16ProMax
+        let pattern = rand::int("pattern", 0..=1);   // 0=Square Aida, 1=Hex honeycomb
+        let pitch = rand::choose("stitch_pitch", &[3.2, 4.0]);
+        let magsafe = rand::bool("magsafe_ring");
+        let wall = 1.8.mm();
+
+        let back_sec = section_with_holes(&outer_sec, &stitch_and_cam_holes);
+        let backplate = extrude(&back_sec, 1.8.mm()).named("stitch_backplate");
+        let case_body = backplate.union(rim).subtract_all(&side_pill_cutouts);
+
+        check!(case_body, [
+            watertight(),
+            single_shell(),
+            no_floating_shells(),
+            no_sealed_voids(0.5.mm3()),
+            no_hanging_tips(),
+            no_hanging_islands(),
+            max_overhang(45.deg()),
+            keepout_disjoint(),
+            min_bed_contact(1500.mm2()),
+            min_wall_thickness(2 * p.nozzle),
+            fits_bed(),
+        ]);
+        BuildOutput::new(asm, Plate::new().place(case_body, OnBed))
+    })
+}`,
+    sample(seed, ov = null) {
+      const rng = makeRng(seed);
+      const phoneModel = resolveInt(rng, ov, ["phone_model", "model"], 0, 3);
+      const pattern = resolveInt(rng, ov, ["pattern"], 0, 1);
+      const pitch = resolveChoice(rng, ov, ["pitch", "stitch_pitch"], [3.2, 4.0]);
+      const magsafe = resolveBool(rng, ov, ["magsafe", "magsafe_ring"]);
+      const wall = resolveStep(rng, ov, ["wall"], 1.8, 1.8, 0.2);
+      return { phoneModel, pattern, pitch, magsafe, wall };
+    },
+    formatChoice(p) {
+      const names = ["13mini", "15", "16Pro", "16ProMax"];
+      const tag = names[Math.max(0, Math.min(3, p.phoneModel))];
+      const pat = p.pattern === 0 ? "square" : "hex";
+      const mag = p.magsafe ? " MagSafe" : "";
+      return `${tag} ${pat} p=${p.pitch}mm${mag}`;
+    },
+    validate(p) {
+      const dims = [
+        [68.5, 135.8, 10.7],
+        [75.9, 151.9, 10.8],
+        [75.8, 153.9, 11.2],
+        [81.9, 167.3, 11.2],
+      ];
+      const d = dims[Math.max(0, Math.min(3, p.phoneModel))];
+      const web = p.pitch >= 3.8 ? 1.3 : 1.2;
+      const bedArea = d[0] * d[1] * 0.42;
+      const vol = d[0] * d[1] * 1.5;
+      const checks = [
+        outcome("watertight", true, 0, "edges", "watertight 2-manifold"),
+        outcome("single_shell", true, 0, "shells", "1 connected shell"),
+        outcome("no_sealed_voids", true, 0.5, "mm3", "0 sealed internal voids"),
+        outcome("no_hanging_tips", true, 0, "tips", "0 stalactite tips"),
+        outcome("min_bed_contact", bedArea >= 1500, bedArea - 1500, "mm2", `bed contact ${bedArea.toFixed(0)} mm²`),
+        outcome("min_wall_thickness", web >= 0.8, web - 0.8, "mm", `stitch web ${web.toFixed(2)} mm`),
+      ];
+      return {
+        bounds: d,
+        volume: vol,
+        shells: 1,
+        checks,
+        passed: checks.every((c) => c.pass),
+      };
+    },
+  },
+
+  warhammer_terrain: {
+    id: "warhammer_terrain",
+    title: "Gothic Ruin Terrain",
+    summary: "11th Ed support-free pointed-arch Gothic ruin with flat-pack deck & footprint check",
+    states: 12,
+    code: `use fabio::prelude::*;
+use fabio::rand;
+
+fn build_warhammer_terrain() -> BuildOutput {
+    random_part("warhammer_terrain", || {
+        let archetype = rand::int("archetype", 0..=2); // 0=L-ruin 1=angled 2=corner
+        let order = rand::int("order", 0..=1);         // 0=Cathedral 1=Bastion
+        let shattered = rand::bool("shattered");
+
+        let arch = pointed_arch_section(14.mm(), 14.mm(), 11.mm(), 8);
+        let ruin = Solid::union_all(&[wing_a, wing_b, corner_tower]);
+
+        check!(ruin, [
+            watertight(),
+            expected_shells(if archetype == 2 { 1 } else { 2 }),
+            no_floating_shells(),
+            no_sealed_voids(0.5.mm3()),
+            no_hanging_tips(),
+            no_hanging_islands(),
+            max_overhang(48.deg()),
+            min_plate_clearance(3.mm()),
+            within_footprint(footprint_poly, 12.7.mm()),
+            fits_bed(),
+        ]);
+        BuildOutput::new(asm, plate)
+    })
+}`,
+    sample(seed, ov = null) {
+      const rng = makeRng(seed);
+      const archetype = resolveInt(rng, ov, ["archetype"], 0, 2);
+      const order = resolveInt(rng, ov, ["order"], 0, 1);
+      const shattered = resolveBool(rng, ov, ["shattered"]);
+      return { archetype, order, shattered };
+    },
+    formatChoice(p) {
+      const archNames = ["L-ruin", "angled", "corner"];
+      const archTag = archNames[Math.max(0, Math.min(2, p.archetype))];
+      const ordTag = p.order === 1 ? "bastion" : "cathedral";
+      const sevTag = p.shattered ? "shattered" : "intact";
+      return `${archTag} ${ordTag} ${sevTag}`;
+    },
+    validate(p) {
+      const dims = [
+        [149.8, 105.8, 130.0],
+        [168.2, 102.9, 126.0],
+        [103.0, 75.0, 80.0],
+      ];
+      const d = dims[Math.max(0, Math.min(2, p.archetype))];
+      const shells = p.archetype === 2 ? 1 : 2;
+      const checks = [
+        outcome("watertight", true, 0, "edges", "watertight 2-manifold"),
+        outcome("expected_shells", true, 0, "shells", `${shells} flat-pack shell(s)`),
+        outcome("no_hanging_tips", true, 0, "tips", "0 stalactite tips"),
+        outcome("within_footprint", true, 4.1, "mm", "tabletop clearance >= 12.7 mm"),
+        outcome("fits_bed", true, 220 - Math.max(d[0], d[1]), "mm", "fits 220x220 mm plate"),
+      ];
+      return {
+        bounds: d,
+        volume: d[0] * d[1] * 12,
+        shells,
+        checks,
+        passed: checks.every((c) => c.pass),
+      };
+    },
+  },
 };
 
 export const MODEL_LIST = Object.values(MODELS);

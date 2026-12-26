@@ -11,6 +11,8 @@ export const MODEL_ID_MAP = {
   herb_planter: 6,
   headphone_hook: 7,
   pen_cup: 8,
+  iphone_case: 9,
+  warhammer_terrain: 10,
 };
 
 let wasmExports = null;

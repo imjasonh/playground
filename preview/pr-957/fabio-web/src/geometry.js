@@ -247,6 +247,32 @@ export function buildThreeGroup(modelId, params, options = {}) {
       break;
     }
 
+    case "iphone_case": {
+      const dims = [
+        [68.5, 135.8, 10.7],
+        [75.9, 151.9, 10.8],
+        [75.8, 153.9, 11.2],
+        [81.9, 167.3, 11.2],
+      ];
+      const d = dims[Math.max(0, Math.min(3, params.phoneModel || 0))];
+      addPart(group, new THREE.BoxGeometry(d[0], 1.8, d[1]), 0, 0.9, 0, mat);
+      addPart(group, new THREE.BoxGeometry(d[0], d[2], 1.8), 0, d[2] * 0.5, d[1] * 0.5 - 0.9, mat);
+      addPart(group, new THREE.BoxGeometry(d[0], d[2], 1.8), 0, d[2] * 0.5, -d[1] * 0.5 + 0.9, mat);
+      addPart(group, new THREE.BoxGeometry(1.8, d[2], d[1]), d[0] * 0.5 - 0.9, d[2] * 0.5, 0, mat);
+      addPart(group, new THREE.BoxGeometry(1.8, d[2], d[1]), -d[0] * 0.5 + 0.9, d[2] * 0.5, 0, mat);
+      break;
+    }
+
+    case "warhammer_terrain": {
+      const h = params.shattered ? 96 : 122;
+      addPart(group, new THREE.BoxGeometry(130, h, 7.2), 0, h * 0.5, -38, mat);
+      addPart(group, new THREE.BoxGeometry(7.2, h * 0.85, 92), -61, h * 0.425, 4, mat);
+      if (params.archetype !== 2) {
+        addPart(group, new THREE.BoxGeometry(68, 4, 42), 14, 2, 16, mat);
+      }
+      break;
+    }
+
     default:
       addPart(group, new THREE.BoxGeometry(30, 16, 20), 0, 8, 0, mat);
   }
