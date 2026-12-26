@@ -45,9 +45,11 @@ export async function initFabioWasmFromBytes(bytes) {
 
 /**
  * Evaluates a model in `fabio-core` (`manifold-rust`) inside WebAssembly.
+ * Optional `paramsOverride` object is serialized as UTF-8 JSON into linear
+ * memory so live sidebar edits still run exact `manifold-rust` booleans.
  * Returns `{ verts: Float32Array, indices: Uint32Array, meta: Object }`.
  */
-export function buildWasmModel(modelKey, seed, exportsOverride = null) {
+export function buildWasmModel(modelKey, seed, paramsOverride = null, exportsOverride = null) {
   const ex = exportsOverride || wasmExports;
   if (!ex) {
     return null;
@@ -57,7 +59,18 @@ export function buildWasmModel(modelKey, seed, exportsOverride = null) {
     return null;
   }
 
-  ex.fabio_build_model(id >>> 0, seed >>> 0);
+  if (
+    paramsOverride &&
+    typeof ex.fabio_input_alloc === "function" &&
+    typeof ex.fabio_build_model_with_params === "function"
+  ) {
+    const encoded = new TextEncoder().encode(JSON.stringify(paramsOverride));
+    const ptr = ex.fabio_input_alloc(encoded.length);
+    new Uint8Array(ex.memory.buffer, ptr, encoded.length).set(encoded);
+    ex.fabio_build_model_with_params(id >>> 0, seed >>> 0, encoded.length);
+  } else {
+    ex.fabio_build_model(id >>> 0, seed >>> 0);
+  }
   const mem = ex.memory.buffer;
 
   const vertsPtr = ex.fabio_verts_ptr();

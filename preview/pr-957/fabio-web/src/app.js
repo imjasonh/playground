@@ -62,10 +62,9 @@ const state = {
 };
 
 function evaluateVariant(model, seed, options = {}) {
-  // When the user edits code in the sidebar, evaluate live overrides immediately
-  // so every change updates geometry, bounds, volume, and checks right away.
-  if (!state.codeDirty && state.wasmReady) {
-    const out = buildWasmModel(model.id, seed);
+  const params = model.sample(seed, state.codeDirty ? state.overrides : null);
+  if (state.wasmReady) {
+    const out = buildWasmModel(model.id, seed, state.codeDirty ? params : null);
     if (out) {
       const m = out.meta;
       const report = {
@@ -83,12 +82,11 @@ function evaluateVariant(model, seed, options = {}) {
         group,
         report,
         choiceLabel: m.choice_label,
-        params: model.sample(seed),
-        engineLabel: "WASM · manifold-rust",
+        params,
+        engineLabel: state.codeDirty ? "WASM · LIVE EDIT" : "WASM · manifold-rust",
       };
     }
   }
-  const params = model.sample(seed, state.codeDirty ? state.overrides : null);
   const report = model.validate(params);
   const group = buildThreeGroup(model.id, params, {
     ...options,
@@ -363,10 +361,13 @@ function applyAutocomplete(sym, start, pos) {
   refreshView();
 }
 
-function updateStatusBadge() {
-  const model = MODELS[state.modelId];
-  const params = model.sample(state.seed, state.codeDirty ? state.overrides : null);
-  const report = model.validate(params);
+function updateStatusBadge(reportOverride = null) {
+  let report = reportOverride;
+  if (!report) {
+    const model = MODELS[state.modelId];
+    const params = model.sample(state.seed, state.codeDirty ? state.overrides : null);
+    report = model.validate(params);
+  }
   const hasCodeErrors = state.diagnostics.some((d) => d.severity === "error");
   const ok = report.passed && !hasCodeErrors;
   let label = "CHECK FAIL";
@@ -380,8 +381,20 @@ function updateStatusBadge() {
 }
 
 // --- Render 3D scene or contact sheet ---
+function disposeGroup(g) {
+  g.traverse((obj) => {
+    if (obj.geometry && typeof obj.geometry.dispose === "function") {
+      obj.geometry.dispose();
+    }
+  });
+}
+
 function clearGroup(g) {
-  while (g.children.length) g.remove(g.children[0]);
+  while (g.children.length) {
+    const child = g.children[0];
+    disposeGroup(child);
+    g.remove(child);
+  }
 }
 
 function renderSingle() {
@@ -417,16 +430,20 @@ function renderSideBySideGrid() {
   el.contactSheet.style.display = "none";
   el.btnDownloadSheet.style.display = "none";
   el.btnDownloadStl.style.display = "inline-block";
-  el.hudMode.textContent = `${state.wasmReady ? "WASM · " : ""}Parallel ${n}-up 3D · One camera rotates/zooms all`;
 
   // Compute uniform spacing from largest variant.
   let cell = 75;
   const entries = [];
+  let activeEntry = null;
   for (let i = 0; i < n; i++) {
     const s = state.batchStart + i;
     const v = evaluateVariant(model, s, { selected: s === state.seed });
     cell = Math.max(cell, Math.max(v.report.bounds[0], v.report.bounds[1], v.report.bounds[2]) * 1.35);
-    entries.push({ seed: s, ...v });
+    const entry = { seed: s, ...v };
+    entries.push(entry);
+    if (s === state.seed) {
+      activeEntry = entry;
+    }
   }
 
   for (let i = 0; i < entries.length; i++) {
@@ -447,9 +464,21 @@ function renderSideBySideGrid() {
     }
   }
 
-  const active = evaluateVariant(model, state.seed);
+  const active = activeEntry || evaluateVariant(model, state.seed);
+  el.hudMode.textContent = `${active.engineLabel} · Parallel ${n}-up 3D · One camera rotates/zooms all`;
   updateHudAndChecks(active.choiceLabel, active.report);
   frameContent();
+}
+
+let sharedOffRenderer = null;
+
+function getOffscreenRenderer(size) {
+  if (!sharedOffRenderer) {
+    sharedOffRenderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    sharedOffRenderer.setClearColor(0x161d28, 1);
+  }
+  sharedOffRenderer.setSize(size, size, false);
+  return sharedOffRenderer;
 }
 
 function renderContactSheet() {
@@ -466,16 +495,24 @@ function renderContactSheet() {
   ctx.fillStyle = "#0e131b";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  // Use a dedicated offscreen WebGL snapshot renderer for crisp isometric tiles.
+  // Reuse a single offscreen WebGL renderer across Contact Sheet redraws so
+  // live editing never exhausts browser WebGL contexts.
   const snapSize = tileSize - 16;
-  const offRenderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-  offRenderer.setSize(snapSize, snapSize, false);
-  offRenderer.setClearColor(0x161d28, 1);
-
+  const offRenderer = getOffscreenRenderer(snapSize);
   const offCam = new THREE.PerspectiveCamera(34, 1, 0.5, 2000);
+  let activeReport = null;
+  let activeLabel = "";
+  let engineLabel = state.wasmReady ? "WASM" : "JS";
+
   for (let i = 0; i < n; i++) {
     const s = state.batchStart + i;
-    const { group: mesh, report: r, choiceLabel } = evaluateVariant(model, s, { selected: s === state.seed });
+    const v = evaluateVariant(model, s, { selected: s === state.seed });
+    const { group: mesh, report: r, choiceLabel } = v;
+    engineLabel = v.engineLabel;
+    if (s === state.seed) {
+      activeReport = r;
+      activeLabel = choiceLabel;
+    }
 
     const offScene = new THREE.Scene();
     offScene.add(new THREE.HemisphereLight(0xf2f6ff, 0x243040, 1.1));
@@ -493,6 +530,7 @@ function renderContactSheet() {
     offCam.position.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.82);
     offCam.lookAt(center);
     offRenderer.render(offScene, offCam);
+    disposeGroup(mesh);
 
     const ox = (i % cols) * tileSize;
     const oy = Math.floor(i / cols) * tileSize;
@@ -509,15 +547,19 @@ function renderContactSheet() {
     ctx.fillStyle = "#c8d4e3";
     ctx.fillText(choiceLabel, ox + 16, oy + tileSize - 16);
   }
-  offRenderer.dispose();
 
   el.glHost.style.display = "none";
   el.contactSheet.style.display = "block";
   el.btnDownloadSheet.style.display = "inline-block";
   el.btnDownloadStl.style.display = "none";
-  el.hudMode.textContent = `${state.wasmReady ? "WASM · " : ""}Contact Sheet (${n} variants)`;
-  const active = evaluateVariant(model, state.seed);
-  updateHudAndChecks(active.choiceLabel, active.report);
+  el.hudMode.textContent = `${engineLabel} · Contact Sheet (${n} variants)`;
+  if (activeReport) {
+    updateHudAndChecks(activeLabel, activeReport);
+  } else {
+    const active = evaluateVariant(model, state.seed);
+    disposeGroup(active.group);
+    updateHudAndChecks(active.choiceLabel, active.report);
+  }
 }
 
 function updateHudAndChecks(choiceLabel, report) {
@@ -535,7 +577,7 @@ function updateHudAndChecks(choiceLabel, report) {
     return chip;
   });
   el.checksBar.replaceChildren(...chips);
-  updateStatusBadge();
+  updateStatusBadge(report);
 }
 
 function refreshView() {
@@ -617,10 +659,12 @@ el.btnDownloadStl.addEventListener("click", () => {
   }
   const stl = groupToStl(state.currentGroup);
   const blob = new Blob([stl], { type: "model/stl" });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
+  a.href = url;
   a.download = `${state.modelId}_seed${state.seed}.stl`;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 el.btnDownloadSheet.addEventListener("click", () => {
   const a = document.createElement("a");
