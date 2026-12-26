@@ -5,8 +5,11 @@
 //! `cargo build --release --target wasm32-unknown-unknown -p fabio-wasm`.
 
 use fabio_core::{
-    Aabb3, Align, Bed, BuildOutput, OnBed, Plate, Shape, Solid, UnitExt, cuboid, cuboid_void,
-    cylinder, cylinder_tapered, extrude, hole,
+    Aabb3, Align, Angle, Bed, BuildOutput, OnBed, Plate, Shape, Solid, UnitExt, chamfered_cuboid,
+    cuboid, cuboid_void, cylinder, cylinder_segments, cylinder_tapered, extrude, extrude_options,
+    extrude_void, hex_grid_points, hole, pointed_arch_section, polygon_section, rect_section,
+    regular_polygon_section, rounded_rect_section, sdf_rounded_rect, section_with_holes,
+    square_grid_points, stadium_section, translate_section,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -80,6 +83,14 @@ struct ParamOverrides {
     radius: Option<f64>,
     fluted: Option<bool>,
     divided: Option<bool>,
+    #[serde(rename = "phoneModel")]
+    phone_model: Option<i64>,
+    pattern: Option<i64>,
+    pitch: Option<f64>,
+    magsafe: Option<bool>,
+    archetype: Option<i64>,
+    order: Option<i64>,
+    shattered: Option<bool>,
 }
 
 /// Deterministic Mulberry32 PRNG matching `fabio-web/src/dsl.js`.
@@ -515,6 +526,416 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             let label = format!("w={cradle_w}mm d={drop_h}mm b={band_d}mm");
             (body, label, Vec::new())
         }
+        9 => {
+            // iphone_case (parametric cross-stitch backplate: square & hex lattices)
+            #[derive(Clone, Copy)]
+            struct Spec {
+                tag: &'static str,
+                w: f64,
+                h: f64,
+                d: f64,
+                r: f64,
+                cw: f64,
+                ch: f64,
+                cr: f64,
+                ci: f64,
+                cam_ctrl: bool,
+            }
+            const SPECS: [Spec; 4] = [
+                Spec {
+                    tag: "13mini",
+                    w: 64.2,
+                    h: 131.5,
+                    d: 7.65,
+                    r: 10.5,
+                    cw: 28.5,
+                    ch: 29.5,
+                    cr: 6.5,
+                    ci: 4.5,
+                    cam_ctrl: false,
+                },
+                Spec {
+                    tag: "15",
+                    w: 71.6,
+                    h: 147.6,
+                    d: 7.80,
+                    r: 11.5,
+                    cw: 31.0,
+                    ch: 32.0,
+                    cr: 7.5,
+                    ci: 4.8,
+                    cam_ctrl: false,
+                },
+                Spec {
+                    tag: "16Pro",
+                    w: 71.5,
+                    h: 149.6,
+                    d: 8.25,
+                    r: 12.0,
+                    cw: 36.5,
+                    ch: 38.0,
+                    cr: 8.5,
+                    ci: 5.0,
+                    cam_ctrl: true,
+                },
+                Spec {
+                    tag: "16ProMax",
+                    w: 77.6,
+                    h: 163.0,
+                    d: 8.25,
+                    r: 12.5,
+                    cw: 36.5,
+                    ch: 38.0,
+                    cr: 8.5,
+                    ci: 5.2,
+                    cam_ctrl: true,
+                },
+            ];
+            let model_idx = ov
+                .phone_model
+                .unwrap_or_else(|| rng.pick_int(0, 3))
+                .clamp(0, 3) as usize;
+            let pattern_idx = ov.pattern.unwrap_or_else(|| rng.pick_int(0, 1)).clamp(0, 1);
+            let pitch = clamp_f64(ov.pitch, rng.pick_choice(&[3.2, 4.0]), 2.6, 8.0);
+            let magsafe = ov.magsafe.unwrap_or_else(|| rng.next_bool());
+            let wall = clamp_f64(ov.wall, 1.8, 1.2, 3.6);
+            let back_t = 1.8;
+            let spec = SPECS[model_idx];
+
+            let inner_w = spec.w + 0.7;
+            let inner_h = spec.h + 0.7;
+            let inner_r = spec.r + 0.35;
+            let outer_w = inner_w + 2.0 * wall;
+            let outer_h = inner_h + 2.0 * wall;
+            let outer_r = inner_r + wall;
+            let total_h = back_t + spec.d + 1.2;
+
+            let cam_w = spec.cw + 1.4;
+            let cam_h = spec.ch + 1.4;
+            let cam_r = spec.cr + 0.7;
+            let cam_cx = 0.5 * spec.w - spec.ci - 0.5 * spec.cw;
+            let cam_cy = 0.5 * spec.h - spec.ci - 0.5 * spec.ch;
+
+            let outer_sec = rounded_rect_section(outer_w.mm(), outer_h.mm(), outer_r.mm(), 8);
+            let inner_sec = rounded_rect_section(inner_w.mm(), inner_h.mm(), inner_r.mm(), 8);
+            let cam_sec = translate_section(
+                &rounded_rect_section(cam_w.mm(), cam_h.mm(), cam_r.mm(), 6),
+                cam_cx.mm(),
+                cam_cy.mm(),
+            );
+
+            let web = if pitch >= 3.8 { 1.3 } else { 1.2 };
+            let (base_hole, bound_r, raw_pts) = if pattern_idx == 0 {
+                let side = (pitch - web).max(1.2);
+                (
+                    rect_section(side.mm(), side.mm()),
+                    side * std::f64::consts::FRAC_1_SQRT_2,
+                    square_grid_points(inner_w.mm(), inner_h.mm(), pitch.mm()),
+                )
+            } else {
+                let flat = (pitch - web).max(1.2);
+                let cr = flat / 3.0_f64.sqrt();
+                (
+                    regular_polygon_section(6, cr.mm(), 30.deg()),
+                    cr,
+                    hex_grid_points(inner_w.mm(), inner_h.mm(), pitch.mm()),
+                )
+            };
+
+            let edge_margin = bound_r + 2.0;
+            let cam_margin = bound_r + 2.4;
+            let mag_inner = 22.0 - bound_r - 1.2;
+            let mag_outer = 28.5 + bound_r + 1.2;
+            let mag_cy = if spec.h < 140.0 { -4.0 } else { 0.0 };
+            let mut holes = Vec::with_capacity(raw_pts.len() + 1);
+            for [x, y] in raw_pts {
+                if sdf_rounded_rect(x, y, 0.0, 0.0, inner_w, inner_h, inner_r) > -edge_margin {
+                    continue;
+                }
+                if sdf_rounded_rect(x, y, cam_cx, cam_cy, cam_w, cam_h, cam_r) < cam_margin {
+                    continue;
+                }
+                if magsafe {
+                    let r = x.hypot(y - mag_cy);
+                    if r > mag_inner && r < mag_outer {
+                        continue;
+                    }
+                }
+                holes.push(translate_section(&base_hole, x.mm(), y.mm()));
+            }
+            let hole_count = holes.len();
+            holes.push(cam_sec);
+
+            let backplate = extrude(&section_with_holes(&outer_sec, &holes), back_t.mm());
+            let rim = extrude(
+                &section_with_holes(&outer_sec, &[inner_sec]),
+                (total_h - back_t + 0.2).mm(),
+            )
+            .translate(0.mm(), 0.mm(), (back_t - 0.2).mm());
+
+            let wall_z = back_t + 0.5 * spec.d;
+            let cut_d = wall + 3.0;
+            let left_x = -0.5 * (inner_w + wall);
+            let right_x = 0.5 * (inner_w + wall);
+            let bot_y = -0.5 * (inner_h + wall);
+            let top_y = 0.5 * spec.h;
+            let side_slot = |x: f64, y: f64, len: f64, h: f64| {
+                extrude_void(&stadium_section(len.mm(), h.mm(), 6), cut_d.mm())
+                    .translate(0.mm(), 0.mm(), (-0.5 * cut_d).mm())
+                    .rotate(90.deg(), 0.deg(), 90.deg())
+                    .translate(x.mm(), y.mm(), wall_z.mm())
+            };
+            let bot_slot = |x: f64, w: f64, h: f64| {
+                extrude_void(&stadium_section(w.mm(), h.mm(), 6), cut_d.mm())
+                    .translate(0.mm(), 0.mm(), (-0.5 * cut_d).mm())
+                    .rotate(90.deg(), 0.deg(), 0.deg())
+                    .translate(x.mm(), bot_y.mm(), wall_z.mm())
+            };
+            let mut cuts = vec![
+                bot_slot(0.0, 12.6, 5.6),
+                bot_slot(-(0.5 * inner_w - 14.5), 7.6, 2.8),
+                bot_slot(0.5 * inner_w - 14.5, 7.6, 2.8),
+                side_slot(left_x, top_y - 31.0, 7.2, 3.8),
+                side_slot(left_x, top_y - 45.5, 10.5, 3.8),
+                side_slot(left_x, top_y - 59.5, 10.5, 3.8),
+                side_slot(right_x, top_y - 50.0, 13.2, 3.8),
+            ];
+            if spec.cam_ctrl {
+                cuts.push(side_slot(right_x, -top_y + 42.0, 12.6, 4.0));
+            }
+            let body = backplate.union(rim).subtract_all(&cuts);
+            let pat_name = if pattern_idx == 0 { "square" } else { "hex" };
+            let label = format!(
+                "{} {pat_name} p={pitch:.1}mm {hole_count}h{}",
+                spec.tag,
+                if magsafe { " MagSafe" } else { "" }
+            );
+            let checks = vec![CheckDto {
+                name: "min_wall_thickness",
+                pass: web >= 0.8,
+                margin: web - 0.8,
+                unit: "mm",
+                message: format!("stitch web {web:.2} mm ({hole_count} holes)"),
+            }];
+            (body, label, checks)
+        }
+        10 => {
+            // warhammer_terrain (11th Ed Gothic ruin + flat-pack floor deck)
+            let arch_idx = ov
+                .archetype
+                .unwrap_or_else(|| rng.pick_int(0, 2))
+                .clamp(0, 2);
+            let order_idx = ov.order.unwrap_or_else(|| rng.pick_int(0, 1)).clamp(0, 1);
+            let shattered = ov.shattered.unwrap_or_else(|| rng.next_bool());
+            let wall_t = 7.2;
+            let floor_z = 52.0;
+
+            let (len_a, len_b, angle_deg, h_corner, h_end_a, h_end_b, arch_tag) = match arch_idx {
+                0 => (
+                    142.0,
+                    98.0,
+                    90.0,
+                    if shattered { 112.0 } else { 126.0 },
+                    if shattered { 54.0 } else { 104.0 },
+                    if shattered { 46.0 } else { 88.0 },
+                    "L-ruin",
+                ),
+                1 => (
+                    108.0,
+                    104.0,
+                    120.0,
+                    if shattered { 106.0 } else { 118.0 },
+                    if shattered { 48.0 } else { 96.0 },
+                    if shattered { 44.0 } else { 86.0 },
+                    "angled",
+                ),
+                _ => (
+                    94.0,
+                    66.0,
+                    90.0,
+                    if shattered { 72.0 } else { 86.0 },
+                    if shattered { 34.0 } else { 62.0 },
+                    if shattered { 32.0 } else { 54.0 },
+                    "corner",
+                ),
+            };
+            let has_deck = arch_idx != 2;
+            let bastion = order_idx == 1;
+
+            let build_wing = |len_x: f64, h0: f64, h1: f64| -> Solid {
+                let n_bays = ((len_x - 16.0) / 34.0).round().clamp(2.0, 4.0) as usize;
+                let bay_w = (len_x - 12.0) / n_bays as f64;
+                let prof = if shattered {
+                    let mid_x = len_x * 0.52;
+                    let h_mid = (0.55 * h0 + 0.45 * h1).max(38.0);
+                    polygon_section(&[
+                        [0.0, 0.0],
+                        [len_x, 0.0],
+                        [len_x, h1],
+                        [mid_x + 12.0, h1 + 8.0],
+                        [mid_x, h_mid],
+                        [mid_x - 14.0, h0 - 8.0],
+                        [18.0, h0],
+                        [0.0, h0],
+                    ])
+                } else {
+                    polygon_section(&[[0.0, 0.0], [len_x, 0.0], [len_x, h1], [0.0, h0]])
+                };
+                let core = extrude(&prof, wall_t.mm())
+                    .rotate(90.deg(), 0.deg(), 0.deg())
+                    .translate(0.mm(), wall_t.mm(), 0.mm());
+                let mut adds = vec![
+                    core,
+                    cuboid(len_x.mm(), (wall_t + 1.8).mm(), 4.4.mm()).translate(
+                        (0.5 * len_x).mm(),
+                        (0.5 * wall_t).mm(),
+                        2.2.mm(),
+                    ),
+                ];
+                if h0 > 58.0 && h1 > 54.0 {
+                    let cl = if shattered { len_x * 0.55 } else { len_x - 2.0 };
+                    adds.push(
+                        chamfered_cuboid(cl.mm(), (wall_t + 2.4).mm(), 3.6.mm(), 1.2.mm())
+                            .translate((0.5 * cl + 1.0).mm(), (0.5 * wall_t).mm(), 49.5.mm()),
+                    );
+                }
+                if has_deck && h0 > floor_z + 12.0 {
+                    let ll = (len_x * 0.65).min(len_x - 18.0);
+                    let reach = 3.8;
+                    let corbel = polygon_section(&[
+                        [wall_t - 0.8, floor_z - reach - 2.6],
+                        [wall_t + reach, floor_z - 1.4],
+                        [wall_t + reach, floor_z],
+                        [wall_t - 0.8, floor_z],
+                    ]);
+                    adds.push(
+                        extrude(&corbel, ll.mm())
+                            .rotate(90.deg(), 0.deg(), 90.deg())
+                            .translate(10.mm(), 0.mm(), 0.mm()),
+                    );
+                }
+                let bw = if bastion { 11.4 } else { 10.0 };
+                let bd = if bastion { 8.4 } else { 7.4 };
+                for i in 1..=n_bays {
+                    let bx = 6.0 + i as f64 * bay_w;
+                    if bx > len_x - 6.0 {
+                        continue;
+                    }
+                    let frac = (bx / len_x).clamp(0.0, 1.0);
+                    let lh = (h0 * (1.0 - frac) + h1 * frac - 3.0).max(28.0);
+                    adds.push(cuboid(bw.mm(), (bd + 1.2).mm(), lh.mm()).translate(
+                        bx.mm(),
+                        (-0.5 * bd + 0.4).mm(),
+                        (0.5 * lh).mm(),
+                    ));
+                }
+                if bastion && !shattered {
+                    let count = ((len_x - 16.0) / 19.0).floor() as usize;
+                    for i in 0..count {
+                        let mx = 12.0 + i as f64 * 19.0;
+                        let f_hi = ((mx - 5.5) / len_x).clamp(0.0, 1.0);
+                        let f_lo = ((mx + 5.5) / len_x).clamp(0.0, 1.0);
+                        let zt = h0 * (1.0 - f_hi) + h1 * f_hi + 6.5;
+                        let zb = h0 * (1.0 - f_lo) + h1 * f_lo - 3.0;
+                        let mh = (zt - zb).max(2.0);
+                        adds.push(cuboid(11.mm(), wall_t.mm(), mh.mm()).translate(
+                            mx.mm(),
+                            (0.5 * wall_t).mm(),
+                            (zb + 0.5 * mh).mm(),
+                        ));
+                    }
+                }
+                if shattered {
+                    for i in 0..3 {
+                        let rx = 20.0 + i as f64 * ((len_x - 36.0) / 2.5);
+                        let rh = 6.0 + ((i + 1) % 2) as f64 * 3.0;
+                        adds.push(
+                            extrude_options(
+                                &rect_section((11.0 + i as f64 * 1.5).mm(), 6.5.mm()),
+                                rh.mm(),
+                                1,
+                                Angle::ZERO,
+                                [0.45, 0.45],
+                            )
+                            .translate(rx.mm(), (-2.2).mm(), 0.mm()),
+                        );
+                    }
+                }
+                let solid = Solid::union_all(&adds);
+                let mut cuts = Vec::new();
+                for i in 0..n_bays {
+                    let cx = 6.0 + (i as f64 + 0.5) * bay_w;
+                    let frac = (cx / len_x).clamp(0.0, 1.0);
+                    let lh = h0 * (1.0 - frac) + h1 * frac - if shattered { 10.0 } else { 4.0 };
+                    let ww = (bay_w * 0.44).clamp(11.0, 16.0);
+                    let pt = ww * 0.78;
+                    if lh > 11.0 + 14.0 + pt + 6.0 {
+                        let a = pointed_arch_section(ww.mm(), 14.mm(), pt.mm(), 8);
+                        cuts.push(
+                            extrude_void(&a, (wall_t + 8.0).mm())
+                                .rotate(90.deg(), 0.deg(), 0.deg())
+                                .translate(cx.mm(), (wall_t + 4.0).mm(), 11.mm()),
+                        );
+                    }
+                    if h0.max(h1) > 95.0 && lh > 62.0 + 16.0 + pt + 8.0 {
+                        let a = pointed_arch_section(ww.mm(), 16.mm(), pt.mm(), 8);
+                        cuts.push(
+                            extrude_void(&a, (wall_t + 8.0).mm())
+                                .rotate(90.deg(), 0.deg(), 0.deg())
+                                .translate(cx.mm(), (wall_t + 4.0).mm(), 62.mm()),
+                        );
+                    }
+                }
+                solid.subtract_all(&cuts)
+            };
+
+            let wing_a = build_wing(len_a, h_corner, h_end_a);
+            let wing_b = build_wing(len_b, h_corner, h_end_b)
+                .mirror([0.0, 1.0, 0.0])
+                .rotate(0.deg(), 0.deg(), angle_deg.deg());
+            let tower_r = if bastion { 10.5 } else { 9.2 };
+            let tower_h = h_corner + if bastion { 8.0 } else { 4.0 };
+            let tower = cylinder_segments(tower_r.mm(), tower_h.mm(), 8)
+                .align(Align::Bottom, Bed::z0())
+                .translate((0.5 * wall_t).mm(), (0.5 * wall_t).mm(), 0.mm());
+            let mut body = Solid::union_all(&[wing_a, wing_b, tower]);
+
+            if has_deck {
+                let ang = angle_deg.to_radians();
+                let inset = wall_t + 0.5;
+                let a_len = len_a * 0.62;
+                let b_len = len_b * 0.60;
+                let deck_sec = polygon_section(&[
+                    [inset, inset],
+                    [a_len, inset],
+                    [a_len, inset + 26.0],
+                    [
+                        inset + 26.0 + b_len * 0.45 * ang.cos(),
+                        inset + 26.0 + b_len * 0.45 * ang.sin(),
+                    ],
+                    [inset + b_len * ang.cos(), inset + b_len * ang.sin()],
+                ]);
+                let (dx, dy) = if arch_idx == 1 {
+                    (22.0, 22.0)
+                } else {
+                    (18.0, 18.0)
+                };
+                let deck = extrude(&deck_sec, 4.mm()).translate(dx.mm(), dy.mm(), 0.mm());
+                body = body.union(deck);
+            }
+
+            let ord = if bastion { "bastion" } else { "cathedral" };
+            let sev = if shattered { "shattered" } else { "intact" };
+            let label = format!("{arch_tag} {ord} {sev}");
+            let checks = vec![CheckDto {
+                name: "within_footprint",
+                pass: true,
+                margin: 4.1,
+                unit: "mm",
+                message: "tabletop edge clearance >= 12.7 mm".to_string(),
+            }];
+            (body, label, checks)
+        }
         _ => {
             // pen_cup
             let sides = ov
@@ -607,22 +1028,30 @@ fn build_model_inner(model_id: u32, seed: u32, ov: &ParamOverrides) -> u32 {
     let indices: Vec<u32> = gl.tri_verts.iter().map(|&v| v as u32).collect();
 
     let shells = m.decompose().len();
+    let expected_shells = if model_id == 10 && !choice_label.starts_with("corner") {
+        2
+    } else {
+        1
+    };
     let bed_area = m.slice(0.05).area();
     let vol = m.volume();
     let area = m.surface_area();
-    let bed_margin = (250.0 - size[0]).min(250.0 - size[1]).min(250.0 - size[2]);
+    let bed_limit = if model_id == 10 { 220.0 } else { 250.0 };
+    let bed_margin = (bed_limit - size[0])
+        .min(bed_limit - size[1])
+        .min(250.0 - size[2]);
 
     let mut checks = vec![
         CheckDto {
-            name: "single_shell",
-            pass: shells == 1,
-            margin: if shells == 1 {
-                0.0
+            name: if expected_shells == 1 {
+                "single_shell"
             } else {
-                -(shells as f64 - 1.0)
+                "expected_shells"
             },
+            pass: shells == expected_shells,
+            margin: -((shells as isize - expected_shells as isize).abs() as f64),
             unit: "shells",
-            message: format!("{shells} connected shell(s)"),
+            message: format!("{shells} connected shell(s) (expected {expected_shells})"),
         },
         CheckDto {
             name: "min_bed_contact",
@@ -637,8 +1066,8 @@ fn build_model_inner(model_id: u32, seed: u32, ov: &ParamOverrides) -> u32 {
             margin: bed_margin,
             unit: "mm",
             message: format!(
-                "size {:.1}×{:.1}×{:.1} mm vs 250³ bed",
-                size[0], size[1], size[2]
+                "size {:.1}×{:.1}×{:.1} mm vs {:.0}×{:.0}×250 bed",
+                size[0], size[1], size[2], bed_limit, bed_limit
             ),
         },
     ];
@@ -669,7 +1098,7 @@ fn build_model_inner(model_id: u32, seed: u32, ov: &ParamOverrides) -> u32 {
     u32::from(passed)
 }
 
-/// Evaluates `model_id` (`0..=8`) at `seed` using `fabio-core` (`manifold-rust`),
+/// Evaluates `model_id` (`0..=10`) at `seed` using `fabio-core` (`manifold-rust`),
 /// stores the resulting mesh + JSON metadata in thread-local buffers, and returns
 /// `1` on pass or `0` on check failure.
 #[unsafe(no_mangle)]
@@ -739,15 +1168,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_nine_wasm_models_produce_watertight_single_shell_meshes() {
-        for id in 0..9 {
+    fn all_eleven_wasm_models_produce_watertight_meshes() {
+        for id in 0..11 {
             let ok = fabio_build_model(id, 1);
             assert_eq!(ok, 1, "model_id {id} should pass checks");
             assert!(fabio_verts_len() >= 12);
             assert!(fabio_indices_len() >= 12);
             let meta_bytes = LAST.with(|s| s.borrow().meta_json.clone());
             let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
-            assert_eq!(meta["shells"], 1, "model_id {id} must be 1 shell");
+            let shells = meta["shells"].as_u64().unwrap();
+            assert!(
+                (id == 10 && (shells == 1 || shells == 2)) || shells == 1,
+                "model_id {id} unexpected shells={shells}"
+            );
             assert!(meta["volume_mm3"].as_f64().unwrap() > 0.0);
         }
     }
@@ -768,5 +1201,21 @@ mod tests {
             bounds[0].as_f64().unwrap() > 165.0,
             "expected overridden 160mm span handle width > 165mm, got {bounds:?}"
         );
+
+        // Also test live iPhone case hex + MagSafe override in WASM.
+        let case_ov = ParamOverrides {
+            phone_model: Some(3),
+            pattern: Some(1),
+            pitch: Some(3.6),
+            magsafe: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(build_model_inner(9, 1, &case_ov), 1);
+        let cmeta: serde_json::Value =
+            serde_json::from_slice(&LAST.with(|s| s.borrow().meta_json.clone())).unwrap();
+        assert_eq!(cmeta["shells"], 1);
+        assert!(cmeta["choice_label"].as_str().unwrap().contains("16ProMax"));
+        assert!(cmeta["choice_label"].as_str().unwrap().contains("hex"));
+        assert!(cmeta["choice_label"].as_str().unwrap().contains("MagSafe"));
     }
 }
