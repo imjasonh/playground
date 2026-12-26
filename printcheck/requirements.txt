@@ -1,0 +1,4 @@
+numpy
+trimesh
+manifold3d
+shapely>=2.0
