@@ -49,10 +49,8 @@ fn main() {
             petg.stats.support_to_part_ratio * 100.0,
         );
 
-        let mut plate = Plate::new().place(planet, Placement::Exact(RigidTransform::IDENTITY));
-        if let Some(sup) = pla.supports {
-            plate = plate.place(sup, Placement::Exact(RigidTransform::IDENTITY));
-        }
+        let plate = Plate::new().place(planet, Placement::Exact(RigidTransform::IDENTITY));
+        let plate = pla.apply_to_plate(plate, RigidTransform::IDENTITY, true);
         BuildOutput::from_plate(plate)
     });
     render_single(

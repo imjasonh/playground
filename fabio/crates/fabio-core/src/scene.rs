@@ -294,38 +294,234 @@ pub enum Placement {
 #[allow(non_upper_case_globals)]
 pub const OnBed: Placement = Placement::OnBed;
 
-/// Per-region slicer override settings exported as 3MF modifier meshes
-/// (`Metadata/model_settings.config` for Bambu Studio / OrcaSlicer / PrusaSlicer).
+/// Per-part or per-region slicer override settings exported in
+/// `Metadata/model_settings.config` (Bambu Studio / OrcaSlicer / PrusaSlicer).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModifierSettings {
     /// Sparse infill density percentage (`0..=100`), e.g. `Some(100)` for solid bosses.
+    #[serde(default)]
     pub sparse_infill_density_pct: Option<u8>,
-    /// Wall loop count override, e.g. `Some(5)` around screw holes or snap-fit roots.
+    /// Wall loop count override, e.g. `Some(5)` around screw holes or `Some(1)` for native supports.
+    #[serde(default)]
     pub wall_loops: Option<u8>,
     /// Optional infill pattern name (e.g. `"gyroid"`, `"grid"`, `"rectilinear"`).
+    #[serde(default)]
     pub infill_pattern: Option<String>,
-    /// Optional support toggle (`Some(false)` acts as a slicer support blocker).
+    /// Optional support toggle (`Some(false)` acts as a slicer support blocker or disables
+    /// auto-supports on a native support mesh).
+    #[serde(default)]
     pub enable_support: Option<bool>,
+    /// Outer wall speed override in mm/s (`outer_wall_speed`).
+    #[serde(default)]
+    pub outer_wall_speed_mms: Option<u16>,
+    /// Inner wall speed override in mm/s (`inner_wall_speed`).
+    #[serde(default)]
+    pub inner_wall_speed_mms: Option<u16>,
+    /// Bridge print speed override in mm/s (`bridge_speed`).
+    #[serde(default)]
+    pub bridge_speed_mms: Option<u16>,
+    /// Overhang speed for 10%–25% overhang (`overhang_1_4_speed`, mm/s).
+    #[serde(default)]
+    pub overhang_1_4_speed_mms: Option<u16>,
+    /// Overhang speed for 25%–50% overhang (`overhang_2_4_speed`, mm/s).
+    #[serde(default)]
+    pub overhang_2_4_speed_mms: Option<u16>,
+    /// Overhang speed for 50%–75% overhang (`overhang_3_4_speed`, mm/s).
+    #[serde(default)]
+    pub overhang_3_4_speed_mms: Option<u16>,
+    /// Overhang speed for 75%–100% overhang (`overhang_4_4_speed`, mm/s).
+    #[serde(default)]
+    pub overhang_4_4_speed_mms: Option<u16>,
+    /// Slow down when printing curled perimeters (`slow_down_for_curled_perimeters`).
+    #[serde(default)]
+    pub slow_down_for_curled_perimeters: Option<bool>,
 }
 
 impl ModifierSettings {
+    /// Returns `true` if no slicer overrides are set.
+    pub fn is_empty(&self) -> bool {
+        self.sparse_infill_density_pct.is_none()
+            && self.wall_loops.is_none()
+            && self.infill_pattern.is_none()
+            && self.enable_support.is_none()
+            && self.outer_wall_speed_mms.is_none()
+            && self.inner_wall_speed_mms.is_none()
+            && self.bridge_speed_mms.is_none()
+            && self.overhang_1_4_speed_mms.is_none()
+            && self.overhang_2_4_speed_mms.is_none()
+            && self.overhang_3_4_speed_mms.is_none()
+            && self.overhang_4_4_speed_mms.is_none()
+            && self.slow_down_for_curled_perimeters.is_none()
+    }
+
     /// Convenience preset for local 100%-infill, 5-wall structural reinforcement.
     pub fn solid_reinforcement() -> Self {
         Self {
             sparse_infill_density_pct: Some(100),
             wall_loops: Some(5),
-            infill_pattern: None,
-            enable_support: None,
+            ..Self::default()
         }
     }
 
     /// Convenience preset for a slicer support-blocker volume.
     pub fn support_blocker() -> Self {
         Self {
-            sparse_infill_density_pct: None,
-            wall_loops: None,
-            infill_pattern: None,
             enable_support: Some(false),
+            ..Self::default()
+        }
+    }
+
+    /// Per-part settings for a native Fabio support mesh: disables slicer auto-supports
+    /// on the support body itself, uses hollow single-wall trunks for easy breakaway,
+    /// and caps wall speed so slender tips don't wobble.
+    pub fn native_support_body() -> Self {
+        Self {
+            sparse_infill_density_pct: Some(0),
+            wall_loops: Some(1),
+            enable_support: Some(false),
+            outer_wall_speed_mms: Some(45),
+            inner_wall_speed_mms: Some(60),
+            ..Self::default()
+        }
+    }
+
+    /// Modifier-volume preset wrapped around support-tip / overhang contact zones
+    /// to slow down walls, bridges, and overhangs right where the part bridges onto
+    /// native support tips.
+    pub fn support_interface_slowdown() -> Self {
+        Self {
+            outer_wall_speed_mms: Some(25),
+            inner_wall_speed_mms: Some(35),
+            bridge_speed_mms: Some(20),
+            overhang_1_4_speed_mms: Some(40),
+            overhang_2_4_speed_mms: Some(25),
+            overhang_3_4_speed_mms: Some(15),
+            overhang_4_4_speed_mms: Some(10),
+            slow_down_for_curled_perimeters: Some(true),
+            ..Self::default()
+        }
+    }
+}
+
+/// Optional filament cooling, fan, and minimum-layer-time ("drying") overrides
+/// exported as `Metadata/project_settings.config` (Bambu Studio / OrcaSlicer JSON).
+///
+/// Slicers treat `project_settings.config` as a project-level preset override when
+/// opening a `.3mf` as a project. Leave [`Plate::cooling`] as `None` to keep the
+/// user's loaded slicer filament profile untouched.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoolingProfile {
+    /// Enable automatic layer slowdown when a layer finishes faster than `slow_down_layer_time_s`.
+    #[serde(default)]
+    pub slow_down_for_layer_cooling: Option<bool>,
+    /// Minimum layer cooling / solidification time in seconds (`slow_down_layer_time`).
+    #[serde(default)]
+    pub slow_down_layer_time_s: Option<u16>,
+    /// Minimum print speed floor in mm/s when slowing down for cooling (`slow_down_min_speed`).
+    #[serde(default)]
+    pub slow_down_min_speed_mms: Option<u16>,
+    /// Minimum part cooling fan speed in percent (`0..=100`, `fan_min_speed`).
+    #[serde(default)]
+    pub fan_min_speed_pct: Option<u8>,
+    /// Maximum part cooling fan speed in percent (`0..=100`, `fan_max_speed`).
+    #[serde(default)]
+    pub fan_max_speed_pct: Option<u8>,
+    /// Part cooling fan speed boost on overhangs/bridges in percent (`0..=100`, `overhang_fan_speed`).
+    #[serde(default)]
+    pub overhang_fan_speed_pct: Option<u8>,
+    /// Overhang percentage threshold to trigger overhang fan boost (`0..=100`, `overhang_fan_threshold`).
+    #[serde(default)]
+    pub overhang_fan_threshold_pct: Option<u8>,
+    /// Auxiliary part cooling fan speed in percent (`0..=100`, `additional_cooling_fan_speed`).
+    #[serde(default)]
+    pub additional_cooling_fan_speed_pct: Option<u8>,
+    /// Keep part cooling fan off for the first N layers (`close_fan_the_first_x_layers`).
+    #[serde(default)]
+    pub close_fan_the_first_x_layers: Option<u8>,
+    /// Layer index at which the cooling fan reaches full speed (`full_fan_speed_layer`).
+    #[serde(default)]
+    pub full_fan_speed_layer: Option<u8>,
+}
+
+impl CoolingProfile {
+    /// Returns `true` if no cooling overrides are configured.
+    pub fn is_empty(&self) -> bool {
+        self.slow_down_for_layer_cooling.is_none()
+            && self.slow_down_layer_time_s.is_none()
+            && self.slow_down_min_speed_mms.is_none()
+            && self.fan_min_speed_pct.is_none()
+            && self.fan_max_speed_pct.is_none()
+            && self.overhang_fan_speed_pct.is_none()
+            && self.overhang_fan_threshold_pct.is_none()
+            && self.additional_cooling_fan_speed_pct.is_none()
+            && self.close_fan_the_first_x_layers.is_none()
+            && self.full_fan_speed_layer.is_none()
+    }
+
+    /// Standard PLA cooling profile (100% fan, 8s minimum layer time).
+    pub fn pla() -> Self {
+        Self {
+            slow_down_for_layer_cooling: Some(true),
+            slow_down_layer_time_s: Some(8),
+            slow_down_min_speed_mms: Some(20),
+            fan_min_speed_pct: Some(100),
+            fan_max_speed_pct: Some(100),
+            overhang_fan_speed_pct: Some(100),
+            overhang_fan_threshold_pct: Some(25),
+            additional_cooling_fan_speed_pct: None,
+            close_fan_the_first_x_layers: Some(1),
+            full_fan_speed_layer: Some(3),
+        }
+    }
+
+    /// Aggressive PLA cooling for native supports & steep overhangs (12s min layer time,
+    /// 15 mm/s slowdown floor, 100% overhang fan at 10% threshold, 70% aux fan).
+    pub fn pla_overhang_heavy() -> Self {
+        Self {
+            slow_down_for_layer_cooling: Some(true),
+            slow_down_layer_time_s: Some(12),
+            slow_down_min_speed_mms: Some(15),
+            fan_min_speed_pct: Some(100),
+            fan_max_speed_pct: Some(100),
+            overhang_fan_speed_pct: Some(100),
+            overhang_fan_threshold_pct: Some(10),
+            additional_cooling_fan_speed_pct: Some(70),
+            close_fan_the_first_x_layers: Some(1),
+            full_fan_speed_layer: Some(2),
+        }
+    }
+
+    /// PETG cooling profile (moderate baseline fan to preserve layer adhesion, boosted
+    /// to 80% on overhangs, 10s minimum layer time).
+    pub fn petg() -> Self {
+        Self {
+            slow_down_for_layer_cooling: Some(true),
+            slow_down_layer_time_s: Some(10),
+            slow_down_min_speed_mms: Some(15),
+            fan_min_speed_pct: Some(30),
+            fan_max_speed_pct: Some(60),
+            overhang_fan_speed_pct: Some(80),
+            overhang_fan_threshold_pct: Some(25),
+            additional_cooling_fan_speed_pct: Some(0),
+            close_fan_the_first_x_layers: Some(3),
+            full_fan_speed_layer: Some(5),
+        }
+    }
+
+    /// Enclosed ABS/ASA cooling profile (low baseline fan to prevent warping, 50% overhang
+    /// burst, aux fan off, 12s minimum layer time).
+    pub fn abs_enclosed() -> Self {
+        Self {
+            slow_down_for_layer_cooling: Some(true),
+            slow_down_layer_time_s: Some(12),
+            slow_down_min_speed_mms: Some(15),
+            fan_min_speed_pct: Some(10),
+            fan_max_speed_pct: Some(30),
+            overhang_fan_speed_pct: Some(50),
+            overhang_fan_threshold_pct: Some(50),
+            additional_cooling_fan_speed_pct: Some(0),
+            close_fan_the_first_x_layers: Some(3),
+            full_fan_speed_layer: Some(5),
         }
     }
 }
@@ -359,6 +555,7 @@ pub struct PlacedSolid {
     pub call_site: crate::provenance::CallSiteId,
     pub manifold: Arc<Manifold>,
     pub transform: RigidTransform,
+    pub settings: ModifierSettings,
 }
 
 impl std::fmt::Debug for PlacedSolid {
@@ -368,6 +565,7 @@ impl std::fmt::Debug for PlacedSolid {
             .field("node_id", &self.node_id)
             .field("call_site", &self.call_site)
             .field("transform", &self.transform)
+            .field("settings", &self.settings)
             .finish()
     }
 }
@@ -423,6 +621,7 @@ impl Assembly {
             call_site,
             manifold,
             transform,
+            settings: ModifierSettings::default(),
         });
         self
     }
@@ -470,6 +669,9 @@ impl Assembly {
 pub struct Plate {
     pub items: Vec<PlacedSolid>,
     pub modifiers: Vec<PlacedModifier>,
+    /// Optional project-level filament cooling / fan / min-layer-time overrides
+    /// exported to `Metadata/project_settings.config` in 3MF.
+    pub cooling: Option<CoolingProfile>,
 }
 
 impl Plate {
@@ -477,7 +679,18 @@ impl Plate {
         Self::default()
     }
 
-    pub fn place(mut self, solid: Solid, placement: Placement) -> Self {
+    pub fn place(self, solid: Solid, placement: Placement) -> Self {
+        self.place_with_settings(solid, placement, ModifierSettings::default())
+    }
+
+    /// Places a solid on the build plate with per-part slicer overrides exported
+    /// in `Metadata/model_settings.config`.
+    pub fn place_with_settings(
+        mut self,
+        solid: Solid,
+        placement: Placement,
+        settings: ModifierSettings,
+    ) -> Self {
         let (raw, name, call_site) = with_active_ctx(|ctx| {
             let n = ctx.node(solid.0);
             (
@@ -533,7 +746,19 @@ impl Plate {
             call_site,
             manifold: placed,
             transform,
+            settings,
         });
+        self
+    }
+
+    /// Attaches optional project-level filament cooling / fan / min-layer-time
+    /// overrides exported to `Metadata/project_settings.config` in 3MF.
+    pub fn with_cooling(mut self, cooling: CoolingProfile) -> Self {
+        self.cooling = if cooling.is_empty() {
+            None
+        } else {
+            Some(cooling)
+        };
         self
     }
 

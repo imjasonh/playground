@@ -6,8 +6,8 @@
 //! 3. **`parry3d-f64` BVH collision-free routing + greedy tree merging** (Vanek et al. 2014)
 
 use fabio_core::{
-    Angle, Diameter, Length, Printer, Radius, Shape, Solid, UnitExt, cylinder_tapered,
-    with_active_ctx,
+    Angle, CoolingProfile, Diameter, Length, ModifierSettings, Placement, Plate, Printer, Radius,
+    RigidTransform, Shape, Solid, UnitExt, cylinder_segments, cylinder_tapered, with_active_ctx,
 };
 use parry3d_f64::math::Vector;
 use parry3d_f64::query::{Ray, RayCast};
@@ -59,6 +59,23 @@ pub struct SupportConfig {
     pub brim_pad_radius: Radius,
     pub brim_pad_height: Length,
     pub taper_angle: Angle,
+    /// Per-part slicer overrides applied to the native support mesh itself
+    /// (`enable_support=0`, single wall, 0% infill, capped speed).
+    #[serde(default = "ModifierSettings::native_support_body")]
+    pub support_body_settings: ModifierSettings,
+    /// Modifier-volume overrides wrapped around each support tip / overhang contact
+    /// zone to slow down walls, bridges, and overhangs during interface layers.
+    #[serde(default = "ModifierSettings::support_interface_slowdown")]
+    pub interface_modifier_settings: ModifierSettings,
+    /// XY radius of the interface slowdown modifier disc around each touchpoint.
+    pub interface_zone_radius: Radius,
+    /// Vertical thickness of the interface slowdown band spanning the tip and first
+    /// bridging layers above it.
+    pub interface_zone_height: Length,
+    /// Optional project-level filament cooling / fan / min-layer-time preset
+    /// exported to `Metadata/project_settings.config` when enabled on the plate.
+    #[serde(default)]
+    pub cooling_profile: Option<CoolingProfile>,
 }
 
 impl Default for SupportConfig {
@@ -90,6 +107,11 @@ impl SupportConfig {
             brim_pad_radius: 3.5.mm().rad(),
             brim_pad_height: Length::from_mm_f64((layer_mm * 2.0).clamp(0.3, 0.6)),
             taper_angle: 2.5.deg(),
+            support_body_settings: ModifierSettings::native_support_body(),
+            interface_modifier_settings: ModifierSettings::support_interface_slowdown(),
+            interface_zone_radius: Length::from_mm_f64((nozzle_mm * 6.0).clamp(2.0, 4.0)).rad(),
+            interface_zone_height: Length::from_mm_f64((layer_mm * 10.0).clamp(1.6, 3.0)),
+            cooling_profile: Some(CoolingProfile::pla_overhang_heavy()),
         }
     }
 
@@ -112,6 +134,11 @@ impl SupportConfig {
             brim_pad_radius: 3.5.mm().rad(),
             brim_pad_height: 0.40.mm(),
             taper_angle: 2.5.deg(),
+            support_body_settings: ModifierSettings::native_support_body(),
+            interface_modifier_settings: ModifierSettings::support_interface_slowdown(),
+            interface_zone_radius: 2.5.mm().rad(),
+            interface_zone_height: 2.0.mm(),
+            cooling_profile: Some(CoolingProfile::pla_overhang_heavy()),
         }
     }
 
@@ -127,6 +154,7 @@ impl SupportConfig {
             touchpoint_spacing: 7.5.mm(),
             nozzle_lateral_force_n: 0.55,
             brim_pad_radius: 4.5.mm().rad(),
+            cooling_profile: Some(CoolingProfile::petg()),
             ..Self::pla_04mm()
         }
     }
@@ -144,6 +172,7 @@ impl SupportConfig {
             nozzle_lateral_force_n: 0.45,
             effective_density_g_cm3: 0.30,
             brim_pad_radius: 5.0.mm().rad(),
+            cooling_profile: Some(CoolingProfile::abs_enclosed()),
             ..Self::pla_04mm()
         }
     }
@@ -178,12 +207,56 @@ pub struct SupportStats {
     pub max_branch_angle_deg: f64,
 }
 
-/// Output of [`generate_supports`]: optional watertight support solid, touchpoints, and metrics.
+/// Output of [`generate_supports`]: optional watertight support solid, interface
+/// slowdown modifier volume, per-part/modifier slicer settings, optional cooling
+/// profile, touchpoints, and metrics.
 #[derive(Clone, Debug)]
 pub struct SupportResult {
     pub supports: Option<Solid>,
+    /// Union of thin modifier discs wrapping each support-tip / overhang interface band
+    /// so slicers automatically slow down walls, bridges, and overhangs right at contact.
+    pub interface_modifier: Option<Solid>,
+    /// Per-part slicer settings for `supports` (`enable_support=0`, 1 wall, 0% infill, speed cap).
+    pub support_settings: ModifierSettings,
+    /// Modifier settings for `interface_modifier` (bridge/overhang/wall slowdown).
+    pub interface_settings: ModifierSettings,
+    /// Optional filament cooling / fan / min-layer-time preset (`Metadata/project_settings.config`).
+    pub cooling_profile: Option<CoolingProfile>,
     pub touchpoints: Vec<SupportPoint>,
     pub stats: SupportStats,
+}
+
+impl SupportResult {
+    /// Places the generated native support solid (with per-part settings), attaches the
+    /// interface-zone slowdown modifier volume, and optionally applies the material's
+    /// [`CoolingProfile`] (`Metadata/project_settings.config`) to `plate`.
+    ///
+    /// Pass `include_cooling = false` to emit only per-part/modifier overrides in
+    /// `Metadata/model_settings.config` (leaving the user's slicer filament preset intact),
+    /// or `true` to also emit fan / minimum-layer-time overrides in `Metadata/project_settings.config`.
+    pub fn apply_to_plate(
+        &self,
+        mut plate: Plate,
+        transform: RigidTransform,
+        include_cooling: bool,
+    ) -> Plate {
+        if let Some(sup) = self.supports {
+            plate = plate.place_with_settings(
+                sup,
+                Placement::Exact(transform),
+                self.support_settings.clone(),
+            );
+        }
+        if let Some(mod_vol) = self.interface_modifier
+            && !self.interface_settings.is_empty()
+        {
+            plate = plate.add_modifier(mod_vol, transform, self.interface_settings.clone());
+        }
+        if include_cooling && let Some(cooling) = &self.cooling_profile {
+            plate = plate.with_cooling(cooling.clone());
+        }
+        plate
+    }
 }
 
 /// Generates minimal, parametric, physics-informed native FDM supports for `part`.
@@ -229,6 +302,10 @@ pub fn generate_supports(part: Solid, printer: &Printer, cfg: &SupportConfig) ->
     if verts.is_empty() || tris.is_empty() || height_mm < 1e-3 {
         return SupportResult {
             supports: None,
+            interface_modifier: None,
+            support_settings: cfg.support_body_settings.clone(),
+            interface_settings: cfg.interface_modifier_settings.clone(),
+            cooling_profile: cfg.cooling_profile.clone(),
             touchpoints: Vec::new(),
             stats: SupportStats {
                 part_volume_mm3: part_vol,
@@ -407,6 +484,10 @@ pub fn generate_supports(part: Solid, printer: &Printer, cfg: &SupportConfig) ->
     if touchpoints.is_empty() {
         return SupportResult {
             supports: None,
+            interface_modifier: None,
+            support_settings: cfg.support_body_settings.clone(),
+            interface_settings: cfg.interface_modifier_settings.clone(),
+            cooling_profile: cfg.cooling_profile.clone(),
             touchpoints,
             stats: SupportStats {
                 part_volume_mm3: part_vol,
@@ -454,6 +535,27 @@ pub fn generate_supports(part: Solid, printer: &Printer, cfg: &SupportConfig) ->
     let support_solid = Solid::union_all(&solids).named("fabio_native_supports");
     let sup_vol = support_solid.volume().as_mm3();
 
+    // Stage F: Construct automatic interface-zone slowdown modifier volume around
+    // each support tip and the first bridging layers immediately above it.
+    let zone_r = cfg.interface_zone_radius.as_mm_f64();
+    let zone_h = cfg.interface_zone_height.as_mm_f64();
+    let interface_modifier =
+        if !cfg.interface_modifier_settings.is_empty() && zone_r > 0.1 && zone_h > 0.1 {
+            let mut discs: Vec<Solid> = Vec::with_capacity(touchpoints.len());
+            for tp in &touchpoints {
+                let z_center = (tp.position_mm[2] + 0.2 * zone_h).max(0.5 * zone_h) + z_un;
+                let disc = cylinder_segments(zone_r.mm().rad(), zone_h.mm(), 12).translate(
+                    tp.position_mm[0].mm(),
+                    tp.position_mm[1].mm(),
+                    z_center.mm(),
+                );
+                discs.push(disc);
+            }
+            Some(Solid::union_all(&discs).named("fabio_support_interface_slowdown"))
+        } else {
+            None
+        };
+
     let stats = SupportStats {
         touchpoint_count: touchpoints.len(),
         island_count,
@@ -469,6 +571,10 @@ pub fn generate_supports(part: Solid, printer: &Printer, cfg: &SupportConfig) ->
 
     SupportResult {
         supports: Some(support_solid),
+        interface_modifier,
+        support_settings: cfg.support_body_settings.clone(),
+        interface_settings: cfg.interface_modifier_settings.clone(),
+        cooling_profile: cfg.cooling_profile.clone(),
         touchpoints,
         stats,
     }
@@ -1011,4 +1117,56 @@ fn signed_distance_inside_convex_hull(p: [f64; 2], hull: &[[f64; 2]]) -> f64 {
         min_d = min_d.min(d);
     }
     min_d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabio_core::{Align, Bed, BuildOutput, cuboid, fdm};
+
+    #[test]
+    fn support_result_emits_interface_modifier_and_optional_cooling() {
+        let printer = fdm::default_04mm();
+        let out_with = BuildOutput::eval(vec![], || {
+            let post = cuboid(8.mm(), 8.mm(), 20.mm()).align(Align::Bottom, Bed::z0());
+            let roof = cuboid(30.mm(), 10.mm(), 4.mm())
+                .align(Align::Bottom, 20.mm())
+                .translate(11.mm(), 0.mm(), 0.mm());
+            let part = post.union(roof).named("cantilever");
+            let res = generate_supports(part, &printer, &SupportConfig::pla_04mm());
+            assert!(res.supports.is_some());
+            assert!(
+                res.interface_modifier.is_some(),
+                "expected interface slowdown modifier volume around support tips"
+            );
+            let plate = Plate::new().place(part, Placement::Exact(RigidTransform::IDENTITY));
+            let plate = res.apply_to_plate(plate, RigidTransform::IDENTITY, true);
+            BuildOutput::from_plate(plate)
+        });
+        assert_eq!(out_with.plate.items.len(), 2);
+        assert_eq!(out_with.plate.items[1].settings.enable_support, Some(false));
+        assert_eq!(out_with.plate.modifiers.len(), 1);
+        assert_eq!(
+            out_with.plate.modifiers[0].settings.bridge_speed_mms,
+            Some(20)
+        );
+        assert!(out_with.plate.cooling.is_some());
+
+        let out_without = BuildOutput::eval(vec![], || {
+            let post = cuboid(8.mm(), 8.mm(), 20.mm()).align(Align::Bottom, Bed::z0());
+            let roof = cuboid(30.mm(), 10.mm(), 4.mm())
+                .align(Align::Bottom, 20.mm())
+                .translate(11.mm(), 0.mm(), 0.mm());
+            let part = post.union(roof).named("cantilever");
+            let res = generate_supports(part, &printer, &SupportConfig::petg_04mm());
+            let plate = Plate::new().place(part, Placement::Exact(RigidTransform::IDENTITY));
+            let plate = res.apply_to_plate(plate, RigidTransform::IDENTITY, false);
+            BuildOutput::from_plate(plate)
+        });
+        assert_eq!(out_without.plate.modifiers.len(), 1);
+        assert!(
+            out_without.plate.cooling.is_none(),
+            "include_cooling=false must not attach project_settings cooling"
+        );
+    }
 }

@@ -686,6 +686,7 @@ fn assembly_as_plate_output(out: &BuildOutput) -> BuildOutput {
     let plate = fabio_core::Plate {
         items: out.assembly.solids.clone(),
         modifiers: Vec::new(),
+        cooling: None,
     };
     BuildOutput::from_plate(plate)
 }

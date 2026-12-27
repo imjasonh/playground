@@ -37,8 +37,8 @@ pub use printer::{Printer, fdm, with_printer};
 pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, format_span_excerpt};
 pub use rand::{ChoiceRecord, ChoiceTape};
 pub use scene::{
-    Assembly, AutoOrient, BuildOutput, ModifierSettings, OnBed, PlacedKeepOut, PlacedModifier,
-    PlacedSolid, Placement, Plate, RigidTransform, single_part,
+    Assembly, AutoOrient, BuildOutput, CoolingProfile, ModifierSettings, OnBed, PlacedKeepOut,
+    PlacedModifier, PlacedSolid, Placement, Plate, RigidTransform, single_part,
 };
 pub use units::{
     Angle, Area, Circumradius, CountExt, Diameter, DiametralClearance, EdgeLength, Fit, Inradius,
