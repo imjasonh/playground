@@ -17,7 +17,8 @@ final class SQLiteQueue: @unchecked Sendable {
         if let databaseURL {
             self.dbURL = databaseURL
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
             let dir = appSupport.appendingPathComponent("AntigravityMonitor", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             self.dbURL = dir.appendingPathComponent("usage_queue.sqlite")
