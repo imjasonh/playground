@@ -24,7 +24,6 @@ struct GlobetrotterConfig {
     magnet_dia: Diameter,
     magnet_depth: Length,
     bearing_dia: Diameter,
-    engrave_hq_rings: bool,
 }
 
 impl Default for GlobetrotterConfig {
@@ -36,7 +35,6 @@ impl Default for GlobetrotterConfig {
             magnet_dia: 0.125.inches().dia(),
             magnet_depth: 0.0625.inches(),
             bearing_dia: 1.inches().dia(),
-            engrave_hq_rings: true,
         }
     }
 }
@@ -56,16 +54,6 @@ fn build_globetrotter_planet(cfg: &GlobetrotterConfig, poly: &Polyhedron) -> Sol
     let mag_h = mag_depth + 1.2.mm();
     let base_mag = hole_segments(mag_dia, mag_h, 24);
 
-    let hq_outer_r = cfg.side * 0.52;
-    let hq_inner_r = hq_outer_r - 0.75.mm();
-    let hq_ring_sec = section_difference(
-        &regular_polygon_section(5, hq_outer_r, 0.deg()),
-        &[regular_polygon_section(5, hq_inner_r, 0.deg())],
-    );
-    let hq_groove_d = 0.55.mm();
-    let base_hq_ring =
-        extrude_void(&hq_ring_sec, hq_groove_d + 1.0.mm()).translate(0.mm(), 0.mm(), -hq_groove_d);
-
     for (fidx, face) in poly.faces.iter().enumerate() {
         if excluded.contains(&fidx) {
             continue;
@@ -81,19 +69,6 @@ fn build_globetrotter_planet(cfg: &GlobetrotterConfig, poly: &Polyhedron) -> Sol
                 .translate(px.mm(), py.mm(), pz.mm())
                 .named("magnet_pocket"),
         );
-
-        if cfg.engrave_hq_rings && face.verts.len() == 5 {
-            cutouts.push(
-                base_hq_ring
-                    .rotate(rx.deg(), ry.deg(), rz.deg())
-                    .translate(
-                        face.centroid[0].mm(),
-                        face.centroid[1].mm(),
-                        face.centroid[2].mm(),
-                    )
-                    .named("hq_pentagon_ring"),
-            );
-        }
     }
 
     let bottom = &poly.faces[bottom_idx];
@@ -232,10 +207,8 @@ fn build_game_pieces(cfg: &GlobetrotterConfig) -> Vec<Solid> {
 fn build_globetrotter_dst() -> BuildOutput {
     random_part("globetrotter_dst", || {
         let side = [20.mm(), 1.inches()][rand::int("side", 0..=1) as usize];
-        let engrave_hq = rand::bool("engrave_hq_rings");
         let cfg = GlobetrotterConfig {
             side,
-            engrave_hq_rings: engrave_hq,
             ..GlobetrotterConfig::default()
         };
         let poly = polyhedron(
@@ -294,7 +267,7 @@ fn main() {
     );
     assert!(dst.passed, "DST failed: {:?}", dst.first_failure);
     assert_eq!(dst.mode, DstMode::Exhaustive);
-    assert_eq!(dst.states_verified, 4);
+    assert_eq!(dst.states_verified, 2);
 
     let docs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples");
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/examples");
