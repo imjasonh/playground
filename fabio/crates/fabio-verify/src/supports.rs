@@ -72,6 +72,15 @@ pub struct SupportConfig {
     /// Vertical thickness of the interface slowdown band spanning the tip and first
     /// bridging layers above it.
     pub interface_zone_height: Length,
+    /// Radius of the flat, 32°-flared breakaway interface cap at the top of each
+    /// flat-overhang support tip (`0.mm().rad()` disables caps for pinpoint-only mode).
+    pub interface_cap_radius: Radius,
+    /// Vertical thickness of the flat breakaway interface cap & connecting rails
+    /// (typically 2 layers = `0.40 mm`).
+    pub interface_cap_height: Length,
+    /// Maximum XY span between two co-planar flat-overhang caps to link with a
+    /// self-bridging breakaway interface rail (`0.mm()` disables rails).
+    pub interface_cap_bridge_span: Length,
     /// Optional project-level filament cooling / fan / min-layer-time preset
     /// exported to `Metadata/project_settings.config` when enabled on the plate.
     #[serde(default)]
@@ -111,6 +120,9 @@ impl SupportConfig {
             interface_modifier_settings: ModifierSettings::support_interface_slowdown(),
             interface_zone_radius: Length::from_mm_f64((nozzle_mm * 6.0).clamp(2.0, 4.0)).rad(),
             interface_zone_height: Length::from_mm_f64((layer_mm * 10.0).clamp(1.6, 3.0)),
+            interface_cap_radius: Length::from_mm_f64((nozzle_mm * 3.5).clamp(1.2, 2.0)).rad(),
+            interface_cap_height: Length::from_mm_f64((layer_mm * 2.0).clamp(0.32, 0.60)),
+            interface_cap_bridge_span: 0.mm(),
             cooling_profile: Some(CoolingProfile::pla_overhang_heavy()),
         }
     }
@@ -131,13 +143,16 @@ impl SupportConfig {
             nozzle_lateral_force_n: 0.35,
             effective_density_g_cm3: 0.35,
             bed_adhesion_margin: 2.0.mm(),
-            brim_pad_radius: 3.5.mm().rad(),
+            brim_pad_radius: 4.0.mm().rad(),
             brim_pad_height: 0.40.mm(),
             taper_angle: 2.5.deg(),
             support_body_settings: ModifierSettings::native_support_body(),
             interface_modifier_settings: ModifierSettings::support_interface_slowdown(),
             interface_zone_radius: 2.5.mm().rad(),
             interface_zone_height: 2.0.mm(),
+            interface_cap_radius: 1.4.mm().rad(),
+            interface_cap_height: 0.40.mm(),
+            interface_cap_bridge_span: 0.mm(),
             cooling_profile: Some(CoolingProfile::pla_overhang_heavy()),
         }
     }
@@ -154,6 +169,7 @@ impl SupportConfig {
             touchpoint_spacing: 7.5.mm(),
             nozzle_lateral_force_n: 0.55,
             brim_pad_radius: 4.5.mm().rad(),
+            interface_cap_radius: 1.6.mm().rad(),
             cooling_profile: Some(CoolingProfile::petg()),
             ..Self::pla_04mm()
         }
@@ -172,6 +188,7 @@ impl SupportConfig {
             nozzle_lateral_force_n: 0.45,
             effective_density_g_cm3: 0.30,
             brim_pad_radius: 5.0.mm().rad(),
+            interface_cap_radius: 1.6.mm().rad(),
             cooling_profile: Some(CoolingProfile::abs_enclosed()),
             ..Self::pla_04mm()
         }
@@ -187,6 +204,9 @@ impl SupportConfig {
             max_branch_angle: 38.deg(),
             touchpoint_spacing: 11.0.mm(),
             nozzle_lateral_force_n: 0.25,
+            interface_cap_radius: 0.mm().rad(),
+            interface_cap_height: 0.mm(),
+            interface_cap_bridge_span: 0.mm(),
             ..Self::pla_04mm()
         }
     }
@@ -201,6 +221,8 @@ pub struct SupportStats {
     pub stability_count: usize,
     pub segment_count: usize,
     pub trunk_count: usize,
+    pub interface_cap_count: usize,
+    pub interface_rail_count: usize,
     pub part_volume_mm3: f64,
     pub support_volume_mm3: f64,
     pub support_to_part_ratio: f64,
@@ -556,19 +578,160 @@ pub fn generate_supports(part: Solid, printer: &Printer, cfg: &SupportConfig) ->
 
     let pad_r = cfg.brim_pad_radius.as_mm_f64();
     let pad_h = cfg.brim_pad_height.as_mm_f64();
+    let cap_pad_floor = cfg.interface_cap_radius.as_mm_f64() * 3.5;
     for &[bx, by, base_r] in &trunk_bases {
         let trunk_h = segments
             .iter()
             .filter(|s| s.bot[2] <= 0.1 && dist2_xy(s.bot, [bx, by, 0.0]) <= base_r + 1.0)
             .map(|s| s.top[2])
             .fold(0.0_f64, f64::max);
-        let r_bot = pad_r.max(base_r + 1.4).max((trunk_h * 0.14).min(10.0));
+        let r_bot = pad_r
+            .max(base_r + 1.4)
+            .max(cap_pad_floor)
+            .max((trunk_h * 0.18).min(10.0));
         let pad = cylinder_tapered(r_bot.mm().rad(), base_r.mm().rad(), pad_h.mm(), 16).translate(
             bx.mm(),
             by.mm(),
             (0.5 * pad_h + z_un).mm(),
         );
         solids.push(pad);
+    }
+
+    // Stage E2: Flat, self-supporting (<=32°) breakaway interface caps + co-planar
+    // self-bridging interface rails underneath flat horizontal overhangs.
+    let z_gap = cfg.top_z_gap.as_mm_f64();
+    let tip_r = cfg.tip_diameter.to_radius().as_mm_f64();
+    let branch_r = cfg.min_branch_diameter.to_radius().as_mm_f64();
+    let xy_clr = cfg.xy_clearance.as_mm_f64();
+    let cap_r_cfg = cfg.interface_cap_radius.as_mm_f64();
+    let cap_h_cfg = cfg.interface_cap_height.as_mm_f64();
+    let rail_span_max = cfg.interface_cap_bridge_span.as_mm_f64();
+    let flare_tan = 32_f64.to_radians().tan();
+
+    let mut caps: Vec<([f64; 3], f64, f64)> = Vec::new(); // (pos at z_tip, eff_cap_r, eff_cap_h)
+    if cap_r_cfg > tip_r + 0.05 && cap_h_cfg >= 0.2 {
+        for tp in &touchpoints {
+            if tp.normal[2] > -0.82 {
+                continue;
+            }
+            let z_tip = (tp.position_mm[2] - z_gap).max(0.2);
+            let cap_h = cap_h_cfg.min(z_tip * 0.45);
+            if cap_h < 0.18 || z_tip <= cap_h + 0.2 {
+                continue;
+            }
+            let z_mid = z_tip - 0.5 * cap_h;
+
+            // Keep horizontal clearance from any nearby vertical wall of the part.
+            let mut safe_r = cap_r_cfg;
+            for k in 0..8 {
+                let ang = std::f64::consts::TAU * (k as f64) / 8.0;
+                let ray = Ray::new(
+                    Vector::new(tp.position_mm[0], tp.position_mm[1], z_mid),
+                    Vector::new(ang.cos(), ang.sin(), 0.0),
+                );
+                if let Some(toi) = bvh.cast_local_ray(&ray, cap_r_cfg + xy_clr, false) {
+                    safe_r = safe_r.min((toi - xy_clr * 0.5).max(tip_r));
+                }
+            }
+
+            // Anchor the flare cone bottom at or below the strut neck (where the trunk
+            // radius is `branch_r`) so there is zero horizontal step/ledge, while keeping
+            // the flare angle <= 32°.
+            let z_cap_bot = z_tip - cap_h;
+            let tip_len = (1.8_f64).min(z_tip * 0.5);
+            let neck_z = (z_tip - tip_len).max(0.0);
+            let max_r_by_h = branch_r + z_cap_bot * flare_tan;
+            let eff_r = safe_r.min(max_r_by_h);
+            if eff_r <= tip_r + 0.05 {
+                continue;
+            }
+
+            let min_flare_h = ((eff_r - branch_r).max(0.0)) / flare_tan;
+            let z_flare_bot = (z_cap_bot - min_flare_h).min(neck_z).max(0.0);
+
+            // Flat top contact pad [z_cap_bot, z_tip]
+            let top_pad = cylinder_segments(eff_r.mm().rad(), cap_h.mm(), 16).translate(
+                tp.position_mm[0].mm(),
+                tp.position_mm[1].mm(),
+                (z_cap_bot + 0.5 * cap_h + z_un).mm(),
+            );
+            solids.push(top_pad);
+
+            // Self-supporting <=32° flare cone [z_flare_bot, z_cap_bot]
+            if z_cap_bot - z_flare_bot >= 0.15 {
+                let cone = cylinder_tapered(
+                    branch_r.min(eff_r).mm().rad(),
+                    eff_r.mm().rad(),
+                    (z_cap_bot - z_flare_bot).mm(),
+                    16,
+                )
+                .translate(
+                    tp.position_mm[0].mm(),
+                    tp.position_mm[1].mm(),
+                    (0.5 * (z_flare_bot + z_cap_bot) + z_un).mm(),
+                );
+                solids.push(cone);
+            }
+
+            caps.push(([tp.position_mm[0], tp.position_mm[1], z_tip], eff_r, cap_h));
+        }
+    }
+
+    let interface_cap_count = caps.len();
+    let mut interface_rail_count = 0usize;
+    if rail_span_max > 1.0 && caps.len() >= 2 {
+        for i in 0..caps.len() {
+            for j in (i + 1)..caps.len() {
+                let (pa, ra, ha) = caps[i];
+                let (pb, rb, hb) = caps[j];
+                if (pa[2] - pb[2]).abs() > 0.25 {
+                    continue;
+                }
+                let dxy = dist2_xy(pa, pb);
+                let min_r = ra.min(rb);
+                if dxy <= min_r * 1.1 || dxy > rail_span_max {
+                    continue;
+                }
+                let z_top = pa[2].min(pb[2]);
+                let rail_h = ha.min(hb);
+                let z_mid = z_top - 0.5 * rail_h;
+                let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), z_mid];
+
+                // Only connect caps with a breakaway rail if the path is clear of the model
+                // and an overhang surface actually sits directly above the midpoint.
+                if segment_hits_model(&bvh, [pa[0], pa[1], z_mid], [pb[0], pb[1], z_mid]) {
+                    continue;
+                }
+                let up_ray = Ray::new(
+                    Vector::new(mid[0], mid[1], z_top - 0.1),
+                    Vector::new(0.0, 0.0, 1.0),
+                );
+                let has_overhang_above = bvh.cast_local_ray(&up_ray, z_gap + 0.65, false).is_some();
+                if !has_overhang_above {
+                    continue;
+                }
+
+                let dx = (pb[0] - pa[0]) / dxy;
+                let dy = (pb[1] - pa[1]) / dxy;
+                let nx = -dy;
+                let ny = dx;
+                let hw = (min_r * 0.55).max(0.5);
+                let z0 = z_top - rail_h + z_un;
+                let z1 = z_top + z_un;
+                let pts = [
+                    [pa[0] + nx * hw, pa[1] + ny * hw, z0],
+                    [pa[0] - nx * hw, pa[1] - ny * hw, z0],
+                    [pb[0] + nx * hw, pb[1] + ny * hw, z0],
+                    [pb[0] - nx * hw, pb[1] - ny * hw, z0],
+                    [pa[0] + nx * hw, pa[1] + ny * hw, z1],
+                    [pa[0] - nx * hw, pa[1] - ny * hw, z1],
+                    [pb[0] + nx * hw, pb[1] + ny * hw, z1],
+                    [pb[0] - nx * hw, pb[1] - ny * hw, z1],
+                ];
+                solids.push(Solid::hull_points(&pts));
+                interface_rail_count += 1;
+            }
+        }
     }
 
     let support_solid = Solid::union_all(&solids).named("fabio_native_supports");
@@ -602,6 +765,8 @@ pub fn generate_supports(part: Solid, printer: &Printer, cfg: &SupportConfig) ->
         stability_count,
         segment_count: segments.len(),
         trunk_count: trunk_bases.len(),
+        interface_cap_count,
+        interface_rail_count,
         part_volume_mm3: part_vol,
         support_volume_mm3: sup_vol,
         support_to_part_ratio: sup_vol / part_vol,
@@ -1187,8 +1352,29 @@ mod tests {
             let res = generate_supports(part, &printer, &SupportConfig::pla_04mm());
             assert!(res.supports.is_some());
             assert!(
+                res.stats.interface_cap_count > 0,
+                "PLA preset should generate flat breakaway interface caps on flat overhang"
+            );
+            assert!(
                 res.interface_modifier.is_some(),
                 "expected interface slowdown modifier volume around support tips"
+            );
+            let ultra = generate_supports(part, &printer, &SupportConfig::ultra_minimal());
+            assert_eq!(
+                ultra.stats.interface_cap_count, 0,
+                "ultra_minimal preset should disable flat interface caps"
+            );
+            let bridged = generate_supports(
+                part,
+                &printer,
+                &SupportConfig {
+                    interface_cap_bridge_span: 14.mm(),
+                    ..SupportConfig::pla_04mm()
+                },
+            );
+            assert!(
+                bridged.stats.interface_rail_count > 0,
+                "opt-in interface_cap_bridge_span should link co-planar flat caps with rails"
             );
             let plate = Plate::new().place(part, Placement::Exact(RigidTransform::IDENTITY));
             let plate = res.apply_to_plate(plate, RigidTransform::IDENTITY, true);
