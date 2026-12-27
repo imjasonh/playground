@@ -132,22 +132,13 @@ fn exterior_buttress(height: f64, order: Order, with_finial: bool) -> Solid {
         .named("buttress_plinth_bevel"),
     );
 
-    // Lower pier shaft + recessed/proud diamond oculus plaque.
+    // Lower pier shaft.
     let lower_h = (mid_z - 4.0).max(4.0);
     parts.push(
         extrude(&s_lower, lower_h.mm())
             .translate(0.mm(), 0.mm(), 4.0.mm())
             .named("buttress_lower"),
     );
-    if mid_z > 32.0 {
-        let plaque_z = (mid_z * 0.55).clamp(20.0, 44.0);
-        let plaque_2d = diamond_section(4.6.mm(), 8.4.mm());
-        let plaque = extrude(&plaque_2d, 1.4.mm())
-            .rotate(90.deg(), 0.deg(), 0.deg())
-            .translate(0.mm(), (-d + 0.4).mm(), plaque_z.mm())
-            .named("buttress_oculus");
-        parts.push(plaque);
-    }
 
     // 45° sloped drip weathering cap into stepped upper pier shaft.
     parts.push(
@@ -195,7 +186,41 @@ fn exterior_buttress(height: f64, order: Order, with_finial: bool) -> Solid {
         }
     }
 
-    Solid::union_all(&parts).named("exterior_buttress")
+    let raw = Solid::union_all(&parts);
+    // Carve deep recessed pointed-arch Gothic lancet niches into the front face of both
+    // the lower and upper buttress shafts (1.5 mm deep, steep >= 1.25*w lancet -> <= 44°)!
+    let mut niches = Vec::new();
+    if mid_z > 30.0 {
+        let nw = (w * 0.40).clamp(3.6, 4.6);
+        let n_pt = nw * 1.28;
+        let n_sp = (mid_z - 16.0 - n_pt).clamp(12.0, 34.0);
+        let niche = pointed_arch_section(nw.mm(), n_sp.mm(), n_pt.mm(), 6);
+        niches.push(
+            extrude_void(&niche, 3.0.mm())
+                .rotate(90.deg(), 0.deg(), 0.deg())
+                .translate(0.mm(), (-d + 1.5).mm(), 9.0.mm())
+                .named("buttress_lower_niche"),
+        );
+    }
+    if height > mid_z + 24.0 {
+        let uw = w * 0.78;
+        let ud = d * 0.72;
+        let nw = (uw * 0.42).clamp(3.0, 3.8);
+        let n_pt = nw * 1.28;
+        let n_sp = (height - (mid_z + 10.0) - n_pt - 5.0).clamp(6.0, 22.0);
+        let niche = pointed_arch_section(nw.mm(), n_sp.mm(), n_pt.mm(), 6);
+        niches.push(
+            extrude_void(&niche, 3.0.mm())
+                .rotate(90.deg(), 0.deg(), 0.deg())
+                .translate(0.mm(), (-ud + 1.4).mm(), (mid_z + 6.5).mm())
+                .named("buttress_upper_niche"),
+        );
+    }
+    if niches.is_empty() {
+        raw.named("exterior_buttress")
+    } else {
+        raw.subtract_all(&niches).named("exterior_buttress")
+    }
 }
 
 /// Low stubby buttress pier for `ShortLightBarricade` (`<= 44 mm` strictly under 2").
@@ -784,18 +809,21 @@ fn eval_roof_base(x: f64, len_x: f64, profile: RoofProfile) -> f64 {
             if x <= prot_x {
                 let u = (x / prot_x.max(1.0)).clamp(0.0, 1.0);
                 // Hold high across upper gallery bays before stepping down toward the breach.
-                h_corner * (1.0 - 0.25 * u * u) + (prot_h - h_corner * 0.75) * (u * u * u)
+                h_corner * (1.0 - 0.18 * u) + (prot_h - h_corner * 0.82) * (u * u)
             } else if x <= breach_x {
+                // Sharp stepped artillery collapse down from upper deck to <2" breach!
                 let u = ((x - prot_x) / (breach_x - prot_x).max(1.0)).clamp(0.0, 1.0);
                 prot_h * (1.0 - u) + h_end * u
+            } else if x >= len_x - 11.0 {
+                // Lone jagged broken end pier standing past the <2" vehicle breach!
+                (h_end + 14.0).min(46.0)
             } else {
-                // Vehicle-crossable `< 2"` breach tail (`<= BREACH_MAX_H`)
-                let u = ((x - breach_x) / (len_x - breach_x).max(1.0)).clamp(0.0, 1.0);
-                h_end * (1.0 - 0.30 * u)
+                // Wide vehicle-crossable <2" blown-out artillery breach (`~22 mm`)!
+                h_end
             }
         }
         RoofProfile::WingProtected { h_corner, h_end } => {
-            let u = t.powf(1.2);
+            let u = t.powf(1.15);
             h_corner * (1.0 - u) + h_end * u
         }
         RoofProfile::CathedralNaveGable { h_peak, h_end } => {
@@ -824,56 +852,80 @@ fn eval_roof_base(x: f64, len_x: f64, profile: RoofProfile) -> f64 {
 }
 
 /// Evaluates the spalled stepped grimdark roofline height array along `X` with:
-/// - Fine `5.5 mm` horizontal sampling + `3.25 mm` half-course masonry fracture teeth
-/// - Jagged skeletal pier fangs clawing upward at buttress columns (`+14..26 mm`)
-/// - Deep blasted artillery craters collapsing the masonry bays between piers (`-10..24 mm`)
+/// - Authentic stair-stepped half-course (`3.25 mm`) broken ashlar masonry fractures
+/// - Dramatically varied surviving buttress pier heights (tall ruined spires beside
+///   sheared mid-height piers — zero mechanical crenellation uniformity!)
+/// - Deep blasted U-shaped artillery craters collapsing masonry bays between piers
+/// - Sheer vertical drops into `< 2"` (`22–28 mm`) vehicle-crossable outer breaches
+///   (vertical drops on the top roofline have `0°` overhang!)
 /// - Guaranteed deck-locking-pocket enclosure (`>= FLOOR_Z + 8.5 mm` over `deck_len`)
-/// - Two-pass slope clamp keeping every broken stone edge strictly `<= 40°` support-free!
 fn build_spalled_roof_heights(
     len_x: f64,
     profile: RoofProfile,
     buttress_xs: &[f64],
     deck_len: f64,
-    shattered: bool,
+    ruin_severity: f64,
     seed: u32,
 ) -> (usize, Vec<f64>) {
     let steps = ((len_x / 5.5).round() as usize).clamp(16, 36);
     let dx = len_x / steps as f64;
-    let max_step = dx * 0.84; // atan(0.84) = 40.0 deg <= 45 deg
     let step_q = COURSE_H * 0.5; // Half-course (3.25 mm) authentic masonry fracture steps
-    let sev = if shattered { 0.90 } else { 0.55 };
+    let sev = ruin_severity.clamp(0.0, 1.0);
+
+    // Precompute a distinct asymmetric survival multiplier per buttress pier so adjacent
+    // piers vary dramatically in height (e.g. one tall broken spire, next pier sheared low).
+    let pier_boosts: Vec<f64> = buttress_xs
+        .iter()
+        .enumerate()
+        .map(|(idx, &bx)| {
+            let r = hash01(bx * 0.37 + idx as f64 * 13.1, seed + 173);
+            if idx % 3 == 1 && r > 0.35 {
+                // Tall jagged surviving pier fang!
+                14.0 + 18.0 * r * (0.5 + 0.5 * sev)
+            } else if r < 0.38 {
+                // Sheared-off stub pier!
+                -(6.0 + 14.0 * sev)
+            } else {
+                4.0 + 10.0 * r
+            }
+        })
+        .collect();
 
     let mut hs = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let x = i as f64 * dx;
         let base = eval_roof_base(x, len_x, profile);
-        let d_pier = buttress_xs
-            .iter()
-            .map(|&bx| (x - bx).abs())
-            .fold(999.0_f64, f64::min);
+        let mut nearest_idx = 0usize;
+        let mut d_pier = 999.0_f64;
+        for (idx, &bx) in buttress_xs.iter().enumerate() {
+            let d = (x - bx).abs();
+            if d < d_pier {
+                d_pier = d;
+                nearest_idx = idx;
+            }
+        }
 
-        // Reinforced stone piers survive as jagged skeletal fangs; masonry bays between
-        // piers collapse deeply under artillery bombardment!
-        let fang_boost = if i == 0 || i == steps {
+        // Reinforced stone piers survive at wildly varied broken heights; masonry bays
+        // between piers collapse deeply under artillery bombardment!
+        let fang_boost = if i == 0 || i == steps || sev <= 0.05 || buttress_xs.is_empty() {
             0.0
-        } else if d_pier < 7.0 {
-            let p_rand = 0.45 + 0.55 * hash01((x / 18.0).round() * 5.7, seed + 113);
-            (1.0 - d_pier / 7.0) * (16.0 + 14.0 * sev) * p_rand
-        } else if d_pier > 9.0 {
-            -(10.0 + 14.0 * sev)
+        } else if d_pier < 6.8 {
+            (1.0 - d_pier / 6.8) * pier_boosts[nearest_idx]
+        } else if d_pier > 8.2 {
+            -(14.0 + 18.0 * sev)
         } else {
             0.0
         };
 
-        let coarse = if i == 0 || i == steps {
+        let coarse = if i == 0 || i == steps || sev <= 0.05 {
             0.0
         } else {
-            (hash01((i / 2) as f64 * 3.7 + 1.3, seed) - 0.5) * (18.0 * sev)
+            (hash01((i / 2) as f64 * 3.7 + 1.3, seed) - 0.5) * (22.0 * sev)
         };
-        let fine = if i == 0 || i == steps {
+        let fine = if i == 0 || i == steps || sev <= 0.05 {
             0.0
         } else {
-            (hash01(i as f64 * 5.9 + 2.7, seed + 31) - 0.5) * (9.5 * sev)
+            (hash01(i as f64 * 5.9 + 2.7, seed + 31) - 0.5) * (11.0 * sev)
         };
 
         let raw = base + fang_boost + coarse + fine;
@@ -881,17 +933,20 @@ fn build_spalled_roof_heights(
         let min_h = if deck_len > 0.0 && x <= deck_len + 2.0 {
             FLOOR_Z + 8.5
         } else {
-            19.5
+            16.25
         };
         hs.push(q.max(min_h));
     }
 
-    // Two-pass slope clamp so neither ascending nor descending broken stone exceeds 40°!
+    // Gentle neighbor clamp ONLY for extreme single-sample spikes (`> 26 mm` in `5.5 mm`)
+    // so broken ashlar masonry preserves crisp dramatic stair-stepped cliff drops without
+    // collapsing into a smooth diagonal ramp!
+    let max_cliff = 26.0;
     for i in 1..=steps {
-        hs[i] = hs[i].clamp(hs[i - 1] - max_step, hs[i - 1] + max_step);
+        hs[i] = hs[i].clamp(hs[i - 1] - max_cliff, hs[i - 1] + max_cliff);
     }
     for i in (0..steps).rev() {
-        hs[i] = hs[i].clamp(hs[i + 1] - max_step, hs[i + 1] + max_step);
+        hs[i] = hs[i].clamp(hs[i + 1] - max_cliff, hs[i + 1] + max_cliff);
     }
     (steps, hs)
 }
@@ -923,7 +978,7 @@ struct WingSpec<'a> {
     len_x: f64,
     profile: RoofProfile,
     order: Order,
-    shattered: bool,
+    ruin_severity: f64,
     solid_ground: bool,
     has_deck: bool,
     deck_len: f64,
@@ -938,6 +993,7 @@ struct WingSpec<'a> {
 fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
     let n_bays = ((cfg.len_x - 16.0) / 36.0).round().clamp(2.0, 5.0) as usize;
     let bay_w = (cfg.len_x - 12.0) / n_bays as f64;
+    let sev = cfg.ruin_severity.clamp(0.0, 1.0);
 
     // Compute exterior buttress & conduit X coordinates BEFORE roofline & mortar joints
     // so skeletal pier fangs align with buttresses and mortar joints never graze pier edges.
@@ -961,7 +1017,7 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
         cfg.profile,
         &buttress_xs,
         if cfg.has_deck { cfg.deck_len } else { 0.0 },
-        cfg.shattered,
+        sev,
         cfg.seed,
     );
     let max_h = hs.iter().copied().fold(0.0_f64, f64::max) + 8.0;
@@ -1091,11 +1147,12 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
     }
 
     // Exterior multi-tier Gothic buttresses + matching interior pilaster ribs & corbels!
-    // Only the tallest intact piers (> 124 mm) keep surviving spires; lower/blasted piers
-    // get sheared jagged masonry stumps!
+    // Exterior multi-tier Gothic buttresses + matching interior pilaster ribs & corbels!
+    // At battle-damaged ruin severities (sev >= 0.35), piers are sheared off into jagged
+    // broken masonry stumps rather than pristine pointed spires!
     for &bx in &buttress_xs {
-        let local_h = (sample_roof_h(bx, cfg.len_x, steps, &hs) - 2.5).max(24.0);
-        let with_finial = !cfg.shattered && local_h > 124.0;
+        let local_h = (sample_roof_h(bx, cfg.len_x, steps, &hs) - 2.5).max(22.0);
+        let with_finial = sev < 0.35 && local_h > 130.0;
         additions.push(
             exterior_buttress(local_h, cfg.order, with_finial).translate(bx.mm(), 0.mm(), 0.mm()),
         );
@@ -1130,18 +1187,16 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
 
     // Physically CORRELATED heavy talus rubble aprons + multi-boulder masonry heaps +
     // fallen octagonal column drums beneath collapsed bays (on exterior + interior foot!).
-    let sev = if cfg.shattered { 0.90 } else { 0.58 };
     for i in 0..n_bays {
         let cx = 6.0 + (i as f64 + 0.5) * bay_w;
         let lh = sample_roof_h(cx, cfg.len_x, steps, &hs);
         let collapse_frac = ((148.0 - lh) / 108.0).clamp(0.15, 1.0);
-        let intensity = ((0.22 + 0.78 * collapse_frac) * sev * 1.15).clamp(0.20, 1.0);
+        let intensity = ((0.22 + 0.78 * collapse_frac) * sev.max(0.35) * 1.15).clamp(0.20, 1.0);
 
         let mw = (bay_w * 0.84).min(12.0 + 18.0 * intensity);
         let md = (3.8 + 3.4 * intensity).min(7.2); // Strictly <= 7.2 mm outward reach!
         let mh = (4.2 + 6.4 * intensity).min(10.6);
 
-        // Sloped stone talus debris apron fused solidly into the wall plinth (`Y = -md..+1.0`).
         let talus_base = polygon_section(&[
             [-0.5 * mw, 1.0],
             [0.5 * mw, 1.0],
@@ -1162,8 +1217,7 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
         .named(format!("{}_talus", cfg.tag));
         additions.push(talus);
 
-        // 5-6 angular tumbled masonry blocks embedded in the talus mound.
-        let n_boulders = if cfg.shattered { 6 } else { 5 };
+        let n_boulders = if sev > 0.70 { 6 } else { 5 };
         for b in 0..n_boulders {
             let s = cfg.seed + i as u32 * 29 + b as u32 * 7;
             let bx = cx + (hash01(1.3, s) - 0.5) * mw * 0.72;
@@ -1191,7 +1245,6 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
             additions.push(boulder);
         }
 
-        // Fallen octagonal broken column drum beside collapsed breach zones!
         if lh < 118.0 && cx > 18.0 && cx < cfg.len_x - 18.0 {
             let drum = extrude_options(
                 &regular_polygon_section(8, 3.6.mm(), 22.5.deg()),
@@ -1205,7 +1258,6 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
             additions.push(drum);
         }
 
-        // Interior courtyard rubble spill along collapsed outer bays (clear of ladder & deck!).
         if lh < 92.0
             && (!cfg.has_deck || cx > cfg.deck_len - 4.0)
             && cx > 20.0
@@ -1240,18 +1292,19 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
     for i in 0..n_bays {
         let cx = 6.0 + (i as f64 + 0.5) * bay_w;
         let h_left = sample_roof_h(cx - bay_w * 0.36, cfg.len_x, steps, &hs);
+        let h_mid = sample_roof_h(cx, cfg.len_x, steps, &hs);
         let h_right = sample_roof_h(cx + bay_w * 0.36, cfg.len_x, steps, &hs);
-        let local_h = h_left.min(h_right);
-        let win_w = (bay_w * 0.54).clamp(14.5, 21.0);
-        let compact = win_w < 16.0;
+        let local_h = h_left.min(h_mid).min(h_right);
+        let win_w = (bay_w * 0.58).clamp(15.5, 22.5);
+        let compact = win_w < 16.5;
 
-        // Ground-floor bay: mix of Gothic tracery windows, Sanctum Blast Door (Bastion bay 0),
-        // and half-barricaded blown-out breach portal (bay 1 on multi-bay ruined wings)!
+        // Ground-floor bay: mix of grand Gothic tracery windows, Sanctum Blast Door (Bastion bay 0),
+        // half-barricaded blown-out breach portal (bay 1), and wide blown-out <2" outer breaches!
         let g_sill = 12.0;
         let g_spring = 26.0;
-        let g_point = (win_w * 0.78).clamp(12.0, 16.5);
+        let g_point = (win_w * 0.78).clamp(12.0, 17.0);
         if local_h > g_sill + g_spring + g_point + 8.5 {
-            if cfg.order == Order::Bastion && i == 0 && !cfg.shattered && !cfg.solid_ground {
+            if cfg.order == Order::Bastion && i == 0 && sev < 0.70 && !cfg.solid_ground {
                 let door = gothic_blast_door_2d(win_w, g_spring + 4.0, g_point);
                 cutouts.push(
                     extrude_void(&door, (WALL_T + 8.0).mm())
@@ -1303,20 +1356,18 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
                     additions.push(trim);
                 }
             }
-        } else if !cfg.solid_ground
-            && local_h > g_sill + 14.0
-            && h_left.max(h_right) < FLOOR_Z - 6.0
-        {
-            // Blown-open ground bay where artillery collapsed the wall right through the window!
-            let open_w = (win_w * 0.68).clamp(9.5, 14.0);
+        } else if !cfg.solid_ground && local_h > 14.0 {
+            // Wide blown-out ground artillery breach right down to the foundation plinth (Z=6 mm)!
+            let open_w = (win_w * 0.80).clamp(11.0, 17.5);
             let breach_cut =
-                translate_section(&rect_section(open_w.mm(), 80.mm()), 0.mm(), 40.mm());
+                translate_section(&rect_section(open_w.mm(), 200.mm()), 0.mm(), 100.mm());
             cutouts.push(
                 extrude_void(&breach_cut, (WALL_T + 8.0).mm())
                     .rotate(90.deg(), 0.deg(), 0.deg())
-                    .translate(cx.mm(), (WALL_T + 4.0).mm(), g_sill.mm())
+                    .translate(cx.mm(), (WALL_T + 4.0).mm(), 6.0.mm())
                     .named(format!("{}_ground_sky_breach", cfg.tag)),
             );
+            continue;
         }
 
         // Upper-story gallery bay (Z = FLOOR_Z + 10 = 92 mm):
@@ -1365,20 +1416,24 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
                     .named(format!("{}_upper_sky_breach", cfg.tag)),
             );
             let sill_w = win_w + 6.0;
-            let sill_yz = polygon_section(&[
-                [-2.0, 0.0],
-                [0.9, -2.9],
-                [1.4, -2.9],
-                [1.4, 1.8],
-                [-1.75, 1.8],
-                [-2.0, 1.4],
-            ]);
-            additions.push(
-                extrude(&sill_yz, sill_w.mm())
-                    .rotate(90.deg(), 0.deg(), 90.deg())
-                    .translate((cx - 0.5 * sill_w).mm(), 0.mm(), (u_sill - 1.4).mm())
-                    .named("gothic_broken_sill"),
-            );
+            let sill_h_min = sample_roof_h(cx - 0.5 * sill_w, cfg.len_x, steps, &hs)
+                .min(sample_roof_h(cx + 0.5 * sill_w, cfg.len_x, steps, &hs));
+            if sill_h_min >= u_sill + 2.0 {
+                let sill_yz = polygon_section(&[
+                    [-2.0, 0.0],
+                    [0.9, -2.9],
+                    [1.4, -2.9],
+                    [1.4, 1.8],
+                    [-1.75, 1.8],
+                    [-2.0, 1.4],
+                ]);
+                additions.push(
+                    extrude(&sill_yz, sill_w.mm())
+                        .rotate(90.deg(), 0.deg(), 90.deg())
+                        .translate((cx - 0.5 * sill_w).mm(), 0.mm(), (u_sill - 1.4).mm())
+                        .named("gothic_broken_sill"),
+                );
+            }
         }
     }
 
@@ -1802,7 +1857,11 @@ fn build_warhammer_terrain() -> BuildOutput {
     random_part("warhammer_terrain_11e", || {
         let arch_idx = rand::int("archetype", 0..=4);
         let order_idx = rand::int("order", 0..=1);
-        let shattered = rand::bool("shattered");
+        // Default ruin_severity = 0.50 (battle-damaged ruin, matching OpenSCAD RUIN_SEVERITY=0.5);
+        // choice 1 = 0.90 (heavily devastated barely-standing skeletal shell).
+        let sev_idx = rand::int("ruin_severity", 0..=1);
+        let ruin_severity = if sev_idx == 0 { 0.50 } else { 0.90 };
+        let devastated = ruin_severity >= 0.75;
 
         let arch = match arch_idx {
             0 => Archetype::LargeL,
@@ -1816,7 +1875,6 @@ fn build_warhammer_terrain() -> BuildOutput {
         } else {
             Order::Bastion
         };
-        // Toggle 11th Ed Solid ground floor LoS vs open Gothic windows on tall ruins.
         let solid_ground = if arch == Archetype::ShortLightBarricade {
             false
         } else {
@@ -1825,7 +1883,7 @@ fn build_warhammer_terrain() -> BuildOutput {
 
         if arch == Archetype::ShortLightBarricade {
             let footprint_poly = vec![[0.0, 0.0], [152.4, 0.0], [152.4, 50.8], [0.0, 50.8]];
-            let barricade = build_short_light_barricade(114.0, order, shattered, 701);
+            let barricade = build_short_light_barricade(114.0, order, devastated, 701);
             let asm_xform = RigidTransform::translation(19.0.mm(), 22.0.mm(), 0.mm());
             let asm = Assembly::new().add_solid(barricade, asm_xform);
             let plate = Plate::new().place(barricade, OnBed);
@@ -1851,20 +1909,20 @@ fn build_warhammer_terrain() -> BuildOutput {
             let len_x = 198.0;
             let profile = if order == Order::Cathedral {
                 RoofProfile::CathedralNaveGable {
-                    h_peak: if shattered { 128.0 } else { 148.0 },
-                    h_end: 36.0,
+                    h_peak: if devastated { 122.0 } else { 146.0 },
+                    h_end: 26.0,
                 }
             } else {
                 RoofProfile::TwinTowerGatehouse {
-                    h_tower: if shattered { 116.0 } else { 134.0 },
-                    h_breach: 36.0,
+                    h_tower: if devastated { 112.0 } else { 134.0 },
+                    h_breach: 28.0,
                 }
             };
             let wall = build_gothic_wing(&WingSpec {
                 len_x,
                 profile,
                 order,
-                shattered,
+                ruin_severity,
                 solid_ground,
                 has_deck: false,
                 deck_len: 0.0,
@@ -1878,7 +1936,6 @@ fn build_warhammer_terrain() -> BuildOutput {
             .align(Align::Bottom, Bed::z0())
             .named("long_wall_strip");
 
-            // Official 10" x 2.5" (254.0 x 63.5 mm) strip footprint
             let footprint_poly = vec![[0.0, 0.0], [254.0, 0.0], [254.0, 63.5], [0.0, 63.5]];
             let asm = Assembly::new().add_solid(
                 wall,
@@ -1917,7 +1974,9 @@ fn build_warhammer_terrain() -> BuildOutput {
             asm_rot,
         ) = match arch {
             Archetype::LargeL => {
-                let hc = if shattered { 126.0 } else { 150.0 };
+                // Default sev=0.5 matches OpenSCAD RUIN_SEVERITY=0.5: tall shattered corner
+                // + blown-open upper bays + dramatic <2" outer Wing A artillery breach!
+                let hc = if devastated { 118.0 } else { 146.0 };
                 (
                     154.0,
                     110.0,
@@ -1925,32 +1984,31 @@ fn build_warhammer_terrain() -> BuildOutput {
                     hc,
                     RoofProfile::WingWithBreach {
                         h_corner: hc,
-                        prot_x: 92.0,
-                        prot_h: if shattered {
-                            FLOOR_Z + 18.0
+                        prot_x: 98.0,
+                        prot_h: if devastated {
+                            FLOOR_Z + 12.0
                         } else {
-                            FLOOR_Z + 52.0
+                            FLOOR_Z + 28.0
                         },
-                        breach_x: 132.0,
-                        h_end: 36.0, // < 2" vehicle breach!
+                        breach_x: 120.0,
+                        h_end: 24.0, // Dramatic < 2" blown-out outer wing breach!
                     },
                     RoofProfile::WingProtected {
                         h_corner: hc,
-                        h_end: if shattered {
-                            FLOOR_Z + 18.0
+                        h_end: if devastated {
+                            FLOOR_Z + 12.0
                         } else {
-                            FLOOR_Z + 38.0
+                            FLOOR_Z + 22.0
                         },
                     },
                     Some((102.0, 84.0, &[26.0, 72.0][..], &[26.0, 58.0][..])),
-                    // Official 11.5" x 7" (292.1 x 177.8 mm) rectangle
                     vec![[0.0, 0.0], [292.1, 0.0], [292.1, 177.8], [0.0, 177.8]],
                     [26.0, 26.0],
                     0.0,
                 )
             }
             Archetype::AngledCenter => {
-                let hc = if shattered { 124.0 } else { 148.0 };
+                let hc = if devastated { 116.0 } else { 146.0 };
                 (
                     114.0,
                     122.0,
@@ -1958,17 +2016,24 @@ fn build_warhammer_terrain() -> BuildOutput {
                     hc,
                     RoofProfile::WingProtected {
                         h_corner: hc,
-                        h_end: FLOOR_Z + 16.0,
+                        h_end: if devastated {
+                            FLOOR_Z + 12.0
+                        } else {
+                            FLOOR_Z + 18.0
+                        },
                     },
                     RoofProfile::WingWithBreach {
                         h_corner: hc,
-                        prot_x: 82.0,
-                        prot_h: FLOOR_Z + 16.0,
-                        breach_x: 104.0,
-                        h_end: 36.0, // < 2" vehicle breach!
+                        prot_x: 80.0,
+                        prot_h: if devastated {
+                            FLOOR_Z + 12.0
+                        } else {
+                            FLOOR_Z + 20.0
+                        },
+                        breach_x: 96.0,
+                        h_end: 24.0, // Dramatic < 2" blown-out outer wing breach!
                     },
                     Some((84.0, 76.0, &[24.0, 58.0][..], &[24.0, 52.0][..])),
-                    // Official 11.5" x 8" (292.1 x 203.2 mm) angled wedge polygon
                     vec![
                         [0.0, 0.0],
                         [292.1, 0.0],
@@ -1981,8 +2046,7 @@ fn build_warhammer_terrain() -> BuildOutput {
                 )
             }
             _ => {
-                // MediumCorner: 6" x 4" (152.4 x 101.6 mm)
-                let hc = if shattered { 98.0 } else { 124.0 };
+                let hc = if devastated { 94.0 } else { 120.0 };
                 (
                     96.0,
                     54.0,
@@ -1990,14 +2054,14 @@ fn build_warhammer_terrain() -> BuildOutput {
                     hc,
                     RoofProfile::WingWithBreach {
                         h_corner: hc,
-                        prot_x: 56.0,
-                        prot_h: 76.0,
-                        breach_x: 78.0,
-                        h_end: 34.0,
+                        prot_x: 54.0,
+                        prot_h: if devastated { 52.0 } else { 72.0 },
+                        breach_x: 72.0,
+                        h_end: 24.0,
                     },
                     RoofProfile::WingProtected {
                         h_corner: hc,
-                        h_end: 74.0,
+                        h_end: if devastated { 48.0 } else { 70.0 },
                     },
                     None,
                     vec![[0.0, 0.0], [152.4, 0.0], [152.4, 101.6], [0.0, 101.6]],
@@ -2016,12 +2080,12 @@ fn build_warhammer_terrain() -> BuildOutput {
             len_x: len_a,
             profile: prof_a,
             order,
-            shattered,
+            ruin_severity,
             solid_ground,
             has_deck,
             deck_len: deck_a,
             tab_xs: tabs_a,
-            with_conduit: order == Order::Bastion || !shattered,
+            with_conduit: order == Order::Bastion || !devastated,
             with_ladder: has_deck,
             with_end_buttresses: false,
             seed: 42 + arch_idx as u32 * 13,
@@ -2032,7 +2096,7 @@ fn build_warhammer_terrain() -> BuildOutput {
             len_x: len_b,
             profile: prof_b,
             order,
-            shattered,
+            ruin_severity,
             solid_ground,
             has_deck,
             deck_len: deck_b,
@@ -2046,7 +2110,8 @@ fn build_warhammer_terrain() -> BuildOutput {
         .mirror([0.0, 1.0, 0.0])
         .rotate(0.deg(), 0.deg(), angle_deg.deg());
 
-        let corner_tower = build_corner_tower(h_corner, order, shattered);
+        // At ruin_severity >= 0.5, corner tower is battle-damaged/sheared (not a pristine cone).
+        let corner_tower = build_corner_tower(h_corner, order, ruin_severity >= 0.45);
 
         let ruin = Solid::union_all(&[wing_a, wing_b, corner_tower])
             .align(Align::Bottom, Bed::z0())
@@ -2060,7 +2125,6 @@ fn build_warhammer_terrain() -> BuildOutput {
 
         if has_deck {
             let deck = build_detailed_floor_deck(deck_a, deck_b, angle_deg, tabs_a, tabs_b);
-            // Installed in Assembly at Z = FLOOR_Z - FLOOR_T (77.4 mm -> top surface at 82.0 mm > 3"!)
             let deck_asm_xform = RigidTransform::from_parts(
                 [
                     asm_origin[0].mm(),
@@ -2071,8 +2135,6 @@ fn build_warhammer_terrain() -> BuildOutput {
             );
             asm = asm.add_solid(deck, deck_asm_xform);
 
-            // Flat-pack nesting on Plate: ruin + fractured deck side-by-side on Z=0
-            // inside a 220x220 mm bed with >= 3.0 mm clearance from corbels & walls!
             let deck_plate_pos = if arch == Archetype::AngledCenter {
                 RigidTransform::translation(32.mm(), 32.mm(), 0.mm())
             } else {
@@ -2124,7 +2186,6 @@ fn build_warhammer_terrain() -> BuildOutput {
 }
 
 fn main() {
-    // 220x220x250 mm bed profile (matching MakerWorld / 11th Ed flat-pack budget).
     let mut printer = fdm::default_04mm();
     printer.name = "fdm-220mm".to_string();
     printer.bed_size = [220.mm(), 220.mm(), 250.mm()];
@@ -2166,11 +2227,10 @@ fn main() {
     assert_eq!(dst.mode, DstMode::Exhaustive);
     assert_eq!(dst.states_verified, 36);
 
-    // Explicit 11th Edition Light terrain rule check: ShortLightBarricade MUST stay < 2" (50.8 mm)!
     for order in 0..2 {
-        for shat in 0..2 {
+        for sev in 0..2 {
             let bar = with_printer(printer.clone(), || {
-                BuildOutput::eval(vec![4, order, shat], build_warhammer_terrain)
+                BuildOutput::eval(vec![4, order, sev], build_warhammer_terrain)
             });
             let info = inspect_build(&bar, None);
             assert!(
@@ -2184,10 +2244,9 @@ fn main() {
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/examples");
     let docs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples");
 
-    // Render ASSEMBLED 4-view sheets (deck installed at Z=82 mm > 3" Plunging Fire!) for the
-    // main archetypes so the renders match the tabletop assembled terrain directly.
+    // Default ruin_severity = 0.50 (choice 0) + devastated 0.90 (choice 1) across all 5 archetypes!
     let variants: [(&str, Vec<usize>); 5] = [
-        // [archetype, order, shattered, (solid_ground)]
+        // [archetype, order, ruin_severity(0=0.50, 1=0.90), (solid_ground)]
         ("warhammer_terrain_1_large_L_cathedral", vec![0, 0, 0, 0]),
         ("warhammer_terrain_2_angled_bastion", vec![1, 1, 0, 0]),
         ("warhammer_terrain_3_medium_shattered", vec![2, 1, 1, 0]),
@@ -2217,16 +2276,42 @@ fn main() {
             .expect("assembled sheet render should succeed");
     }
 
-    // Dedicated 960x960 ASSEMBLED hero isometric close-ups (exterior + interior courtyard!).
+    // Dedicated 960x960 ASSEMBLED hero isometric renders at default ruin_severity=0.50
+    // PLUS a ruin_severity=0.90 devastated Cathedral shell!
+    // Rotate the L-ruin exterior hero +90° around Z so BOTH exterior Gothic wings and
+    // the corner tower face the (+X, -Y, +Z) ISO camera (matching OpenSCAD's framing).
+    let rotate_z90 = |out: &BuildOutput| -> BuildOutput {
+        let mut asm = out.assembly.clone();
+        for inst in &mut asm.solids {
+            inst.manifold = std::sync::Arc::new(inst.manifold.rotate(0.0, 0.0, 90.0));
+        }
+        BuildOutput::new(asm, out.plate.clone())
+    };
+
     let cathedral = with_printer(printer.clone(), || {
         BuildOutput::eval(vec![0, 0, 0, 0], build_warhammer_terrain)
     });
+    let cathedral_ext_view = rotate_z90(&cathedral);
     let hero_cat_ext = docs_dir.join("warhammer_terrain_hero_cathedral_iso.png");
     let hero_cat_int = docs_dir.join("warhammer_terrain_hero_cathedral_interior.png");
-    render_assembly_single(&cathedral, ViewKind::Iso, None, 960, &hero_cat_ext)
+    render_assembly_single(&cathedral_ext_view, ViewKind::Iso, None, 960, &hero_cat_ext)
         .expect("cathedral exterior iso should succeed");
     render_assembly_single(&cathedral, ViewKind::IsoBack, None, 960, &hero_cat_int)
         .expect("cathedral interior iso should succeed");
+
+    let cathedral_dev = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![0, 0, 1, 0], build_warhammer_terrain)
+    });
+    let cathedral_dev_ext_view = rotate_z90(&cathedral_dev);
+    let hero_cat_dev = docs_dir.join("warhammer_terrain_hero_cathedral_devastated.png");
+    render_assembly_single(
+        &cathedral_dev_ext_view,
+        ViewKind::Iso,
+        None,
+        960,
+        &hero_cat_dev,
+    )
+    .expect("cathedral devastated iso should succeed");
 
     let bastion = with_printer(printer.clone(), || {
         BuildOutput::eval(vec![1, 1, 0, 0], build_warhammer_terrain)
@@ -2235,7 +2320,6 @@ fn main() {
     render_assembly_single(&bastion, ViewKind::Iso, None, 960, &hero_bas_ext)
         .expect("bastion exterior iso should succeed");
 
-    // Also render a flat-pack plate sheet + cutaway + Paranoid 3MF export of the Cathedral L-Ruin!
     let plate_png = out_dir.join("warhammer_terrain_flat_pack_plate.png");
     let cut_png = out_dir.join("warhammer_terrain_cutaway.png");
     let threemf = out_dir.join("warhammer_terrain_large_L.3mf");
