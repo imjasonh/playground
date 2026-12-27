@@ -6,6 +6,7 @@ pub use fabio_core as core;
 pub use fabio_core::BuildOutput;
 pub use fabio_core::rand;
 pub use fabio_export as export;
+pub use fabio_import as import;
 pub use fabio_polyhedra as polyhedra;
 pub use fabio_render as render;
 pub use fabio_solve as solve;
@@ -34,6 +35,13 @@ pub mod prelude {
         section_with_holes, single_part, single_shell, spacer, sphere, square_grid_points,
         stadium_section, teardrop_hole, teardrop_section, tip_stability, translate_section,
         watertight, with_printer, within_footprint,
+    };
+    pub use fabio_import::{
+        Font, HeightmapOptions, ImportError, ImportedHeightmap, ImportedMesh, ImportedSvg,
+        MeshImportOptions, SvgOptions, TextAlign, TextOptions, TextVAlign, import_3mf_bytes,
+        import_3mf_file, import_heightmap_file, import_heightmap_grid, import_heightmap_png_bytes,
+        import_mesh_file, import_obj_file, import_obj_str, import_stl_bytes, import_stl_file,
+        import_svg_file, import_svg_str, text_section, text_solid, text_void,
     };
     pub use fabio_solve::{
         Axis, LayoutBox, LayoutConflict, LayoutSolution, LayoutSolver, Sketch2d,

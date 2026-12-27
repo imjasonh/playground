@@ -967,6 +967,56 @@ impl Solid {
         Solid(id)
     }
 
+    /// Constructs a watertight [`Solid`] from an indexed triangle mesh (`vertices_mm`, `triangles`).
+    ///
+    /// Uses full `f64` precision via `Manifold::from_mesh_glp`, automatically falling back to
+    /// `Manifold::from_mesh_glp_robust` for non-manifold triangle soups.
+    #[track_caller]
+    pub fn from_mesh(vertices_mm: &[[f64; 3]], triangles: &[[u32; 3]]) -> Result<Solid, String> {
+        if vertices_mm.is_empty() || triangles.is_empty() {
+            return Err("cannot build Solid from empty mesh".to_string());
+        }
+        let mut vert_properties = Vec::with_capacity(vertices_mm.len() * 3);
+        for &[x, y, z] in vertices_mm {
+            vert_properties.push(x);
+            vert_properties.push(y);
+            vert_properties.push(z);
+        }
+        let mut tri_verts = Vec::with_capacity(triangles.len() * 3);
+        for &[a, b, c] in triangles {
+            if a != b && b != c && c != a {
+                tri_verts.push(a);
+                tri_verts.push(b);
+                tri_verts.push(c);
+            }
+        }
+        if tri_verts.is_empty() {
+            return Err("mesh contains only degenerate triangles".to_string());
+        }
+        let mesh = manifold_rust::types::MeshGLP::<f64, u32> {
+            num_prop: 3,
+            vert_properties,
+            tri_verts,
+            ..Default::default()
+        };
+        let mut m = Manifold::from_mesh_glp(&mesh);
+        if m.is_empty() || m.num_tri() == 0 {
+            m = Manifold::from_mesh_glp_robust(&mesh);
+        }
+        if m.is_empty() || m.num_tri() == 0 {
+            return Err(
+                "mesh could not be assembled into a watertight manifold (check for open holes or inverted normals)"
+                    .to_string(),
+            );
+        }
+        let loc = Location::caller();
+        let id = with_active_ctx_mut(|ctx| {
+            let site = ctx.provenance.intern(loc, Some("from_mesh".to_string()));
+            ctx.insert_node(m, ShapeRole::Solid, None, site, false)
+        });
+        Ok(Solid(id))
+    }
+
     /// Subdivides mesh edges longer than `max_edge_len` while preserving watertight manifoldness.
     #[track_caller]
     pub fn refine_to_length(self, max_edge_len: Length) -> Solid {
