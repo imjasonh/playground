@@ -22,7 +22,7 @@
 //! - `validate_3mf_archive(...)` (ZIP + XML + `model_settings.config` + `project_settings.config` round-trip)
 //! - `import_3mf_file(...)` (re-import mesh sanity)
 
-use fabio::export::{ValidationLevel, export_3mf, validate_3mf_archive};
+use fabio::export::{ValidationLevel, export_3mf, run_slicer_check, validate_3mf_archive};
 use fabio::polyhedra::{FaceDown, PolyhedronKind, polyhedron};
 use fabio::prelude::*;
 use fabio::rand;
@@ -366,8 +366,26 @@ fn export_and_audit(name: &str, out: &BuildOutput, printer: &Printer, dir: &std:
         reimported.original_triangles > 0,
         "{name} re-imported 3MF had 0 triangles"
     );
+    let require_slicer = std::env::var("FABIO_REQUIRE_SLICER").as_deref() == Ok("1");
+    let slicer_tag = match run_slicer_check(&path, None) {
+        Some(sc) => {
+            assert!(
+                sc.ok,
+                "{name} failed headless {} slice:\nstdout:\n{}\nstderr:\n{}",
+                sc.slicer, sc.stdout_tail, sc.stderr_tail
+            );
+            format!("{}:OK", sc.slicer)
+        }
+        None => {
+            assert!(
+                !require_slicer,
+                "FABIO_REQUIRE_SLICER=1 set, but neither orca-slicer nor prusa-slicer was found on PATH"
+            );
+            "slicer:none".to_string()
+        }
+    };
     println!(
-        "[OK] {name:<36} {:>7} B | meshes={:<2} tris={:<6} | normal={:<2} mod={:<2} | model_keys={:<2} proj_keys={:<2} | warn={}",
+        "[OK] {name:<36} {:>7} B | meshes={:<2} tris={:<6} | normal={:<2} mod={:<2} | model_keys={:<2} proj_keys={:<2} | {slicer_tag}",
         erep.bytes,
         audit.mesh_objects,
         audit.total_triangles,
@@ -375,7 +393,6 @@ fn export_and_audit(name: &str, out: &BuildOutput, printer: &Printer, dir: &std:
         audit.modifier_parts,
         audit.model_settings_keys,
         audit.project_settings_keys,
-        audit.validation_warnings,
     );
 }
 

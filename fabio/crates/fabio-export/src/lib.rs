@@ -108,103 +108,93 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         .metadata
         .insert("Application".to_string(), "fabio 0.1.0".to_string());
 
-    let mut next_id: u32 = 1;
-    let mut child_ids = Vec::new();
-    let mut normal_parts: Vec<(u32, String, fabio_core::ModifierSettings)> = Vec::new();
-    let mut modifier_parts: Vec<(u32, String, fabio_core::ModifierSettings)> = Vec::new();
+    let has_slicer_overrides =
+        !plate.modifiers.is_empty() || plate.items.iter().any(|i| !i.settings.is_empty());
+
     let mut total_tris = 0usize;
 
-    for item in &plate.items {
-        let shells = item.manifold.decompose();
-        let bodies = if shells.is_empty() {
-            vec![(*item.manifold).clone()]
-        } else {
-            shells
-        };
+    if has_slicer_overrides {
+        // Slic3r / PrusaSlicer / OrcaSlicer / Bambu Studio universal multi-volume format:
+        // concatenate all ModelPart and ParameterModifier meshes into a single <object id="1">
+        // with exact triangle index ranges in `Metadata/Slic3r_PE_model.config` so every
+        // slicer recognizes modifiers as ParameterModifier volumes (never printable solids).
+        model
+            .metadata
+            .insert("slic3rpe:Version3mf".to_string(), "1".to_string());
 
-        for (shell_idx, body) in bodies.iter().enumerate() {
-            if body.is_empty() {
+        let mut merged = Mesh::new();
+        let mut volumes: Vec<(String, usize, usize, bool, fabio_core::ModifierSettings)> =
+            Vec::new();
+
+        let mut append_mesh =
+            |mesh: &Mesh,
+             name: String,
+             is_modifier: bool,
+             settings: fabio_core::ModifierSettings| {
+                if mesh.triangles.is_empty() {
+                    return;
+                }
+                let v_offset = merged.vertices.len() as u32;
+                let t_start = merged.triangles.len();
+                merged.vertices.extend_from_slice(&mesh.vertices);
+                for tri in &mesh.triangles {
+                    merged.add_triangle(tri.v1 + v_offset, tri.v2 + v_offset, tri.v3 + v_offset);
+                }
+                let t_end = merged.triangles.len() - 1;
+                volumes.push((name, t_start, t_end, is_modifier, settings));
+            };
+
+        let mut has_normal = false;
+        for item in &plate.items {
+            let shells = item.manifold.decompose();
+            let bodies = if shells.is_empty() {
+                vec![(*item.manifold).clone()]
+            } else {
+                shells
+            };
+            for (shell_idx, body) in bodies.iter().enumerate() {
+                if body.is_empty() {
+                    continue;
+                }
+                let mesh = manifold_to_3mf_mesh(body);
+                if mesh.triangles.is_empty() {
+                    continue;
+                }
+                has_normal = true;
+                total_tris += mesh.triangles.len();
+                let obj_name = if bodies.len() == 1 {
+                    item.name.clone()
+                } else {
+                    format!("{}_shell{}", item.name, shell_idx + 1)
+                };
+                append_mesh(&mesh, obj_name, false, item.settings.clone());
+            }
+        }
+
+        if !has_normal {
+            return Err(ExportError::EmptyPlate);
+        }
+
+        for modifier in &plate.modifiers {
+            if modifier.manifold.is_empty() {
                 continue;
             }
-            let mesh = manifold_to_3mf_mesh(body);
+            let mesh = manifold_to_3mf_mesh(&modifier.manifold);
+            if mesh.triangles.is_empty() {
+                continue;
+            }
             total_tris += mesh.triangles.len();
-            let id = ResourceId(next_id);
-            next_id += 1;
-            let obj_name = if bodies.len() == 1 {
-                item.name.clone()
-            } else {
-                format!("{}_shell{}", item.name, shell_idx + 1)
-            };
-            model.resources.add_object(Object {
-                id,
-                object_type: ObjectType::Model,
-                name: Some(obj_name.clone()),
-                part_number: None,
-                uuid: None,
-                pid: None,
-                pindex: None,
-                thumbnail: None,
-                geometry: Geometry::Mesh(mesh),
-            })?;
-            child_ids.push(id);
-            normal_parts.push((id.0, obj_name, item.settings.clone()));
+            append_mesh(
+                &mesh,
+                modifier.name.clone(),
+                true,
+                modifier.settings.clone(),
+            );
         }
-    }
 
-    if child_ids.is_empty() {
-        return Err(ExportError::EmptyPlate);
-    }
-
-    for modifier in &plate.modifiers {
-        if modifier.manifold.is_empty() {
-            continue;
-        }
-        let mesh = manifold_to_3mf_mesh(&modifier.manifold);
-        if mesh.triangles.is_empty() {
-            continue;
-        }
-        let id = ResourceId(next_id);
-        next_id += 1;
+        let root_id = ResourceId(1);
         model.resources.add_object(Object {
-            id,
-            object_type: ObjectType::Model,
-            name: Some(modifier.name.clone()),
-            part_number: None,
-            uuid: None,
-            pid: None,
-            pindex: None,
-            thumbnail: None,
-            geometry: Geometry::Mesh(mesh),
-        })?;
-        child_ids.push(id);
-        modifier_parts.push((id.0, modifier.name.clone(), modifier.settings.clone()));
-    }
-
-    let root_object_id = if child_ids.len() == 1 {
-        model.build.items.push(BuildItem {
-            object_id: child_ids[0],
-            uuid: None,
-            path: None,
-            part_number: None,
-            transform: Default::default(),
-            printable: Some(true),
-        });
-        child_ids[0].0
-    } else {
-        let parent_id = ResourceId(next_id);
-        let components = Components {
-            components: child_ids
-                .iter()
-                .map(|&object_id| Component {
-                    object_id,
-                    path: None,
-                    uuid: None,
-                    transform: Default::default(),
-                })
-                .collect(),
-        };
-        model.resources.add_object(Object {
-            id: parent_id,
+            id: root_id,
             object_type: ObjectType::Model,
             name: Some("fabio_plate".to_string()),
             part_number: None,
@@ -212,26 +202,108 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
             pid: None,
             pindex: None,
             thumbnail: None,
-            geometry: Geometry::Components(components),
+            geometry: Geometry::Mesh(merged),
         })?;
         model.build.items.push(BuildItem {
-            object_id: parent_id,
+            object_id: root_id,
             uuid: None,
             path: None,
             part_number: None,
             transform: Default::default(),
             printable: Some(true),
         });
-        parent_id.0
-    };
 
-    let has_part_settings = normal_parts.iter().any(|(_, _, s)| !s.is_empty());
-    if !modifier_parts.is_empty() || has_part_settings {
-        let xml = build_model_settings_xml(root_object_id, &normal_parts, &modifier_parts);
+        let slic3r_xml = build_slic3r_model_config_xml(root_id.0, &volumes);
         model.attachments.insert(
-            "Metadata/model_settings.config".to_string(),
-            xml.into_bytes(),
+            "Metadata/Slic3r_PE_model.config".to_string(),
+            slic3r_xml.into_bytes(),
         );
+    } else {
+        let mut next_id: u32 = 1;
+        let mut child_ids = Vec::new();
+
+        for item in &plate.items {
+            let shells = item.manifold.decompose();
+            let bodies = if shells.is_empty() {
+                vec![(*item.manifold).clone()]
+            } else {
+                shells
+            };
+
+            for (shell_idx, body) in bodies.iter().enumerate() {
+                if body.is_empty() {
+                    continue;
+                }
+                let mesh = manifold_to_3mf_mesh(body);
+                total_tris += mesh.triangles.len();
+                let id = ResourceId(next_id);
+                next_id += 1;
+                let obj_name = if bodies.len() == 1 {
+                    item.name.clone()
+                } else {
+                    format!("{}_shell{}", item.name, shell_idx + 1)
+                };
+                model.resources.add_object(Object {
+                    id,
+                    object_type: ObjectType::Model,
+                    name: Some(obj_name),
+                    part_number: None,
+                    uuid: None,
+                    pid: None,
+                    pindex: None,
+                    thumbnail: None,
+                    geometry: Geometry::Mesh(mesh),
+                })?;
+                child_ids.push(id);
+            }
+        }
+
+        if child_ids.is_empty() {
+            return Err(ExportError::EmptyPlate);
+        }
+
+        if child_ids.len() == 1 {
+            model.build.items.push(BuildItem {
+                object_id: child_ids[0],
+                uuid: None,
+                path: None,
+                part_number: None,
+                transform: Default::default(),
+                printable: Some(true),
+            });
+        } else {
+            let parent_id = ResourceId(next_id);
+            let components = Components {
+                components: child_ids
+                    .iter()
+                    .map(|&object_id| Component {
+                        object_id,
+                        path: None,
+                        uuid: None,
+                        transform: Default::default(),
+                    })
+                    .collect(),
+            };
+            model.resources.add_object(Object {
+                id: parent_id,
+                object_type: ObjectType::Model,
+                name: Some("fabio_plate".to_string()),
+                part_number: None,
+                uuid: None,
+                pid: None,
+                pindex: None,
+                thumbnail: None,
+                geometry: Geometry::Components(components),
+            })?;
+            model.build.items.push(BuildItem {
+                object_id: parent_id,
+                uuid: None,
+                path: None,
+                part_number: None,
+                transform: Default::default(),
+                printable: Some(true),
+            });
+        }
     }
 
     if let Some(cooling) = plate.cooling.as_ref().filter(|c| !c.is_empty()) {
@@ -252,96 +324,96 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn write_modifier_metadata(out: &mut String, settings: &fabio_core::ModifierSettings) {
+fn write_slic3r_volume_metadata(out: &mut String, settings: &fabio_core::ModifierSettings) {
     if let Some(pct) = settings.sparse_infill_density_pct {
         out.push_str(&format!(
-            "      <metadata key=\"sparse_infill_density\" value=\"{}%\"/>\n",
+            "      <metadata type=\"volume\" key=\"fill_density\" value=\"{}%\"/>\n",
             pct.min(100)
         ));
     }
     if let Some(loops) = settings.wall_loops {
         out.push_str(&format!(
-            "      <metadata key=\"wall_loops\" value=\"{loops}\"/>\n"
+            "      <metadata type=\"volume\" key=\"perimeters\" value=\"{loops}\"/>\n"
         ));
     }
     if let Some(pat) = &settings.infill_pattern {
         out.push_str(&format!(
-            "      <metadata key=\"sparse_infill_pattern\" value=\"{}\"/>\n",
+            "      <metadata type=\"volume\" key=\"fill_pattern\" value=\"{}\"/>\n",
             xml_escape(pat)
         ));
     }
     if let Some(sup) = settings.enable_support {
         out.push_str(&format!(
-            "      <metadata key=\"enable_support\" value=\"{}\"/>\n",
+            "      <metadata type=\"volume\" key=\"support_material\" value=\"{}\"/>\n",
             if sup { 1 } else { 0 }
         ));
     }
     if let Some(spd) = settings.outer_wall_speed_mms {
         out.push_str(&format!(
-            "      <metadata key=\"outer_wall_speed\" value=\"{spd}\"/>\n"
+            "      <metadata type=\"volume\" key=\"external_perimeter_speed\" value=\"{spd}\"/>\n"
         ));
     }
     if let Some(spd) = settings.inner_wall_speed_mms {
         out.push_str(&format!(
-            "      <metadata key=\"inner_wall_speed\" value=\"{spd}\"/>\n"
+            "      <metadata type=\"volume\" key=\"perimeter_speed\" value=\"{spd}\"/>\n"
         ));
     }
     if let Some(spd) = settings.bridge_speed_mms {
         out.push_str(&format!(
-            "      <metadata key=\"bridge_speed\" value=\"{spd}\"/>\n"
+            "      <metadata type=\"volume\" key=\"bridge_speed\" value=\"{spd}\"/>\n"
         ));
     }
     if let Some(spd) = settings.overhang_1_4_speed_mms {
         out.push_str(&format!(
-            "      <metadata key=\"overhang_1_4_speed\" value=\"{spd}\"/>\n"
+            "      <metadata type=\"volume\" key=\"overhang_speed_0\" value=\"{spd}\"/>\n"
         ));
     }
     if let Some(spd) = settings.overhang_2_4_speed_mms {
         out.push_str(&format!(
-            "      <metadata key=\"overhang_2_4_speed\" value=\"{spd}\"/>\n"
+            "      <metadata type=\"volume\" key=\"overhang_speed_1\" value=\"{spd}\"/>\n"
         ));
     }
     if let Some(spd) = settings.overhang_3_4_speed_mms {
         out.push_str(&format!(
-            "      <metadata key=\"overhang_3_4_speed\" value=\"{spd}\"/>\n"
+            "      <metadata type=\"volume\" key=\"overhang_speed_2\" value=\"{spd}\"/>\n"
         ));
     }
     if let Some(spd) = settings.overhang_4_4_speed_mms {
         out.push_str(&format!(
-            "      <metadata key=\"overhang_4_4_speed\" value=\"{spd}\"/>\n"
-        ));
-    }
-    if let Some(slow) = settings.slow_down_for_curled_perimeters {
-        out.push_str(&format!(
-            "      <metadata key=\"slow_down_for_curled_perimeters\" value=\"{}\"/>\n",
-            if slow { 1 } else { 0 }
+            "      <metadata type=\"volume\" key=\"overhang_speed_3\" value=\"{spd}\"/>\n"
         ));
     }
 }
 
-fn build_model_settings_xml(
+fn build_slic3r_model_config_xml(
     root_object_id: u32,
-    normal_parts: &[(u32, String, fabio_core::ModifierSettings)],
-    modifier_parts: &[(u32, String, fabio_core::ModifierSettings)],
+    volumes: &[(String, usize, usize, bool, fabio_core::ModifierSettings)],
 ) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
-    out.push_str(&format!("  <object id=\"{root_object_id}\">\n"));
-    out.push_str("    <metadata key=\"name\" value=\"fabio_plate\"/>\n");
-    for (id, name, settings) in normal_parts {
+    out.push_str(&format!(
+        "  <object id=\"{root_object_id}\" instances_count=\"1\">\n"
+    ));
+    out.push_str("    <metadata type=\"object\" key=\"name\" value=\"fabio_plate\"/>\n");
+    for (name, first_id, last_id, is_modifier, settings) in volumes {
         out.push_str(&format!(
-            "    <part id=\"{id}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n",
+            "    <volume firstid=\"{first_id}\" lastid=\"{last_id}\">\n"
+        ));
+        out.push_str(&format!(
+            "      <metadata type=\"volume\" key=\"name\" value=\"{}\"/>\n",
             xml_escape(name)
         ));
-        write_modifier_metadata(&mut out, settings);
-        out.push_str("    </part>\n");
-    }
-    for (id, name, settings) in modifier_parts {
-        out.push_str(&format!(
-            "    <part id=\"{id}\" subtype=\"modifier_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n",
-            xml_escape(name)
-        ));
-        write_modifier_metadata(&mut out, settings);
-        out.push_str("    </part>\n");
+        if *is_modifier {
+            out.push_str("      <metadata type=\"volume\" key=\"modifier\" value=\"1\"/>\n");
+            out.push_str(
+                "      <metadata type=\"volume\" key=\"volume_type\" value=\"ParameterModifier\"/>\n",
+            );
+        } else {
+            out.push_str(
+                "      <metadata type=\"volume\" key=\"volume_type\" value=\"ModelPart\"/>\n",
+            );
+        }
+        write_slic3r_volume_metadata(&mut out, settings);
+        out.push_str("    </volume>\n");
     }
     out.push_str("  </object>\n</config>\n");
     out
@@ -442,9 +514,9 @@ pub fn export_3mf(
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut file = File::create(&path)?;
-    model.write(&mut file)?;
-    let bytes = std::fs::metadata(&path)?.len();
+    let canonical = write_canonical_3mf_bytes(&model)?;
+    std::fs::write(&path, &canonical)?;
+    let bytes = canonical.len() as u64;
     let object_count = model.resources.iter_objects().count();
 
     Ok(ExportReport {
@@ -457,6 +529,113 @@ pub fn export_3mf(
         validation_warnings: warning_count,
         slicer_check: None,
     })
+}
+
+/// Sorts direct `<object id="N">...</object>` children inside `<resources>...</resources>`
+/// by ascending numeric `id` so leaf `<mesh>` objects always precede composite
+/// `<components>` objects (required by 3MF Core Spec §4.2.1 and streaming slicer
+/// parsers such as PrusaSlicer / OrcaSlicer / Bambu Studio), and guarantees
+/// deterministic `.3mf` output regardless of `HashMap` iteration order.
+fn canonicalize_3mf_resources_xml(xml: &str) -> String {
+    let Some(res_open_start) = xml.find("<resources>") else {
+        return xml.to_string();
+    };
+    let res_body_start = res_open_start + "<resources>".len();
+    let Some(res_close_rel) = xml[res_body_start..].find("</resources>") else {
+        return xml.to_string();
+    };
+    let res_body_end = res_body_start + res_close_rel;
+    let body = &xml[res_body_start..res_body_end];
+
+    let mut objects: Vec<(u32, &str)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut prefix_end = None;
+    while let Some(rel_start) = body[cursor..].find("<object ") {
+        let obj_start = cursor + rel_start;
+        if prefix_end.is_none() {
+            prefix_end = Some(obj_start);
+        }
+        let Some(rel_end) = body[obj_start..].find("</object>") else {
+            return xml.to_string();
+        };
+        let obj_end = obj_start + rel_end + "</object>".len();
+        let slice = &body[obj_start..obj_end];
+        let id = extract_xml_u32_attr(slice, "id").unwrap_or(u32::MAX);
+        objects.push((id, slice));
+        cursor = obj_end;
+    }
+
+    if objects.len() <= 1 {
+        return xml.to_string();
+    }
+    objects.sort_by_key(|(id, _)| *id);
+
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..res_body_start]);
+    if let Some(pe) = prefix_end {
+        out.push_str(&body[..pe]);
+    }
+    for (idx, (_, obj_xml)) in objects.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n    ");
+        }
+        out.push_str(obj_xml);
+    }
+    out.push_str(&body[cursor..]);
+    out.push_str(&xml[res_body_end..]);
+    out
+}
+
+fn extract_xml_u32_attr(tag: &str, attr: &str) -> Option<u32> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    tag[start..end].parse::<u32>().ok()
+}
+
+fn write_canonical_3mf_bytes(model: &Model) -> Result<Vec<u8>, ExportError> {
+    use std::io::{Cursor, Read, Write};
+
+    let mut raw = Cursor::new(Vec::new());
+    model.write(&mut raw)?;
+    let raw_bytes = raw.into_inner();
+
+    let mut reader = zip::ZipArchive::new(Cursor::new(raw_bytes))
+        .map_err(|e| ExportError::ArchiveAuditFailed(format!("zip repack open failed: {e}")))?;
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(reader.len());
+    for i in 0..reader.len() {
+        let mut entry = reader
+            .by_index(i)
+            .map_err(|e| ExportError::ArchiveAuditFailed(format!("zip entry read failed: {e}")))?;
+        let name = entry.name().to_string();
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf)?;
+        if name == "3D/3dmodel.model"
+            && let Ok(xml) = std::str::from_utf8(&buf)
+        {
+            buf = canonicalize_3mf_resources_xml(xml).into_bytes();
+        }
+        entries.push((name, buf));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            writer
+                .start_file(name, opts)
+                .map_err(|e| ExportError::ArchiveAuditFailed(format!("zip write failed: {e}")))?;
+            writer.write_all(&data)?;
+        }
+        writer
+            .finish()
+            .map_err(|e| ExportError::ArchiveAuditFailed(format!("zip finish failed: {e}")))?;
+    }
+    Ok(out.into_inner())
 }
 
 /// Converts, validates, and writes a [`Plate`] to an in-memory `.3mf` ZIP byte vector.
@@ -486,9 +665,7 @@ pub fn export_3mf_to_bytes(plate: &Plate, level: ValidationLevel) -> Result<Vec<
             summary,
         });
     }
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    model.write(&mut cursor)?;
-    Ok(cursor.into_inner())
+    write_canonical_3mf_bytes(&model)
 }
 
 /// Deep round-trip audit report for a written `.3mf` archive.
@@ -526,6 +703,47 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
     let model_bytes = archiver
         .read_entry(&model_path)
         .map_err(|e| ExportError::ArchiveAuditFailed(format!("model entry read failed: {e}")))?;
+
+    // Enforce 3MF Core Spec §4.2.1: every <component objectid="X"/> must reference
+    // an <object id="X"> declared earlier in <resources> (required by streaming
+    // parsers in PrusaSlicer, OrcaSlicer, and Bambu Studio).
+    if let Ok(xml) = std::str::from_utf8(&model_bytes)
+        && let Some(res_start) = xml.find("<resources>")
+        && let Some(res_end_rel) = xml[res_start..].find("</resources>")
+    {
+        let body = &xml[res_start..res_start + res_end_rel];
+        let mut seen_objects: HashSet<u32> = HashSet::new();
+        let mut pos = 0usize;
+        while let Some(rel_obj) = body[pos..].find("<object ") {
+            let obj_start = pos + rel_obj;
+            let Some(rel_obj_end) = body[obj_start..].find("</object>") else {
+                break;
+            };
+            let obj_slice = &body[obj_start..obj_start + rel_obj_end + "</object>".len()];
+            let mut cpos = 0usize;
+            while let Some(rel_comp) = obj_slice[cpos..].find("<component ") {
+                let comp_start = cpos + rel_comp;
+                let comp_end = obj_slice[comp_start..]
+                    .find('>')
+                    .map(|k| comp_start + k + 1)
+                    .unwrap_or(obj_slice.len());
+                if let Some(target_id) =
+                    extract_xml_u32_attr(&obj_slice[comp_start..comp_end], "objectid")
+                    && !seen_objects.contains(&target_id)
+                {
+                    return Err(ExportError::ArchiveAuditFailed(format!(
+                        "3MF Core §4.2.1 violation: <component objectid=\"{target_id}\"/> appears before <object id=\"{target_id}\"> in <resources>"
+                    )));
+                }
+                cpos = comp_end;
+            }
+            if let Some(id) = extract_xml_u32_attr(obj_slice, "id") {
+                seen_objects.insert(id);
+            }
+            pos = obj_start + rel_obj_end + "</object>".len();
+        }
+    }
+
     let model = parse_model(Cursor::new(&model_bytes))
         .map_err(|e| ExportError::ArchiveAuditFailed(format!("3MF XML parse failed: {e}")))?;
 
@@ -620,7 +838,53 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
     let mut normal_parts = 0usize;
     let mut modifier_parts = 0usize;
     let mut model_settings_keys = 0usize;
-    if let Ok(xml_bytes) = archiver.read_entry("Metadata/model_settings.config") {
+    if let Ok(xml_bytes) = archiver.read_entry("Metadata/Slic3r_PE_model.config") {
+        let xml = std::str::from_utf8(&xml_bytes).map_err(|e| {
+            ExportError::ArchiveAuditFailed(format!(
+                "Metadata/Slic3r_PE_model.config is not valid UTF-8: {e}"
+            ))
+        })?;
+        let mut pos = 0usize;
+        while let Some(rel_vol) = xml[pos..].find("<volume ") {
+            let vol_start = pos + rel_vol;
+            let Some(rel_end) = xml[vol_start..].find("</volume>") else {
+                return Err(ExportError::ArchiveAuditFailed(
+                    "unclosed <volume> tag in Metadata/Slic3r_PE_model.config".to_string(),
+                ));
+            };
+            let vol_slice = &xml[vol_start..vol_start + rel_end + "</volume>".len()];
+            let first = extract_xml_u32_attr(vol_slice, "firstid").ok_or_else(|| {
+                ExportError::ArchiveAuditFailed(
+                    "Slic3r_PE_model.config <volume> missing firstid".to_string(),
+                )
+            })? as usize;
+            let last = extract_xml_u32_attr(vol_slice, "lastid").ok_or_else(|| {
+                ExportError::ArchiveAuditFailed(
+                    "Slic3r_PE_model.config <volume> missing lastid".to_string(),
+                )
+            })? as usize;
+            if first > last || last >= total_triangles {
+                return Err(ExportError::ArchiveAuditFailed(format!(
+                    "Slic3r_PE_model.config <volume firstid=\"{first}\" lastid=\"{last}\"> out of bounds (total_triangles={total_triangles})"
+                )));
+            }
+            if vol_slice.contains("value=\"ParameterModifier\"") {
+                modifier_parts += 1;
+            } else if vol_slice.contains("value=\"ModelPart\"") {
+                normal_parts += 1;
+            }
+            for line in vol_slice.lines() {
+                if line.contains("<metadata type=\"volume\"")
+                    && !line.contains("key=\"name\"")
+                    && !line.contains("key=\"volume_type\"")
+                    && !line.contains("key=\"modifier\"")
+                {
+                    model_settings_keys += 1;
+                }
+            }
+            pos = vol_start + rel_end + "</volume>".len();
+        }
+    } else if let Ok(xml_bytes) = archiver.read_entry("Metadata/model_settings.config") {
         let parsed =
             lib3mf_core::parser::bambu_config::parse_model_settings(&xml_bytes).map_err(|e| {
                 ExportError::ArchiveAuditFailed(format!(
@@ -812,6 +1076,14 @@ fn parse_slicer_output(stdout: &str, stderr: &str) -> (Option<String>, Option<f6
 /// Attempts to invoke a local headless slicer CLI (`orca-slicer` or `prusa-slicer`)
 /// against `three_mf_path`. Returns `None` if no supported slicer binary is on `PATH`.
 pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<SlicerCheckResult> {
+    let tmp_gcode = std::env::temp_dir().join(format!(
+        "fabio_slicer_check_{}_{}.gcode",
+        std::process::id(),
+        three_mf_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("plate")
+    ));
     for bin in ["orca-slicer", "prusa-slicer"] {
         let mut cmd = Command::new(bin);
         if bin == "orca-slicer" {
@@ -821,7 +1093,10 @@ pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<
                 .arg("0")
                 .arg("--export-statistics");
         } else {
-            cmd.arg("--export-gcode").arg("--dont-arrange");
+            cmd.arg("--export-gcode")
+                .arg("--dont-arrange")
+                .arg("-o")
+                .arg(&tmp_gcode);
         }
         if let Some(prof) = profile {
             cmd.arg("--load").arg(prof);
@@ -829,6 +1104,7 @@ pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<
         cmd.arg(three_mf_path);
         match cmd.output() {
             Ok(out) => {
+                let _ = std::fs::remove_file(&tmp_gcode);
                 let stdout_s = String::from_utf8_lossy(&out.stdout);
                 let stderr_s = String::from_utf8_lossy(&out.stderr);
                 let (estimated_time, filament_grams, warnings) =
@@ -855,6 +1131,7 @@ pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
+                let _ = std::fs::remove_file(&tmp_gcode);
                 return Some(SlicerCheckResult {
                     slicer: bin.to_string(),
                     ok: false,
@@ -909,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn exports_3mf_with_modifier_volumes_and_bambu_model_settings() {
+    fn exports_3mf_with_modifier_volumes_and_slic3r_model_config() {
         let out = BuildOutput::eval(vec![], || {
             let bracket = cuboid(40.mm(), 20.mm(), 8.mm()).named("wall_bracket");
             let boss_zone = cuboid(12.mm(), 12.mm(), 8.mm())
@@ -925,37 +1202,23 @@ mod tests {
         let (model, _) = build_3mf_model(&out.plate).expect("build_3mf_model should succeed");
         let xml_bytes = model
             .attachments
-            .get("Metadata/model_settings.config")
-            .expect("Metadata/model_settings.config attachment should be present");
-        let parsed = lib3mf_core::parser::bambu_config::parse_model_settings(xml_bytes)
-            .expect("model_settings.config should parse cleanly");
-        assert_eq!(parsed.objects.len(), 1);
-        let parts = &parsed.objects[0].parts;
-        assert_eq!(parts.len(), 2);
-        assert_eq!(
-            parts[1].subtype,
-            lib3mf_core::model::stats::PartSubtype::ModifierPart
-        );
-        assert_eq!(
-            parts[1]
-                .print_overrides
-                .get("sparse_infill_density")
-                .map(String::as_str),
-            Some("100%")
-        );
-        assert_eq!(
-            parts[1]
-                .print_overrides
-                .get("wall_loops")
-                .map(String::as_str),
-            Some("5")
-        );
+            .get("Metadata/Slic3r_PE_model.config")
+            .expect("Metadata/Slic3r_PE_model.config attachment should be present");
+        let xml = std::str::from_utf8(xml_bytes).expect("valid UTF-8");
+        assert!(xml.contains("value=\"ModelPart\""));
+        assert!(xml.contains("value=\"ParameterModifier\""));
+        assert!(xml.contains("key=\"fill_density\" value=\"100%\""));
+        assert!(xml.contains("key=\"perimeters\" value=\"5\""));
 
         let tmp = std::env::temp_dir().join("fabio_test_modifier_plate.3mf");
         let rep = export_3mf(&out.plate, &tmp, ValidationLevel::Paranoid)
             .expect("Paranoid 3MF export with modifier volume should succeed");
         assert!(rep.bytes > 0);
         assert_eq!(rep.validation_errors, 0);
+        let audit = validate_3mf_archive(&tmp).expect("archive round-trip audit should pass");
+        assert_eq!(audit.normal_parts, 1);
+        assert_eq!(audit.modifier_parts, 1);
+        assert_eq!(audit.model_settings_keys, 2);
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -987,71 +1250,19 @@ mod tests {
 
         let (model, _) = build_3mf_model(&out.plate).expect("build_3mf_model should succeed");
 
-        // 1. Verify Metadata/model_settings.config has both per-part normal_part overrides
-        //    and interface-zone modifier_part speed/overhang slowdown overrides.
+        // 1. Verify Metadata/Slic3r_PE_model.config has both per-part ModelPart overrides
+        //    and interface-zone ParameterModifier speed/overhang slowdown overrides.
         let xml_bytes = model
             .attachments
-            .get("Metadata/model_settings.config")
-            .expect("Metadata/model_settings.config should be present");
-        let parsed = lib3mf_core::parser::bambu_config::parse_model_settings(xml_bytes)
-            .expect("model_settings.config should parse cleanly");
-        assert_eq!(parsed.objects.len(), 1);
-        let parts = &parsed.objects[0].parts;
-        assert_eq!(parts.len(), 3);
-
-        // Support mesh (normal_part) disables auto-supports and uses 1 wall / 0% infill / 45 mm/s.
-        assert_eq!(
-            parts[1].subtype,
-            lib3mf_core::model::stats::PartSubtype::NormalPart
-        );
-        assert_eq!(
-            parts[1]
-                .print_overrides
-                .get("enable_support")
-                .map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            parts[1]
-                .print_overrides
-                .get("wall_loops")
-                .map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(
-            parts[1]
-                .print_overrides
-                .get("outer_wall_speed")
-                .map(String::as_str),
-            Some("45")
-        );
-
-        // Interface slowdown modifier volume slows down bridges and steep overhangs.
-        assert_eq!(
-            parts[2].subtype,
-            lib3mf_core::model::stats::PartSubtype::ModifierPart
-        );
-        assert_eq!(
-            parts[2]
-                .print_overrides
-                .get("bridge_speed")
-                .map(String::as_str),
-            Some("20")
-        );
-        assert_eq!(
-            parts[2]
-                .print_overrides
-                .get("overhang_4_4_speed")
-                .map(String::as_str),
-            Some("10")
-        );
-        assert_eq!(
-            parts[2]
-                .print_overrides
-                .get("slow_down_for_curled_perimeters")
-                .map(String::as_str),
-            Some("1")
-        );
+            .get("Metadata/Slic3r_PE_model.config")
+            .expect("Metadata/Slic3r_PE_model.config should be present");
+        let xml = std::str::from_utf8(xml_bytes).expect("valid UTF-8");
+        assert!(xml.contains("key=\"support_material\" value=\"0\""));
+        assert!(xml.contains("key=\"perimeters\" value=\"1\""));
+        assert!(xml.contains("key=\"external_perimeter_speed\" value=\"45\""));
+        assert!(xml.contains("value=\"ParameterModifier\""));
+        assert!(xml.contains("key=\"bridge_speed\" value=\"20\""));
+        assert!(xml.contains("key=\"overhang_speed_3\" value=\"10\""));
 
         // 2. Verify Metadata/project_settings.config JSON contains cooling / fan / min layer time.
         let proj_bytes = model
@@ -1073,12 +1284,16 @@ mod tests {
             serde_json::json!(["70"])
         );
 
-        // 3. Full Paranoid 3MF archive validation.
+        // 3. Full Paranoid 3MF archive validation + round-trip audit.
         let tmp = std::env::temp_dir().join("fabio_test_supports_cooling.3mf");
         let rep = export_3mf(&out.plate, &tmp, ValidationLevel::Paranoid)
             .expect("Paranoid 3MF export with supports + cooling should succeed");
         assert!(rep.bytes > 0);
         assert_eq!(rep.validation_errors, 0);
+        let audit = validate_3mf_archive(&tmp).expect("archive round-trip audit should pass");
+        assert_eq!(audit.normal_parts, 2);
+        assert_eq!(audit.modifier_parts, 1);
+        assert_eq!(audit.project_settings_keys, 10);
         let _ = std::fs::remove_file(&tmp);
     }
 }

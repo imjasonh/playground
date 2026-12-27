@@ -2,7 +2,7 @@
 //! round-trip validation, slicer-metadata/cooling validators, and DST catching
 //! early failures across procedural choice trees.
 
-use fabio::export::{ValidationLevel, export_3mf, validate_3mf_archive};
+use fabio::export::{ValidationLevel, export_3mf, run_slicer_check, validate_3mf_archive};
 use fabio::polyhedra::{FaceDown, PolyhedronKind, polyhedron};
 use fabio::prelude::*;
 use fabio::rand;
@@ -42,13 +42,22 @@ fn all_features_3mf_export_and_roundtrip_audit() {
 
     let audit = validate_3mf_archive(&tmp).expect("archive round-trip audit should pass");
     assert_eq!(audit.validation_errors, 0);
-    assert!(audit.mesh_objects >= 2);
-    assert!(audit.normal_parts >= 1);
+    assert!(audit.mesh_objects >= 1);
+    assert!(audit.normal_parts >= 2);
+    assert!(audit.modifier_parts >= 1);
     assert!(audit.project_settings_keys >= 8);
 
     let reimported = import_3mf_file(&tmp, &MeshImportOptions::default())
         .expect("re-importing exported 3MF should succeed");
     assert!(reimported.original_triangles > 0);
+
+    if let Some(sc) = run_slicer_check(&tmp, None) {
+        assert!(
+            sc.ok,
+            "headless {} failed to slice exported 3MF:\nstdout:\n{}\nstderr:\n{}",
+            sc.slicer, sc.stdout_tail, sc.stderr_tail
+        );
+    }
     let _ = std::fs::remove_file(&tmp);
 }
 
