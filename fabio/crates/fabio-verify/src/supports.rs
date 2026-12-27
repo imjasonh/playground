@@ -816,6 +816,8 @@ fn tapered_strut(top: [f64; 3], r_top: f64, bot: [f64; 3], r_bot: f64, segs: usi
     Solid::hull_points(&pts)
 }
 
+/// Computes exact partial mass (kg) and volumetric center-of-mass (mm) of the closed mesh
+/// clipped to `z <= z_cut` via exact Z-plane triangle splitting + Z-clamping (Divergence Theorem).
 fn partial_mass_and_com(
     verts: &[[f64; 3]],
     tris: &[[u32; 3]],
@@ -824,21 +826,60 @@ fn partial_mass_and_com(
 ) -> (f64, [f64; 3]) {
     let mut vol_mm3 = 0.0;
     let mut com_num = [0.0; 3];
-    for &[a, b, c] in tris {
-        let va = verts[a as usize];
-        let vb = verts[b as usize];
-        let vc = verts[c as usize];
-        let z_avg = (va[2] + vb[2] + vc[2]) / 3.0;
-        if z_avg > z_cut {
-            continue;
-        }
-        let v6 = dot3(va, cross3(vb, vc));
+
+    let mut accum_tri = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        let v6 = dot3(a, cross3(b, c));
         let tet_vol = v6 / 6.0;
         vol_mm3 += tet_vol;
-        com_num[0] += tet_vol * 0.25 * (va[0] + vb[0] + vc[0]);
-        com_num[1] += tet_vol * 0.25 * (va[1] + vb[1] + vc[1]);
-        com_num[2] += tet_vol * 0.25 * (va[2] + vb[2] + vc[2]);
+        com_num[0] += tet_vol * 0.25 * (a[0] + b[0] + c[0]);
+        com_num[1] += tet_vol * 0.25 * (a[1] + b[1] + c[1]);
+        com_num[2] += tet_vol * 0.25 * (a[2] + b[2] + c[2]);
+    };
+
+    let clamp_z = |p: [f64; 3]| [p[0], p[1], p[2].min(z_cut)];
+    let lerp_z = |a: [f64; 3], b: [f64; 3]| {
+        let dz = b[2] - a[2];
+        let t = if dz.abs() < 1e-12 {
+            0.5
+        } else {
+            ((z_cut - a[2]) / dz).clamp(0.0, 1.0)
+        };
+        [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), z_cut]
+    };
+
+    for &[ai, bi, ci] in tris {
+        let pts = [verts[ai as usize], verts[bi as usize], verts[ci as usize]];
+        let above = [pts[0][2] > z_cut, pts[1][2] > z_cut, pts[2][2] > z_cut];
+        let n_above = above.iter().filter(|&&b| b).count();
+        match n_above {
+            0 => accum_tri(pts[0], pts[1], pts[2]),
+            3 => accum_tri(clamp_z(pts[0]), clamp_z(pts[1]), clamp_z(pts[2])),
+            1 => {
+                // Rotate so index 0 is the lone vertex above z_cut (preserving CCW winding).
+                let k = above.iter().position(|&b| b).unwrap();
+                let (v0, v1, v2) = (pts[k], pts[(k + 1) % 3], pts[(k + 2) % 3]);
+                let i01 = lerp_z(v0, v1);
+                let i02 = lerp_z(v0, v2);
+                // Lower quad (i01, v1, v2, i02) + upper clamped cap (clamp(v0), i01, i02)
+                accum_tri(i01, v1, v2);
+                accum_tri(i01, v2, i02);
+                accum_tri(clamp_z(v0), i01, i02);
+            }
+            2 => {
+                // Rotate so index 0 is the lone vertex below z_cut (preserving CCW winding).
+                let k = above.iter().position(|&b| !b).unwrap();
+                let (v0, v1, v2) = (pts[k], pts[(k + 1) % 3], pts[(k + 2) % 3]);
+                let i01 = lerp_z(v0, v1);
+                let i02 = lerp_z(v0, v2);
+                // Lower triangle (v0, i01, i02) + upper clamped quad (i01, clamp(v1), clamp(v2), i02)
+                accum_tri(v0, i01, i02);
+                accum_tri(i01, clamp_z(v1), clamp_z(v2));
+                accum_tri(i01, clamp_z(v2), i02);
+            }
+            _ => unreachable!(),
+        }
     }
+
     let vol = vol_mm3.abs();
     if vol < 1e-6 {
         return (0.0, [0.0, 0.0, 0.0]);

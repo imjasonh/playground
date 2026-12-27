@@ -140,7 +140,7 @@ pub(crate) fn contours_to_cross_section(
         let mut is_hole = false;
         if even_odd {
             let mut depth = 0usize;
-            for &(_, ref parent) in &items[..i] {
+            for (_, parent) in &items[..i] {
                 if point_in_poly_2d(sample, parent) {
                     depth += 1;
                 }
@@ -150,7 +150,7 @@ pub(crate) fn contours_to_cross_section(
             // Find innermost containing contour; opposite winding sign indicates a hole
             // (handles both CW-outer TrueType and CCW-outer OpenType/SVG seamlessly!).
             let mut parent_sign: Option<f64> = None;
-            for &(parent_area, ref parent) in &items[..i] {
+            for (parent_area, parent) in &items[..i] {
                 if point_in_poly_2d(sample, parent) {
                     parent_sign = Some(parent_area.signum());
                 }
@@ -338,6 +338,29 @@ f 4 1 5 8
                 assert!(txt.volume().as_mm3() > 20.0);
             }
             BuildOutput::from_plate(Plate::new().place(hm.solid, OnBed))
+        });
+    }
+
+    #[test]
+    fn svg_skips_fill_none_artboard_and_malformed_meshes_error_cleanly() {
+        // Icon SVG with an invisible fill="none" 100x100 artboard rect + small 20x20 filled square.
+        let svg = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <rect width="100" height="100" fill="none"/>
+                <rect x="40" y="40" width="20" height="20" fill="#000"/>
+            </svg>
+        "##;
+        let _ = BuildOutput::eval(vec![], || {
+            let imp = import_svg_str(svg, &SvgOptions::default()).expect("SVG parse");
+            assert_eq!(imp.path_count, 1, "fill=none artboard rect must be skipped");
+            assert!((imp.size_mm[0] - 20.0).abs() < 0.2);
+
+            // Truncated binary STL and out-of-bounds OBJ index must return Err, not panic!
+            let bad_stl = vec![0u8; 85];
+            assert!(import_stl_bytes(&bad_stl, &MeshImportOptions::default()).is_err());
+            assert!(import_obj_str("v 0 0 0\nf 1 2 99\n", &MeshImportOptions::default()).is_err());
+
+            BuildOutput::from_plate(Plate::new().place(imp.extrude(2.mm()), OnBed))
         });
     }
 }

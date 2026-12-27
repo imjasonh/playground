@@ -610,4 +610,63 @@ mod tests {
             rep.outcomes
         );
     }
+
+    #[test]
+    fn native_supports_skip_self_supporting_cube_and_bridge_arch() {
+        let p = fdm::default_04mm();
+        let _ = BuildOutput::eval(vec![], || {
+            let cube = cuboid(24.mm(), 24.mm(), 24.mm()).align(Align::Bottom, Bed::z0());
+            let res = generate_supports(cube, &p, &SupportConfig::pla_04mm());
+            assert!(res.supports.is_none() && res.touchpoints.is_empty());
+
+            // 10 mm bridge arch (< 12 mm max_bridge) -> 0 supports
+            let lp = cuboid(8.mm(), 14.mm(), 18.mm())
+                .align(Align::Bottom, Bed::z0())
+                .translate((-9).mm(), 0.mm(), 0.mm());
+            let rp = cuboid(8.mm(), 14.mm(), 18.mm())
+                .align(Align::Bottom, Bed::z0())
+                .translate(9.mm(), 0.mm(), 0.mm());
+            let span = cuboid(26.mm(), 14.mm(), 4.mm()).align(Align::Bottom, 18.mm());
+            let arch = fabio_core::Solid::union_all(&[lp, rp, span]);
+            let arch_res = generate_supports(arch, &p, &SupportConfig::pla_04mm());
+            assert_eq!(arch_res.stats.touchpoint_count, 0);
+
+            BuildOutput::from_plate(Plate::new().place(cube, OnBed))
+        });
+    }
+
+    #[test]
+    fn native_supports_organic_tree_merges_trunks_and_stays_watertight() {
+        let p = fdm::default_04mm();
+        let out = BuildOutput::eval(vec![], || {
+            let stem = cuboid(12.mm(), 12.mm(), 26.mm()).align(Align::Bottom, Bed::z0());
+            let canopy = cuboid(42.mm(), 42.mm(), 4.mm()).align(Align::Bottom, 26.mm());
+            let part = stem.union(canopy);
+            let tree = generate_supports(part, &p, &SupportConfig::pla_04mm());
+            let pillars = generate_supports(
+                part,
+                &p,
+                &SupportConfig {
+                    style: SupportStyle::MinimalPillars,
+                    ..SupportConfig::pla_04mm()
+                },
+            );
+            let sup = tree.supports.expect("canopy should generate supports");
+            assert!(tree.stats.touchpoint_count >= 4);
+            assert!(
+                tree.stats.trunk_count < pillars.stats.trunk_count,
+                "OrganicTree should merge trunks: tree={} vs pillars={}",
+                tree.stats.trunk_count,
+                pillars.stats.trunk_count
+            );
+            assert!(tree.stats.max_branch_angle_deg <= 45.0);
+            check!(sup, [watertight()]);
+            BuildOutput::from_plate(
+                Plate::new()
+                    .place(part, Placement::Exact(RigidTransform::IDENTITY))
+                    .place(sup, Placement::Exact(RigidTransform::IDENTITY)),
+            )
+        });
+        assert!(verify_build(&out, &p).passed);
+    }
 }

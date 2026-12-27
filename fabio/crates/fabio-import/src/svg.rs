@@ -85,7 +85,15 @@ pub fn import_svg_str(svg_data: &str, opts: &SvgOptions) -> Result<ImportedSvg, 
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
 
-    let tol_px = (opts.tolerance_mm / opts.scale.max(1e-6)).clamp(0.005, 1.0);
+    let tree_size = tree.size();
+    let est_scale = if let Some(w) = opts.fit_width {
+        w.as_mm_f64() / (tree_size.width() as f64).max(1e-3)
+    } else if let Some(h) = opts.fit_height {
+        h.as_mm_f64() / (tree_size.height() as f64).max(1e-3)
+    } else {
+        opts.scale
+    };
+    let tol_px = (opts.tolerance_mm / est_scale.max(1e-6)).clamp(1e-4, 5.0);
     collect_group(tree.root(), tol_px, &mut raw_paths);
 
     for (contours, _) in &raw_paths {
@@ -180,7 +188,10 @@ fn collect_group(group: &usvg::Group, tol_px: f64, out: &mut Vec<(Vec<Vec<[f64; 
                 if !p.is_visible() {
                     continue;
                 }
-                let even_odd = matches!(p.fill().map(|f| f.rule()), Some(usvg::FillRule::EvenOdd));
+                let Some(fill) = p.fill() else {
+                    continue;
+                };
+                let even_odd = matches!(fill.rule(), usvg::FillRule::EvenOdd);
                 let tf = p.abs_transform();
                 let contours = flatten_usvg_path(p.data(), &tf, tol_px);
                 if !contours.is_empty() {

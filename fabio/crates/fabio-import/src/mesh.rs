@@ -157,6 +157,8 @@ pub fn import_3mf_bytes(
     bytes: &[u8],
     opts: &MeshImportOptions,
 ) -> Result<ImportedMesh, ImportError> {
+    use lib3mf_core::model::{Model, ResourceId, Unit};
+
     let mut archiver = ZipArchiver::new(Cursor::new(bytes))
         .map_err(|e| ImportError::Mesh(format!("3MF zip open failed: {e}")))?;
     let model_path = find_model_path(&mut archiver)
@@ -167,41 +169,95 @@ pub fn import_3mf_bytes(
     let model = parse_model(Cursor::new(&model_bytes))
         .map_err(|e| ImportError::Mesh(format!("3MF XML parse failed: {e}")))?;
 
-    let mut raw_tris: Vec<[[f64; 3]; 3]> = Vec::new();
-    let mut emitted_any = false;
+    let unit_to_mm = match model.unit {
+        Unit::Micron => 0.001,
+        Unit::Millimeter => 1.0,
+        Unit::Centimeter => 10.0,
+        Unit::Inch => 25.4,
+        Unit::Foot => 304.8,
+        Unit::Meter => 1000.0,
+    };
 
-    for item in &model.build.items {
-        if let Some(obj) = model.resources.get_object(item.object_id)
-            && let Geometry::Mesh(m) = &obj.geometry
-        {
-            emitted_any = true;
-            let cols = item.transform.to_cols_array_2d();
-            for tri in &m.triangles {
-                let va = m.vertices[tri.v1 as usize];
-                let vb = m.vertices[tri.v2 as usize];
-                let vc = m.vertices[tri.v3 as usize];
-                let pa = apply_mat4(cols, [va.x as f64, va.y as f64, va.z as f64]);
-                let pb = apply_mat4(cols, [vb.x as f64, vb.y as f64, vb.z as f64]);
-                let pc = apply_mat4(cols, [vc.x as f64, vc.y as f64, vc.z as f64]);
-                raw_tris.push([pa, pb, pc]);
-            }
+    fn collect_object(
+        model: &Model,
+        obj_id: ResourceId,
+        cols: [[f32; 4]; 4],
+        unit_scale: f64,
+        depth: usize,
+        out: &mut Vec<[[f64; 3]; 3]>,
+    ) -> Result<(), ImportError> {
+        if depth > 16 {
+            return Err(ImportError::Mesh(
+                "3MF component hierarchy exceeded max nesting depth (possible cycle)".to_string(),
+            ));
         }
+        let Some(obj) = model.resources.get_object(obj_id) else {
+            return Ok(());
+        };
+        match &obj.geometry {
+            Geometry::Mesh(m) => {
+                for tri in &m.triangles {
+                    let va = m.vertices.get(tri.v1 as usize).ok_or_else(|| {
+                        ImportError::Mesh(format!("3MF vertex index {} out of bounds", tri.v1))
+                    })?;
+                    let vb = m.vertices.get(tri.v2 as usize).ok_or_else(|| {
+                        ImportError::Mesh(format!("3MF vertex index {} out of bounds", tri.v2))
+                    })?;
+                    let vc = m.vertices.get(tri.v3 as usize).ok_or_else(|| {
+                        ImportError::Mesh(format!("3MF vertex index {} out of bounds", tri.v3))
+                    })?;
+                    let pa = apply_mat4_scaled(
+                        cols,
+                        [va.x as f64, va.y as f64, va.z as f64],
+                        unit_scale,
+                    );
+                    let pb = apply_mat4_scaled(
+                        cols,
+                        [vb.x as f64, vb.y as f64, vb.z as f64],
+                        unit_scale,
+                    );
+                    let pc = apply_mat4_scaled(
+                        cols,
+                        [vc.x as f64, vc.y as f64, vc.z as f64],
+                        unit_scale,
+                    );
+                    out.push([pa, pb, pc]);
+                }
+            }
+            Geometry::Components(comps) => {
+                for c in &comps.components {
+                    let child_cols = mul_mat4(cols, c.transform.to_cols_array_2d());
+                    collect_object(model, c.object_id, child_cols, unit_scale, depth + 1, out)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
-    // Fallback: if build section is empty, collect all mesh resources directly.
-    if !emitted_any {
+    let mut raw_tris: Vec<[[f64; 3]; 3]> = Vec::new();
+    for item in &model.build.items {
+        collect_object(
+            &model,
+            item.object_id,
+            item.transform.to_cols_array_2d(),
+            unit_to_mm,
+            0,
+            &mut raw_tris,
+        )?;
+    }
+
+    // Fallback: if build section had no triangles, collect all mesh resources directly.
+    if raw_tris.is_empty() {
+        let ident = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
         for obj in model.resources.iter_objects() {
-            if let Geometry::Mesh(m) = &obj.geometry {
-                for tri in &m.triangles {
-                    let va = m.vertices[tri.v1 as usize];
-                    let vb = m.vertices[tri.v2 as usize];
-                    let vc = m.vertices[tri.v3 as usize];
-                    raw_tris.push([
-                        [va.x as f64, va.y as f64, va.z as f64],
-                        [vb.x as f64, vb.y as f64, vb.z as f64],
-                        [vc.x as f64, vc.y as f64, vc.z as f64],
-                    ]);
-                }
+            if matches!(obj.geometry, Geometry::Mesh(_)) {
+                collect_object(&model, obj.id, ident, unit_to_mm, 0, &mut raw_tris)?;
             }
         }
     }
@@ -243,20 +299,36 @@ pub fn import_mesh_file(
     }
 }
 
-fn apply_mat4(cols: [[f32; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+fn mul_mat4(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = a[0][row] * b[col][0]
+                + a[1][row] * b[col][1]
+                + a[2][row] * b[col][2]
+                + a[3][row] * b[col][3];
+        }
+    }
+    out
+}
+
+fn apply_mat4_scaled(cols: [[f32; 4]; 4], p: [f64; 3], unit_scale: f64) -> [f64; 3] {
     [
-        cols[0][0] as f64 * p[0]
+        (cols[0][0] as f64 * p[0]
             + cols[1][0] as f64 * p[1]
             + cols[2][0] as f64 * p[2]
-            + cols[3][0] as f64,
-        cols[0][1] as f64 * p[0]
+            + cols[3][0] as f64)
+            * unit_scale,
+        (cols[0][1] as f64 * p[0]
             + cols[1][1] as f64 * p[1]
             + cols[2][1] as f64 * p[2]
-            + cols[3][1] as f64,
-        cols[0][2] as f64 * p[0]
+            + cols[3][1] as f64)
+            * unit_scale,
+        (cols[0][2] as f64 * p[0]
             + cols[1][2] as f64 * p[1]
             + cols[2][2] as f64 * p[2]
-            + cols[3][2] as f64,
+            + cols[3][2] as f64)
+            * unit_scale,
     ]
 }
 
