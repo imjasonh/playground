@@ -1,0 +1,30 @@
+{
+  "collected_at": "2026-12-27T13:40:00Z",
+  "source": "agy-cli-mock-fixture",
+  "buckets": [
+    {
+      "model_group": "gemini",
+      "window": "5h",
+      "remaining_ratio": 0.72,
+      "reset_at": "2026-12-27T16:00:00Z"
+    },
+    {
+      "model_group": "gemini",
+      "window": "weekly",
+      "remaining_ratio": 0.45,
+      "reset_at": "2026-12-30T00:00:00Z"
+    },
+    {
+      "model_group": "claude_gpt",
+      "window": "5h",
+      "remaining_ratio": 0.0,
+      "reset_at": "2026-12-27T13:44:00Z"
+    },
+    {
+      "model_group": "claude_gpt",
+      "window": "weekly",
+      "remaining_ratio": 0.61,
+      "reset_at": "2026-12-30T00:00:00Z"
+    }
+  ]
+}

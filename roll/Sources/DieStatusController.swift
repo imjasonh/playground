@@ -4,6 +4,7 @@ final class DieStatusController: NSObject {
     private let statusItem: NSStatusItem
     private let checkForUpdates: () -> Void
     private let store: CountdownStore
+    private let usageController = UsageController()
     private var die = Die()
     private var board: CountdownBoard
     private var midnightTimer: Timer?
@@ -157,6 +158,15 @@ final class DieStatusController: NSObject {
         menu.addItem(photo)
         menu.addItem(.separator())
 
+        let usage = NSMenuItem(
+            title: "Antigravity Usage (\(usageController.summary))…",
+            action: #selector(usageClicked),
+            keyEquivalent: ""
+        )
+        usage.target = self
+        menu.addItem(usage)
+        menu.addItem(.separator())
+
         let updates = NSMenuItem(
             title: "Check for Updates…",
             action: #selector(checkForUpdatesClicked),
@@ -173,6 +183,10 @@ final class DieStatusController: NSObject {
         quit.target = self
         menu.addItem(quit)
         return menu
+    }
+
+    @objc private func usageClicked() {
+        usageController.show()
     }
 
     @objc private func deleteClicked(_ sender: NSMenuItem) {

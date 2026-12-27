@@ -1,0 +1,121 @@
+{
+  "displayName": "Antigravity Quota Usage",
+  "dashboardFilters": [
+    {
+      "labelKey": "model_group",
+      "templateVariable": "model_group",
+      "filterType": "METRIC_LABEL"
+    },
+    {
+      "labelKey": "window",
+      "templateVariable": "window",
+      "filterType": "METRIC_LABEL"
+    }
+  ],
+  "mosaicLayout": {
+    "columns": 12,
+    "tiles": [
+      {
+        "xPos": 0,
+        "yPos": 0,
+        "width": 12,
+        "height": 5,
+        "widget": {
+          "title": "Remaining Quota % (by model_group & window — set selector to 7d / 30d)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"custom.googleapis.com/antigravity/remaining_ratio\" resource.type=\"generic_node\" resource.label.\"namespace\"=\"antigravity\"",
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "perSeriesAligner": "ALIGN_MEAN",
+                      "crossSeriesReducer": "REDUCE_MEAN",
+                      "groupByFields": [
+                        "metric.label.\"model_group\"",
+                        "metric.label.\"window\""
+                      ]
+                    }
+                  },
+                  "unitOverride": "1"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${metric.labels.model_group} (${metric.labels.window})"
+              }
+            ],
+            "timeshiftDuration": "0s",
+            "yAxis": {
+              "label": "Remaining Ratio (0–1)",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 5,
+        "width": 6,
+        "height": 4,
+        "widget": {
+          "title": "Weekly Peak Utilization (1 - min_over_time[7d])",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "1 - min_over_time(custom_googleapis_com:antigravity_remaining_ratio{monitored_resource=\"generic_node\",namespace=\"antigravity\"}[7d])",
+                  "unitOverride": "1"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "{{model_group}} ({{window}})"
+              }
+            ],
+            "timeshiftDuration": "0s",
+            "yAxis": {
+              "label": "Peak Utilization (0–1)",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 6,
+        "yPos": 5,
+        "width": 6,
+        "height": 4,
+        "widget": {
+          "title": "Daily Lockout Hours (remaining_ratio == 0)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum_over_time((custom_googleapis_com:antigravity_remaining_ratio{monitored_resource=\"generic_node\",namespace=\"antigravity\"} == bool 0)[1d:5m]) * 5 / 60",
+                  "unitOverride": "h"
+                },
+                "plotType": "STACKED_BAR",
+                "targetAxis": "Y1",
+                "legendTemplate": "{{model_group}} ({{window}})"
+              }
+            ],
+            "timeshiftDuration": "0s",
+            "yAxis": {
+              "label": "Hours at 0%",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

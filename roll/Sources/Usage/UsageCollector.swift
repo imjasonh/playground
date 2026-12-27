@@ -1,0 +1,187 @@
+import Foundation
+
+/// Collects quota snapshots by shelling out to `agy usage --json` (or reading a mock fixture).
+/// Never fabricates 0% or 100% on failure—always surfaces typed `CollectorError`s.
+struct UsageCollector: Sendable {
+    private static let defaultSearchPaths: [String] = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/.local/bin",
+            "\(home)/.antigravity/bin",
+            "/usr/bin",
+            "/bin"
+        ]
+    }()
+
+    let commandTimeout: TimeInterval
+
+    init(commandTimeout: TimeInterval = 15) {
+        self.commandTimeout = commandTimeout
+    }
+
+    func collect(
+        agyPath: String,
+        useMockFixture: Bool,
+        mockFixturePath: String
+    ) async throws -> UsagePayload {
+        if useMockFixture {
+            return try loadFixture(at: mockFixturePath)
+        }
+        return try await runCLI(agyPath: agyPath)
+    }
+
+    func loadFixture(at path: String) throws -> UsagePayload {
+        let expanded = (path as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw CollectorError.fixtureNotFound(path: expanded)
+        }
+        let data = try Data(contentsOf: url)
+        return try Self.decodePayload(from: data)
+    }
+
+    private func runCLI(agyPath: String) async throws -> UsagePayload {
+        guard let executableURL = Self.resolveExecutable(namedOrPath: agyPath) else {
+            throw CollectorError.cliNotFound(path: agyPath)
+        }
+
+        let timeout = commandTimeout
+        return try await Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = executableURL
+            // TODO(verify-schema): Confirm exact CLI subcommand and flags on the user's machine.
+            process.arguments = ["usage", "--json"]
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            // Ensure GUI apps still inherit common tool directories.
+            var env = ProcessInfo.processInfo.environment
+            let existingPath = env["PATH"] ?? "/usr/bin:/bin"
+            env["PATH"] = (Self.defaultSearchPaths + [existingPath]).joined(separator: ":")
+            process.environment = env
+
+            let exitSemaphore = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in
+                exitSemaphore.signal()
+            }
+
+            do {
+                try process.run()
+            } catch {
+                throw CollectorError.cliNotFound(path: executableURL.path)
+            }
+
+            let waitResult = exitSemaphore.wait(timeout: .now() + timeout)
+            if waitResult == .timedOut {
+                if process.isRunning {
+                    process.terminate()
+                }
+                throw CollectorError.timeout(seconds: timeout)
+            }
+
+            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            let stderrText = String(data: stderrData, encoding: .utf8) ?? ""
+            let stdoutText = String(data: stdoutData, encoding: .utf8) ?? ""
+
+            if process.terminationStatus != 0 {
+                if Self.looksSignedOut(stderr: stderrText, stdout: stdoutText) {
+                    let message = stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw CollectorError.notAuthenticated(
+                        details: message.isEmpty ? "Run `agy login` in Terminal." : message
+                    )
+                }
+                throw CollectorError.nonZeroExit(code: process.terminationStatus, stderr: stderrText)
+            }
+
+            if Self.looksSignedOut(stderr: stderrText, stdout: stdoutText) && stdoutData.isEmpty {
+                throw CollectorError.notAuthenticated(details: "No JSON output; run `agy login` in Terminal.")
+            }
+
+            return try Self.decodePayload(from: stdoutData)
+        }.value
+    }
+
+    static func decodePayload(from data: Data) throws -> UsagePayload {
+        guard !data.isEmpty else {
+            throw CollectorError.invalidJSON(details: "Empty output.")
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let string = try container.decode(String.self)
+            let isoFractional = ISO8601DateFormatter()
+            isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = isoFractional.date(from: string) {
+                return date
+            }
+            let isoBasic = ISO8601DateFormatter()
+            isoBasic.formatOptions = [.withInternetDateTime]
+            if let date = isoBasic.date(from: string) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid ISO-8601 date string: \(string)"
+            )
+        }
+
+        // TODO(verify-schema): If the live `agy usage --json` schema differs from `UsagePayload`,
+        // map it here into `UsagePayload(collectedAt:source:buckets:)` so downstream modules stay unchanged.
+        do {
+            let payload = try decoder.decode(UsagePayload.self, from: data)
+            guard !payload.buckets.isEmpty else {
+                throw CollectorError.invalidJSON(details: "Decoded JSON contained zero quota buckets.")
+            }
+            return payload
+        } catch let error as CollectorError {
+            throw error
+        } catch {
+            let snippet = String(data: data.prefix(240), encoding: .utf8) ?? "<binary>"
+            throw CollectorError.invalidJSON(details: "\(error.localizedDescription) (preview: \(snippet))")
+        }
+    }
+
+    static func resolveExecutable(namedOrPath input: String) -> URL? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let fm = FileManager.default
+        if expanded.contains("/") {
+            return fm.isExecutableFile(atPath: expanded) ? URL(fileURLWithPath: expanded) : nil
+        }
+
+        let envPaths = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+        for dir in defaultSearchPaths + envPaths {
+            let candidate = (dir as NSString).appendingPathComponent(trimmed)
+            if fm.isExecutableFile(atPath: candidate) {
+                return URL(fileURLWithPath: candidate)
+            }
+        }
+        return nil
+    }
+
+    private static func looksSignedOut(stderr: String, stdout: String) -> Bool {
+        let combined = (stderr + "\n" + stdout).lowercased()
+        let markers = [
+            "not logged in",
+            "not signed in",
+            "unauthenticated",
+            "unauthorized",
+            "login required",
+            "please login",
+            "sign in",
+            "no credentials"
+        ]
+        return markers.contains { combined.contains($0) }
+    }
+}

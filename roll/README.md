@@ -81,3 +81,7 @@ https://imjasonh.github.io/playground/macos/roll/appcast.xml
 ```
 
 In the running app, Control-click the menu bar die and choose **Check for Updates…**
+
+## Antigravity usage
+
+Right-click menu → "Antigravity Usage…" shows `agy usage --json` quotas, polls in the background, and optionally exports to Cloud Monitoring (Settings window). Setup: `gcp/setup_metrics.sh`, dashboard: `gcp/dashboard.json`. Sources in `Sources/Usage/`; `fixtures/sample_usage.json` is a mock payload. Unverified against live `agy` schema (`TODO(verify-schema)` in `UsageCollector.swift`).
