@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 final class DieStatusController: NSObject {
     private let statusItem: NSStatusItem
     private let checkForUpdates: () -> Void
