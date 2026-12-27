@@ -40,6 +40,33 @@ impl Printer {
             self.bed_size[2].as_mm_f64(),
         ]
     }
+
+    /// Returns the exact wall thickness for `perimeters` extrusion lines, avoiding
+    /// weak slicer gap-fill dead zones between whole perimeter multiples.
+    pub fn wall_thickness(&self, perimeters: usize) -> Length {
+        let n = perimeters.max(1) as f64;
+        (self.nozzle.as_mm_f64() * n).mm()
+    }
+
+    /// Returns a diameter compensated for FDM inward extrusion shrinkage on small
+    /// vertical holes (scaled by nozzle width relative to 0.4 mm).
+    pub fn compensated_hole_dia(&self, nominal: Length) -> Length {
+        let d = nominal.as_mm_f64();
+        let scale = (self.nozzle.as_mm_f64() / 0.4).clamp(0.5, 2.0);
+        let extra = if d <= 5.0 {
+            0.25 * scale
+        } else if d <= 12.0 {
+            0.15 * scale
+        } else {
+            0.10 * scale
+        };
+        (d + extra).mm()
+    }
+
+    /// Returns a standard FDM bolt clearance hole diameter (`nominal + default_clearance + 0.15 mm`).
+    pub fn clearance_hole_dia(&self, bolt_dia: Length) -> Length {
+        (bolt_dia.as_mm_f64() + self.default_clearance.as_mm_f64() + 0.15).mm()
+    }
 }
 
 impl Default for Printer {

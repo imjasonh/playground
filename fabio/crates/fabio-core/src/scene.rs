@@ -78,6 +78,202 @@ impl RigidTransform {
     }
 }
 
+/// Multi-objective automatic FDM print orientation policy.
+///
+/// Evaluates the 6 axis-aligned orientations plus the mesh's largest planar face
+/// clusters and selects the rotation minimizing unsupported overhangs (`> max_overhang`),
+/// maximizing bed adhesion, keeping Z-height compact, and optionally aligning
+/// `load_axis` closer to the strong XY plane rather than weak Z interlayer bonds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoOrient {
+    pub max_overhang: Angle,
+    pub load_axis: Option<[f64; 3]>,
+}
+
+impl Default for AutoOrient {
+    fn default() -> Self {
+        Self {
+            max_overhang: crate::printer::Printer::current().max_overhang,
+            load_axis: None,
+        }
+    }
+}
+
+impl AutoOrient {
+    /// Creates an auto-orientation policy favoring orientations where `load_axis`
+    /// (in the part's local frame) lies in the strong XY plane rather than along Z.
+    pub fn for_load(load_axis: [f64; 3]) -> Self {
+        Self {
+            max_overhang: crate::printer::Printer::current().max_overhang,
+            load_axis: Some(load_axis),
+        }
+    }
+
+    /// Sets the overhang angle threshold from vertical used during orientation scoring.
+    pub fn with_max_overhang(mut self, max_overhang: Angle) -> Self {
+        self.max_overhang = max_overhang;
+        self
+    }
+
+    /// Evaluates candidate orientations on `raw` and returns the optimal [`RigidTransform`]
+    /// resting flush on `Z = 0`.
+    pub fn choose_transform(&self, raw: &Manifold) -> RigidTransform {
+        let mut candidates: Vec<[f64; 3]> = vec![
+            [0.0, 0.0, 0.0],
+            [180.0, 0.0, 0.0],
+            [90.0, 0.0, 0.0],
+            [-90.0, 0.0, 0.0],
+            [0.0, 90.0, 0.0],
+            [0.0, -90.0, 0.0],
+        ];
+
+        // Gather largest non-axis planar face clusters so angled/chamfered parts can rest
+        // flat on their natural mounting faces.
+        let gl = raw.get_mesh_gl64(0);
+        let np = gl.num_prop as usize;
+        if np >= 3 && gl.tri_verts.len() >= 3 {
+            let mut face_bins: std::collections::HashMap<[i32; 3], (f64, [f64; 3])> =
+                std::collections::HashMap::new();
+            let v_at = |idx: usize| -> [f64; 3] {
+                let b = idx * np;
+                [
+                    gl.vert_properties[b],
+                    gl.vert_properties[b + 1],
+                    gl.vert_properties[b + 2],
+                ]
+            };
+            for tri in gl.tri_verts.as_chunks::<3>().0 {
+                let a = v_at(tri[0] as usize);
+                let b = v_at(tri[1] as usize);
+                let c = v_at(tri[2] as usize);
+                let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let cx = e1[1] * e2[2] - e1[2] * e2[1];
+                let cy = e1[2] * e2[0] - e1[0] * e2[2];
+                let cz = e1[0] * e2[1] - e1[1] * e2[0];
+                let len = (cx * cx + cy * cy + cz * cz).sqrt();
+                if len <= 1e-9 {
+                    continue;
+                }
+                let area = 0.5 * len;
+                let n = [cx / len, cy / len, cz / len];
+                let key = [
+                    (n[0] * 20.0).round() as i32,
+                    (n[1] * 20.0).round() as i32,
+                    (n[2] * 20.0).round() as i32,
+                ];
+                let entry = face_bins.entry(key).or_insert((0.0, n));
+                entry.0 += area;
+            }
+            let mut ranked: Vec<(f64, [f64; 3])> = face_bins.into_values().collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for &(_, n) in ranked.iter().take(6) {
+                // Skip normals already aligned with a principal axis.
+                if n[0].abs() > 0.98 || n[1].abs() > 0.98 || n[2].abs() > 0.98 {
+                    continue;
+                }
+                // Rotate n to (0, 0, -1): first rotate around X to bring n into XZ, then around Y.
+                let rx = (-n[1]).atan2(-n[2]).to_degrees();
+                let nz1 = n[1] * rx.to_radians().sin() + n[2] * rx.to_radians().cos();
+                let ry = n[0].atan2(-nz1).to_degrees();
+                candidates.push([rx, ry, 0.0]);
+            }
+        }
+
+        let overhang_sin_thresh = (90.0 - self.max_overhang.as_deg_f64().clamp(15.0, 80.0))
+            .to_radians()
+            .sin();
+        let unit_load = self.load_axis.and_then(|v| {
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if l > 1e-9 {
+                Some([v[0] / l, v[1] / l, v[2] / l])
+            } else {
+                None
+            }
+        });
+
+        let mut best_score = f64::INFINITY;
+        let mut best_xf = RigidTransform::IDENTITY;
+
+        for rot in candidates {
+            let rotated = if rot == [0.0, 0.0, 0.0] {
+                raw.clone()
+            } else {
+                raw.rotate(rot[0], rot[1], rot[2])
+            };
+            let bb = Aabb3::from_manifold(&rotated);
+            let z_min = bb.min[2];
+            let height_z = (bb.max[2] - bb.min[2]).max(0.0);
+
+            let mgl = rotated.get_mesh_gl64(0);
+            let mnp = mgl.num_prop as usize;
+            let mut overhang_area = 0.0;
+            let mut bed_area = 0.0;
+
+            if mnp >= 3 {
+                let v_at = |idx: usize| -> [f64; 3] {
+                    let b = idx * mnp;
+                    [
+                        mgl.vert_properties[b],
+                        mgl.vert_properties[b + 1],
+                        mgl.vert_properties[b + 2],
+                    ]
+                };
+                for tri in mgl.tri_verts.as_chunks::<3>().0 {
+                    let a = v_at(tri[0] as usize);
+                    let b = v_at(tri[1] as usize);
+                    let c = v_at(tri[2] as usize);
+                    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let cx = e1[1] * e2[2] - e1[2] * e2[1];
+                    let cy = e1[2] * e2[0] - e1[0] * e2[2];
+                    let cz = e1[0] * e2[1] - e1[1] * e2[0];
+                    let len = (cx * cx + cy * cy + cz * cz).sqrt();
+                    if len <= 1e-9 {
+                        continue;
+                    }
+                    let nz = cz / len;
+                    let area = 0.5 * len;
+                    let tri_max_z = a[2].max(b[2]).max(c[2]);
+                    if nz < -0.95 && tri_max_z <= z_min + 0.35 {
+                        bed_area += area;
+                    } else if nz < -overhang_sin_thresh && tri_max_z > z_min + 0.35 {
+                        overhang_area += area;
+                    }
+                }
+            }
+
+            let load_penalty = if let Some(lv) = unit_load {
+                let rx = rot[0].to_radians();
+                let ry = rot[1].to_radians();
+                let rz = rot[2].to_radians();
+                // Apply XYZ Euler rotation matching manifold-rust's `rotate(rx, ry, rz)`.
+                let y1 = lv[1] * rx.cos() - lv[2] * rx.sin();
+                let z1 = lv[1] * rx.sin() + lv[2] * rx.cos();
+                let x1 = lv[0];
+                let x2 = x1 * ry.cos() + z1 * ry.sin();
+                let z2 = -x1 * ry.sin() + z1 * ry.cos();
+                let _y2 = y1 * rz.cos() + x2 * rz.sin();
+                z2.abs() * 250.0
+            } else {
+                0.0
+            };
+
+            let score =
+                overhang_area * 12.0 - bed_area.sqrt() * 2.5 + height_z * 0.15 + load_penalty;
+            if score < best_score {
+                best_score = score;
+                best_xf = RigidTransform {
+                    translate: [0.0, 0.0, -z_min],
+                    rotate_deg: rot,
+                };
+            }
+        }
+
+        best_xf
+    }
+}
+
 /// Build-bed placement strategy for [`Plate::place`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Placement {
@@ -89,11 +285,71 @@ pub enum Placement {
     FlipZ,
     /// Place to the right (`+X`) of the previous part with `gap` clearance, resting on Z = 0.
     RightOf { gap: Length },
+    /// Automatically choose the best FDM print orientation (minimizing overhangs,
+    /// maximizing bed contact, and optionally aligning load vectors in XY).
+    AutoOrient(AutoOrient),
 }
 
 /// Shorthand for [`Placement::OnBed`].
 #[allow(non_upper_case_globals)]
 pub const OnBed: Placement = Placement::OnBed;
+
+/// Per-region slicer override settings exported as 3MF modifier meshes
+/// (`Metadata/model_settings.config` for Bambu Studio / OrcaSlicer / PrusaSlicer).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModifierSettings {
+    /// Sparse infill density percentage (`0..=100`), e.g. `Some(100)` for solid bosses.
+    pub sparse_infill_density_pct: Option<u8>,
+    /// Wall loop count override, e.g. `Some(5)` around screw holes or snap-fit roots.
+    pub wall_loops: Option<u8>,
+    /// Optional infill pattern name (e.g. `"gyroid"`, `"grid"`, `"rectilinear"`).
+    pub infill_pattern: Option<String>,
+    /// Optional support toggle (`Some(false)` acts as a slicer support blocker).
+    pub enable_support: Option<bool>,
+}
+
+impl ModifierSettings {
+    /// Convenience preset for local 100%-infill, 5-wall structural reinforcement.
+    pub fn solid_reinforcement() -> Self {
+        Self {
+            sparse_infill_density_pct: Some(100),
+            wall_loops: Some(5),
+            infill_pattern: None,
+            enable_support: None,
+        }
+    }
+
+    /// Convenience preset for a slicer support-blocker volume.
+    pub fn support_blocker() -> Self {
+        Self {
+            sparse_infill_density_pct: None,
+            wall_loops: None,
+            infill_pattern: None,
+            enable_support: Some(false),
+        }
+    }
+}
+
+/// Placed slicer modifier volume inside a [`Plate`].
+#[derive(Clone)]
+pub struct PlacedModifier {
+    pub name: String,
+    pub node_id: NodeId,
+    pub manifold: Arc<Manifold>,
+    pub transform: RigidTransform,
+    pub settings: ModifierSettings,
+}
+
+impl std::fmt::Debug for PlacedModifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlacedModifier")
+            .field("name", &self.name)
+            .field("node_id", &self.node_id)
+            .field("transform", &self.transform)
+            .field("settings", &self.settings)
+            .finish()
+    }
+}
 
 /// Placed entry inside an [`Assembly`] or [`Plate`].
 #[derive(Clone)]
@@ -213,6 +469,7 @@ impl Assembly {
 #[derive(Clone, Debug, Default)]
 pub struct Plate {
     pub items: Vec<PlacedSolid>,
+    pub modifiers: Vec<PlacedModifier>,
 }
 
 impl Plate {
@@ -266,6 +523,7 @@ impl Plate {
                     rotate_deg: [0.0; 3],
                 }
             }
+            Placement::AutoOrient(policy) => policy.choose_transform(&raw),
         };
 
         let placed = Arc::new(transform.apply(&raw));
@@ -276,6 +534,47 @@ impl Plate {
             manifold: placed,
             transform,
         });
+        self
+    }
+
+    /// Attaches a slicer modifier volume (`Metadata/model_settings.config` in 3MF)
+    /// at an explicit bed-space [`RigidTransform`].
+    pub fn add_modifier(
+        mut self,
+        volume: Solid,
+        transform: RigidTransform,
+        settings: ModifierSettings,
+    ) -> Self {
+        let (raw, name) = with_active_ctx(|ctx| {
+            let n = ctx.node(volume.0);
+            (
+                Arc::clone(&n.manifold),
+                n.name
+                    .clone()
+                    .unwrap_or_else(|| format!("modifier_{}", self.modifiers.len() + 1)),
+            )
+        });
+        let placed = Arc::new(transform.apply(&raw));
+        self.modifiers.push(PlacedModifier {
+            name,
+            node_id: volume.0,
+            manifold: placed,
+            transform,
+            settings,
+        });
+        self
+    }
+
+    /// Attaches a slicer modifier volume defined in the local frame of the most
+    /// recently placed part on this plate, automatically inheriting its exact
+    /// [`RigidTransform`] (including [`Placement::AutoOrient`] rotations!).
+    pub fn add_modifier_for_last(mut self, volume: Solid, settings: ModifierSettings) -> Self {
+        let transform = self
+            .items
+            .last()
+            .map(|p| p.transform)
+            .unwrap_or(RigidTransform::IDENTITY);
+        self = self.add_modifier(volume, transform, settings);
         self
     }
 

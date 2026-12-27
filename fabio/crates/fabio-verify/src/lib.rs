@@ -533,4 +533,67 @@ mod tests {
             "downward stalactite tip must fail no_hanging_tips"
         );
     }
+
+    #[test]
+    fn tip_stability_detects_top_heavy_cantilever() {
+        let p = fdm::default_04mm();
+        // Wide stable base passes fabio_core::tip_stability(2.mm()).
+        let stable = BuildOutput::eval(vec![], || {
+            let b = cuboid(30.mm(), 30.mm(), 20.mm());
+            check!(b, [fabio_core::tip_stability(2.mm())]);
+            BuildOutput::from_plate(Plate::new().place(b, OnBed))
+        });
+        assert!(
+            verify_build(&stable, &p).passed,
+            "stable block should pass tip_stability"
+        );
+
+        // Narrow foot with a heavy cantilevered upper block whose CoM overhangs past the foot!
+        let unstable = BuildOutput::eval(vec![], || {
+            let foot = cuboid(6.mm(), 10.mm(), 10.mm()).translate(0.mm(), 0.mm(), 5.mm());
+            let overhang_mass =
+                cuboid(36.mm(), 10.mm(), 12.mm()).translate(15.mm(), 0.mm(), 16.mm());
+            let body = foot.union(overhang_mass);
+            check!(body, [fabio_core::tip_stability(1.mm())]);
+            BuildOutput::from_plate(Plate::new().place(body, OnBed))
+        });
+        let rep = verify_build(&unstable, &p);
+        assert!(
+            !rep.passed,
+            "top-heavy cantilever whose CoM overhangs outside its foot must fail tip_stability"
+        );
+    }
+
+    #[test]
+    fn teardrop_hole_and_sacrificial_counterbore_pass_overhang_check() {
+        let p = fdm::default_04mm();
+        let out = BuildOutput::eval(vec![], || {
+            let block = fabio_core::elephants_foot_extrude(
+                &fabio_core::rect_section(30.mm(), 16.mm()),
+                18.mm(),
+                0.3.mm(),
+            );
+            let td =
+                fabio_core::teardrop_hole(6.mm(), 20.mm(), 24).translate((-6).mm(), 0.mm(), 9.mm());
+            let cb = fabio_core::sacrificial_counterbore(3.2.mm(), 6.0.mm(), 4.mm(), 18.mm(), 24)
+                .translate(7.mm(), 0.mm(), 0.mm());
+            let body = block.subtract_all(&[td, cb]);
+            check!(
+                body,
+                [
+                    watertight(),
+                    single_shell(),
+                    max_overhang(48.deg()),
+                    fabio_core::tip_stability(2.mm())
+                ]
+            );
+            BuildOutput::from_plate(Plate::new().place(body, OnBed))
+        });
+        let rep = verify_build(&out, &p);
+        assert!(
+            rep.passed,
+            "teardrop hole + sacrificial counterbore + elephant's foot chamfer should pass all FDM checks: {:?}",
+            rep.outcomes
+        );
+    }
 }

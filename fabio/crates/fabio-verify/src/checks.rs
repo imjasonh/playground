@@ -1556,6 +1556,167 @@ pub fn check_within_footprint(
     out
 }
 
+fn convex_hull_2d(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+    if pts.len() < 3 {
+        return pts;
+    }
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| -> f64 {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut lower = Vec::new();
+    for &p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper = Vec::new();
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Verifies the solid's volumetric center of mass projects inside the 2D convex hull
+/// of its `Z = 0` bed-contact polygon with at least `min_margin` inward distance to
+/// every tipping edge.
+pub fn check_tip_stability(
+    manifold: &Manifold,
+    min_margin: Length,
+    fallback_site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let req_mm = min_margin.as_mm_f64().max(0.0);
+    let bb = Aabb3::from_manifold(manifold);
+    let z_min = bb.min[2];
+    let culprits = vec![fallback_site];
+    if manifold.volume() <= 1e-9 {
+        let mut out = CheckOutcome {
+            check_name: "tip_stability".to_string(),
+            status: CheckStatus::Fail,
+            margin: -req_mm,
+            unit: "mm".to_string(),
+            message: "empty or zero-volume mesh has no center of mass".to_string(),
+            culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+            culprits,
+            failing_tris: Vec::new(),
+            region: None,
+            help: Some("ensure the solid has positive volume resting on Z = 0".to_string()),
+        };
+        apply_suppression(&mut out, prov);
+        return out;
+    }
+    let com = fabio_core::manifold_center_of_mass(manifold);
+
+    let gl = manifold.get_mesh_gl64(0);
+    let np = gl.num_prop as usize;
+    let mut bed_pts = Vec::new();
+    if np >= 3 {
+        let v_at = |idx: usize| -> [f64; 3] {
+            let b = idx * np;
+            [
+                gl.vert_properties[b],
+                gl.vert_properties[b + 1],
+                gl.vert_properties[b + 2],
+            ]
+        };
+        for tri in gl.tri_verts.as_chunks::<3>().0 {
+            let a = v_at(tri[0] as usize);
+            let b = v_at(tri[1] as usize);
+            let c = v_at(tri[2] as usize);
+            if a[2] <= z_min + 0.35 && b[2] <= z_min + 0.35 && c[2] <= z_min + 0.35 {
+                bed_pts.push([a[0], a[1]]);
+                bed_pts.push([b[0], b[1]]);
+                bed_pts.push([c[0], c[1]]);
+            }
+        }
+    }
+
+    let hull = convex_hull_2d(bed_pts);
+    if hull.len() < 3 {
+        let mut out = CheckOutcome {
+            check_name: "tip_stability".to_string(),
+            status: CheckStatus::Fail,
+            margin: -req_mm - 1.0,
+            unit: "mm".to_string(),
+            message: "bed contact footprint is degenerate (< 3 convex hull vertices)".to_string(),
+            culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+            culprits,
+            failing_tris: Vec::new(),
+            region: Some(bb),
+            help: Some("add a flat base, chamfered plinth, or mouse ears on Z = 0".to_string()),
+        };
+        apply_suppression(&mut out, prov);
+        return out;
+    }
+
+    let mut min_inward = f64::INFINITY;
+    for i in 0..hull.len() {
+        let a = hull[i];
+        let b = hull[(i + 1) % hull.len()];
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        let elen = ex.hypot(ey);
+        if elen <= 1e-9 {
+            continue;
+        }
+        // For CCW hull, inward normal is (-ey, ex) / elen.
+        let signed = ((com[0] - a[0]) * (-ey) + (com[1] - a[1]) * ex) / elen;
+        if signed < min_inward {
+            min_inward = signed;
+        }
+    }
+
+    let margin = min_inward - req_mm;
+    let passed = margin >= -1e-6;
+    let mut out = CheckOutcome {
+        check_name: "tip_stability".to_string(),
+        status: if passed {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        margin,
+        unit: "mm".to_string(),
+        message: if passed {
+            format!(
+                "CoM projects {min_inward:.2} mm inside bed support hull (limit >= {req_mm:.2} mm)"
+            )
+        } else if min_inward < 0.0 {
+            format!(
+                "CoM overhangs {:.2} mm OUTSIDE bed support hull (part will tip over!)",
+                -min_inward
+            )
+        } else {
+            format!(
+                "CoM projects only {min_inward:.2} mm inside bed support hull (required >= {req_mm:.2} mm)"
+            )
+        },
+        culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+        culprits,
+        failing_tris: Vec::new(),
+        region: if passed { None } else { Some(bb) },
+        help: if passed {
+            None
+        } else {
+            Some(
+                "widen the base, add mouse ears, or use Placement::AutoOrient to lower the center of mass"
+                    .to_string(),
+            )
+        },
+    };
+    apply_suppression(&mut out, prov);
+    out
+}
+
 /// User-written custom validator closure signature.
 pub type CustomValidator<'a> = &'a dyn Fn(&BuildOutput, &Printer) -> CheckOutcome;
 
@@ -1661,6 +1822,9 @@ pub fn verify_build_with_custom(
                         (target_manifold, target_site)
                     };
                     check_within_footprint(fp_m, polygon_mm, *min_margin, fp_site, &out.provenance)
+                }
+                CheckKind::TipStability { min_margin } => {
+                    check_tip_stability(target_manifold, *min_margin, target_site, &out.provenance)
                 }
                 CheckKind::KeepoutDisjoint => {
                     let mut worst: Option<CheckOutcome> = None;

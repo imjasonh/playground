@@ -3,6 +3,7 @@
 //! randomness for `fabio`.
 
 pub mod check_spec;
+pub mod dfam;
 pub mod geometry;
 pub mod printer;
 pub mod provenance;
@@ -14,7 +15,11 @@ pub use check_spec::{
     CheckKind, CheckRequest, expected_shells, fits_bed, keepout_disjoint, max_overhang,
     min_bed_contact, min_clearance, min_plate_clearance, min_wall_thickness, no_floating_shells,
     no_hanging_islands, no_hanging_tips, no_sealed_voids, register_checks, single_shell,
-    watertight, within_footprint,
+    tip_stability, watertight, within_footprint,
+};
+pub use dfam::{
+    HeatSetInsert, elephants_foot_extrude, heat_set_insert_hole, mouse_ears,
+    sacrificial_counterbore, teardrop_hole, teardrop_section,
 };
 pub use geometry::{
     Aabb3, Align, Bed, Context, CrossSection, Datum, EvalWarning, FaceCell, FaceDir, FaceRef,
@@ -32,8 +37,8 @@ pub use printer::{Printer, fdm, with_printer};
 pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, format_span_excerpt};
 pub use rand::{ChoiceRecord, ChoiceTape};
 pub use scene::{
-    Assembly, BuildOutput, OnBed, PlacedKeepOut, PlacedSolid, Placement, Plate, RigidTransform,
-    single_part,
+    Assembly, AutoOrient, BuildOutput, ModifierSettings, OnBed, PlacedKeepOut, PlacedModifier,
+    PlacedSolid, Placement, Plate, RigidTransform, single_part,
 };
 pub use units::{Angle, Area, Length, UnitExt, Volume};
 
@@ -236,5 +241,56 @@ mod tests {
             BuildOutput::from_plate(Plate::new().place(plate, OnBed))
         });
         assert_eq!(out.plate.combined_manifold().decompose().len(), 1);
+    }
+
+    #[test]
+    fn dfam_primitives_and_printer_helpers_work() {
+        let p = fdm::default_04mm();
+        assert_eq!(p.wall_thickness(4), 1.6.mm());
+        assert!(p.compensated_hole_dia(3.0.mm()) > 3.2.mm());
+        assert!(p.clearance_hole_dia(3.0.mm()) >= 3.35.mm());
+
+        let out =
+            BuildOutput::eval(vec![], || {
+                let block =
+                    elephants_foot_extrude(&rect_section(30.mm(), 20.mm()), 14.mm(), 0.35.mm());
+                let td = teardrop_hole(6.mm(), 24.mm(), 24).translate(0.mm(), 0.mm(), 7.mm());
+                let cb = sacrificial_counterbore(3.2.mm(), 6.0.mm(), 3.2.mm(), 14.mm(), 24)
+                    .translate((-9).mm(), 0.mm(), 0.mm());
+                let ins = heat_set_insert_hole(HeatSetInsert::M3, 1.mm(), 24).translate(
+                    9.mm(),
+                    0.mm(),
+                    14.mm(),
+                );
+                let ears = mouse_ears(&[[-15.0, -10.0], [15.0, 10.0]], 5.mm(), 0.2.mm());
+                let part = block.subtract_all(&[td, cb, ins]).union(ears);
+                BuildOutput::from_plate(Plate::new().place(part, OnBed))
+            });
+        assert!(out.plate.combined_manifold().volume() > 0.0);
+    }
+
+    #[test]
+    fn auto_orient_flips_inverted_t_bracket() {
+        let out = BuildOutput::eval(vec![], || {
+            let stem = cuboid(8.mm(), 8.mm(), 20.mm()).translate(0.mm(), 0.mm(), 10.mm());
+            let top_flange = cuboid(40.mm(), 30.mm(), 4.mm()).translate(0.mm(), 0.mm(), 22.mm());
+            let t_bracket = stem.union(top_flange).named("t_bracket");
+            let boss_mod = cuboid(12.mm(), 12.mm(), 8.mm())
+                .translate(0.mm(), 0.mm(), 20.mm())
+                .named("boss_mod");
+            let plate = Plate::new()
+                .place(t_bracket, Placement::AutoOrient(AutoOrient::default()))
+                .add_modifier_for_last(boss_mod, ModifierSettings::solid_reinforcement());
+            BuildOutput::from_plate(plate)
+        });
+        let xf = out.plate.items[0].transform;
+        assert!(
+            (xf.rotate_deg[0].abs() - 180.0).abs() < 1.0
+                || (xf.rotate_deg[1].abs() - 180.0).abs() < 1.0,
+            "AutoOrient should flip inverted T-bracket onto its wide flange, got rot={:?}",
+            xf.rotate_deg
+        );
+        assert_eq!(out.plate.modifiers.len(), 1);
+        assert_eq!(out.plate.modifiers[0].transform, xf);
     }
 }

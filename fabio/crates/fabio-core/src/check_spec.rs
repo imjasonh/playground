@@ -32,6 +32,9 @@ pub enum CheckKind {
         polygon_mm: Vec<[f64; 2]>,
         min_margin: Length,
     },
+    TipStability {
+        min_margin: Length,
+    },
 }
 
 impl CheckKind {
@@ -52,6 +55,7 @@ impl CheckKind {
             CheckKind::MinWallThickness(_) => "min_wall_thickness",
             CheckKind::FitsBed => "fits_bed",
             CheckKind::WithinFootprint { .. } => "within_footprint",
+            CheckKind::TipStability { .. } => "tip_stability",
         }
     }
 }
@@ -158,6 +162,13 @@ pub fn within_footprint(polygon_mm: Vec<[f64; 2]>, min_margin: Length) -> CheckK
         polygon_mm,
         min_margin,
     }
+}
+
+/// Verifies the part's volumetric center of mass projects inside its `Z = 0`
+/// bed-contact convex hull with at least `min_margin` inward distance to every
+/// tipping edge, catching tall/top-heavy prints before they detach mid-print.
+pub const fn tip_stability(min_margin: Length) -> CheckKind {
+    CheckKind::TipStability { min_margin }
 }
 
 /// Ergonomic macro matching the design doc:

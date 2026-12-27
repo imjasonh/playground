@@ -108,6 +108,8 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
 
     let mut next_id: u32 = 1;
     let mut child_ids = Vec::new();
+    let mut normal_parts: Vec<(u32, String)> = Vec::new();
+    let mut modifier_parts: Vec<(u32, String, fabio_core::ModifierSettings)> = Vec::new();
     let mut total_tris = 0usize;
 
     for item in &plate.items {
@@ -134,7 +136,7 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
             model.resources.add_object(Object {
                 id,
                 object_type: ObjectType::Model,
-                name: Some(obj_name),
+                name: Some(obj_name.clone()),
                 part_number: None,
                 uuid: None,
                 pid: None,
@@ -143,6 +145,7 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
                 geometry: Geometry::Mesh(mesh),
             })?;
             child_ids.push(id);
+            normal_parts.push((id.0, obj_name));
         }
     }
 
@@ -150,7 +153,32 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         return Err(ExportError::EmptyPlate);
     }
 
-    if child_ids.len() == 1 {
+    for modifier in &plate.modifiers {
+        if modifier.manifold.is_empty() {
+            continue;
+        }
+        let mesh = manifold_to_3mf_mesh(&modifier.manifold);
+        if mesh.triangles.is_empty() {
+            continue;
+        }
+        let id = ResourceId(next_id);
+        next_id += 1;
+        model.resources.add_object(Object {
+            id,
+            object_type: ObjectType::Model,
+            name: Some(modifier.name.clone()),
+            part_number: None,
+            uuid: None,
+            pid: None,
+            pindex: None,
+            thumbnail: None,
+            geometry: Geometry::Mesh(mesh),
+        })?;
+        child_ids.push(id);
+        modifier_parts.push((id.0, modifier.name.clone(), modifier.settings.clone()));
+    }
+
+    let root_object_id = if child_ids.len() == 1 {
         model.build.items.push(BuildItem {
             object_id: child_ids[0],
             uuid: None,
@@ -159,6 +187,7 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
             transform: Default::default(),
             printable: Some(true),
         });
+        child_ids[0].0
     } else {
         let parent_id = ResourceId(next_id);
         let components = Components {
@@ -191,9 +220,73 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
             transform: Default::default(),
             printable: Some(true),
         });
+        parent_id.0
+    };
+
+    if !modifier_parts.is_empty() {
+        let xml = build_model_settings_xml(root_object_id, &normal_parts, &modifier_parts);
+        model.attachments.insert(
+            "Metadata/model_settings.config".to_string(),
+            xml.into_bytes(),
+        );
     }
 
     Ok((model, total_tris))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn build_model_settings_xml(
+    root_object_id: u32,
+    normal_parts: &[(u32, String)],
+    modifier_parts: &[(u32, String, fabio_core::ModifierSettings)],
+) -> String {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    out.push_str(&format!("  <object id=\"{root_object_id}\">\n"));
+    out.push_str("    <metadata key=\"name\" value=\"fabio_plate\"/>\n");
+    for (id, name) in normal_parts {
+        out.push_str(&format!(
+            "    <part id=\"{id}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n    </part>\n",
+            xml_escape(name)
+        ));
+    }
+    for (id, name, settings) in modifier_parts {
+        out.push_str(&format!(
+            "    <part id=\"{id}\" subtype=\"modifier_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n",
+            xml_escape(name)
+        ));
+        if let Some(pct) = settings.sparse_infill_density_pct {
+            out.push_str(&format!(
+                "      <metadata key=\"sparse_infill_density\" value=\"{}%\"/>\n",
+                pct.min(100)
+            ));
+        }
+        if let Some(loops) = settings.wall_loops {
+            out.push_str(&format!(
+                "      <metadata key=\"wall_loops\" value=\"{loops}\"/>\n"
+            ));
+        }
+        if let Some(pat) = &settings.infill_pattern {
+            out.push_str(&format!(
+                "      <metadata key=\"sparse_infill_pattern\" value=\"{}\"/>\n",
+                xml_escape(pat)
+            ));
+        }
+        if let Some(sup) = settings.enable_support {
+            out.push_str(&format!(
+                "      <metadata key=\"enable_support\" value=\"{}\"/>\n",
+                if sup { 1 } else { 0 }
+            ));
+        }
+        out.push_str("    </part>\n");
+    }
+    out.push_str("  </object>\n</config>\n");
+    out
 }
 
 /// Converts, validates, and writes a [`Plate`] to a `.3mf` archive at `path`.
@@ -478,6 +571,57 @@ mod tests {
         let rep = export_stl(&out.plate, &tmp).expect("STL export should succeed");
         assert_eq!(rep.triangle_count, 12);
         assert_eq!(rep.bytes, 84 + 12 * 50);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn exports_3mf_with_modifier_volumes_and_bambu_model_settings() {
+        let out = BuildOutput::eval(vec![], || {
+            let bracket = cuboid(40.mm(), 20.mm(), 8.mm()).named("wall_bracket");
+            let boss_zone = cuboid(12.mm(), 12.mm(), 8.mm())
+                .translate(10.mm(), 0.mm(), 0.mm())
+                .named("bolt_boss_reinforcement");
+            let plate = Plate::new().place(bracket, OnBed).add_modifier_for_last(
+                boss_zone,
+                fabio_core::ModifierSettings::solid_reinforcement(),
+            );
+            BuildOutput::from_plate(plate)
+        });
+
+        let (model, _) = build_3mf_model(&out.plate).expect("build_3mf_model should succeed");
+        let xml_bytes = model
+            .attachments
+            .get("Metadata/model_settings.config")
+            .expect("Metadata/model_settings.config attachment should be present");
+        let parsed = lib3mf_core::parser::bambu_config::parse_model_settings(xml_bytes)
+            .expect("model_settings.config should parse cleanly");
+        assert_eq!(parsed.objects.len(), 1);
+        let parts = &parsed.objects[0].parts;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[1].subtype,
+            lib3mf_core::model::stats::PartSubtype::ModifierPart
+        );
+        assert_eq!(
+            parts[1]
+                .print_overrides
+                .get("sparse_infill_density")
+                .map(String::as_str),
+            Some("100%")
+        );
+        assert_eq!(
+            parts[1]
+                .print_overrides
+                .get("wall_loops")
+                .map(String::as_str),
+            Some("5")
+        );
+
+        let tmp = std::env::temp_dir().join("fabio_test_modifier_plate.3mf");
+        let rep = export_3mf(&out.plate, &tmp, ValidationLevel::Paranoid)
+            .expect("Paranoid 3MF export with modifier volume should succeed");
+        assert!(rep.bytes > 0);
+        assert_eq!(rep.validation_errors, 0);
         let _ = std::fs::remove_file(&tmp);
     }
 }
