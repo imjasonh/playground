@@ -4,7 +4,7 @@
 //! choice trees dynamically in parallel waves with `rayon`, and enforces a
 //! cardinality budget warning when the reachable state space exceeds `--budget`.
 
-use crate::checks::{VerifyReport, verify_build};
+use crate::checks::{CheckOutcome, CustomValidator, VerifyReport, verify_build_with_custom};
 use fabio_core::{BuildOutput, Printer};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -48,9 +48,15 @@ struct EvalResult {
     report: VerifyReport,
 }
 
-fn eval_prefix<F>(prefix: &[usize], builder: &F, printer: &Printer) -> EvalResult
+fn eval_prefix<F, V>(
+    prefix: &[usize],
+    builder: &F,
+    printer: &Printer,
+    extra: Option<&V>,
+) -> EvalResult
 where
     F: Fn() -> BuildOutput + Sync + Send,
+    V: Fn(&BuildOutput, &Printer) -> CheckOutcome + Sync + Send,
 {
     let out = BuildOutput::eval(prefix.to_vec(), builder);
     let chosen = out.choices.chosen_indices();
@@ -67,7 +73,12 @@ where
         .iter()
         .max_by_key(|r| r.domain_len)
         .map(|r| (r.label.clone(), r.domain_len));
-    let report = verify_build(&out, printer);
+    let report = if let Some(v) = extra {
+        let custom: [CustomValidator<'_>; 1] = [v];
+        verify_build_with_custom(&out, printer, &custom)
+    } else {
+        verify_build_with_custom(&out, printer, &[])
+    };
     EvalResult {
         chosen,
         domains,
@@ -200,8 +211,40 @@ pub fn verify_procedural<F>(
 where
     F: Fn() -> BuildOutput + Sync + Send,
 {
+    let noop: Option<&fn(&BuildOutput, &Printer) -> CheckOutcome> = None;
+    verify_procedural_inner(builder, printer, budget, corners_only, noop)
+}
+
+/// Runs boundary-first parallel dynamic `ChoiceTape` DST verification with an
+/// additional per-state validator (e.g., full Paranoid 3MF export & round-trip
+/// audit on every explored branch).
+pub fn verify_procedural_with_extra<F, V>(
+    builder: F,
+    printer: &Printer,
+    budget: usize,
+    corners_only: bool,
+    extra: V,
+) -> DstReport
+where
+    F: Fn() -> BuildOutput + Sync + Send,
+    V: Fn(&BuildOutput, &Printer) -> CheckOutcome + Sync + Send,
+{
+    verify_procedural_inner(builder, printer, budget, corners_only, Some(&extra))
+}
+
+fn verify_procedural_inner<F, V>(
+    builder: F,
+    printer: &Printer,
+    budget: usize,
+    corners_only: bool,
+    extra: Option<&V>,
+) -> DstReport
+where
+    F: Fn() -> BuildOutput + Sync + Send,
+    V: Fn(&BuildOutput, &Printer) -> CheckOutcome + Sync + Send,
+{
     let budget = budget.max(1);
-    let root = eval_prefix(&[], &builder, printer);
+    let root = eval_prefix(&[], &builder, printer, extra);
 
     if root.domains.is_empty() {
         return DstReport {
@@ -251,7 +294,7 @@ where
 
         let batch: Vec<EvalResult> = wave
             .par_iter()
-            .map(|prefix| eval_prefix(prefix, &builder, printer))
+            .map(|prefix| eval_prefix(prefix, &builder, printer, extra))
             .collect();
 
         for res in batch {

@@ -2,7 +2,8 @@
 //! `parry3d-f64` BVH queries, with triangle-to-source provenance reporting.
 
 use fabio_core::{
-    Aabb3, Angle, Area, BuildOutput, CallSiteId, CheckKind, Length, Printer, ProvenanceTable,
+    Aabb3, Angle, Area, BuildOutput, CallSiteId, CheckKind, CoolingProfile, Length,
+    ModifierSettings, Plate, Printer, ProvenanceTable,
 };
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::MeshGL64;
@@ -2000,6 +2001,20 @@ pub fn verify_build_with_custom(
         }
     }
 
+    // Always validate modifier volumes, per-part slicer settings, and cooling profiles
+    // whenever present on the plate so broken 3MF metadata is caught early (including in DST).
+    if !out.plate.modifiers.is_empty() {
+        outcomes.push(check_modifier_volumes(&out.plate));
+    }
+    if out.plate.modifiers.iter().any(|m| !m.settings.is_empty())
+        || out.plate.items.iter().any(|i| !i.settings.is_empty())
+    {
+        outcomes.push(check_slicer_modifier_settings(&out.plate));
+    }
+    if let Some(cooling) = &out.plate.cooling {
+        outcomes.push(check_cooling_profile(cooling));
+    }
+
     for validator in custom {
         outcomes.push(validator(out, printer));
     }
@@ -2030,5 +2045,241 @@ pub fn verify_build_with_custom(
         warnings,
         suppressions,
         worst_margin,
+    }
+}
+
+fn aabb_overlaps(a: &Aabb3, b: &Aabb3) -> bool {
+    a.min[0] <= b.max[0]
+        && a.max[0] >= b.min[0]
+        && a.min[1] <= b.max[1]
+        && a.max[1] >= b.min[1]
+        && a.min[2] <= b.max[2]
+        && a.max[2] >= b.min[2]
+}
+
+/// Validates that every placed 3MF modifier volume is non-empty, watertight, and
+/// overlaps at least one placed part's bounding box on the plate.
+pub fn check_modifier_volumes(plate: &Plate) -> CheckOutcome {
+    let part_aabbs: Vec<Aabb3> = plate
+        .items
+        .iter()
+        .map(|i| Aabb3::from_manifold(&i.manifold))
+        .collect();
+    let mut issues = Vec::new();
+
+    for m in &plate.modifiers {
+        if m.manifold.is_empty() {
+            issues.push(format!("modifier '{}' is empty", m.name));
+            continue;
+        }
+        if m.manifold.status() != manifold_rust::types::Error::NoError {
+            issues.push(format!(
+                "modifier '{}' is not a valid manifold ({:?})",
+                m.name,
+                m.manifold.status()
+            ));
+            continue;
+        }
+        let m_bb = Aabb3::from_manifold(&m.manifold);
+        if !part_aabbs.iter().any(|p_bb| aabb_overlaps(&m_bb, p_bb)) {
+            issues.push(format!(
+                "modifier '{}' does not overlap any placed part on the plate",
+                m.name
+            ));
+        }
+    }
+
+    if issues.is_empty() {
+        CheckOutcome {
+            check_name: "modifier_volumes_valid".to_string(),
+            status: CheckStatus::Pass,
+            margin: plate.modifiers.len() as f64,
+            unit: "modifiers".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: format!(
+                "all {} modifier volume(s) are watertight and overlap placed parts",
+                plate.modifiers.len()
+            ),
+            help: None,
+        }
+    } else {
+        CheckOutcome {
+            check_name: "modifier_volumes_valid".to_string(),
+            status: CheckStatus::Fail,
+            margin: -(issues.len() as f64),
+            unit: "issues".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: issues.join("; "),
+            help: Some(
+                "ensure modifier volumes use the same RigidTransform (or add_modifier_for_last) as the target part".to_string(),
+            ),
+        }
+    }
+}
+
+fn validate_modifier_settings_entry(name: &str, s: &ModifierSettings, issues: &mut Vec<String>) {
+    if let Some(pct) = s.sparse_infill_density_pct
+        && pct > 100
+    {
+        issues.push(format!("{name}: sparse_infill_density_pct={pct} > 100"));
+    }
+    if let Some(loops) = s.wall_loops
+        && loops == 0
+    {
+        issues.push(format!("{name}: wall_loops=0 is invalid (must be >= 1)"));
+    }
+    let speeds = [
+        ("outer_wall_speed_mms", s.outer_wall_speed_mms),
+        ("inner_wall_speed_mms", s.inner_wall_speed_mms),
+        ("bridge_speed_mms", s.bridge_speed_mms),
+        ("overhang_1_4_speed_mms", s.overhang_1_4_speed_mms),
+        ("overhang_2_4_speed_mms", s.overhang_2_4_speed_mms),
+        ("overhang_3_4_speed_mms", s.overhang_3_4_speed_mms),
+        ("overhang_4_4_speed_mms", s.overhang_4_4_speed_mms),
+    ];
+    for (field, val) in speeds {
+        if let Some(v) = val
+            && (v == 0 || v > 1000)
+        {
+            issues.push(format!("{name}: {field}={v} out of range 1..=1000 mm/s"));
+        }
+    }
+    if let (Some(s1), Some(s4)) = (s.overhang_1_4_speed_mms, s.overhang_4_4_speed_mms)
+        && s4 > s1
+    {
+        issues.push(format!(
+            "{name}: overhang_4_4_speed_mms ({s4}) exceeds overhang_1_4_speed_mms ({s1})"
+        ));
+    }
+}
+
+/// Validates all per-part and modifier-volume slicer settings on `plate`.
+pub fn check_slicer_modifier_settings(plate: &Plate) -> CheckOutcome {
+    let mut issues = Vec::new();
+    for item in &plate.items {
+        if !item.settings.is_empty() {
+            validate_modifier_settings_entry(&item.name, &item.settings, &mut issues);
+        }
+    }
+    for m in &plate.modifiers {
+        if !m.settings.is_empty() {
+            validate_modifier_settings_entry(&m.name, &m.settings, &mut issues);
+        }
+    }
+
+    if issues.is_empty() {
+        CheckOutcome {
+            check_name: "slicer_modifier_settings_valid".to_string(),
+            status: CheckStatus::Pass,
+            margin: 1.0,
+            unit: "ok".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: "all per-part and modifier slicer settings are within valid bounds"
+                .to_string(),
+            help: None,
+        }
+    } else {
+        CheckOutcome {
+            check_name: "slicer_modifier_settings_valid".to_string(),
+            status: CheckStatus::Fail,
+            margin: -(issues.len() as f64),
+            unit: "issues".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: issues.join("; "),
+            help: Some(
+                "check ModifierSettings percentages (0..=100), wall_loops (>=1), and speeds (1..=1000 mm/s)".to_string(),
+            ),
+        }
+    }
+}
+
+/// Validates a [`CoolingProfile`] destined for `Metadata/project_settings.config`.
+pub fn check_cooling_profile(c: &CoolingProfile) -> CheckOutcome {
+    let mut issues = Vec::new();
+    let pcts = [
+        ("fan_min_speed_pct", c.fan_min_speed_pct),
+        ("fan_max_speed_pct", c.fan_max_speed_pct),
+        ("overhang_fan_speed_pct", c.overhang_fan_speed_pct),
+        ("overhang_fan_threshold_pct", c.overhang_fan_threshold_pct),
+        (
+            "additional_cooling_fan_speed_pct",
+            c.additional_cooling_fan_speed_pct,
+        ),
+    ];
+    for (field, val) in pcts {
+        if let Some(v) = val
+            && v > 100
+        {
+            issues.push(format!("{field}={v} > 100%"));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (c.fan_min_speed_pct, c.fan_max_speed_pct)
+        && lo > hi
+    {
+        issues.push(format!(
+            "fan_min_speed_pct ({lo}) > fan_max_speed_pct ({hi})"
+        ));
+    }
+    if let Some(min_spd) = c.slow_down_min_speed_mms
+        && (min_spd == 0 || min_spd > 500)
+    {
+        issues.push(format!(
+            "slow_down_min_speed_mms={min_spd} out of range 1..=500 mm/s"
+        ));
+    }
+    if let Some(t) = c.slow_down_layer_time_s
+        && t > 300
+    {
+        issues.push(format!("slow_down_layer_time_s={t} > 300s"));
+    }
+    if let (Some(close), Some(full)) = (c.close_fan_the_first_x_layers, c.full_fan_speed_layer)
+        && close > full
+    {
+        issues.push(format!(
+            "close_fan_the_first_x_layers ({close}) > full_fan_speed_layer ({full})"
+        ));
+    }
+
+    if issues.is_empty() {
+        CheckOutcome {
+            check_name: "cooling_profile_valid".to_string(),
+            status: CheckStatus::Pass,
+            margin: 1.0,
+            unit: "ok".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: "CoolingProfile fan, overhang, and min-layer-time settings are valid"
+                .to_string(),
+            help: None,
+        }
+    } else {
+        CheckOutcome {
+            check_name: "cooling_profile_valid".to_string(),
+            status: CheckStatus::Fail,
+            margin: -(issues.len() as f64),
+            unit: "issues".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: issues.join("; "),
+            help: Some(
+                "ensure fan percentages are 0..=100, fan_min <= fan_max, slow_down_min_speed >= 1, and close_fan_the_first_x_layers <= full_fan_speed_layer".to_string(),
+            ),
+        }
     }
 }

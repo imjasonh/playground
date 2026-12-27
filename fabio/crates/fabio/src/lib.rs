@@ -15,6 +15,7 @@ pub use fabio_verify::supports;
 
 /// Canonical prelude for authoring parametric and procedural 3D models.
 pub mod prelude {
+    pub use crate::check_3mf_roundtrip;
     pub use fabio_core::check;
     pub use fabio_core::{
         Aabb3, Align, Angle, Area, Assembly, AutoOrient, Bed, BuildOutput, CallSiteId, CheckKind,
@@ -47,7 +48,56 @@ pub mod prelude {
         Axis, LayoutBox, LayoutConflict, LayoutSolution, LayoutSolver, Sketch2d,
     };
     pub use fabio_verify::{
-        CheckOutcome, CheckStatus, SupportConfig, SupportPoint, SupportReason, SupportResult,
-        SupportStats, SupportStyle, VerifyReport, generate_supports, verify_build,
+        CheckOutcome, CheckStatus, DstMode, DstReport, SupportConfig, SupportPoint, SupportReason,
+        SupportResult, SupportStats, SupportStyle, VerifyReport, generate_supports, verify_build,
+        verify_procedural, verify_procedural_with_extra,
     };
+}
+
+/// Custom validator suitable for [`verify::verify_build_with_custom`] and
+/// [`verify::verify_procedural_with_extra`]: exports `out.plate` to an in-memory
+/// `.3mf` archive at `ValidationLevel::Paranoid` and runs a full round-trip audit
+/// ([`export::validate_3mf_bytes`]) verifying meshes, `Metadata/model_settings.config`,
+/// and `Metadata/project_settings.config`.
+pub fn check_3mf_roundtrip(out: &BuildOutput, _printer: &core::Printer) -> verify::CheckOutcome {
+    match export::export_3mf_to_bytes(&out.plate, export::ValidationLevel::Paranoid)
+        .and_then(|bytes| export::validate_3mf_bytes(&bytes))
+    {
+        Ok(audit) => verify::CheckOutcome {
+            check_name: "3mf_paranoid_roundtrip".to_string(),
+            status: verify::CheckStatus::Pass,
+            margin: audit.total_triangles as f64,
+            unit: "tris".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: format!(
+                "Paranoid 3MF round-trip OK ({} bytes, {} mesh objs, {} tris, {} normal / {} modifier parts, {} model_settings keys, {} project_settings keys)",
+                audit.bytes,
+                audit.mesh_objects,
+                audit.total_triangles,
+                audit.normal_parts,
+                audit.modifier_parts,
+                audit.model_settings_keys,
+                audit.project_settings_keys,
+            ),
+            help: None,
+        },
+        Err(e) => verify::CheckOutcome {
+            check_name: "3mf_paranoid_roundtrip".to_string(),
+            status: verify::CheckStatus::Fail,
+            margin: -1.0,
+            unit: "error".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: format!("3MF Paranoid round-trip failed: {e}"),
+            help: Some(
+                "inspect mesh manifoldness, ModifierSettings, and CoolingProfile before exporting"
+                    .to_string(),
+            ),
+        },
+    }
 }

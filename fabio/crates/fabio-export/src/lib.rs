@@ -25,6 +25,8 @@ pub enum ExportError {
         error_count: usize,
         summary: String,
     },
+    #[error("3MF archive audit failed: {0}")]
+    ArchiveAuditFailed(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -455,6 +457,238 @@ pub fn export_3mf(
         validation_warnings: warning_count,
         slicer_check: None,
     })
+}
+
+/// Converts, validates, and writes a [`Plate`] to an in-memory `.3mf` ZIP byte vector.
+pub fn export_3mf_to_bytes(plate: &Plate, level: ValidationLevel) -> Result<Vec<u8>, ExportError> {
+    let (model, _triangle_count) = build_3mf_model(plate)?;
+    let report = model.validate(level);
+    if report.has_errors() {
+        let errors: Vec<_> = report
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.severity,
+                    lib3mf_core::validation::ValidationSeverity::Error
+                )
+            })
+            .collect();
+        let summary = errors
+            .iter()
+            .take(5)
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ExportError::ValidationFailed {
+            level,
+            error_count: errors.len(),
+            summary,
+        });
+    }
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    model.write(&mut cursor)?;
+    Ok(cursor.into_inner())
+}
+
+/// Deep round-trip audit report for a written `.3mf` archive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArchiveAudit {
+    pub bytes: usize,
+    pub mesh_objects: usize,
+    pub total_triangles: usize,
+    pub normal_parts: usize,
+    pub modifier_parts: usize,
+    pub model_settings_keys: usize,
+    pub project_settings_keys: usize,
+    pub validation_errors: usize,
+    pub validation_warnings: usize,
+}
+
+/// Re-reads and deeply audits a `.3mf` archive from raw bytes:
+/// 1. Opens the ZIP container and parses `3D/3dmodel.model`.
+/// 2. Runs `lib3mf-core` `ValidationLevel::Paranoid` on the re-parsed model.
+/// 3. Verifies every mesh has finite vertices, non-degenerate triangles, and valid indices.
+/// 4. If `Metadata/model_settings.config` is present, parses it with `bambu_config` and
+///    verifies every `<part id="...">` resolves to an actual mesh resource in the model.
+/// 5. If `Metadata/project_settings.config` is present, parses it as JSON and verifies
+///    every entry is a non-empty string array matching Bambu Studio / OrcaSlicer's schema.
+pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
+    use lib3mf_core::archive::{ArchiveReader, ZipArchiver, find_model_path};
+    use lib3mf_core::parser::parse_model;
+    use std::collections::HashSet;
+    use std::io::Cursor;
+
+    let mut archiver = ZipArchiver::new(Cursor::new(bytes))
+        .map_err(|e| ExportError::ArchiveAuditFailed(format!("zip open failed: {e}")))?;
+    let model_path = find_model_path(&mut archiver)
+        .map_err(|e| ExportError::ArchiveAuditFailed(format!("model path lookup failed: {e}")))?;
+    let model_bytes = archiver
+        .read_entry(&model_path)
+        .map_err(|e| ExportError::ArchiveAuditFailed(format!("model entry read failed: {e}")))?;
+    let model = parse_model(Cursor::new(&model_bytes))
+        .map_err(|e| ExportError::ArchiveAuditFailed(format!("3MF XML parse failed: {e}")))?;
+
+    let report = model.validate(ValidationLevel::Paranoid);
+    let validation_errors = report
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.severity,
+                lib3mf_core::validation::ValidationSeverity::Error
+            )
+        })
+        .count();
+    let validation_warnings = report
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.severity,
+                lib3mf_core::validation::ValidationSeverity::Warning
+            )
+        })
+        .count();
+    if validation_errors > 0 {
+        let summary = report
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.severity,
+                    lib3mf_core::validation::ValidationSeverity::Error
+                )
+            })
+            .take(5)
+            .map(|i| i.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ExportError::ValidationFailed {
+            level: ValidationLevel::Paranoid,
+            error_count: validation_errors,
+            summary,
+        });
+    }
+
+    let mut mesh_ids: HashSet<u32> = HashSet::new();
+    let mut total_triangles = 0usize;
+    for obj in model.resources.iter_objects() {
+        if let Geometry::Mesh(m) = &obj.geometry {
+            mesh_ids.insert(obj.id.0);
+            if m.vertices.is_empty() || m.triangles.is_empty() {
+                return Err(ExportError::ArchiveAuditFailed(format!(
+                    "mesh object {} has empty vertices or triangles",
+                    obj.id.0
+                )));
+            }
+            for (vi, v) in m.vertices.iter().enumerate() {
+                if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+                    return Err(ExportError::ArchiveAuditFailed(format!(
+                        "mesh object {} vertex {vi} has non-finite coordinate",
+                        obj.id.0
+                    )));
+                }
+            }
+            for (ti, t) in m.triangles.iter().enumerate() {
+                if t.v1 == t.v2 || t.v2 == t.v3 || t.v3 == t.v1 {
+                    return Err(ExportError::ArchiveAuditFailed(format!(
+                        "mesh object {} triangle {ti} is degenerate",
+                        obj.id.0
+                    )));
+                }
+                if t.v1 as usize >= m.vertices.len()
+                    || t.v2 as usize >= m.vertices.len()
+                    || t.v3 as usize >= m.vertices.len()
+                {
+                    return Err(ExportError::ArchiveAuditFailed(format!(
+                        "mesh object {} triangle {ti} has out-of-bounds vertex index",
+                        obj.id.0
+                    )));
+                }
+            }
+            total_triangles += m.triangles.len();
+        }
+    }
+
+    if mesh_ids.is_empty() {
+        return Err(ExportError::ArchiveAuditFailed(
+            "3MF archive contains zero mesh objects".to_string(),
+        ));
+    }
+
+    let mut normal_parts = 0usize;
+    let mut modifier_parts = 0usize;
+    let mut model_settings_keys = 0usize;
+    if let Ok(xml_bytes) = archiver.read_entry("Metadata/model_settings.config") {
+        let parsed =
+            lib3mf_core::parser::bambu_config::parse_model_settings(&xml_bytes).map_err(|e| {
+                ExportError::ArchiveAuditFailed(format!(
+                    "Metadata/model_settings.config parse failed: {e}"
+                ))
+            })?;
+        for obj in &parsed.objects {
+            for part in &obj.parts {
+                if !mesh_ids.contains(&part.id) {
+                    return Err(ExportError::ArchiveAuditFailed(format!(
+                        "model_settings.config references part id {} which is not a mesh object in 3D/3dmodel.model",
+                        part.id
+                    )));
+                }
+                match part.subtype {
+                    lib3mf_core::model::stats::PartSubtype::NormalPart => normal_parts += 1,
+                    lib3mf_core::model::stats::PartSubtype::ModifierPart => modifier_parts += 1,
+                    _ => {}
+                }
+                model_settings_keys += part.print_overrides.len();
+            }
+        }
+    }
+
+    let mut project_settings_keys = 0usize;
+    if let Ok(json_bytes) = archiver.read_entry("Metadata/project_settings.config") {
+        let val: serde_json::Value = serde_json::from_slice(&json_bytes).map_err(|e| {
+            ExportError::ArchiveAuditFailed(format!(
+                "Metadata/project_settings.config JSON parse failed: {e}"
+            ))
+        })?;
+        let obj = val.as_object().ok_or_else(|| {
+            ExportError::ArchiveAuditFailed(
+                "Metadata/project_settings.config root must be a JSON object".to_string(),
+            )
+        })?;
+        for (k, v) in obj {
+            let arr = v.as_array().ok_or_else(|| {
+                ExportError::ArchiveAuditFailed(format!(
+                    "project_settings.config key '{k}' must be a string array"
+                ))
+            })?;
+            if arr.is_empty() || !arr.iter().all(|e| e.is_string()) {
+                return Err(ExportError::ArchiveAuditFailed(format!(
+                    "project_settings.config key '{k}' must be a non-empty array of strings"
+                )));
+            }
+            project_settings_keys += 1;
+        }
+    }
+
+    Ok(ArchiveAudit {
+        bytes: bytes.len(),
+        mesh_objects: mesh_ids.len(),
+        total_triangles,
+        normal_parts,
+        modifier_parts,
+        model_settings_keys,
+        project_settings_keys,
+        validation_errors,
+        validation_warnings,
+    })
+}
+
+/// Re-reads and deeply audits a `.3mf` archive on disk via [`validate_3mf_bytes`].
+pub fn validate_3mf_archive(path: impl AsRef<Path>) -> Result<ArchiveAudit, ExportError> {
+    let bytes = std::fs::read(path)?;
+    validate_3mf_bytes(&bytes)
 }
 
 /// Exports a [`Plate`] as a watertight binary STL file in millimeters.
