@@ -950,6 +950,43 @@ impl Solid {
         Solid(id)
     }
 
+    /// Subdivides mesh edges longer than `max_edge_len` while preserving watertight manifoldness.
+    #[track_caller]
+    pub fn refine_to_length(self, max_edge_len: Length) -> Solid {
+        let loc = Location::caller();
+        let len = max_edge_len.as_mm_f64().max(0.25);
+        let id = with_active_ctx_mut(|ctx| {
+            let site = ctx
+                .provenance
+                .intern(loc, Some("refine_to_length".to_string()));
+            let name = ctx.node(self.0).name.clone();
+            let m = ctx.node(self.0).manifold.refine_to_length(len);
+            ctx.insert_node(m, ShapeRole::Solid, name, site, false)
+        });
+        Solid(id)
+    }
+
+    /// Deforms every vertex `[x, y, z]` in millimeters via `f` while preserving manifold topology.
+    ///
+    /// Useful for organic stone weathering, tapered shells, and subtle surface texture. Keep
+    /// bed-contact vertices (`z == 0`) and mating tolerances fixed in `f` to preserve printability.
+    #[track_caller]
+    pub fn warp<F: Fn([f64; 3]) -> [f64; 3]>(self, f: F) -> Solid {
+        let loc = Location::caller();
+        let id = with_active_ctx_mut(|ctx| {
+            let site = ctx.provenance.intern(loc, Some("warp".to_string()));
+            let name = ctx.node(self.0).name.clone();
+            let m = ctx.node(self.0).manifold.warp(|v| {
+                let p = f([v.x, v.y, v.z]);
+                v.x = p[0];
+                v.y = p[1];
+                v.z = p[2];
+            });
+            ctx.insert_node(m, ShapeRole::Solid, name, site, false)
+        });
+        Solid(id)
+    }
+
     /// Unions a slice of `Solid`s into one solid handle using balanced batch booleans.
     #[track_caller]
     pub fn union_all(solids: &[Solid]) -> Solid {

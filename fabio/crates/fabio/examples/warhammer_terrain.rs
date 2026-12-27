@@ -320,6 +320,68 @@ fn gothic_blast_door_2d(w: f64, h_spring: f64, h_point: f64) -> CrossSection {
     section_difference(&arch, &[center_bar, brace_a, brace_b, medallion])
 }
 
+/// Half-barricaded blown-out Gothic breach fill: welded X-braced steel blast plate across
+/// the lower doorway topped with tumbled, tilted ferrocrete rubble blocks (100% support-free!).
+fn barricaded_breach_fill(cx: f64, w: f64, h_spring: f64, h_point: f64, seed: u32) -> Solid {
+    let plate_h = 15.0;
+    let plate_t = WALL_T - 1.6;
+    let mut parts = Vec::new();
+
+    // 1. Welded steel blast plate across the lower half of the blown-out Gothic portal.
+    parts.push(
+        cuboid((w + 1.2).mm(), plate_t.mm(), plate_h.mm()).translate(
+            0.mm(),
+            (0.5 * WALL_T).mm(),
+            (4.4 + 0.5 * plate_h).mm(),
+        ),
+    );
+    // Steep 48° diagonal steel X-bracing straps (overhang = 42° <= 45°!) on exterior face.
+    for ang in [48.0_f64, -48.0] {
+        parts.push(
+            cuboid((w * 0.85).mm(), 1.4.mm(), 2.2.mm())
+                .rotate(0.deg(), ang.deg(), 0.deg())
+                .translate(0.mm(), 1.2.mm(), (4.4 + 0.5 * plate_h).mm()),
+        );
+    }
+    // 2. Tumbled, crooked ferrocrete barricade blocks seated strictly inside plate_t!
+    // Row 0 overlaps continuously across the blast plate; row 1 sits cleanly atop row 0.
+    for row in 0..2 {
+        let rz = 4.4 + plate_h - 1.4 + row as f64 * 3.6;
+        let n_blk = 3 - row;
+        for j in 0..n_blk {
+            let s = seed + row as u32 * 19 + j as u32 * 7;
+            let pitch = if row == 0 { 4.6 } else { 4.2 };
+            let bx = (j as f64 - 0.5 * (n_blk as f64 - 1.0)) * pitch + (hash01(1.3, s) - 0.5) * 0.5;
+            let bw = if row == 0 { 5.8 } else { 4.4 } + hash01(2.7, s) * 0.8;
+            let bd = if row == 0 { 3.6 } else { 2.6 };
+            let bh = 4.6 + hash01(5.3, s) * 1.0;
+            let yaw = (hash01(7.1, s) - 0.5) * 8.0;
+            parts.push(
+                extrude_options(
+                    &rect_section(bw.mm(), bd.mm()),
+                    bh.mm(),
+                    1,
+                    Angle::ZERO,
+                    [0.72, 0.72],
+                )
+                .rotate(0.deg(), 0.deg(), yaw.deg())
+                .translate(bx.mm(), (0.5 * WALL_T).mm(), rz.mm()),
+            );
+        }
+    }
+
+    // Clip cleanly inside the Gothic doorway arch opening!
+    let arch = pointed_arch_section((w + 1.0).mm(), (h_spring + 4.0).mm(), h_point.mm(), 8);
+    let mask = extrude(&arch, (WALL_T + 2.0).mm())
+        .rotate(90.deg(), 0.deg(), 0.deg())
+        .translate(0.mm(), (WALL_T + 1.0).mm(), 4.4.mm());
+
+    Solid::union_all(&parts)
+        .intersect(mask)
+        .translate(cx.mm(), 0.mm(), 0.mm())
+        .named("barricaded_breach_fill")
+}
+
 /// Projecting 36°-sloped stone window sill + pointed Gothic gable hood molding with
 /// diamond apex boss on the exterior face (`Y = 0`), extending cleanly into `-Y`.
 fn gothic_bay_trim(
@@ -338,23 +400,25 @@ fn gothic_bay_trim(
 
     let mut parts = Vec::new();
 
-    // 1. Wide 36°-sloped self-supporting stone window sill.
-    let sill_w = w + 8.4;
-    let depth = 2.2;
-    let drop = 3.1; // atan(2.2 / 3.1) = 35.4 deg <= 45 deg
-    let sill_yz = polygon_section(&[
-        [-depth, 0.0],
-        [0.9, -drop],
-        [1.4, -drop],
-        [1.4, 1.9],
-        [-depth + 0.25, 1.9],
-        [-depth, 1.4],
-    ]);
-    let sill = extrude(&sill_yz, sill_w.mm())
-        .rotate(90.deg(), 0.deg(), 90.deg())
-        .translate((cx - 0.5 * sill_w).mm(), 0.mm(), (sill_z - 1.4).mm())
-        .named("gothic_sill");
-    parts.push(sill);
+    // 1. Wide 36°-sloped self-supporting stone window sill (skip on ground-floor doorways!).
+    if sill_z >= 6.0 {
+        let sill_w = w + 8.4;
+        let depth = 2.2;
+        let drop = 3.1; // atan(2.2 / 3.1) = 35.4 deg <= 45 deg
+        let sill_yz = polygon_section(&[
+            [-depth, 0.0],
+            [0.9, -drop],
+            [1.4, -drop],
+            [1.4, 1.9],
+            [-depth + 0.25, 1.9],
+            [-depth, 1.4],
+        ]);
+        let sill = extrude(&sill_yz, sill_w.mm())
+            .rotate(90.deg(), 0.deg(), 90.deg())
+            .translate((cx - 0.5 * sill_w).mm(), 0.mm(), (sill_z - 1.4).mm())
+            .named("gothic_sill");
+        parts.push(sill);
+    }
 
     // 2. Projecting pointed Gothic gable / casemate hood molding around the window opening.
     let hood_out = 1.8;
@@ -1172,6 +1236,7 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
 
     // Gothic window bays (ground story + intact/blown-open upper story) + battle scars + lock pockets!
     let mut cutouts = Vec::new();
+    let mut post_cut_fills = Vec::new();
     for i in 0..n_bays {
         let cx = 6.0 + (i as f64 + 0.5) * bay_w;
         let h_left = sample_roof_h(cx - bay_w * 0.36, cfg.len_x, steps, &hs);
@@ -1180,7 +1245,8 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
         let win_w = (bay_w * 0.54).clamp(14.5, 21.0);
         let compact = win_w < 16.0;
 
-        // Ground-floor bay (stately 28mm scale: sill=12, spring=26, point=16 -> apex=54 mm!).
+        // Ground-floor bay: mix of Gothic tracery windows, Sanctum Blast Door (Bastion bay 0),
+        // and half-barricaded blown-out breach portal (bay 1 on multi-bay ruined wings)!
         let g_sill = 12.0;
         let g_spring = 26.0;
         let g_point = (win_w * 0.78).clamp(12.0, 16.5);
@@ -1193,6 +1259,27 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
                         .translate(cx.mm(), (WALL_T + 4.0).mm(), 4.6.mm())
                         .named(format!("{}_blast_door", cfg.tag)),
                 );
+            } else if i == 1 && n_bays >= 3 && !cfg.solid_ground {
+                let portal =
+                    pointed_arch_section(win_w.mm(), (g_spring + 4.0).mm(), g_point.mm(), 8);
+                cutouts.push(
+                    extrude_void(&portal, (WALL_T + 8.0).mm())
+                        .rotate(90.deg(), 0.deg(), 0.deg())
+                        .translate(cx.mm(), (WALL_T + 4.0).mm(), 4.4.mm())
+                        .named(format!("{}_breach_portal", cfg.tag)),
+                );
+                post_cut_fills.push(barricaded_breach_fill(
+                    cx,
+                    win_w,
+                    g_spring,
+                    g_point,
+                    cfg.seed + i as u32 * 37,
+                ));
+                if let Some(trim) =
+                    gothic_bay_trim(cx, win_w, g_spring + 4.0, g_point, 4.6, cfg.order, local_h)
+                {
+                    additions.push(trim);
+                }
             } else {
                 let tracery = gothic_tracery_2d(win_w, g_spring, g_point, cfg.order, compact);
                 if cfg.solid_ground {
@@ -1234,8 +1321,8 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
 
         // Upper-story gallery bay (Z = FLOOR_Z + 10 = 92 mm):
         // - Intact pointed Gothic tracery when the upper wall survives above Z=135 mm
-        // - Dramatic BLOWN-OPEN skylight window jambs + snapped central mullion when the
-        //   shattered roofline slices through the upper story!
+        // - Wide BLOWN-OPEN upper breach with a SHORT jagged broken stone mullion stump
+        //   (6.5..15 mm tall, sheared pointed tip — zero mechanical comb bars!) when ruined!
         let u_sill = FLOOR_Z + 10.0;
         let u_spring = 20.0;
         let u_point = (win_w * 0.74).clamp(11.0, 15.0);
@@ -1252,23 +1339,27 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
             {
                 additions.push(trim);
             }
-        } else if local_h > u_sill + 14.0 {
-            // Blown-open upper Gothic window: two tall lancet cutouts slicing cleanly through
-            // the jagged top edge so the central stone mullion stands broken against the sky!
-            let lw = (win_w - 3.0) * 0.5;
-            let left_slot = translate_section(
-                &rect_section(lw.mm(), 90.mm()),
-                (-0.5 * (lw + 3.0)).mm(),
-                45.mm(),
-            );
-            let right_slot = translate_section(
-                &rect_section(lw.mm(), 90.mm()),
-                (0.5 * (lw + 3.0)).mm(),
-                45.mm(),
-            );
-            let sky_win = section_union(&[left_slot, right_slot]);
+        } else if local_h > u_sill + 10.0 {
+            let full_open = translate_section(&rect_section(win_w.mm(), 100.mm()), 0.mm(), 50.mm());
+            let stump_h = if local_h > u_sill + 15.0 && hash01(cx * 2.3, cfg.seed + 211) > 0.25 {
+                6.5 + hash01(cx * 1.7, cfg.seed + 223) * 8.5
+            } else {
+                0.0
+            };
+            let cut_2d = if stump_h > 4.5 {
+                let stump = polygon_section(&[
+                    [-1.6, -0.5],
+                    [1.6, -0.5],
+                    [1.6, stump_h - 1.8],
+                    [0.2, stump_h],
+                    [-1.6, stump_h - 3.0],
+                ]);
+                section_difference(&full_open, &[stump])
+            } else {
+                full_open
+            };
             cutouts.push(
-                extrude_void(&sky_win, (WALL_T + 8.0).mm())
+                extrude_void(&cut_2d, (WALL_T + 8.0).mm())
                     .rotate(90.deg(), 0.deg(), 0.deg())
                     .translate(cx.mm(), (WALL_T + 4.0).mm(), u_sill.mm())
                     .named(format!("{}_upper_sky_breach", cfg.tag)),
@@ -1332,10 +1423,17 @@ fn build_gothic_wing(cfg: &WingSpec<'_>) -> Solid {
     }
 
     let solid = Solid::union_all(&additions).named(format!("{}_solid", cfg.tag));
-    if cutouts.is_empty() {
+    let cut_solid = if cutouts.is_empty() {
         solid
     } else {
         solid.subtract_all(&cutouts).named(cfg.tag)
+    };
+    if post_cut_fills.is_empty() {
+        cut_solid
+    } else {
+        let mut all = vec![cut_solid];
+        all.extend(post_cut_fills);
+        Solid::union_all(&all).named(cfg.tag)
     }
 }
 
@@ -1584,21 +1682,12 @@ fn build_detailed_floor_deck(
     let slab_sec = polygon_section(&[p0, p1, p2, p3, p4, p5, p6]);
     let slab = extrude(&slab_sec, FLOOR_T.mm()).named("deck_slab");
 
-    // Engraved 25.4 mm (1") flagstone paver V-grooves + diagonal diamond inlays on top surface.
+    // Engraved organic staggered 25.4 mm (1") stone flagstone V-grooves (no mechanical box grid!).
     let mut groove_cuts = Vec::new();
     let groove_prof_x =
-        polygon_section(&[[-0.45, 0.4], [0.45, 0.4], [0.22, -0.55], [-0.22, -0.55]]);
-    let mut gx = -40.0;
-    while gx <= deck_a + 10.0 {
-        groove_cuts.push(
-            extrude_void(&groove_prof_x, 220.mm())
-                .rotate(90.deg(), 0.deg(), 0.deg())
-                .translate(gx.mm(), 180.mm(), FLOOR_T.mm())
-                .named("deck_flagstone_groove"),
-        );
-        gx += 25.4;
-    }
-    let mut gy = 10.0;
+        polygon_section(&[[-0.42, 0.4], [0.42, 0.4], [0.20, -0.52], [-0.20, -0.52]]);
+    let mut gy = 16.0;
+    let mut row_i = 0usize;
     while gy <= deck_b + 30.0 {
         groove_cuts.push(
             extrude_void(&groove_prof_x, 240.mm())
@@ -1606,27 +1695,27 @@ fn build_detailed_floor_deck(
                 .translate((-60).mm(), gy.mm(), FLOOR_T.mm())
                 .named("deck_flagstone_groove"),
         );
-        gy += 25.4;
-    }
-    let inlay = section_difference(
-        &diamond_section(15.0.mm(), 15.0.mm()),
-        &[diamond_section(13.2.mm(), 13.2.mm())],
-    );
-    for ix in [26.0, 51.4, 76.8] {
-        for iy in [26.0, 51.4] {
+        // Staggered running-bond cross-joints per stone row!
+        let x_off = if row_i.is_multiple_of(2) { 0.0 } else { 12.7 };
+        let mut gx = -28.0 + x_off;
+        while gx <= deck_a + 8.0 {
             groove_cuts.push(
-                extrude_void(&inlay, 0.85.mm())
-                    .translate(ix.mm(), iy.mm(), (FLOOR_T - 0.55).mm())
-                    .named("deck_diamond_inlay"),
+                extrude_void(&groove_prof_x, 25.4.mm())
+                    .rotate(90.deg(), 0.deg(), 0.deg())
+                    .translate(gx.mm(), (gy + 25.4).mm(), FLOOR_T.mm())
+                    .named("deck_flagstone_joint"),
             );
+            gx += 25.4;
         }
+        gy += 25.4;
+        row_i += 1;
     }
 
     let paved_slab = slab.subtract_all(&groove_cuts).named("deck_paved");
 
-    // Low 3.2 mm stepped courtyard curb along the broken inner edges (clears overhanging cloaks!).
+    // Low 3.2 mm weathered courtyard curb along broken inner edges (skip one blasted gap!).
     let mut adds = vec![paved_slab];
-    let exposed_edges = [(p2, p3), (p3, p4), (p4, p5), (p5, p6)];
+    let exposed_edges = [(p2, p3), (p4, p5), (p5, p6)];
     for (a, b) in exposed_edges {
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
