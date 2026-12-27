@@ -321,6 +321,7 @@ version = "0.1.0"
 dependencies = [
  "fabio-core",
  "fabio-export",
+ "fabio-polyhedra",
  "fabio-render",
  "fabio-solve",
  "fabio-verify",
@@ -361,6 +362,14 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "fabio-polyhedra"
+version = "0.1.0"
+dependencies = [
+ "fabio-core",
+ "manifold-rust",
 ]
 
 [[package]]

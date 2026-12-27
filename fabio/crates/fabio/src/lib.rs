@@ -6,20 +6,23 @@ pub use fabio_core as core;
 pub use fabio_core::BuildOutput;
 pub use fabio_core::rand;
 pub use fabio_export as export;
+pub use fabio_polyhedra as polyhedra;
 pub use fabio_render as render;
 pub use fabio_solve as solve;
 pub use fabio_verify as verify;
+pub use fabio_verify::supports;
 
 /// Canonical prelude for authoring parametric and procedural 3D models.
 pub mod prelude {
     pub use fabio_core::check;
     pub use fabio_core::{
         Aabb3, Align, Angle, Area, Assembly, AutoOrient, Bed, BuildOutput, CallSiteId, CheckKind,
-        CheckRequest, CrossSection, Datum, Diameter, FaceCell, FaceDir, FaceRef, HeatSetInsert,
-        KeepOut, Length, ModifierSettings, NodeId, OnBed, PlacedModifier, Placement, Plate,
-        Printer, Radius, RigidTransform, Shape, ShapeRole, Solid, UnitExt, Void, Volume,
-        allow_check, chamfered_cuboid, circle_section, cube, cuboid, cuboid_void, cylinder,
-        cylinder_segments, cylinder_tapered, default_clearance, diamond_section,
+        CheckRequest, Circumradius, CountExt, CrossSection, Datum, Diameter, DiametralClearance,
+        EdgeLength, FaceCell, FaceDir, FaceRef, Fit, HeatSetInsert, Inradius, KeepOut, LayerCount,
+        Length, Midradius, ModifierSettings, NodeId, OnBed, Perimeters, PlacedModifier, Placement,
+        Plate, Printer, RadialClearance, Radius, RigidTransform, Shape, ShapeRole, Solid, UnitExt,
+        Void, Volume, allow_check, chamfered_cuboid, circle_section, cube, cuboid, cuboid_void,
+        cylinder, cylinder_segments, cylinder_tapered, default_clearance, diamond_section,
         elephants_foot_extrude, expected_shells, extrude, extrude_options, extrude_void, fdm,
         fits_bed, format_span_excerpt, heat_set_insert_hole, hex_grid_points, hole, hole_segments,
         keepout_box, keepout_disjoint, max_overhang, min_bed_contact, min_clearance,
@@ -35,5 +38,8 @@ pub mod prelude {
     pub use fabio_solve::{
         Axis, LayoutBox, LayoutConflict, LayoutSolution, LayoutSolver, Sketch2d,
     };
-    pub use fabio_verify::{CheckOutcome, CheckStatus, VerifyReport, verify_build};
+    pub use fabio_verify::{
+        CheckOutcome, CheckStatus, SupportConfig, SupportPoint, SupportReason, SupportResult,
+        SupportStats, SupportStyle, VerifyReport, generate_supports, verify_build,
+    };
 }

@@ -4,6 +4,7 @@
 pub mod checks;
 pub mod dst;
 pub mod inspect;
+pub mod supports;
 
 pub use checks::{
     CheckOutcome, CheckStatus, CustomValidator, VerifyReport, check_expected_shells,
@@ -16,6 +17,10 @@ pub use dst::{DstFailure, DstMode, DstReport, verify_procedural};
 pub use inspect::{
     InspectReport, PairwiseDistance, PartSummary, SliceSummary, inspect_build,
     inspect_build_filtered, measure_pairwise_distance,
+};
+pub use supports::{
+    SupportConfig, SupportPoint, SupportReason, SupportResult, SupportStats, SupportStyle,
+    generate_supports,
 };
 
 #[cfg(test)]

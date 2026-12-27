@@ -40,7 +40,10 @@ pub use scene::{
     Assembly, AutoOrient, BuildOutput, ModifierSettings, OnBed, PlacedKeepOut, PlacedModifier,
     PlacedSolid, Placement, Plate, RigidTransform, single_part,
 };
-pub use units::{Angle, Area, Diameter, Length, Radius, UnitExt, Volume};
+pub use units::{
+    Angle, Area, Circumradius, CountExt, Diameter, DiametralClearance, EdgeLength, Fit, Inradius,
+    LayerCount, Length, Midradius, Perimeters, RadialClearance, Radius, UnitExt, Volume,
+};
 
 #[cfg(test)]
 mod tests {
@@ -52,6 +55,22 @@ mod tests {
         assert_eq!(wall, 3.2.mm());
         assert_eq!(wall.um(), 3_200);
         assert_eq!((2.0.mm() + 0.4.mm() + 0.4.mm()).um(), 2_800);
+        assert_eq!(1.inches(), 25.4.mm());
+        assert_eq!(0.125.inches(), 3.175.mm());
+
+        let p = fdm::default_04mm();
+        assert_eq!(4.perimeters().to_length(&p), 1.6.mm());
+        assert_eq!(3.layers().to_length(&p), 0.6.mm());
+
+        let bore = 10.mm().dia() + Fit::Slip.diametral_clearance(&p);
+        assert_eq!(bore, 10.5.mm().dia());
+        let shaft = 5.mm().rad() - Fit::Snug.radial_clearance(&p);
+        assert_eq!(shaft, 4.85.mm().rad());
+
+        let r = 10.mm().circumradius();
+        assert_eq!(r.to_edge_length(6), 10.mm().edge_length());
+        assert!((r.to_inradius(6).as_mm_f64() - 8.660).abs() < 0.01);
+        assert!((r.to_inradius(6).to_circumradius(6).as_mm_f64() - 10.0).abs() < 0.01);
     }
 
     #[test]

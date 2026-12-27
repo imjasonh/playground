@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/fabio-core",
+    "crates/fabio-polyhedra",
     "crates/fabio-solve",
     "crates/fabio-verify",
     "crates/fabio-render",
@@ -20,6 +21,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Internal crates
 fabio-core = { path = "crates/fabio-core" }
+fabio-polyhedra = { path = "crates/fabio-polyhedra" }
 fabio-solve = { path = "crates/fabio-solve" }
 fabio-verify = { path = "crates/fabio-verify" }
 fabio-render = { path = "crates/fabio-render" }
