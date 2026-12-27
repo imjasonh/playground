@@ -97,7 +97,7 @@ impl SupportConfig {
             tip_diameter: Length::from_mm_f64((nozzle_mm * 2.0).clamp(0.6, 1.4)).dia(),
             min_branch_diameter: Length::from_mm_f64((nozzle_mm * 4.0).clamp(1.2, 2.8)).dia(),
             max_trunk_diameter: Length::from_mm_f64((nozzle_mm * 12.0).clamp(3.6, 8.0)).dia(),
-            max_branch_angle: 40.deg(),
+            max_branch_angle: 35.deg(),
             touchpoint_spacing: Length::from_mm_f64((bridge_mm * 0.65).clamp(5.0, 14.0)),
             build_plate_only: true,
             physics_stability: true,
@@ -124,7 +124,7 @@ impl SupportConfig {
             tip_diameter: 0.80.mm().dia(),
             min_branch_diameter: 1.80.mm().dia(),
             max_trunk_diameter: 5.50.mm().dia(),
-            max_branch_angle: 42.deg(),
+            max_branch_angle: 35.deg(),
             touchpoint_spacing: 8.5.mm(),
             build_plate_only: true,
             physics_stability: true,
@@ -150,7 +150,7 @@ impl SupportConfig {
             tip_diameter: 1.00.mm().dia(),
             min_branch_diameter: 2.20.mm().dia(),
             max_trunk_diameter: 6.50.mm().dia(),
-            max_branch_angle: 38.deg(),
+            max_branch_angle: 34.deg(),
             touchpoint_spacing: 7.5.mm(),
             nozzle_lateral_force_n: 0.55,
             brim_pad_radius: 4.5.mm().rad(),
@@ -167,7 +167,7 @@ impl SupportConfig {
             tip_diameter: 1.00.mm().dia(),
             min_branch_diameter: 2.20.mm().dia(),
             max_trunk_diameter: 6.50.mm().dia(),
-            max_branch_angle: 36.deg(),
+            max_branch_angle: 32.deg(),
             touchpoint_spacing: 7.0.mm(),
             nozzle_lateral_force_n: 0.45,
             effective_density_g_cm3: 0.30,
@@ -184,7 +184,7 @@ impl SupportConfig {
             tip_diameter: 0.65.mm().dia(),
             min_branch_diameter: 1.50.mm().dia(),
             max_trunk_diameter: 4.50.mm().dia(),
-            max_branch_angle: 44.deg(),
+            max_branch_angle: 38.deg(),
             touchpoint_spacing: 11.0.mm(),
             nozzle_lateral_force_n: 0.25,
             ..Self::pla_04mm()
@@ -344,13 +344,47 @@ pub fn generate_supports(part: Solid, printer: &Printer, cfg: &SupportConfig) ->
 
     let mut touchpoints: Vec<SupportPoint> = Vec::new();
     let mut island_candidates: Vec<(f64, [f64; 3])> = Vec::new();
+    let tip_inset = cfg.tip_diameter.to_radius().as_mm_f64().clamp(0.3, 0.8);
     for (vi, &p) in verts.iter().enumerate() {
         if p[2] <= min_support_z || adj[vi].is_empty() || vert_normal_z[vi] >= -1e-4 {
             continue;
         }
         let is_local_min = adj[vi].iter().all(|&nb| verts[nb][2] >= p[2] - 1e-4);
         if is_local_min {
-            island_candidates.push((p[2], p));
+            // If this vertex lies on an overhang corner/edge, nudge it inward by `tip_inset`
+            // along the average XY direction of same-Z neighbors so the full support tip
+            // sits underneath the overhang perimeter rather than hanging off the corner.
+            let mut in_xy = [0.0_f64; 2];
+            for &nb in &adj[vi] {
+                if (verts[nb][2] - p[2]).abs() <= 0.15 {
+                    let dx = verts[nb][0] - p[0];
+                    let dy = verts[nb][1] - p[1];
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len > 1e-4 {
+                        in_xy[0] += dx / len;
+                        in_xy[1] += dy / len;
+                    }
+                }
+            }
+            let in_len = (in_xy[0] * in_xy[0] + in_xy[1] * in_xy[1]).sqrt();
+            let mut pos = p;
+            if in_len > 0.25 {
+                let cand = [
+                    p[0] + (in_xy[0] / in_len) * tip_inset,
+                    p[1] + (in_xy[1] / in_len) * tip_inset,
+                    p[2],
+                ];
+                let up_ray = Ray::new(
+                    Vector::new(cand[0], cand[1], cand[2] - 0.15),
+                    Vector::new(0.0, 0.0, 1.0),
+                );
+                if let Some(toi) = bvh.cast_local_ray(&up_ray, 0.35, false)
+                    && toi <= 0.35
+                {
+                    pos = cand;
+                }
+            }
+            island_candidates.push((pos[2], pos));
         }
     }
     island_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -523,7 +557,12 @@ pub fn generate_supports(part: Solid, printer: &Printer, cfg: &SupportConfig) ->
     let pad_r = cfg.brim_pad_radius.as_mm_f64();
     let pad_h = cfg.brim_pad_height.as_mm_f64();
     for &[bx, by, base_r] in &trunk_bases {
-        let r_bot = pad_r.max(base_r + 1.2);
+        let trunk_h = segments
+            .iter()
+            .filter(|s| s.bot[2] <= 0.1 && dist2_xy(s.bot, [bx, by, 0.0]) <= base_r + 1.0)
+            .map(|s| s.top[2])
+            .fold(0.0_f64, f64::max);
+        let r_bot = pad_r.max(base_r + 1.4).max((trunk_h * 0.14).min(10.0));
         let pad = cylinder_tapered(r_bot.mm().rad(), base_r.mm().rad(), pad_h.mm(), 16).translate(
             bx.mm(),
             by.mm(),
@@ -612,6 +651,7 @@ fn route_support_network(
 
     let mut segments: Vec<StrutSegment> = Vec::new();
     let mut active: Vec<TreeNode> = Vec::with_capacity(touchpoints.len());
+    let mut trunk_bases: Vec<[f64; 3]> = Vec::new();
     let mut max_angle_deg = 0.0_f64;
 
     for tp in touchpoints {
@@ -661,6 +701,8 @@ fn route_support_network(
                     radius: cur_r,
                     load: 1,
                 });
+            } else {
+                trunk_bases.push([neck[0], neck[1], cur_r]);
             }
         } else {
             segments.push(StrutSegment {
@@ -675,11 +717,11 @@ fn route_support_network(
                     radius: branch_r,
                     load: 1,
                 });
+            } else {
+                trunk_bases.push([neck[0], neck[1], branch_r]);
             }
         }
     }
-
-    let mut trunk_bases: Vec<[f64; 3]> = Vec::new();
     match cfg.style {
         SupportStyle::MinimalPillars => {
             for node in active {
@@ -896,28 +938,37 @@ fn is_self_supported_bridge(bvh: &TriMesh, p: [f64; 3], max_bridge: f64) -> bool
 }
 
 fn tapered_strut(top: [f64; 3], r_top: f64, bot: [f64; 3], r_bot: f64, segs: usize) -> Solid {
+    let rt = r_top.max(0.15);
+    let rb = r_bot.max(0.15);
     let axis = sub3(top, bot);
-    let len = norm3(axis);
-    let dir = if len < 1e-6 {
-        [0.0, 0.0, 1.0]
-    } else {
-        scale3(axis, 1.0 / len)
-    };
-    let helper = if dir[2].abs() < 0.9 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let u = normalize3(cross3(helper, dir));
-    let v = cross3(dir, u);
-
     let mut pts = Vec::with_capacity(segs * 2);
-    for i in 0..segs {
-        let a = std::f64::consts::TAU * (i as f64) / (segs as f64);
-        let (ca, sa) = (a.cos(), a.sin());
-        let radial = add3(scale3(u, ca), scale3(v, sa));
-        pts.push(add3(top, scale3(radial, r_top.max(0.15))));
-        pts.push(add3(bot, scale3(radial, r_bot.max(0.15))));
+
+    // For all ascending/angled support struts, keep top and bottom cap rings horizontal
+    // in XY so no tilted vertex ever pokes below Z=0 (which would lift the whole plate
+    // off the bed in slicers) or above z_tip (which would violate top_z_gap).
+    if axis[2].abs() >= 0.05 {
+        for i in 0..segs {
+            let a = std::f64::consts::TAU * (i as f64) / (segs as f64);
+            let (ca, sa) = (a.cos(), a.sin());
+            pts.push([top[0] + rt * ca, top[1] + rt * sa, top[2]]);
+            pts.push([bot[0] + rb * ca, bot[1] + rb * sa, bot[2]]);
+        }
+    } else {
+        let len = norm3(axis);
+        let dir = if len < 1e-6 {
+            [1.0, 0.0, 0.0]
+        } else {
+            scale3(axis, 1.0 / len)
+        };
+        let u = normalize3(cross3([0.0, 0.0, 1.0], dir));
+        let v = cross3(dir, u);
+        for i in 0..segs {
+            let a = std::f64::consts::TAU * (i as f64) / (segs as f64);
+            let (ca, sa) = (a.cos(), a.sin());
+            let radial = add3(scale3(u, ca), scale3(v, sa));
+            pts.push(add3(top, scale3(radial, rt)));
+            pts.push(add3(bot, scale3(radial, rb)));
+        }
     }
     Solid::hull_points(&pts)
 }

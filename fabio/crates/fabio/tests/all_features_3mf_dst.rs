@@ -190,3 +190,98 @@ fn dst_catches_floating_modifier_invalid_speed_and_invalid_cooling_early() {
         fail.report.outcomes
     );
 }
+
+#[test]
+fn cross_slicer_validates_native_supports_reduce_needed_supports() {
+    let printer = fdm::default_04mm();
+    let build_part = || {
+        let post = cuboid(12.mm(), 14.mm(), 20.mm()).align(Align::Bottom, Bed::z0());
+        let arm = cuboid(24.mm(), 14.mm(), 4.mm())
+            .align(Align::Bottom, 16.mm())
+            .translate(12.mm(), 0.mm(), 0.mm());
+        let drop = cylinder_tapered(2.mm().rad(), 5.mm().rad(), 6.mm(), 16)
+            .align(Align::Bottom, 10.mm())
+            .translate(18.mm(), 0.mm(), 0.mm());
+        Solid::union_all(&[post, arm, drop]).named("cantilever_island")
+    };
+
+    let bare = BuildOutput::eval(vec![], || {
+        let part = build_part();
+        BuildOutput::from_plate(
+            Plate::new().place(part, Placement::Exact(RigidTransform::IDENTITY)),
+        )
+    });
+
+    let cfg = SupportConfig {
+        style: SupportStyle::MinimalPillars,
+        ..SupportConfig::pla_04mm()
+    };
+    let supports_only = BuildOutput::eval(vec![], || {
+        let part = build_part();
+        let sup = generate_supports(part, &printer, &cfg);
+        let s = sup.supports.expect("expected generated supports");
+        BuildOutput::from_plate(Plate::new().place_with_settings(
+            s,
+            Placement::Exact(RigidTransform::IDENTITY),
+            sup.support_settings,
+        ))
+    });
+
+    // Zero-gap contact-closed check: identical support geometry with top_z_gap=0 so
+    // PrusaSlicer's layer-adjacency detector sees physical contact rather than the
+    // intentional 1-layer breakaway air gap.
+    let closed_cfg = SupportConfig {
+        top_z_gap: 0.mm(),
+        ..cfg
+    };
+    let contact_closed = BuildOutput::eval(vec![], || {
+        let part = build_part();
+        let sup = generate_supports(part, &printer, &closed_cfg);
+        let plate = Plate::new().place(part, Placement::Exact(RigidTransform::IDENTITY));
+        let plate = sup.apply_to_plate(plate, RigidTransform::IDENTITY, true);
+        BuildOutput::from_plate(plate)
+    });
+
+    if let Some(audit) = fabio::export::audit_supports_with_slicer(
+        &bare.plate,
+        &supports_only.plate,
+        &contact_closed.plate,
+        printer.layer_h.as_mm_f64(),
+    )
+    .expect("audit_supports_with_slicer should succeed")
+    {
+        println!(
+            "Cross-slicer support audit ({}):\n  bare stability warnings:         {:?} (auto-sup moves: {})\n  support-mesh-only warnings:      {:?} (auto-sup moves: {})\n  contact-closed plate warnings:   {:?} (auto-sup moves: {})",
+            audit.slicer,
+            audit.bare_stability_warnings,
+            audit.bare_auto_support_moves,
+            audit.support_mesh_stability_warnings,
+            audit.support_mesh_auto_support_moves,
+            audit.supported_stability_warnings,
+            audit.supported_auto_support_moves,
+        );
+        assert!(
+            !audit.bare_stability_warnings.is_empty(),
+            "bare cantilever+island should trigger slicer stability alerts"
+        );
+        assert!(
+            audit.support_mesh_self_printable,
+            "Fabio's native support mesh itself must be self-printable with zero PrusaSlicer stability alerts, got: {:?}",
+            audit.support_mesh_stability_warnings
+        );
+        assert_eq!(
+            audit.support_mesh_auto_support_moves, 0,
+            "Fabio's native support mesh itself should require 0 auto-supports in PrusaSlicer"
+        );
+        assert!(
+            !audit
+                .supported_stability_warnings
+                .iter()
+                .any(|w| w == "Long bridging extrusions"
+                    || w == "Floating object part"
+                    || w == "Collapsing overhang"),
+            "contact-closed native supports should eliminate Long bridging extrusions / Floating object part / Collapsing overhang, got: {:?}",
+            audit.supported_stability_warnings
+        );
+    }
+}

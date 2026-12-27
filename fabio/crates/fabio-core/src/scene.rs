@@ -372,12 +372,12 @@ impl ModifierSettings {
     }
 
     /// Per-part settings for a native Fabio support mesh: disables slicer auto-supports
-    /// on the support body itself, uses hollow single-wall trunks for easy breakaway,
-    /// and caps wall speed so slender tips don't wobble.
+    /// on the support body itself, uses 2 walls + 10% infill so angled tree branches stay
+    /// self-supporting without collapsing, and caps wall speed so slender tips don't wobble.
     pub fn native_support_body() -> Self {
         Self {
-            sparse_infill_density_pct: Some(0),
-            wall_loops: Some(1),
+            sparse_infill_density_pct: Some(10),
+            wall_loops: Some(2),
             enable_support: Some(false),
             outer_wall_speed_mms: Some(45),
             inner_wall_speed_mms: Some(60),

@@ -1147,6 +1147,199 @@ pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<
     None
 }
 
+/// Cross-slicer validation report comparing a bare part, our native support mesh
+/// alone (self-printability), and the contact-closed (`top_z_gap = 0`) supported
+/// assembly in an independent headless slicer (`prusa-slicer`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlicerSupportAudit {
+    pub slicer: String,
+    /// Print-stability warnings emitted by the slicer on the bare part (without supports).
+    pub bare_stability_warnings: Vec<String>,
+    /// Print-stability warnings emitted on Fabio's native support mesh printed alone
+    /// (verifies our support trunks/branches are themselves self-supporting & bed-adhering).
+    pub support_mesh_stability_warnings: Vec<String>,
+    /// Print-stability warnings remaining on the contact-closed (`top_z_gap = 0`) supported plate.
+    pub supported_stability_warnings: Vec<String>,
+    /// `;TYPE:Support material` extrusion moves the slicer auto-generates for the bare part.
+    pub bare_auto_support_moves: usize,
+    /// `;TYPE:Support material` extrusion moves the slicer auto-generates for our support mesh alone.
+    pub support_mesh_auto_support_moves: usize,
+    /// `;TYPE:Support material` extrusion moves the slicer still generates on the contact-closed plate.
+    pub supported_auto_support_moves: usize,
+    /// `true` when the independent slicer reports zero stability warnings on our support mesh itself.
+    pub support_mesh_self_printable: bool,
+    /// `true` when the independent slicer reports zero overhang/floating alerts on the supported part.
+    pub part_overhangs_cleared: bool,
+}
+
+fn extract_stability_warnings(text: &str) -> Vec<String> {
+    const TAGS: &[&str] = &[
+        "Floating object part",
+        "Floating bridge anchors",
+        "Collapsing overhang",
+        "Loose extrusions",
+        "Low bed adhesion",
+        "Thin fragile part",
+        "Long bridging extrusions",
+    ];
+    let mut found = Vec::new();
+    for line in text.lines() {
+        for tag in TAGS {
+            if line.contains(tag) && !found.iter().any(|s: &String| s == tag) {
+                found.push((*tag).to_string());
+            }
+        }
+    }
+    found
+}
+
+fn count_auto_support_extrusion_moves(gcode_path: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(gcode_path) else {
+        return 0;
+    };
+    let mut in_support = false;
+    let mut moves = 0usize;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(";TYPE:") {
+            in_support = rest.contains("Support material");
+        } else if in_support && line.starts_with("G1 ") && line.contains(" E") {
+            moves += 1;
+        }
+    }
+    moves
+}
+
+/// Validates Fabio's native supports against an independent headless slicer (`prusa-slicer`)
+/// at `layer_h_mm`:
+/// 1. Slices `bare_plate` to establish baseline stability warnings & auto-support moves.
+/// 2. Slices `supports_only_plate` to verify our generated support mesh is itself
+///    self-supporting, bed-adhering, and printable without needing supports of its own.
+/// 3. Slices `contact_closed_plate` (same supports generated with `top_z_gap = 0` so the
+///    independent slicer's layer-adjacency detector sees physical contact instead of the
+///    intentional 1-layer breakaway air gap) to verify overhangs & floating islands are anchored.
+///
+/// Returns `Ok(None)` if `prusa-slicer` is not installed on `PATH`.
+pub fn audit_supports_with_slicer(
+    bare_plate: &Plate,
+    supports_only_plate: &Plate,
+    contact_closed_plate: &Plate,
+    layer_h_mm: f64,
+) -> Result<Option<SlicerSupportAudit>, ExportError> {
+    let pid = std::process::id();
+    let lh = format!("{:.2}", layer_h_mm.clamp(0.08, 0.40));
+    let bare_3mf = std::env::temp_dir().join(format!("fabio_sup_audit_bare_{pid}.3mf"));
+    let sup_only_3mf = std::env::temp_dir().join(format!("fabio_sup_audit_only_{pid}.3mf"));
+    let closed_3mf = std::env::temp_dir().join(format!("fabio_sup_audit_closed_{pid}.3mf"));
+    let bare_ns_g = std::env::temp_dir().join(format!("fabio_sup_audit_bare_ns_{pid}.gcode"));
+    let only_ns_g = std::env::temp_dir().join(format!("fabio_sup_audit_only_ns_{pid}.gcode"));
+    let closed_ns_g = std::env::temp_dir().join(format!("fabio_sup_audit_closed_ns_{pid}.gcode"));
+    let bare_au_g = std::env::temp_dir().join(format!("fabio_sup_audit_bare_au_{pid}.gcode"));
+    let only_au_g = std::env::temp_dir().join(format!("fabio_sup_audit_only_au_{pid}.gcode"));
+    let closed_au_g = std::env::temp_dir().join(format!("fabio_sup_audit_closed_au_{pid}.gcode"));
+
+    export_3mf(bare_plate, &bare_3mf, ValidationLevel::Paranoid)?;
+    export_3mf(
+        supports_only_plate,
+        &sup_only_3mf,
+        ValidationLevel::Paranoid,
+    )?;
+    export_3mf(contact_closed_plate, &closed_3mf, ValidationLevel::Paranoid)?;
+
+    let run_prusa =
+        |input: &Path, output: &Path, auto_sup: bool| -> Result<Option<String>, ExportError> {
+            let mut cmd = Command::new("prusa-slicer");
+            cmd.arg("--export-gcode")
+                .arg("--dont-arrange")
+                .arg("--layer-height")
+                .arg(&lh)
+                .arg("--first-layer-height")
+                .arg(&lh)
+                .arg("--loglevel")
+                .arg("2")
+                .arg("-o")
+                .arg(output);
+            if auto_sup {
+                cmd.arg("--support-material").arg("--support-material-auto");
+            }
+            cmd.arg(input);
+            match cmd.output() {
+                Ok(out) => {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    if !out.status.success() {
+                        return Err(ExportError::ArchiveAuditFailed(format!(
+                            "prusa-slicer failed on {}: {}",
+                            input.display(),
+                            combined.trim()
+                        )));
+                    }
+                    Ok(Some(combined))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(ExportError::Io(e)),
+            }
+        };
+
+    let cleanup = || {
+        for p in [
+            &bare_3mf,
+            &sup_only_3mf,
+            &closed_3mf,
+            &bare_ns_g,
+            &only_ns_g,
+            &closed_ns_g,
+            &bare_au_g,
+            &only_au_g,
+            &closed_au_g,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+
+    let res = (|| -> Result<Option<SlicerSupportAudit>, ExportError> {
+        let Some(bare_out) = run_prusa(&bare_3mf, &bare_ns_g, false)? else {
+            return Ok(None);
+        };
+        let only_out = run_prusa(&sup_only_3mf, &only_ns_g, false)?.unwrap_or_default();
+        let closed_out = run_prusa(&closed_3mf, &closed_ns_g, false)?.unwrap_or_default();
+        let _ = run_prusa(&bare_3mf, &bare_au_g, true)?;
+        let _ = run_prusa(&sup_only_3mf, &only_au_g, true)?;
+        let _ = run_prusa(&closed_3mf, &closed_au_g, true)?;
+
+        let bare_stability_warnings = extract_stability_warnings(&bare_out);
+        let support_mesh_stability_warnings = extract_stability_warnings(&only_out);
+        let supported_stability_warnings = extract_stability_warnings(&closed_out);
+        let bare_auto_support_moves = count_auto_support_extrusion_moves(&bare_au_g);
+        let support_mesh_auto_support_moves = count_auto_support_extrusion_moves(&only_au_g);
+        let supported_auto_support_moves = count_auto_support_extrusion_moves(&closed_au_g);
+        let support_mesh_self_printable = support_mesh_stability_warnings.is_empty();
+        let part_overhangs_cleared = !supported_stability_warnings.iter().any(|w| {
+            w == "Floating object part"
+                || w == "Floating bridge anchors"
+                || w == "Long bridging extrusions"
+                || w == "Collapsing overhang"
+        });
+
+        Ok(Some(SlicerSupportAudit {
+            slicer: "prusa-slicer".to_string(),
+            bare_stability_warnings,
+            support_mesh_stability_warnings,
+            supported_stability_warnings,
+            bare_auto_support_moves,
+            support_mesh_auto_support_moves,
+            supported_auto_support_moves,
+            support_mesh_self_printable,
+            part_overhangs_cleared,
+        }))
+    })();
+
+    cleanup();
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,7 +1451,7 @@ mod tests {
             .expect("Metadata/Slic3r_PE_model.config should be present");
         let xml = std::str::from_utf8(xml_bytes).expect("valid UTF-8");
         assert!(xml.contains("key=\"support_material\" value=\"0\""));
-        assert!(xml.contains("key=\"perimeters\" value=\"1\""));
+        assert!(xml.contains("key=\"perimeters\" value=\"2\""));
         assert!(xml.contains("key=\"external_perimeter_speed\" value=\"45\""));
         assert!(xml.contains("value=\"ParameterModifier\""));
         assert!(xml.contains("key=\"bridge_speed\" value=\"20\""));
