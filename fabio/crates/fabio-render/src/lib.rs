@@ -19,6 +19,9 @@ pub enum ViewKind {
     Right,
     Top,
     Iso,
+    /// Opposite isometric angle (`+X, -Y` looking toward the origin), ideal for inspecting
+    /// interior courtyards, corbels, and access ladders of L-shaped assemblies.
+    IsoBack,
 }
 
 /// Optional clip-plane cutaway specification.
@@ -83,6 +86,7 @@ fn make_camera(bounds: Aabb3, view: ViewKind, width: usize, height: usize) -> Ca
         ViewKind::Right => ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
         ViewKind::Top => ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
         ViewKind::Iso => (normalize([-1.0, 1.0, -0.75]), [0.0, 0.0, 1.0]),
+        ViewKind::IsoBack => (normalize([-1.0, -1.0, -0.75]), [0.0, 0.0, 1.0]),
     };
     let right = normalize(cross(forward, world_up));
     let up = normalize(cross(right, forward));
@@ -648,6 +652,7 @@ pub fn render_single(
         ViewKind::Right => "RIGHT",
         ViewKind::Top => "TOP",
         ViewKind::Iso => "ISO",
+        ViewKind::IsoBack => "ISO BACK",
     };
     let spec = TileSpec {
         view,
@@ -675,6 +680,37 @@ pub fn render_single(
         failing_tri_count: failing.len(),
         tile_count: 1,
     })
+}
+
+fn assembly_as_plate_output(out: &BuildOutput) -> BuildOutput {
+    let plate = fabio_core::Plate {
+        items: out.assembly.solids.clone(),
+    };
+    BuildOutput::from_plate(plate)
+}
+
+/// Renders a 2×2 4-view sheet of the **assembled** `BuildOutput::assembly`
+/// (with sub-parts in their mated positions rather than flat-pack print layout).
+pub fn render_assembly_sheet(
+    out: &BuildOutput,
+    cutaway: Option<CutPlane>,
+    size: u32,
+    output_path: impl AsRef<Path>,
+) -> Result<RenderMetadata, image::ImageError> {
+    let asm_out = assembly_as_plate_output(out);
+    render_sheet(&asm_out, None, cutaway, size, output_path)
+}
+
+/// Renders a single view PNG of the **assembled** `BuildOutput::assembly`.
+pub fn render_assembly_single(
+    out: &BuildOutput,
+    view: ViewKind,
+    cutaway: Option<CutPlane>,
+    size: u32,
+    output_path: impl AsRef<Path>,
+) -> Result<RenderMetadata, image::ImageError> {
+    let asm_out = assembly_as_plate_output(out);
+    render_single(&asm_out, None, view, cutaway, size, output_path)
 }
 
 /// Renders an N-tile isometric variant contact sheet (`--seed-grid`) stamped
