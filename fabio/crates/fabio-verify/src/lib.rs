@@ -387,7 +387,7 @@ mod tests {
                 .translate(10.mm(), 0.mm(), 18.mm())
                 .named("arm");
             // Downward-pointing cone tip hanging in mid-air at z=10mm.
-            let stalactite = cylinder_tapered(0.0.mm(), 3.mm(), 6.mm(), 8)
+            let stalactite = cylinder_tapered(0.0.mm().rad(), 3.mm().rad(), 6.mm(), 8)
                 .translate(15.mm(), 0.mm(), 13.mm())
                 .named("stalactite");
             let body = pillar.union(arm).union(stalactite);
@@ -497,7 +497,7 @@ mod tests {
         // underneath (upward-facing area-weighted normal), NOT a hanging stalactite!
         let concave_bowl = BuildOutput::eval(vec![], || {
             let base = cuboid(24.mm(), 24.mm(), 14.mm()).align(Align::Bottom, Bed::z0());
-            let notch = fabio_core::cylinder_tapered(0.mm(), 8.mm(), 8.mm(), 4)
+            let notch = fabio_core::cylinder_tapered(0.mm().rad(), 8.mm().rad(), 8.mm(), 4)
                 .align(Align::Bottom, Bed::z0())
                 .translate(0.mm(), 0.mm(), 7.mm());
             let body = base.subtract(notch);
@@ -520,7 +520,7 @@ mod tests {
             let arm = cuboid(24.mm(), 10.mm(), 4.mm())
                 .align(Align::Bottom, Bed::z0())
                 .translate(0.mm(), 0.mm(), 20.mm());
-            let tip = fabio_core::cylinder_tapered(0.mm(), 4.mm(), 8.mm(), 4)
+            let tip = fabio_core::cylinder_tapered(0.mm().rad(), 4.mm().rad(), 8.mm(), 4)
                 .align(Align::Bottom, Bed::z0())
                 .translate(8.mm(), 0.mm(), 13.mm());
             let body = fabio_core::Solid::union_all(&[post, arm, tip]);
@@ -573,10 +573,19 @@ mod tests {
                 18.mm(),
                 0.3.mm(),
             );
-            let td =
-                fabio_core::teardrop_hole(6.mm(), 20.mm(), 24).translate((-6).mm(), 0.mm(), 9.mm());
-            let cb = fabio_core::sacrificial_counterbore(3.2.mm(), 6.0.mm(), 4.mm(), 18.mm(), 24)
-                .translate(7.mm(), 0.mm(), 0.mm());
+            let td = fabio_core::teardrop_hole(6.mm().dia(), 20.mm(), 24).translate(
+                (-6).mm(),
+                0.mm(),
+                9.mm(),
+            );
+            let cb = fabio_core::sacrificial_counterbore(
+                3.2.mm().dia(),
+                6.0.mm().dia(),
+                4.mm(),
+                18.mm(),
+                24,
+            )
+            .translate(7.mm(), 0.mm(), 0.mm());
             let body = block.subtract_all(&[td, cb]);
             check!(
                 body,

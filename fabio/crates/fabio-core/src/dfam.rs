@@ -18,7 +18,7 @@ use crate::geometry::{
     hole_segments, polygon_section, section_offset,
 };
 use crate::printer::Printer;
-use crate::units::{Angle, Length, UnitExt};
+use crate::units::{Angle, Diameter, Length, Radius, UnitExt};
 use std::f64::consts::PI;
 
 /// Standard brass heat-set threaded insert dimensions (Voron / CNC Kitchen standard).
@@ -38,13 +38,13 @@ pub enum HeatSetInsert {
 
 impl HeatSetInsert {
     /// Nominal brass insert bore diameter before printer compensation.
-    pub fn bore_dia(self) -> Length {
+    pub fn bore_dia(self) -> Diameter {
         match self {
-            HeatSetInsert::M2 => 3.2.mm(),
-            HeatSetInsert::M2_5 => 3.8.mm(),
-            HeatSetInsert::M3 => 4.6.mm(),
-            HeatSetInsert::M4 => 5.6.mm(),
-            HeatSetInsert::M5 => 6.4.mm(),
+            HeatSetInsert::M2 => 3.2.mm().dia(),
+            HeatSetInsert::M2_5 => 3.8.mm().dia(),
+            HeatSetInsert::M3 => 4.6.mm().dia(),
+            HeatSetInsert::M4 => 5.6.mm().dia(),
+            HeatSetInsert::M5 => 6.4.mm().dia(),
         }
     }
 
@@ -60,23 +60,22 @@ impl HeatSetInsert {
     }
 
     /// Recommended minimum outer boss wall diameter around the insert.
-    pub fn min_boss_dia(self) -> Length {
-        (self.bore_dia().as_mm_f64() + 3.2).mm()
+    pub fn min_boss_dia(self) -> Diameter {
+        (self.bore_dia().as_mm_f64() + 3.2).mm().dia()
     }
 }
 
 /// 2D teardrop cross-section centered at `(0, 0)` with circular bottom/sides and a
 /// pointed self-supporting crown at `max_overhang` from vertical (typically `45°`).
 ///
-/// When extruded horizontally (axis in XY, `+Y` of the 2D section pointing toward `+Z`),
-/// no ceiling segment exceeds `max_overhang`, eliminating bore sag and internal supports.
-pub fn teardrop_section(diameter: Length, max_overhang: Angle, segments: i32) -> CrossSection {
-    let r = (0.5 * diameter.as_mm_f64()).max(0.2);
+/// Accepts either [`Diameter`] (`.dia()`) or [`Radius`] (`.rad()`).
+pub fn teardrop_section(
+    size: impl Into<Diameter>,
+    max_overhang: Angle,
+    segments: i32,
+) -> CrossSection {
+    let r = size.into().to_radius().as_mm_f64().max(0.2);
     let overhang_rad = max_overhang.as_deg_f64().clamp(20.0, 65.0).to_radians();
-    // Tangent angle measured from +Y (top): at angle `alpha = overhang_rad` from +Y,
-    // the circle tangent makes `overhang_rad` with vertical (i.e. `90° - overhang_rad`
-    // from horizontal). In standard polar coordinates from +X, the right tangent point
-    // is at `theta_r = PI/2 - alpha` and the left tangent point is at `theta_l = PI/2 + alpha`.
     let alpha = overhang_rad;
     let peak_y = r / alpha.sin();
 
@@ -96,12 +95,11 @@ pub fn teardrop_section(diameter: Length, max_overhang: Angle, segments: i32) ->
 /// Horizontal-axis self-supporting teardrop bore along the `Y` axis (`Y ∈ [-depth/2, +depth/2]`),
 /// centered at `(0, 0, 0)` with its pointed crown facing `+Z`.
 ///
-/// Uses `Printer::current().max_overhang` (default `45°`) and applies small-hole shrinkage
-/// compensation from `Printer::current().compensated_hole_dia(diameter)`.
+/// Accepts either [`Diameter`] (`.dia()`) or [`Radius`] (`.rad()`).
 #[track_caller]
-pub fn teardrop_hole(diameter: Length, depth: Length, segments: i32) -> Void {
+pub fn teardrop_hole(size: impl Into<Diameter>, depth: Length, segments: i32) -> Void {
     let printer = Printer::current();
-    let comp_dia = printer.compensated_hole_dia(diameter);
+    let comp_dia = printer.compensated_hole_dia(size.into().length()).dia();
     let sec = teardrop_section(comp_dia, printer.max_overhang, segments);
     let d = depth.as_mm_f64().max(0.2);
     extrude_void(&sec, d.mm())
@@ -113,14 +111,11 @@ pub fn teardrop_hole(diameter: Length, depth: Length, segments: i32) -> Void {
 /// Upside-down counterbored vertical screw hole with a single-layer (`layer_h`)
 /// sacrificial bridge membrane across the counterbore step (`Z = head_depth .. head_depth + layer_h`).
 ///
-/// The void starts at `Z = 0` (counterbore head entry on the build plate) and extends to
-/// `Z = total_depth`. Leaving a single `layer_h` solid membrane lets the slicer bridge
-/// straight across the counterbore cleanly instead of printing a floating bolt perimeter
-/// in mid-air; poke through the thin membrane after printing with a hex key or drill bit.
+/// Accepts either [`Diameter`] (`.dia()`) or [`Radius`] (`.rad()`) for both bores.
 #[track_caller]
 pub fn sacrificial_counterbore(
-    thru_dia: Length,
-    head_dia: Length,
+    thru: impl Into<Diameter>,
+    head: impl Into<Diameter>,
     head_depth: Length,
     total_depth: Length,
     segments: i32,
@@ -129,8 +124,8 @@ pub fn sacrificial_counterbore(
     let lh = printer.layer_h.as_mm_f64().max(0.12);
     let hd = head_depth.as_mm_f64().max(0.5);
     let td = total_depth.as_mm_f64().max(hd + lh + 0.5);
-    let comp_head = printer.compensated_hole_dia(head_dia);
-    let comp_thru = printer.compensated_hole_dia(thru_dia);
+    let comp_head = printer.compensated_hole_dia(head.into().length()).dia();
+    let comp_thru = printer.compensated_hole_dia(thru.into().length()).dia();
 
     // Lower counterbore pocket: Z ∈ [-0.2, hd] (slight -0.2 mm bottom overshoot for clean boolean).
     let lower_h = hd + 0.2;
@@ -174,13 +169,15 @@ pub fn elephants_foot_extrude(section: &CrossSection, height: Length, chamfer: L
 
 /// Generates detachable 1-layer anti-warping corner brim discs ("mouse ears") seated at `Z = 0`
 /// around the supplied 2D `[x, y]` corner coordinates in mm.
+///
+/// Accepts either [`Radius`] (`.rad()`) or [`Diameter`] (`.dia()`).
 #[track_caller]
-pub fn mouse_ears(points_mm: &[[f64; 2]], radius: Length, thickness: Length) -> Solid {
-    let r = radius.as_mm_f64().max(2.0);
+pub fn mouse_ears(points_mm: &[[f64; 2]], size: impl Into<Radius>, thickness: Length) -> Solid {
+    let r = size.into().as_mm_f64().max(2.0);
     let t = thickness
         .as_mm_f64()
         .max(Printer::current().layer_h.as_mm_f64());
-    let disc = cylinder_segments((2.0 * r).mm(), t.mm(), 24);
+    let disc = cylinder_segments(r.mm().rad(), t.mm(), 24);
     let parts: Vec<Solid> = points_mm
         .iter()
         .map(|&[x, y]| disc.translate(x.mm(), y.mm(), (0.5 * t).mm()))
@@ -193,11 +190,11 @@ pub fn mouse_ears(points_mm: &[[f64; 2]], radius: Length, thickness: Length) -> 
 #[track_caller]
 pub fn heat_set_insert_hole(spec: HeatSetInsert, extra_depth: Length, segments: i32) -> Void {
     let printer = Printer::current();
-    let bore_d = printer.compensated_hole_dia(spec.bore_dia());
+    let bore_d = printer.compensated_hole_dia(spec.bore_dia().length()).dia();
     let depth = (spec.pocket_depth().as_mm_f64() + extra_depth.as_mm_f64().max(0.0)).max(2.0);
     let lead_ch = 0.6;
-    let bore_sec = circle_section((0.5 * bore_d.as_mm_f64()).mm(), segments);
-    let lead_sec = circle_section((0.5 * bore_d.as_mm_f64() + lead_ch).mm(), segments);
+    let bore_sec = circle_section(bore_d, segments);
+    let lead_sec = circle_section((bore_d.as_mm_f64() + 2.0 * lead_ch).mm().dia(), segments);
 
     // Main bore: Z ∈ [-depth, 0.2]
     let main_bore =

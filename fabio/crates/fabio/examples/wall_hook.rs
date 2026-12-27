@@ -53,11 +53,11 @@ fn build_wall_hook() -> BuildOutput {
 
         // Two mounting screw holes through the backplate (along X).
         let hole_r = 2.2.mm();
-        let hole_top = hole(hole_r, plate_t + 4.mm())
+        let hole_top = hole(hole_r.rad(), plate_t + 4.mm())
             .rotate(0.deg(), 90.deg(), 0.deg())
             .translate(plate_t / 2, plate_h - 8.mm(), width / 2)
             .named("mount_hole_top");
-        let hole_bot = hole(hole_r, plate_t + 4.mm())
+        let hole_bot = hole(hole_r.rad(), plate_t + 4.mm())
             .rotate(0.deg(), 90.deg(), 0.deg())
             .translate(plate_t / 2, 10.mm(), width / 2)
             .named("mount_hole_bot");

@@ -950,6 +950,23 @@ impl Solid {
         Solid(id)
     }
 
+    /// Computes the exact 3D convex hull of a slice of `[x, y, z]` points in millimeters
+    /// (ideal for Platonic, Archimedean, and geodesic polyhedra).
+    #[track_caller]
+    pub fn hull_points(points_mm: &[[f64; 3]]) -> Solid {
+        let loc = Location::caller();
+        let id = with_active_ctx_mut(|ctx| {
+            let site = ctx.provenance.intern(loc, Some("hull_points".to_string()));
+            let pts: Vec<Vec3> = points_mm
+                .iter()
+                .map(|&[x, y, z]| Vec3::new(x, y, z))
+                .collect();
+            let m = Manifold::hull(&pts);
+            ctx.insert_node(m, ShapeRole::Solid, None, site, false)
+        });
+        Solid(id)
+    }
+
     /// Subdivides mesh edges longer than `max_edge_len` while preserving watertight manifoldness.
     #[track_caller]
     pub fn refine_to_length(self, max_edge_len: Length) -> Solid {
@@ -1193,26 +1210,36 @@ pub fn cube(s: Length) -> Solid {
     cuboid(s, s, s)
 }
 
-/// Creates a centered cylinder along Z.
+/// Creates a centered cylinder along Z. Accepts [`Radius`] (`.rad()`) or [`Diameter`] (`.dia()`).
 #[track_caller]
-pub fn cylinder(radius: Length, height: Length) -> Solid {
-    cylinder_tapered(radius, radius, height, 32)
+pub fn cylinder(size: impl Into<crate::units::Radius>, height: Length) -> Solid {
+    let r = size.into();
+    cylinder_tapered(r, r, height, 32)
 }
 
 /// Creates a centered cylinder along Z with an explicit circular segment count.
+/// Accepts [`Radius`] (`.rad()`) or [`Diameter`] (`.dia()`).
 #[track_caller]
-pub fn cylinder_segments(radius: Length, height: Length, segments: i32) -> Solid {
-    cylinder_tapered(radius, radius, height, segments.max(3))
-}
-
-/// Creates a centered tapered cylinder/cone along Z.
-#[track_caller]
-pub fn cylinder_tapered(
-    radius_low: Length,
-    radius_high: Length,
+pub fn cylinder_segments(
+    size: impl Into<crate::units::Radius>,
     height: Length,
     segments: i32,
 ) -> Solid {
+    let r = size.into();
+    cylinder_tapered(r, r, height, segments.max(3))
+}
+
+/// Creates a centered tapered cylinder/cone along Z.
+/// Accepts [`Radius`] (`.rad()`) or [`Diameter`] (`.dia()`) for both ends.
+#[track_caller]
+pub fn cylinder_tapered(
+    low: impl Into<crate::units::Radius>,
+    high: impl Into<crate::units::Radius>,
+    height: Length,
+    segments: i32,
+) -> Solid {
+    let radius_low = low.into();
+    let radius_high = high.into();
     let loc = Location::caller();
     let id = with_active_ctx_mut(|ctx| {
         let site = ctx.provenance.intern(loc, Some("cylinder".to_string()));
@@ -1229,21 +1256,23 @@ pub fn cylinder_tapered(
     Solid(id)
 }
 
-/// Creates a cylinder [`Void`] hole along Z.
+/// Creates a cylinder [`Void`] hole along Z. Accepts [`Radius`] (`.rad()`) or [`Diameter`] (`.dia()`).
 #[track_caller]
-pub fn hole(radius: Length, height: Length) -> Void {
-    cylinder(radius, height).as_void()
+pub fn hole(size: impl Into<crate::units::Radius>, height: Length) -> Void {
+    cylinder(size, height).as_void()
 }
 
 /// Creates a cylinder [`Void`] hole along Z with an explicit circular segment count.
+/// Accepts [`Radius`] (`.rad()`) or [`Diameter`] (`.dia()`).
 #[track_caller]
-pub fn hole_segments(radius: Length, height: Length, segments: i32) -> Void {
-    cylinder_segments(radius, height, segments).as_void()
+pub fn hole_segments(size: impl Into<crate::units::Radius>, height: Length, segments: i32) -> Void {
+    cylinder_segments(size, height, segments).as_void()
 }
 
-/// Creates a sphere centered at the origin.
+/// Creates a sphere centered at the origin. Accepts [`Radius`] (`.rad()`) or [`Diameter`] (`.dia()`).
 #[track_caller]
-pub fn sphere(radius: Length) -> Solid {
+pub fn sphere(size: impl Into<crate::units::Radius>) -> Solid {
+    let radius = size.into();
     let loc = Location::caller();
     let id = with_active_ctx_mut(|ctx| {
         let site = ctx.provenance.intern(loc, Some("sphere".to_string()));
@@ -1312,7 +1341,9 @@ pub fn rect_section(width: Length, height: Length) -> CrossSection {
 }
 
 /// Creates a circular 2D cross section centered at the origin.
-pub fn circle_section(radius: Length, segments: i32) -> CrossSection {
+/// Accepts [`Radius`] (`.rad()`) or [`Diameter`] (`.dia()`).
+pub fn circle_section(size: impl Into<crate::units::Radius>, segments: i32) -> CrossSection {
+    let radius = size.into();
     CrossSection::circle(radius.as_mm_f64(), segments)
 }
 

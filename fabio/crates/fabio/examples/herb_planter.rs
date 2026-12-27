@@ -25,25 +25,30 @@ fn build_herb_planter() -> BuildOutput {
         let floor = 4.0.mm();
 
         let top_r = base_r + 8.mm();
-        let outer = cylinder_tapered(base_r, top_r, height, sides)
+        let outer = cylinder_tapered(base_r.rad(), top_r.rad(), height, sides)
             .align(Align::Bottom, Bed::z0())
             .named("planter_outer");
 
         let cavity_h = height - floor + 2.mm();
-        let cavity = cylinder_tapered(base_r - wall, top_r - wall, cavity_h, sides)
+        let cavity = cylinder_tapered((base_r - wall).rad(), (top_r - wall).rad(), cavity_h, sides)
             .align(Align::Bottom, floor)
             .as_void()
             .named("planter_cavity");
 
         // Reinforcing collar band flush with the top edge.
-        let rim = cylinder_tapered(top_r + 2.mm(), top_r + 2.mm(), 6.mm(), sides)
-            .align(Align::Bottom, height - 6.mm())
-            .named("planter_rim");
+        let rim = cylinder_tapered(
+            (top_r + 2.mm()).rad(),
+            (top_r + 2.mm()).rad(),
+            6.mm(),
+            sides,
+        )
+        .align(Align::Bottom, height - 6.mm())
+        .named("planter_rim");
 
         let mut pot = outer.union(rim).subtract(cavity).named("herb_planter");
 
         // Drainage holes through the floor.
-        let center_drain = hole(3.mm(), floor + 4.mm())
+        let center_drain = hole(3.mm().rad(), floor + 4.mm())
             .translate(0.mm(), 0.mm(), floor / 2)
             .named("drain_center");
         pot = pot.subtract(center_drain);
@@ -51,7 +56,7 @@ fn build_herb_planter() -> BuildOutput {
         if drain_holes >= 2 {
             let off = (base_r.as_mm_f64() * 0.45).mm();
             for sx in [-1i64, 1] {
-                let d = hole(2.2.mm(), floor + 4.mm())
+                let d = hole(2.2.mm().rad(), floor + 4.mm())
                     .translate(sx * off, 0.mm(), floor / 2)
                     .named("drain_side");
                 pot = pot.subtract(d);
@@ -60,7 +65,7 @@ fn build_herb_planter() -> BuildOutput {
         if drain_holes >= 3 {
             let off = (base_r.as_mm_f64() * 0.45).mm();
             for sy in [-1i64, 1] {
-                let d = hole(2.2.mm(), floor + 4.mm())
+                let d = hole(2.2.mm().rad(), floor + 4.mm())
                     .translate(0.mm(), sy * off, floor / 2)
                     .named("drain_front_back");
                 pot = pot.subtract(d);

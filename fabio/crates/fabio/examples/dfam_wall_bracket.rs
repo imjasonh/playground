@@ -62,11 +62,11 @@ fn build_wall_bracket() -> BuildOutput {
 
         // Horizontal wall-mount teardrop holes (along X through the wall flange) so they
         // print cleanly without sagging regardless of whether printed upright or on-side!
-        let wall_bolt_1 = teardrop_hole(4.2.mm(), (thick + 4.0).mm(), 24)
+        let wall_bolt_1 = teardrop_hole(4.2.mm().dia(), (thick + 4.0).mm(), 24)
             .rotate(0.deg(), 0.deg(), 90.deg())
             .translate((0.5 * thick).mm(), 0.mm(), 14.mm())
             .named("wall_mount_lower");
-        let wall_bolt_2 = teardrop_hole(4.2.mm(), (thick + 4.0).mm(), 24)
+        let wall_bolt_2 = teardrop_hole(4.2.mm().dia(), (thick + 4.0).mm(), 24)
             .rotate(0.deg(), 0.deg(), 90.deg())
             .translate((0.5 * thick).mm(), 0.mm(), (wall_h - 16.0).mm())
             .named("wall_mount_upper");

@@ -26,14 +26,19 @@ fn build_pen_cup() -> BuildOutput {
         let wall = 4.8.mm();
         let floor = 4.0.mm();
 
-        let outer = cylinder_tapered(radius, radius, height, sides)
+        let outer = cylinder_tapered(radius.rad(), radius.rad(), height, sides)
             .align(Align::Bottom, Bed::z0())
             .named("cup_outer");
 
-        let cavity = cylinder_tapered(radius - wall, radius - wall, height - floor + 2.mm(), sides)
-            .align(Align::Bottom, floor)
-            .as_void()
-            .named("cup_cavity");
+        let cavity = cylinder_tapered(
+            (radius - wall).rad(),
+            (radius - wall).rad(),
+            height - floor + 2.mm(),
+            sides,
+        )
+        .align(Align::Bottom, floor)
+        .as_void()
+        .named("cup_cavity");
 
         let mut cup = outer.subtract(cavity).named("pen_cup");
 
@@ -46,7 +51,7 @@ fn build_pen_cup() -> BuildOutput {
                 let r_pos = radius.as_mm_f64() + 0.6;
                 let fx = (r_pos * rad.cos()).mm();
                 let fy = (r_pos * rad.sin()).mm();
-                let flute = hole(2.2.mm(), height - 10.mm())
+                let flute = hole(2.2.mm().rad(), height - 10.mm())
                     .align(Align::Bottom, 6.mm())
                     .translate(fx, fy, 0.mm())
                     .named("flute");

@@ -49,11 +49,11 @@ fn build_headphone_hook() -> BuildOutput {
             .named("front_lip");
 
         // Two countersunk-style screw holes through the under-desk flange.
-        let h1 = hole(2.2.mm(), thick + 4.mm())
+        let h1 = hole(2.2.mm().rad(), thick + 4.mm())
             .rotate(90.deg(), 0.deg(), 0.deg())
             .translate(16.mm(), drop_h + thick / 2, 7.mm())
             .named("screw_a");
-        let h2 = hole(2.2.mm(), thick + 4.mm())
+        let h2 = hole(2.2.mm().rad(), thick + 4.mm())
             .rotate(90.deg(), 0.deg(), 0.deg())
             .translate(26.mm(), drop_h + thick / 2, band_d - 7.mm())
             .named("screw_b");

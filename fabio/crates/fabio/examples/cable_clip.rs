@@ -38,7 +38,7 @@ fn build_cable_clip() -> BuildOutput {
             let cz = wall + channel_r;
 
             // Cylindrical cable channel along Y.
-            let channel = hole(channel_r, depth + 2.mm())
+            let channel = hole(channel_r.rad(), depth + 2.mm())
                 .rotate(90.deg(), 0.deg(), 0.deg())
                 .translate(cx, 0.mm(), cz)
                 .named("cable_channel");

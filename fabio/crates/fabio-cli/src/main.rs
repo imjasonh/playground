@@ -176,7 +176,7 @@ fn eval_builtin_body(name: &str) -> Result<BuildOutput, String> {
                 .align(Align::Left, (-20).mm())
                 .align(Align::Bottom, Bed::z0())
                 .named("flange");
-            let bolt = hole(3.mm(), 10.mm())
+            let bolt = hole(3.mm().rad(), 10.mm())
                 .translate(10.mm(), 0.mm(), 3.mm())
                 .named("bolt_hole");
             let body = base.union(flange).subtract(bolt).named("bracket");
@@ -293,7 +293,7 @@ pub fn build() -> BuildOutput {
         .align(Align::Left, (-20).mm())
         .align(Align::Bottom, Bed::z0())
         .named("flange");
-    let bolt = hole(3.mm(), 10.mm())
+    let bolt = hole(3.mm().rad(), 10.mm())
         .translate(10.mm(), 0.mm(), 3.mm())
         .named("bolt_hole");
     let body = base.union(flange).subtract(bolt).named("bracket");

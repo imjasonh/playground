@@ -43,6 +43,105 @@ impl Length {
     pub const fn abs(self) -> Self {
         Self(self.0.abs())
     }
+
+    /// Tags this length explicitly as a circular [`Radius`].
+    #[inline]
+    pub const fn rad(self) -> Radius {
+        Radius(self)
+    }
+
+    /// Tags this length explicitly as a circular [`Diameter`].
+    #[inline]
+    pub const fn dia(self) -> Diameter {
+        Diameter(self)
+    }
+}
+
+/// Strongly-typed circular radius (`Length` wrapper) preventing silent radius/diameter mixups.
+///
+/// Circular primitives accept `impl Into<Radius>` (which accepts both [`Radius`] and [`Diameter`],
+/// but **not** raw [`Length`]), forcing call sites to declare `.rad()` or `.dia()` explicitly.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Radius(pub Length);
+
+impl Radius {
+    #[inline]
+    pub const fn new(len: Length) -> Self {
+        Self(len)
+    }
+
+    #[inline]
+    pub const fn length(self) -> Length {
+        self.0
+    }
+
+    #[inline]
+    pub fn as_mm_f64(self) -> f64 {
+        self.0.as_mm_f64()
+    }
+
+    /// Translates this radius to its equivalent [`Diameter`] (`2 * r`).
+    #[inline]
+    pub const fn to_diameter(self) -> Diameter {
+        Diameter(Length(self.0.0.saturating_mul(2)))
+    }
+}
+
+impl fmt::Display for Radius {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "R{:.3} mm", self.as_mm_f64())
+    }
+}
+
+/// Strongly-typed circular diameter (`Length` wrapper) preventing silent radius/diameter mixups.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Diameter(pub Length);
+
+impl Diameter {
+    #[inline]
+    pub const fn new(len: Length) -> Self {
+        Self(len)
+    }
+
+    #[inline]
+    pub const fn length(self) -> Length {
+        self.0
+    }
+
+    #[inline]
+    pub fn as_mm_f64(self) -> f64 {
+        self.0.as_mm_f64()
+    }
+
+    /// Translates this diameter to its equivalent [`Radius`] (`d / 2`).
+    #[inline]
+    pub const fn to_radius(self) -> Radius {
+        Radius(Length(self.0.0 / 2))
+    }
+}
+
+impl fmt::Display for Diameter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ø{:.3} mm", self.as_mm_f64())
+    }
+}
+
+impl From<Diameter> for Radius {
+    #[inline]
+    fn from(d: Diameter) -> Self {
+        d.to_radius()
+    }
+}
+
+impl From<Radius> for Diameter {
+    #[inline]
+    fn from(r: Radius) -> Self {
+        r.to_diameter()
+    }
 }
 
 impl fmt::Display for Length {

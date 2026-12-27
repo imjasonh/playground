@@ -41,7 +41,7 @@ fn gf_base_foot(include_magnets: bool) -> Solid {
         if include_magnets {
             for sx in [-1.0, 1.0] {
                 for sy in [-1.0, 1.0] {
-                    let pocket = hole(MAGNET_R_MM.mm(), (MAGNET_DEPTH_MM + 0.4).mm())
+                    let pocket = hole(MAGNET_R_MM.mm().rad(), (MAGNET_DEPTH_MM + 0.4).mm())
                         .translate(
                             (sx * MAGNET_OFFSET_MM).mm(),
                             (sy * MAGNET_OFFSET_MM).mm(),

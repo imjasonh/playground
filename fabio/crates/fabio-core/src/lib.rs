@@ -40,7 +40,7 @@ pub use scene::{
     Assembly, AutoOrient, BuildOutput, ModifierSettings, OnBed, PlacedKeepOut, PlacedModifier,
     PlacedSolid, Placement, Plate, RigidTransform, single_part,
 };
-pub use units::{Angle, Area, Length, UnitExt, Volume};
+pub use units::{Angle, Area, Diameter, Length, Radius, UnitExt, Volume};
 
 #[cfg(test)]
 mod tests {
@@ -58,7 +58,7 @@ mod tests {
     fn provenance_survives_booleans() {
         let out = BuildOutput::eval(vec![], || {
             let base = cuboid(20.mm(), 20.mm(), 10.mm()).named("base");
-            let cut = hole(3.mm(), 14.mm()).named("bolt_hole");
+            let cut = hole(3.mm().rad(), 14.mm()).named("bolt_hole");
             let body = base.subtract(cut).named("bracket");
             BuildOutput::from_plate(Plate::new().place(body, OnBed))
         });
@@ -249,23 +249,25 @@ mod tests {
         assert_eq!(p.wall_thickness(4), 1.6.mm());
         assert!(p.compensated_hole_dia(3.0.mm()) > 3.2.mm());
         assert!(p.clearance_hole_dia(3.0.mm()) >= 3.35.mm());
+        assert_eq!(3.mm().rad().to_diameter(), 6.mm().dia());
+        assert_eq!(6.mm().dia().to_radius(), 3.mm().rad());
+        assert_eq!(Radius::from(6.mm().dia()), 3.mm().rad());
+        assert_eq!(Diameter::from(3.mm().rad()), 6.mm().dia());
 
-        let out =
-            BuildOutput::eval(vec![], || {
-                let block =
-                    elephants_foot_extrude(&rect_section(30.mm(), 20.mm()), 14.mm(), 0.35.mm());
-                let td = teardrop_hole(6.mm(), 24.mm(), 24).translate(0.mm(), 0.mm(), 7.mm());
-                let cb = sacrificial_counterbore(3.2.mm(), 6.0.mm(), 3.2.mm(), 14.mm(), 24)
-                    .translate((-9).mm(), 0.mm(), 0.mm());
-                let ins = heat_set_insert_hole(HeatSetInsert::M3, 1.mm(), 24).translate(
-                    9.mm(),
-                    0.mm(),
-                    14.mm(),
-                );
-                let ears = mouse_ears(&[[-15.0, -10.0], [15.0, 10.0]], 5.mm(), 0.2.mm());
-                let part = block.subtract_all(&[td, cb, ins]).union(ears);
-                BuildOutput::from_plate(Plate::new().place(part, OnBed))
-            });
+        let out = BuildOutput::eval(vec![], || {
+            let block = elephants_foot_extrude(&rect_section(30.mm(), 20.mm()), 14.mm(), 0.35.mm());
+            let td = teardrop_hole(6.mm().dia(), 24.mm(), 24).translate(0.mm(), 0.mm(), 7.mm());
+            let cb = sacrificial_counterbore(3.2.mm().dia(), 6.0.mm().dia(), 3.2.mm(), 14.mm(), 24)
+                .translate((-9).mm(), 0.mm(), 0.mm());
+            let ins = heat_set_insert_hole(HeatSetInsert::M3, 1.mm(), 24).translate(
+                9.mm(),
+                0.mm(),
+                14.mm(),
+            );
+            let ears = mouse_ears(&[[-15.0, -10.0], [15.0, 10.0]], 5.mm().rad(), 0.2.mm());
+            let part = block.subtract_all(&[td, cb, ins]).union(ears);
+            BuildOutput::from_plate(Plate::new().place(part, OnBed))
+        });
         assert!(out.plate.combined_manifold().volume() > 0.0);
     }
 

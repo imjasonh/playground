@@ -63,10 +63,10 @@ fn build_drawer_handle() -> BuildOutput {
         // Built lying on its side (rotated onto XY plane) so it prints flat
         // with zero support material and strong layer-line orientation along
         // the tension axis of the pull.
-        let leg_a = cylinder(leg_r, standoff)
+        let leg_a = cylinder(leg_r.rad(), standoff)
             .translate(leg_a_x, 0.mm(), leg_z)
             .named("leg_a");
-        let leg_b = cylinder(leg_r, standoff)
+        let leg_b = cylinder(leg_r.rad(), standoff)
             .translate(leg_b_x, 0.mm(), leg_z)
             .named("leg_b");
         let bar = cuboid(bar_w, bar_d, bar_h)
@@ -74,10 +74,10 @@ fn build_drawer_handle() -> BuildOutput {
             .named("grip_bar");
 
         // Screw holes entering through the back face of the drawer front (z = 0).
-        let hole_a = hole(hole_r, hole_depth)
+        let hole_a = hole(hole_r.rad(), hole_depth)
             .translate(leg_a_x, 0.mm(), hole_depth / 2)
             .named("screw_hole_a");
-        let hole_b = hole(hole_r, hole_depth)
+        let hole_b = hole(hole_r.rad(), hole_depth)
             .translate(leg_b_x, 0.mm(), hole_depth / 2)
             .named("screw_hole_b");
 

@@ -805,7 +805,7 @@ mod tests {
     #[test]
     fn renders_deterministic_4view_sheet_png() {
         let out = BuildOutput::eval(vec![], || {
-            let b = cuboid(30.mm(), 20.mm(), 10.mm()).subtract(hole(4.mm(), 14.mm()));
+            let b = cuboid(30.mm(), 20.mm(), 10.mm()).subtract(hole(4.mm().rad(), 14.mm()));
             BuildOutput::from_plate(Plate::new().place(b, OnBed))
         });
         let tmp = std::env::temp_dir().join("fabio_test_sheet.png");

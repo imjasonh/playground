@@ -178,12 +178,12 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             let bar_w = spacing + 2.0 * leg_r;
             let bar_d = 2.0 * leg_r;
 
-            let leg_a = cylinder(leg_r.mm(), standoff.mm()).translate(
+            let leg_a = cylinder(leg_r.mm().rad(), standoff.mm()).translate(
                 (-spacing * 0.5).mm(),
                 0.mm(),
                 (standoff * 0.5).mm(),
             );
-            let leg_b = cylinder(leg_r.mm(), standoff.mm()).translate(
+            let leg_b = cylinder(leg_r.mm().rad(), standoff.mm()).translate(
                 (spacing * 0.5).mm(),
                 0.mm(),
                 (standoff * 0.5).mm(),
@@ -194,9 +194,9 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
                 (standoff - grip_t * 0.5).mm(),
             );
             let ha =
-                hole((screw * 0.5).mm(), 10.mm()).translate((-spacing * 0.5).mm(), 0.mm(), 5.mm());
+                hole(screw.mm().dia(), 10.mm()).translate((-spacing * 0.5).mm(), 0.mm(), 5.mm());
             let hb =
-                hole((screw * 0.5).mm(), 10.mm()).translate((spacing * 0.5).mm(), 0.mm(), 5.mm());
+                hole(screw.mm().dia(), 10.mm()).translate((spacing * 0.5).mm(), 0.mm(), 5.mm());
             let body = leg_a
                 .union(leg_b)
                 .union(bar)
@@ -247,7 +247,7 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
                     if magnets {
                         for sx in [-1.0, 1.0] {
                             for sy in [-1.0, 1.0] {
-                                let p = hole(3.1.mm(), 2.6.mm()).translate(
+                                let p = hole(3.1.mm().rad(), 2.6.mm()).translate(
                                     (sx * 13.0).mm(),
                                     (sy * 13.0).mm(),
                                     0.9.mm(),
@@ -315,7 +315,7 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             for i in 0..slots {
                 let cx = (i as f64 - (slots - 1) as f64 * 0.5) * pitch;
                 let cz = wall + cable_dia * 0.5;
-                let ch = hole((cable_dia * 0.5).mm(), (depth + 2.0).mm())
+                let ch = hole(cable_dia.mm().dia(), (depth + 2.0).mm())
                     .rotate(90.deg(), 0.deg(), 0.deg())
                     .translate(cx.mm(), 0.mm(), cz.mm());
                 let mouth = cuboid_void((cable_dia * 0.72).mm(), (depth + 2.0).mm(), height.mm())
@@ -372,10 +372,10 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             let gusset = cuboid(6.mm(), 6.mm(), width.mm())
                 .rotate(0.deg(), 0.deg(), 45.deg())
                 .translate(wall.mm(), (6.0 + wall).mm(), (width * 0.5).mm());
-            let h1 = hole(2.2.mm(), (wall + 4.0).mm())
+            let h1 = hole(2.2.mm().rad(), (wall + 4.0).mm())
                 .rotate(0.deg(), 90.deg(), 0.deg())
                 .translate((wall * 0.5).mm(), 38.mm(), (width * 0.5).mm());
-            let h2 = hole(2.2.mm(), (wall + 4.0).mm())
+            let h2 = hole(2.2.mm().rad(), (wall + 4.0).mm())
                 .rotate(0.deg(), 90.deg(), 0.deg())
                 .translate((wall * 0.5).mm(), 10.mm(), (width * 0.5).mm());
             let body = back
@@ -444,20 +444,25 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             let top_r = base_r + 8.0;
             let wall = 3.2;
             let floor = 4.0;
-            let outer = cylinder_tapered(base_r.mm(), top_r.mm(), height.mm(), sides)
+            let outer = cylinder_tapered(base_r.mm().rad(), top_r.mm().rad(), height.mm(), sides)
                 .align(Align::Bottom, Bed::z0());
-            let rim = cylinder_tapered((top_r + 2.0).mm(), (top_r + 2.0).mm(), 6.mm(), sides)
-                .align(Align::Bottom, (height - 6.0).mm());
+            let rim = cylinder_tapered(
+                (top_r + 2.0).mm().rad(),
+                (top_r + 2.0).mm().rad(),
+                6.mm(),
+                sides,
+            )
+            .align(Align::Bottom, (height - 6.0).mm());
             let cav = cylinder_tapered(
-                (base_r - wall).mm(),
-                (top_r - wall).mm(),
+                (base_r - wall).mm().rad(),
+                (top_r - wall).mm().rad(),
                 (height - floor + 2.0).mm(),
                 sides,
             )
             .align(Align::Bottom, floor.mm())
             .as_void();
             let mut pot = outer.union(rim).subtract(cav);
-            pot = pot.subtract(hole(3.mm(), (floor + 4.0).mm()).translate(
+            pot = pot.subtract(hole(3.mm().rad(), (floor + 4.0).mm()).translate(
                 0.mm(),
                 0.mm(),
                 (floor * 0.5).mm(),
@@ -465,7 +470,7 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             if drains >= 2 {
                 let off = base_r * 0.45;
                 for sx in [-1.0, 1.0] {
-                    pot = pot.subtract(hole(2.2.mm(), (floor + 4.0).mm()).translate(
+                    pot = pot.subtract(hole(2.2.mm().rad(), (floor + 4.0).mm()).translate(
                         (sx * off).mm(),
                         0.mm(),
                         (floor * 0.5).mm(),
@@ -475,7 +480,7 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             if drains >= 3 {
                 let off = base_r * 0.45;
                 for sy in [-1.0, 1.0] {
-                    pot = pot.subtract(hole(2.2.mm(), (floor + 4.0).mm()).translate(
+                    pot = pot.subtract(hole(2.2.mm().rad(), (floor + 4.0).mm()).translate(
                         0.mm(),
                         (sy * off).mm(),
                         (floor * 0.5).mm(),
@@ -512,10 +517,10 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
                 .align(Align::Left, (cradle_w - thick).mm())
                 .align(Align::Front, 0.mm())
                 .align(Align::Bottom, Bed::z0());
-            let h1 = hole(2.2.mm(), (thick + 4.0).mm())
+            let h1 = hole(2.2.mm().rad(), (thick + 4.0).mm())
                 .rotate(90.deg(), 0.deg(), 0.deg())
                 .translate(16.mm(), (drop_h + thick * 0.5).mm(), 7.mm());
-            let h2 = hole(2.2.mm(), (thick + 4.0).mm())
+            let h2 = hole(2.2.mm().rad(), (thick + 4.0).mm())
                 .rotate(90.deg(), 0.deg(), 0.deg())
                 .translate(26.mm(), (drop_h + thick * 0.5).mm(), (band_d - 7.0).mm());
             let body = mount
@@ -1308,11 +1313,11 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
             let divided = ov.divided.unwrap_or_else(|| rng.next_bool());
             let wall = 4.8;
             let floor = 4.0;
-            let outer = cylinder_tapered(radius.mm(), radius.mm(), height.mm(), sides)
+            let outer = cylinder_tapered(radius.mm().rad(), radius.mm().rad(), height.mm(), sides)
                 .align(Align::Bottom, Bed::z0());
             let cav = cylinder_tapered(
-                (radius - wall).mm(),
-                (radius - wall).mm(),
+                (radius - wall).mm().rad(),
+                (radius - wall).mm().rad(),
                 (height - floor + 2.0).mm(),
                 sides,
             )
@@ -1323,7 +1328,7 @@ fn evaluate_model(model_id: u32, seed: u32, ov: &ParamOverrides) -> (Solid, Stri
                 for i in 0..12 {
                     let rad = (i as f64 * 30.0).to_radians();
                     let r_pos = radius + 0.6;
-                    let flute = hole(2.2.mm(), (height - 10.0).mm())
+                    let flute = hole(2.2.mm().rad(), (height - 10.0).mm())
                         .align(Align::Bottom, 6.mm())
                         .translate((r_pos * rad.cos()).mm(), (r_pos * rad.sin()).mm(), 0.mm());
                     cup = cup.subtract(flute);
