@@ -1827,6 +1827,9 @@ pub fn verify_build_with_custom(
                 CheckKind::TipStability { min_margin } => {
                     check_tip_stability(target_manifold, *min_margin, target_site, &out.provenance)
                 }
+                CheckKind::VaseModeCompatible(cfg) => {
+                    check_vase_mode_compatible(target_manifold, cfg, target_site, &out.provenance)
+                }
                 CheckKind::KeepoutDisjoint => {
                     let mut worst: Option<CheckOutcome> = None;
                     for s in &out.assembly.solids {
@@ -2013,6 +2016,9 @@ pub fn verify_build_with_custom(
     }
     if let Some(cooling) = &out.plate.cooling {
         outcomes.push(check_cooling_profile(cooling));
+    }
+    if let Some(vase_cfg) = &out.plate.vase_mode {
+        outcomes.push(check_vase_mode_plate(&out.plate, vase_cfg));
     }
 
     for validator in custom {
@@ -2279,6 +2285,347 @@ pub fn check_cooling_profile(c: &CoolingProfile) -> CheckOutcome {
             message: issues.join("; "),
             help: Some(
                 "ensure fan percentages are 0..=100, fan_min <= fan_max, slow_down_min_speed >= 1, and close_fan_the_first_x_layers <= full_fan_speed_layer".to_string(),
+            ),
+        }
+    }
+}
+
+/// Counts connected closed contour loops produced by slicing `mesh` at horizontal plane `z_plane`.
+fn count_horizontal_slice_loops(vert_properties: &[f64], tri_verts: &[u64], z_plane: f64) -> usize {
+    use std::collections::{HashMap, HashSet};
+
+    // Tiny deterministic offset avoids exact-vertex degeneracy on flat mesh rings.
+    let z = z_plane + 1.37e-5;
+    let quant = |x: f64, y: f64| -> (i64, i64) {
+        ((x * 1000.0).round() as i64, (y * 1000.0).round() as i64)
+    };
+
+    let mut adj: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+    let tri_count = tri_verts.len() / 3;
+    for t in 0..tri_count {
+        let i0 = tri_verts[3 * t] as usize;
+        let i1 = tri_verts[3 * t + 1] as usize;
+        let i2 = tri_verts[3 * t + 2] as usize;
+        let p = [
+            [
+                vert_properties[3 * i0],
+                vert_properties[3 * i0 + 1],
+                vert_properties[3 * i0 + 2],
+            ],
+            [
+                vert_properties[3 * i1],
+                vert_properties[3 * i1 + 1],
+                vert_properties[3 * i1 + 2],
+            ],
+            [
+                vert_properties[3 * i2],
+                vert_properties[3 * i2 + 1],
+                vert_properties[3 * i2 + 2],
+            ],
+        ];
+        let mut hits = [[0.0f64; 2]; 2];
+        let mut nh = 0usize;
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            let za = p[a][2] - z;
+            let zb = p[b][2] - z;
+            if (za < 0.0 && zb > 0.0) || (za > 0.0 && zb < 0.0) {
+                let f = za / (za - zb);
+                if nh < 2 {
+                    hits[nh] = [
+                        p[a][0] + f * (p[b][0] - p[a][0]),
+                        p[a][1] + f * (p[b][1] - p[a][1]),
+                    ];
+                    nh += 1;
+                }
+            }
+        }
+        if nh == 2 {
+            let qa = quant(hits[0][0], hits[0][1]);
+            let qb = quant(hits[1][0], hits[1][1]);
+            if qa != qb {
+                adj.entry(qa).or_default().push(qb);
+                adj.entry(qb).or_default().push(qa);
+            }
+        }
+    }
+
+    let mut visited: HashSet<(i64, i64)> = HashSet::with_capacity(adj.len());
+    let mut components = 0usize;
+    let mut stack = Vec::new();
+    for &start in adj.keys() {
+        if visited.insert(start) {
+            components += 1;
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                if let Some(nbrs) = adj.get(&u) {
+                    for &v in nbrs {
+                        if visited.insert(v) {
+                            stack.push(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    components
+}
+
+/// Verifies a solid is geometrically compatible with Spiral Vase Mode
+/// ("Spiralize Outer Contour"):
+/// 1. Rests flat on `Z = 0` and has height above `bottom_solid_layers * layer_height`.
+/// 2. Every horizontal slice above the solid base has **exactly 1 simply-connected
+///    closed contour** (no split islands, handles, through-holes, or inner walls).
+/// 3. All spiral-wall triangles (both outward overhangs and inward ledges below the top
+///    rim) stay within `cfg.max_overhang_deg()` from vertical so the single perimeter
+///    never leaves gaps or collapses.
+pub fn check_vase_mode_compatible(
+    manifold: &Manifold,
+    cfg: &fabio_core::VaseModeConfig,
+    site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let mesh = manifold.get_mesh_gl64(0);
+    let bounds = Aabb3::from_manifold(manifold);
+    let lh = cfg.layer_height.as_mm_f64().max(0.05);
+    let base_h = cfg.bottom_solid_height_mm();
+    let max_slope_deg = cfg.max_overhang_deg();
+    let culprit_spans = CheckOutcome::resolve_spans(&[site], prov);
+
+    if bounds.min[2].abs() > 0.15 {
+        return CheckOutcome {
+            check_name: "vase_mode_compatible".to_string(),
+            status: CheckStatus::Fail,
+            margin: -bounds.min[2].abs(),
+            unit: "mm".to_string(),
+            region: Some(bounds),
+            culprits: vec![site],
+            culprit_spans,
+            failing_tris: vec![],
+            message: format!(
+                "vase base sits at z={:.3} mm (must rest flat on Z=0 for spiral vase mode)",
+                bounds.min[2]
+            ),
+            help: Some("align the bottom of the vase to Bed::z0()".to_string()),
+        };
+    }
+
+    let total_h = bounds.max[2] - bounds.min[2];
+    if total_h <= base_h + 2.0 * lh {
+        return CheckOutcome {
+            check_name: "vase_mode_compatible".to_string(),
+            status: CheckStatus::Fail,
+            margin: total_h - (base_h + 2.0 * lh),
+            unit: "mm".to_string(),
+            region: Some(bounds),
+            culprits: vec![site],
+            culprit_spans,
+            failing_tris: vec![],
+            message: format!(
+                "part height {:.2} mm is too short for {} solid bottom layers ({:.2} mm)",
+                total_h, cfg.bottom_solid_layers, base_h
+            ),
+            help: Some("increase part height or reduce bottom_solid_layers".to_string()),
+        };
+    }
+
+    // 1. Sample horizontal slices from base through top rim to guarantee single-contour topology.
+    let z_lo = bounds.min[2] + (0.5 * lh).min(0.25);
+    let z_hi = bounds.max[2] - 0.5 * lh;
+    let slice_count = (((z_hi - z_lo) / lh).ceil() as usize).clamp(16, 80);
+    for i in 0..=slice_count {
+        let z_s = z_lo + (z_hi - z_lo) * (i as f64) / (slice_count as f64);
+        let loops = count_horizontal_slice_loops(&mesh.vert_properties, &mesh.tri_verts, z_s);
+        if loops != 1 {
+            return CheckOutcome {
+                check_name: "vase_mode_compatible".to_string(),
+                status: CheckStatus::Fail,
+                margin: -((loops as i64 - 1).abs().max(1) as f64),
+                unit: "loops".to_string(),
+                region: Some(Aabb3 {
+                    min: [bounds.min[0], bounds.min[1], z_s - lh],
+                    max: [bounds.max[0], bounds.max[1], z_s + lh],
+                }),
+                culprits: vec![site],
+                culprit_spans,
+                failing_tris: vec![],
+                message: format!(
+                    "slice at Z={z_s:.2} mm has {loops} contour loop(s); spiral vase mode requires exactly 1 simply-connected loop per layer"
+                ),
+                help: Some(
+                    "remove internal cavities, through-holes, handles, or split islands (or model a solid outer volume so the slicer hollows it in vase mode)".to_string(),
+                ),
+            };
+        }
+    }
+
+    // 2. Check single-wall slope (both outward overhangs AND inward horizontal ledges)
+    //    on all wall triangles strictly between the solid bottom and the top cap.
+    let z_wall_lo = bounds.min[2] + base_h.max(0.5 * lh);
+    let z_wall_hi = bounds.max[2] - 1.25 * lh;
+    let mut worst_slope_deg = 0.0f64;
+    let mut worst_z = 0.0f64;
+    let mut worst_is_ledge = false;
+    let mut failing_tris = Vec::new();
+
+    let tri_count = mesh.tri_verts.len() / 3;
+    for t in 0..tri_count {
+        let i0 = mesh.tri_verts[3 * t] as usize;
+        let i1 = mesh.tri_verts[3 * t + 1] as usize;
+        let i2 = mesh.tri_verts[3 * t + 2] as usize;
+        let p0 = [
+            mesh.vert_properties[3 * i0],
+            mesh.vert_properties[3 * i0 + 1],
+            mesh.vert_properties[3 * i0 + 2],
+        ];
+        let p1 = [
+            mesh.vert_properties[3 * i1],
+            mesh.vert_properties[3 * i1 + 1],
+            mesh.vert_properties[3 * i1 + 2],
+        ];
+        let p2 = [
+            mesh.vert_properties[3 * i2],
+            mesh.vert_properties[3 * i2 + 1],
+            mesh.vert_properties[3 * i2 + 2],
+        ];
+        let zc = (p0[2] + p1[2] + p2[2]) / 3.0;
+        if zc <= z_wall_lo || zc >= z_wall_hi {
+            continue;
+        }
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        let nz = e1[0] * e2[1] - e1[1] * e2[0];
+        let n_len = (nx * nx + ny * ny + nz * nz).sqrt();
+        let area = 0.5 * n_len;
+        if area < 0.02 || n_len < 1e-12 {
+            continue;
+        }
+        let nz_u = (nz / n_len).clamp(-1.0, 1.0);
+        // Angle from vertical (0° = vertical wall, 90° = flat horizontal overhang or ledge).
+        let slope_deg = nz_u.abs().asin().to_degrees();
+        if slope_deg > worst_slope_deg {
+            worst_slope_deg = slope_deg;
+            worst_z = zc;
+            worst_is_ledge = nz_u > 0.0;
+        }
+        if slope_deg > max_slope_deg + 0.5 {
+            failing_tris.push(t as u32);
+        }
+    }
+
+    let margin_deg = max_slope_deg - worst_slope_deg;
+    if !failing_tris.is_empty() {
+        let kind = if worst_is_ledge {
+            "inward horizontal shoulder/ledge (leaves an open gap when top_solid_layers=0)"
+        } else {
+            "outward single-wall overhang"
+        };
+        return CheckOutcome {
+            check_name: "vase_mode_compatible".to_string(),
+            status: CheckStatus::Fail,
+            margin: margin_deg,
+            unit: "deg".to_string(),
+            region: Some(Aabb3 {
+                min: [bounds.min[0], bounds.min[1], worst_z - lh],
+                max: [bounds.max[0], bounds.max[1], worst_z + lh],
+            }),
+            culprits: vec![site],
+            culprit_spans,
+            failing_tris,
+            message: format!(
+                "worst {kind} is {worst_slope_deg:.1}° at Z={worst_z:.2} mm (limit {max_slope_deg:.1}° for {:.2} mm wall / {:.2} mm layer height)",
+                cfg.outer_wall_line_width.as_mm_f64(),
+                lh
+            ),
+            help: Some(
+                "soften the wall slope, increase outer_wall_line_width, or reduce layer_height"
+                    .to_string(),
+            ),
+        };
+    }
+
+    CheckOutcome {
+        check_name: "vase_mode_compatible".to_string(),
+        status: CheckStatus::Pass,
+        margin: margin_deg,
+        unit: "deg".to_string(),
+        region: Some(bounds),
+        culprits: vec![site],
+        culprit_spans,
+        failing_tris: vec![],
+        message: format!(
+            "vase-mode OK ({} slices verified single-contour, max wall slope {worst_slope_deg:.1}° <= {max_slope_deg:.1}°)",
+            slice_count + 1
+        ),
+        help: None,
+    }
+}
+
+/// Validates plate-level [`VaseModeConfig`] constraints automatically when
+/// `Plate::vase_mode` is enabled.
+pub fn check_vase_mode_plate(plate: &Plate, cfg: &fabio_core::VaseModeConfig) -> CheckOutcome {
+    let mut issues = Vec::new();
+    if plate.items.len() != 1 {
+        issues.push(format!(
+            "spiral vase mode requires exactly 1 part on the plate, found {}",
+            plate.items.len()
+        ));
+    }
+    if !plate.modifiers.is_empty() {
+        issues.push(format!(
+            "spiral vase mode does not support modifier volumes (found {})",
+            plate.modifiers.len()
+        ));
+    }
+    if cfg.bottom_solid_layers == 0 || cfg.bottom_solid_layers > 20 {
+        issues.push(format!(
+            "bottom_solid_layers={} out of range 1..=20",
+            cfg.bottom_solid_layers
+        ));
+    }
+    let lh = cfg.layer_height.as_mm_f64();
+    if !(0.05..=1.0).contains(&lh) {
+        issues.push(format!(
+            "layer_height={lh:.3} mm out of range 0.05..=1.0 mm"
+        ));
+    }
+    let lw = cfg.outer_wall_line_width.as_mm_f64();
+    if !(0.25..=2.0).contains(&lw) {
+        issues.push(format!(
+            "outer_wall_line_width={lw:.3} mm out of range 0.25..=2.0 mm"
+        ));
+    }
+
+    if issues.is_empty() {
+        CheckOutcome {
+            check_name: "vase_mode_plate_valid".to_string(),
+            status: CheckStatus::Pass,
+            margin: 1.0,
+            unit: "ok".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: format!(
+                "VaseModeConfig valid (1 part, {} bottom layers, {:.2} mm wall, {:.2} mm layer height)",
+                cfg.bottom_solid_layers, lw, lh
+            ),
+            help: None,
+        }
+    } else {
+        CheckOutcome {
+            check_name: "vase_mode_plate_valid".to_string(),
+            status: CheckStatus::Fail,
+            margin: -(issues.len() as f64),
+            unit: "issues".to_string(),
+            region: None,
+            culprits: vec![],
+            culprit_spans: vec![],
+            failing_tris: vec![],
+            message: issues.join("; "),
+            help: Some(
+                "place exactly 1 part on a vase-mode plate with no modifier volumes and valid layer/wall dimensions".to_string(),
             ),
         }
     }

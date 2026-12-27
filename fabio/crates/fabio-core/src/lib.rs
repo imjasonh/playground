@@ -11,12 +11,13 @@ pub mod provenance;
 pub mod rand;
 pub mod scene;
 pub mod units;
+pub mod vase;
 
 pub use check_spec::{
     CheckKind, CheckRequest, expected_shells, fits_bed, keepout_disjoint, max_overhang,
     min_bed_contact, min_clearance, min_plate_clearance, min_wall_thickness, no_floating_shells,
     no_hanging_islands, no_hanging_tips, no_sealed_voids, register_checks, single_shell,
-    tip_stability, watertight, within_footprint,
+    tip_stability, vase_mode_compatible, watertight, within_footprint,
 };
 pub use dfam::{
     HeatSetInsert, elephants_foot_extrude, heat_set_insert_hole, mouse_ears,
@@ -44,11 +45,15 @@ pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, forma
 pub use rand::{ChoiceRecord, ChoiceTape};
 pub use scene::{
     Assembly, AutoOrient, BuildOutput, CoolingProfile, ModifierSettings, OnBed, PlacedKeepOut,
-    PlacedModifier, PlacedSolid, Placement, Plate, RigidTransform, single_part,
+    PlacedModifier, PlacedSolid, Placement, Plate, RigidTransform, VaseModeConfig, single_part,
 };
 pub use units::{
     Angle, Area, Circumradius, CountExt, Diameter, DiametralClearance, EdgeLength, Fit, Inradius,
     LayerCount, Length, Midradius, Perimeters, RadialClearance, Radius, UnitExt, Volume,
+};
+pub use vase::{
+    FlutedVaseSpec, RibbedVaseBoxSpec, fluted_vase, loft_radial, loft_sections,
+    regular_polygon_ring, ribbed_vase_box, rounded_rect_ring,
 };
 
 #[cfg(test)]

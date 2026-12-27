@@ -306,12 +306,20 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         }
     }
 
-    if let Some(cooling) = plate.cooling.as_ref().filter(|c| !c.is_empty()) {
-        let json = build_project_settings_json(cooling);
+    let cooling = plate.cooling.as_ref().filter(|c| !c.is_empty());
+    let vase_mode = plate.vase_mode.as_ref();
+    if cooling.is_some() || vase_mode.is_some() {
+        let json = build_project_settings_json(cooling, vase_mode);
         model.attachments.insert(
             "Metadata/project_settings.config".to_string(),
             json.into_bytes(),
         );
+    }
+    if let Some(vm) = vase_mode {
+        let ini = build_slic3r_vase_config_ini(vm);
+        model
+            .attachments
+            .insert("Metadata/Slic3r_PE.config".to_string(), ini.into_bytes());
     }
 
     Ok((model, total_tris))
@@ -420,47 +428,104 @@ fn build_slic3r_model_config_xml(
 }
 
 /// Builds a Bambu Studio / OrcaSlicer `Metadata/project_settings.config` JSON
-/// payload containing filament-level cooling, fan, and minimum-layer-time keys.
-fn build_project_settings_json(cooling: &fabio_core::CoolingProfile) -> String {
+/// payload containing filament-level cooling overrides and/or Spiral Vase Mode settings.
+fn build_project_settings_json(
+    cooling: Option<&fabio_core::CoolingProfile>,
+    vase_mode: Option<&fabio_core::VaseModeConfig>,
+) -> String {
     let mut map = serde_json::Map::new();
     let mut push_arr = |k: &str, v: String| {
         map.insert(k.to_string(), serde_json::Value::Array(vec![v.into()]));
     };
-    if let Some(enabled) = cooling.slow_down_for_layer_cooling {
-        push_arr(
-            "slow_down_for_layer_cooling",
-            if enabled { "1" } else { "0" }.to_string(),
+    if let Some(cooling) = cooling {
+        if let Some(enabled) = cooling.slow_down_for_layer_cooling {
+            push_arr(
+                "slow_down_for_layer_cooling",
+                if enabled { "1" } else { "0" }.to_string(),
+            );
+        }
+        if let Some(secs) = cooling.slow_down_layer_time_s {
+            push_arr("slow_down_layer_time", secs.to_string());
+        }
+        if let Some(spd) = cooling.slow_down_min_speed_mms {
+            push_arr("slow_down_min_speed", spd.to_string());
+        }
+        if let Some(pct) = cooling.fan_min_speed_pct {
+            push_arr("fan_min_speed", pct.min(100).to_string());
+        }
+        if let Some(pct) = cooling.fan_max_speed_pct {
+            push_arr("fan_max_speed", pct.min(100).to_string());
+        }
+        if let Some(pct) = cooling.overhang_fan_speed_pct {
+            push_arr("overhang_fan_speed", pct.min(100).to_string());
+        }
+        if let Some(pct) = cooling.overhang_fan_threshold_pct {
+            push_arr("overhang_fan_threshold", format!("{}%", pct.min(100)));
+        }
+        if let Some(pct) = cooling.additional_cooling_fan_speed_pct {
+            push_arr("additional_cooling_fan_speed", pct.min(100).to_string());
+        }
+        if let Some(layers) = cooling.close_fan_the_first_x_layers {
+            push_arr("close_fan_the_first_x_layers", layers.to_string());
+        }
+        if let Some(layer) = cooling.full_fan_speed_layer {
+            push_arr("full_fan_speed_layer", layer.to_string());
+        }
+    }
+    if let Some(vm) = vase_mode {
+        map.insert(
+            "spiral_mode".to_string(),
+            serde_json::Value::String("1".to_string()),
+        );
+        map.insert(
+            "spiral_mode_smooth".to_string(),
+            serde_json::Value::String(if vm.smooth_spiral { "1" } else { "0" }.to_string()),
+        );
+        map.insert(
+            "wall_loops".to_string(),
+            serde_json::Value::String("1".to_string()),
+        );
+        map.insert(
+            "top_shell_layers".to_string(),
+            serde_json::Value::String("0".to_string()),
+        );
+        map.insert(
+            "bottom_shell_layers".to_string(),
+            serde_json::Value::String(vm.bottom_solid_layers.to_string()),
+        );
+        map.insert(
+            "sparse_infill_density".to_string(),
+            serde_json::Value::String("0%".to_string()),
+        );
+        map.insert(
+            "outer_wall_line_width".to_string(),
+            serde_json::Value::String(format!("{:.3}", vm.outer_wall_line_width.as_mm_f64())),
+        );
+        map.insert(
+            "layer_height".to_string(),
+            serde_json::Value::String(format!("{:.3}", vm.layer_height.as_mm_f64())),
         );
     }
-    if let Some(secs) = cooling.slow_down_layer_time_s {
-        push_arr("slow_down_layer_time", secs.to_string());
-    }
-    if let Some(spd) = cooling.slow_down_min_speed_mms {
-        push_arr("slow_down_min_speed", spd.to_string());
-    }
-    if let Some(pct) = cooling.fan_min_speed_pct {
-        push_arr("fan_min_speed", pct.min(100).to_string());
-    }
-    if let Some(pct) = cooling.fan_max_speed_pct {
-        push_arr("fan_max_speed", pct.min(100).to_string());
-    }
-    if let Some(pct) = cooling.overhang_fan_speed_pct {
-        push_arr("overhang_fan_speed", pct.min(100).to_string());
-    }
-    if let Some(pct) = cooling.overhang_fan_threshold_pct {
-        push_arr("overhang_fan_threshold", format!("{}%", pct.min(100)));
-    }
-    if let Some(pct) = cooling.additional_cooling_fan_speed_pct {
-        push_arr("additional_cooling_fan_speed", pct.min(100).to_string());
-    }
-    if let Some(layers) = cooling.close_fan_the_first_x_layers {
-        push_arr("close_fan_the_first_x_layers", layers.to_string());
-    }
-    if let Some(layer) = cooling.full_fan_speed_layer {
-        push_arr("full_fan_speed_layer", layer.to_string());
-    }
     serde_json::to_string_pretty(&serde_json::Value::Object(map))
-        .expect("JSON serialization of CoolingProfile map cannot fail")
+        .expect("JSON serialization of project_settings map cannot fail")
+}
+
+/// Builds a PrusaSlicer / SuperSlicer `Metadata/Slic3r_PE.config` INI payload
+/// enabling Spiral Vase Mode with matching wall width and bottom solid layers.
+fn build_slic3r_vase_config_ini(vm: &fabio_core::VaseModeConfig) -> String {
+    format!(
+        "; generated by fabio\n\
+         ; spiral_vase = 1\n\
+         ; perimeters = 1\n\
+         ; top_solid_layers = 0\n\
+         ; bottom_solid_layers = {}\n\
+         ; fill_density = 0%\n\
+         ; external_perimeter_extrusion_width = {:.3}\n\
+         ; layer_height = {:.3}\n",
+        vm.bottom_solid_layers,
+        vm.outer_wall_line_width.as_mm_f64(),
+        vm.layer_height.as_mm_f64(),
+    )
 }
 
 /// Converts, validates, and writes a [`Plate`] to a `.3mf` archive at `path`.
@@ -922,14 +987,16 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
             )
         })?;
         for (k, v) in obj {
-            let arr = v.as_array().ok_or_else(|| {
-                ExportError::ArchiveAuditFailed(format!(
-                    "project_settings.config key '{k}' must be a string array"
-                ))
-            })?;
-            if arr.is_empty() || !arr.iter().all(|e| e.is_string()) {
+            let valid = match v {
+                serde_json::Value::String(s) => !s.is_empty(),
+                serde_json::Value::Array(arr) => {
+                    !arr.is_empty() && arr.iter().all(|e| e.is_string())
+                }
+                _ => false,
+            };
+            if !valid {
                 return Err(ExportError::ArchiveAuditFailed(format!(
-                    "project_settings.config key '{k}' must be a non-empty array of strings"
+                    "project_settings.config key '{k}' must be a non-empty string or non-empty array of strings"
                 )));
             }
             project_settings_keys += 1;
@@ -1145,6 +1212,129 @@ pub fn run_slicer_check(three_mf_path: &Path, profile: Option<&Path>) -> Option<
         }
     }
     None
+}
+
+/// Result of slicing a `.3mf` in headless `prusa-slicer --spiral-vase` and
+/// inspecting the generated G-code for continuous ascending-Z spiral extrusions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VaseSlicerCheckResult {
+    pub slicer: String,
+    pub ok: bool,
+    /// Number of `G1` extrusion moves that simultaneously advance `X/Y`, `Z` (`dZ > 0`), and `E` (`dE > 0`).
+    pub spiral_z_moves: usize,
+    pub max_z_mm: f64,
+    pub warnings: Vec<String>,
+    pub stderr_tail: String,
+}
+
+/// Slices `three_mf_path` with `prusa-slicer --spiral-vase` using `cfg` and verifies
+/// that the resulting G-code actually contains continuous helical `G1 X.. Y.. Z.. E..`
+/// spiral-vase moves. Returns `None` if `prusa-slicer` is not installed.
+pub fn run_vase_slicer_check(
+    three_mf_path: &Path,
+    cfg: &fabio_core::VaseModeConfig,
+) -> Option<VaseSlicerCheckResult> {
+    let tmp_gcode = std::env::temp_dir().join(format!(
+        "fabio_vase_check_{}_{}.gcode",
+        std::process::id(),
+        three_mf_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vase")
+    ));
+    let mut cmd = Command::new("prusa-slicer");
+    cmd.arg("--export-gcode")
+        .arg("--dont-arrange")
+        .arg("--spiral-vase")
+        .arg("--perimeters")
+        .arg("1")
+        .arg("--top-solid-layers")
+        .arg("0")
+        .arg("--bottom-solid-layers")
+        .arg(cfg.bottom_solid_layers.to_string())
+        .arg("--fill-density")
+        .arg("0%")
+        .arg("--layer-height")
+        .arg(format!("{:.3}", cfg.layer_height.as_mm_f64()))
+        .arg("--external-perimeter-extrusion-width")
+        .arg(format!("{:.3}", cfg.outer_wall_line_width.as_mm_f64()))
+        .arg("-o")
+        .arg(&tmp_gcode)
+        .arg(three_mf_path);
+
+    match cmd.output() {
+        Ok(out) => {
+            let stdout_s = String::from_utf8_lossy(&out.stdout);
+            let stderr_s = String::from_utf8_lossy(&out.stderr);
+            let (_, _, warnings) = parse_slicer_output(&stdout_s, &stderr_s);
+            let mut spiral_z_moves = 0usize;
+            let mut max_z_mm = 0.0f64;
+            if let Ok(gcode) = std::fs::read_to_string(&tmp_gcode) {
+                let mut cur_z = 0.0f64;
+                for line in gcode.lines() {
+                    let trimmed = line.split(';').next().unwrap_or("").trim();
+                    if !trimmed.starts_with("G1 ") {
+                        continue;
+                    }
+                    let mut has_xy = false;
+                    let mut has_e = false;
+                    let mut new_z: Option<f64> = None;
+                    for tok in trimmed.split_whitespace().skip(1) {
+                        if tok.starts_with('X') || tok.starts_with('Y') {
+                            has_xy = true;
+                        } else if let Some(zs) = tok.strip_prefix('Z') {
+                            if let Ok(zv) = zs.parse::<f64>() {
+                                new_z = Some(zv);
+                            }
+                        } else if let Some(es) = tok.strip_prefix('E')
+                            && es.parse::<f64>().is_ok_and(|ev| ev > 0.0)
+                        {
+                            has_e = true;
+                        }
+                    }
+                    if let Some(zv) = new_z {
+                        if has_xy && has_e && zv > cur_z + 1e-5 {
+                            spiral_z_moves += 1;
+                        }
+                        if zv > max_z_mm {
+                            max_z_mm = zv;
+                        }
+                        cur_z = zv;
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_gcode);
+            let stderr_tail = stderr_s
+                .lines()
+                .rev()
+                .take(15)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(VaseSlicerCheckResult {
+                slicer: "prusa-slicer".to_string(),
+                ok: out.status.success() && spiral_z_moves > 20,
+                spiral_z_moves,
+                max_z_mm,
+                warnings,
+                stderr_tail,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_gcode);
+            Some(VaseSlicerCheckResult {
+                slicer: "prusa-slicer".to_string(),
+                ok: false,
+                spiral_z_moves: 0,
+                max_z_mm: 0.0,
+                warnings: vec![e.to_string()],
+                stderr_tail: e.to_string(),
+            })
+        }
+    }
 }
 
 /// Cross-slicer validation report comparing a bare part, our native support mesh

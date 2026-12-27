@@ -526,6 +526,83 @@ impl CoolingProfile {
     }
 }
 
+/// Configuration for Spiral Vase Mode ("Spiralize Outer Contour").
+///
+/// When attached to a [`Plate`] via [`Plate::with_vase_mode`], Fabio:
+/// 1. Validates single-part, modifier-free vase-mode plate constraints automatically.
+/// 2. Exports spiral-vase keys to both `Metadata/project_settings.config` (OrcaSlicer /
+///    Bambu Studio) and `Metadata/Slic3r_PE.config` (PrusaSlicer / SuperSlicer).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VaseModeConfig {
+    /// Number of solid bottom layers before the continuous spiral perimeter begins (`>= 1`).
+    pub bottom_solid_layers: u8,
+    /// Extrusion width of the single outer spiral wall (typically `1.25–1.8×` nozzle diameter
+    /// for watertightness and overhang tolerance, e.g. `0.65 mm` on a `0.4 mm` nozzle).
+    pub outer_wall_line_width: Length,
+    /// Layer height for the spiral helix (e.g. `0.20 mm`).
+    pub layer_height: Length,
+    /// Enable smooth spiral Z-transition in OrcaSlicer / Bambu Studio (`spiral_mode_smooth`).
+    pub smooth_spiral: bool,
+}
+
+impl VaseModeConfig {
+    /// Standard `0.4 mm`-nozzle vase-mode profile (`0.65 mm` single wall, `0.20 mm` layers, 5 bottom layers).
+    pub fn standard_04mm() -> Self {
+        Self {
+            bottom_solid_layers: 5,
+            outer_wall_line_width: Length::from_mm_f64(0.65),
+            layer_height: Length::from_mm_f64(0.20),
+            smooth_spiral: true,
+        }
+    }
+
+    /// Fine-detail `0.4 mm`-nozzle vase-mode profile (`0.50 mm` wall, `0.12 mm` layers, 6 bottom layers).
+    pub fn fine_04mm() -> Self {
+        Self {
+            bottom_solid_layers: 6,
+            outer_wall_line_width: Length::from_mm_f64(0.50),
+            layer_height: Length::from_mm_f64(0.12),
+            smooth_spiral: true,
+        }
+    }
+
+    /// Heavy-duty `0.6 mm`-nozzle vase-mode profile (`0.90 mm` wall, `0.28 mm` layers, 4 bottom layers).
+    pub fn heavy_06mm() -> Self {
+        Self {
+            bottom_solid_layers: 4,
+            outer_wall_line_width: Length::from_mm_f64(0.90),
+            layer_height: Length::from_mm_f64(0.28),
+            smooth_spiral: true,
+        }
+    }
+
+    /// Maximum horizontal step-over per layer (`0.65 * outer_wall_line_width`) that still bonds
+    /// reliably in a single unsupported spiral perimeter.
+    pub fn max_layer_stepover_mm(&self) -> f64 {
+        0.65 * self.outer_wall_line_width.as_mm_f64()
+    }
+
+    /// Maximum recommended single-wall overhang angle from vertical (degrees), capped at `55°`.
+    pub fn max_overhang_deg(&self) -> f64 {
+        let lh = self.layer_height.as_mm_f64().max(0.05);
+        self.max_layer_stepover_mm()
+            .atan2(lh)
+            .to_degrees()
+            .clamp(25.0, 55.0)
+    }
+
+    /// Height of the solid bottom base (`bottom_solid_layers * layer_height`).
+    pub fn bottom_solid_height_mm(&self) -> f64 {
+        (self.bottom_solid_layers as f64) * self.layer_height.as_mm_f64()
+    }
+}
+
+impl Default for VaseModeConfig {
+    fn default() -> Self {
+        Self::standard_04mm()
+    }
+}
+
 /// Placed slicer modifier volume inside a [`Plate`].
 #[derive(Clone)]
 pub struct PlacedModifier {
@@ -672,6 +749,9 @@ pub struct Plate {
     /// Optional project-level filament cooling / fan / min-layer-time overrides
     /// exported to `Metadata/project_settings.config` in 3MF.
     pub cooling: Option<CoolingProfile>,
+    /// Optional Spiral Vase Mode configuration exported to slicer 3MF metadata
+    /// and validated automatically during `verify_build`.
+    pub vase_mode: Option<VaseModeConfig>,
 }
 
 impl Plate {
@@ -759,6 +839,12 @@ impl Plate {
         } else {
             Some(cooling)
         };
+        self
+    }
+
+    /// Configures this plate for Spiral Vase Mode ("Spiralize Outer Contour").
+    pub fn with_vase_mode(mut self, vase_mode: VaseModeConfig) -> Self {
+        self.vase_mode = Some(vase_mode);
         self
     }
 

@@ -2,6 +2,7 @@
 //! `fabio-verify`.
 
 use crate::geometry::{NodeId, Shape, with_active_ctx_mut};
+use crate::scene::VaseModeConfig;
 use crate::units::{Angle, Area, Length, Volume};
 use serde::{Deserialize, Serialize};
 use std::panic::Location;
@@ -35,6 +36,7 @@ pub enum CheckKind {
     TipStability {
         min_margin: Length,
     },
+    VaseModeCompatible(VaseModeConfig),
 }
 
 impl CheckKind {
@@ -56,6 +58,7 @@ impl CheckKind {
             CheckKind::FitsBed => "fits_bed",
             CheckKind::WithinFootprint { .. } => "within_footprint",
             CheckKind::TipStability { .. } => "tip_stability",
+            CheckKind::VaseModeCompatible(_) => "vase_mode_compatible",
         }
     }
 }
@@ -169,6 +172,15 @@ pub fn within_footprint(polygon_mm: Vec<[f64; 2]>, min_margin: Length) -> CheckK
 /// tipping edge, catching tall/top-heavy prints before they detach mid-print.
 pub const fn tip_stability(min_margin: Length) -> CheckKind {
     CheckKind::TipStability { min_margin }
+}
+
+/// Verifies the part is geometrically compatible with Spiral Vase Mode
+/// ("Spiralize Outer Contour"): every horizontal slice above the solid base has
+/// exactly 1 simply-connected closed loop (no split islands, handles, or holes),
+/// no flat internal/external ledges, and single-wall overhang slopes within the
+/// configured [`VaseModeConfig`] step-over limit.
+pub const fn vase_mode_compatible(config: VaseModeConfig) -> CheckKind {
+    CheckKind::VaseModeCompatible(config)
 }
 
 /// Ergonomic macro matching the design doc:

@@ -687,6 +687,7 @@ fn assembly_as_plate_output(out: &BuildOutput) -> BuildOutput {
         items: out.assembly.solids.clone(),
         modifiers: Vec::new(),
         cooling: None,
+        vase_mode: None,
     };
     BuildOutput::from_plate(plate)
 }
