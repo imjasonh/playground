@@ -5,6 +5,7 @@
 pub mod check_spec;
 pub mod dfam;
 pub mod geometry;
+pub mod mechanisms;
 pub mod printer;
 pub mod provenance;
 pub mod rand;
@@ -32,6 +33,11 @@ pub use geometry::{
     section_difference, section_intersection, section_offset, section_union, section_with_holes,
     spacer, sphere, square_grid_points, stadium_section, translate_section, with_active_ctx,
     with_active_ctx_mut, with_context,
+};
+pub use mechanisms::{
+    GearSpec, PipHingeSpec, PlanetaryGearset, SnapFitSpec, ThreadSpec, external_thread,
+    herringbone_gear, herringbone_ring_gear, internal_thread_void, involute_gear_section,
+    pip_knuckle_hinge, planetary_gearset, snap_fit_hook, spur_gear,
 };
 pub use printer::{Printer, fdm, with_printer};
 pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, format_span_excerpt};
