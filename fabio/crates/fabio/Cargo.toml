@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 fabio-core.workspace = true
 fabio-import.workspace = true
+fabio-physics.workspace = true
 fabio-polyhedra.workspace = true
 fabio-solve.workspace = true
 fabio-verify.workspace = true

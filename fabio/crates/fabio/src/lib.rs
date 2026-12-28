@@ -9,6 +9,7 @@ pub use fabio_core::rand;
 pub use fabio_core::vase;
 pub use fabio_export as export;
 pub use fabio_import as import;
+pub use fabio_physics as physics;
 pub use fabio_polyhedra as polyhedra;
 pub use fabio_render as render;
 pub use fabio_solve as solve;

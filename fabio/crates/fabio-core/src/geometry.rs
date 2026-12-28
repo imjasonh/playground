@@ -246,14 +246,38 @@ pub fn with_context<R>(f: impl FnOnce() -> R) -> (R, Context) {
     (val, ctx)
 }
 
-/// Borrows the active thread-local context immutably.
+/// Borrows the active thread-local context immutably without holding a `RefCell`
+/// borrow across `f` (safe even if `f` triggers Rayon work-stealing into a nested
+/// `with_context` on the same worker thread).
 pub fn with_active_ctx<R>(f: impl FnOnce(&Context) -> R) -> R {
-    ACTIVE_CTX.with(|c| f(&c.borrow()))
+    struct Restore(Option<Context>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.0.take() {
+                ACTIVE_CTX.with(|c| c.replace(ctx));
+            }
+        }
+    }
+    let ctx = ACTIVE_CTX.with(|c| c.replace(Context::new()));
+    let guard = Restore(Some(ctx));
+    f(guard.0.as_ref().expect("context present"))
 }
 
-/// Borrows the active thread-local context mutably.
+/// Borrows the active thread-local context mutably without holding a `RefCell`
+/// borrow across `f` (safe even if `f` triggers Rayon work-stealing into a nested
+/// `with_context` on the same worker thread).
 pub fn with_active_ctx_mut<R>(f: impl FnOnce(&mut Context) -> R) -> R {
-    ACTIVE_CTX.with(|c| f(&mut c.borrow_mut()))
+    struct Restore(Option<Context>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.0.take() {
+                ACTIVE_CTX.with(|c| c.replace(ctx));
+            }
+        }
+    }
+    let ctx = ACTIVE_CTX.with(|c| c.replace(Context::new()));
+    let mut guard = Restore(Some(ctx));
+    f(guard.0.as_mut().expect("context present"))
 }
 
 /// Attaches a scoped check suppression (`allow_check`) to all geometry created
