@@ -56,6 +56,15 @@ pub struct BlastConfig {
     /// Optional explicit CCW convex 2D footprint polygon (mm); settled shards landing
     /// outside this polygon are discarded (useful for tabletop terrain bases).
     pub footprint_polygon_mm: Option<Vec<[f64; 2]>>,
+    /// Axis-aligned `[min, max]` boxes (mm) exempted from fracturing so functional
+    /// structural interfaces (e.g. 40k `FLOOR_Z = 82 mm` deck ledgers & locking
+    /// pockets) remain 100% intact.
+    #[serde(default)]
+    pub protected_boxes: Vec<([f64; 3], [f64; 3])>,
+    /// Axis-aligned `[min, max]` boxes (mm) kept clear of settled rubble (e.g. flat-pack
+    /// deck print zones or miniature-base clearance envelopes).
+    #[serde(default)]
+    pub keepout_boxes: Vec<([f64; 3], [f64; 3])>,
     /// When `true`, adds a `<= 45°` scree/rubble mound beneath settled shards that sit
     /// above `Z = 0` so there are zero floating shells or steep unsupported overhangs.
     pub support_scree_mounds: bool,
@@ -79,6 +88,8 @@ impl Default for BlastConfig {
             embed_mm: 0.45,
             footprint_margin_mm: 18.0,
             footprint_polygon_mm: None,
+            protected_boxes: Vec::new(),
+            keepout_boxes: Vec::new(),
             support_scree_mounds: true,
             seed: 40_000,
         }
@@ -445,12 +456,22 @@ pub fn blast_and_settle(intact: Solid, cfg: &BlastConfig) -> BlastResult {
         }
     }
 
-    let fracture_mask = if active_cells.is_empty() {
+    let mut fracture_mask = if active_cells.is_empty() {
         Manifold::empty()
     } else {
         let cell_list: Vec<Manifold> = active_cells.iter().map(|(_, m)| m.clone()).collect();
         Manifold::batch_boolean(&cell_list, manifold_rust::types::OpType::Add)
     };
+    for &(bmin, bmax) in &cfg.protected_boxes {
+        let sx = (bmax[0] - bmin[0]).max(0.0);
+        let sy = (bmax[1] - bmin[1]).max(0.0);
+        let sz = (bmax[2] - bmin[2]).max(0.0);
+        if sx > 1e-3 && sy > 1e-3 && sz > 1e-3 {
+            let pbox = Manifold::cube(Vec3::new(sx, sy, sz), false)
+                .translate(Vec3::new(bmin[0], bmin[1], bmin[2]));
+            fracture_mask = fracture_mask.difference(&pbox);
+        }
+    }
 
     let raw_standing_m = intact_m.difference(&fracture_mask);
     let blast_zone_m = intact_m.intersection(&fracture_mask);
@@ -726,6 +747,34 @@ pub fn blast_and_settle(intact: Solid, cfg: &BlastConfig) -> BlastResult {
         );
         let placed = shard_inputs[idx].local_manifold.transform(&mat);
         let b = Aabb3::from_manifold(&placed);
+
+        // Strict footprint check on all 4 XY corners so settled rubble never breaches
+        // official tabletop footprints (e.g. 40k 11th Ed 0.5" edge margin).
+        if let Some(poly) = &cfg.footprint_polygon_mm {
+            let corners = [
+                [b.min[0], b.min[1]],
+                [b.max[0], b.min[1]],
+                [b.max[0], b.max[1]],
+                [b.min[0], b.max[1]],
+            ];
+            if !corners.iter().all(|&c| point_in_convex_polygon_2d(c, poly)) {
+                shards_culled_footprint += 1;
+                continue;
+            }
+        }
+        // Cull shards overlapping any protected keepout box (e.g. flat-pack deck print zone).
+        let hits_keepout = cfg.keepout_boxes.iter().any(|&(kmin, kmax)| {
+            b.max[0] > kmin[0]
+                && b.min[0] < kmax[0]
+                && b.max[1] > kmin[1]
+                && b.min[1] < kmax[1]
+                && b.max[2] > kmin[2]
+                && b.min[2] < kmax[2]
+        });
+        if hits_keepout {
+            shards_culled_footprint += 1;
+            continue;
+        }
         settled_raw.push((b.min[2], placed));
     }
 

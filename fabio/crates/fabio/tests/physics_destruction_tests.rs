@@ -40,6 +40,7 @@ fn physics_blast_is_deterministic_watertight_and_sliceable() {
                 footprint_polygon_mm: None,
                 support_scree_mounds: true,
                 seed: 1337,
+                ..BlastConfig::default()
             };
             let res = blast_and_settle(intact, &cfg);
             stats = Some(res.stats.clone());
