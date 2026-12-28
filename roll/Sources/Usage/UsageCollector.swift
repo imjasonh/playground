@@ -147,8 +147,27 @@ struct UsageCollector: Sendable {
             )
         }
 
-        // TODO(verify-schema): If the live `agy usage --json` schema differs from `UsagePayload`,
-        // map it here into `UsagePayload(collectedAt:source:buckets:)` so downstream modules stay unchanged.
+        // Real `agy usage --json` format:
+        // { "status": "SUCCESS", "duration_seconds": 0, "command": { "name": "usage", "data": { "groups": [{ "name": "Gemini", "buckets": [{ "id": "wk", "remaining_fraction": 0.7 }] }] } } }
+        if let env = try? decoder.decode(AgyUsageEnvelope.self, from: data) {
+            let buckets = env.command.data.groups.flatMap { group in
+                let modelGroup = Self.normalizeModelGroup(group.name)
+                return group.buckets.map { b in
+                    QuotaBucket(
+                        modelGroup: modelGroup,
+                        window: Self.normalizeWindow(b.id),
+                        remainingRatio: b.remainingFraction,
+                        resetAt: b.resetAt
+                    )
+                }
+            }
+            guard !buckets.isEmpty else {
+                throw CollectorError.invalidJSON(details: "Decoded agy usage JSON contained zero quota buckets.")
+            }
+            return UsagePayload(collectedAt: Date(), source: "agy-cli", buckets: buckets)
+        }
+
+        // Fallback for legacy flat fixture format.
         do {
             let payload = try decoder.decode(UsagePayload.self, from: data)
             guard !payload.buckets.isEmpty else {
@@ -160,6 +179,23 @@ struct UsageCollector: Sendable {
         } catch {
             let snippet = String(data: data.prefix(240), encoding: .utf8) ?? "<binary>"
             throw CollectorError.invalidJSON(details: "\(error.localizedDescription) (preview: \(snippet))")
+        }
+    }
+
+    private static func normalizeModelGroup(_ name: String) -> String {
+        let lower = name.lowercased()
+        if lower.contains("gemini") { return ModelGroup.gemini.rawValue }
+        if lower.contains("claude") || lower.contains("gpt") { return ModelGroup.claudeGPT.rawValue }
+        return lower
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+    }
+
+    private static func normalizeWindow(_ id: String) -> String {
+        switch id.lowercased() {
+        case "wk", "weekly", "week", "7d": return QuotaWindow.weekly.rawValue
+        case "5h", "5_hour", "5hr": return QuotaWindow.fiveHour.rawValue
+        default: return id.lowercased()
         }
     }
 
@@ -203,4 +239,42 @@ struct UsageCollector: Sendable {
 
 private final class DataBox: @unchecked Sendable {
     var data = Data()
+}
+
+private struct AgyUsageEnvelope: Decodable {
+    let status: String?
+    let durationSeconds: Double?
+    let command: AgyUsageCommand
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case durationSeconds = "duration_seconds"
+        case command
+    }
+}
+
+private struct AgyUsageCommand: Decodable {
+    let name: String?
+    let data: AgyUsageData
+}
+
+private struct AgyUsageData: Decodable {
+    let groups: [AgyUsageGroup]
+}
+
+private struct AgyUsageGroup: Decodable {
+    let name: String
+    let buckets: [AgyUsageBucket]
+}
+
+private struct AgyUsageBucket: Decodable {
+    let id: String
+    let remainingFraction: Double
+    let resetAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case remainingFraction = "remaining_fraction"
+        case resetAt = "reset_at"
+    }
 }
