@@ -32,7 +32,8 @@
 //! Run with:
 //! `cargo run --release --locked --package fabio --example warhammer_terrain`
 
-use fabio::export::{ValidationLevel, export_3mf};
+use fabio::export::{ValidationLevel, export_3mf, run_slicer_check, validate_3mf_archive};
+use fabio::physics::{BlastConfig, blast_and_settle};
 use fabio::prelude::*;
 use fabio::rand;
 use fabio::render::{
@@ -2185,10 +2186,577 @@ fn build_warhammer_terrain() -> BuildOutput {
     })
 }
 
+/// Offsets a CCW convex 2D polygon inward by `margin` mm (half-plane intersection of
+/// adjacent inset edges) and transforms it into ruin-local coordinates via inverse `asm_xform`.
+fn local_safe_footprint(
+    world_poly: &[[f64; 2]],
+    margin: f64,
+    asm_origin: [f64; 2],
+    asm_rot_deg: f64,
+) -> Vec<[f64; 2]> {
+    let n = world_poly.len();
+    let mut lines: Vec<([f64; 2], f64)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = world_poly[i];
+        let b = world_poly[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+        // Inward unit normal for CCW polygon is (-dy/len, dx/len)
+        let nx = -dy / len;
+        let ny = dx / len;
+        let d = nx * a[0] + ny * a[1] + margin;
+        lines.push(([nx, ny], d));
+    }
+    let mut inset = Vec::with_capacity(n);
+    for i in 0..n {
+        let (n1, d1) = lines[(i + n - 1) % n];
+        let (n2, d2) = lines[i];
+        let det = n1[0] * n2[1] - n1[1] * n2[0];
+        if det.abs() > 1e-9 {
+            let wx = (d1 * n2[1] - n1[1] * d2) / det;
+            let wy = (n1[0] * d2 - d1 * n2[0]) / det;
+            // Inverse transform into ruin-local frame
+            let rx = wx - asm_origin[0];
+            let ry = wy - asm_origin[1];
+            let c = (-asm_rot_deg).to_radians().cos();
+            let s = (-asm_rot_deg).to_radians().sin();
+            inset.push([rx * c - ry * s, rx * s + ry * c]);
+        }
+    }
+    inset
+}
+
+/// Builds any of the **5 official 11th Edition Warhammer 40,000 terrain archetypes**
+/// with all randomized Gothic stylistic components (`Order::Cathedral`/`Bastion`,
+/// `solid_ground` blind tracery vs open lancets, conduits, blast doors, access ladders,
+/// buttresses, watchtowers, detailed Plunging Fire decks) — starting from an **intact**
+/// structure and ruining it via deterministic `fabio::physics::blast_and_settle`!
+fn build_warhammer_terrain_physics() -> BuildOutput {
+    random_part("warhammer_terrain_11e_physics", || {
+        let arch_idx = rand::int("archetype", 0..=4);
+        let order_idx = rand::int("order", 0..=1);
+        let solid_ground = rand::bool("solid_ground");
+        let blast_seed_idx = rand::int("blast_seed", 0..=1);
+
+        let arch = match arch_idx {
+            0 => Archetype::LargeL,
+            1 => Archetype::AngledCenter,
+            2 => Archetype::MediumCorner,
+            3 => Archetype::LongWallStrip,
+            _ => Archetype::ShortLightBarricade,
+        };
+        let order = if order_idx == 0 {
+            Order::Cathedral
+        } else {
+            Order::Bastion
+        };
+        let seed_base =
+            40_100 + (arch_idx as u64) * 100 + (order_idx as u64) * 20 + (blast_seed_idx as u64);
+
+        if arch == Archetype::ShortLightBarricade {
+            let footprint_poly = vec![[0.0, 0.0], [152.4, 0.0], [152.4, 50.8], [0.0, 50.8]];
+            let asm_origin = [19.0, 22.0];
+            let intact = build_short_light_barricade(114.0, order, false, 701);
+            let safe_fp =
+                local_safe_footprint(&footprint_poly, EDGE_MARGIN_MM + 2.5, asm_origin, 0.0);
+            let res = blast_and_settle(
+                intact,
+                &BlastConfig {
+                    epicenter: [62.0, 4.0, 38.0],
+                    vaporize_radius_mm: 13.0,
+                    fracture_radius_mm: 36.0,
+                    anchor_z_mm: 10.0,
+                    cell_count: 34,
+                    course_bias_z: 1.5,
+                    blast_speed_mms: 340.0,
+                    upward_lift: 0.16,
+                    sim_seconds: 2.5,
+                    min_shard_volume_mm3: 25.0,
+                    embed_mm: 0.45,
+                    footprint_polygon_mm: Some(safe_fp),
+                    support_scree_mounds: true,
+                    seed: seed_base,
+                    ..BlastConfig::default()
+                },
+            );
+            let barricade = res.ruined_solid.named("physics_short_barricade");
+            let asm_xform =
+                RigidTransform::translation(asm_origin[0].mm(), asm_origin[1].mm(), 0.mm());
+            let asm = Assembly::new().add_solid(barricade, asm_xform);
+            let plate = Plate::new()
+                .place(barricade, Placement::Exact(RigidTransform::IDENTITY))
+                .with_cooling(CoolingProfile::pla());
+            check!(
+                barricade,
+                [
+                    watertight(),
+                    no_floating_shells(),
+                    within_footprint(footprint_poly, EDGE_MARGIN_MM.mm()),
+                    fits_bed(),
+                ]
+            );
+            return BuildOutput::new(asm, plate);
+        }
+
+        if arch == Archetype::LongWallStrip {
+            let len_x = 198.0;
+            let footprint_poly = vec![[0.0, 0.0], [254.0, 0.0], [254.0, 63.5], [0.0, 63.5]];
+            let asm_origin = [28.0, 28.0];
+            // Start with an intact full-height Gothic nave / twin-tower gatehouse!
+            let profile = if order == Order::Cathedral {
+                RoofProfile::CathedralNaveGable {
+                    h_peak: 146.0,
+                    h_end: 96.0,
+                }
+            } else {
+                RoofProfile::TwinTowerGatehouse {
+                    h_tower: 134.0,
+                    h_breach: 92.0,
+                }
+            };
+            let intact = build_gothic_wing(&WingSpec {
+                len_x,
+                profile,
+                order,
+                ruin_severity: 0.0,
+                solid_ground,
+                has_deck: false,
+                deck_len: 0.0,
+                tab_xs: &[],
+                with_conduit: true,
+                with_ladder: false,
+                with_end_buttresses: true,
+                seed: 451,
+                tag: "linear_arcade",
+            })
+            .align(Align::Bottom, Bed::z0());
+
+            let safe_fp =
+                local_safe_footprint(&footprint_poly, EDGE_MARGIN_MM + 2.5, asm_origin, 0.0);
+            // Artillery shell impacts the right-center nave, blowing a jagged breach + settled rubble!
+            let res = blast_and_settle(
+                intact,
+                &BlastConfig {
+                    epicenter: [118.0, 6.0, 74.0],
+                    vaporize_radius_mm: 22.0,
+                    fracture_radius_mm: 64.0,
+                    anchor_z_mm: 16.0,
+                    cell_count: 50,
+                    course_bias_z: 1.65,
+                    blast_speed_mms: 400.0,
+                    upward_lift: 0.18,
+                    sim_seconds: 2.5,
+                    min_shard_volume_mm3: 35.0,
+                    embed_mm: 0.45,
+                    footprint_polygon_mm: Some(safe_fp),
+                    support_scree_mounds: true,
+                    seed: seed_base,
+                    ..BlastConfig::default()
+                },
+            );
+            let wall = res.ruined_solid.named("physics_long_wall_strip");
+            let asm = Assembly::new().add_solid(
+                wall,
+                RigidTransform::translation(asm_origin[0].mm(), asm_origin[1].mm(), 0.mm()),
+            );
+            let plate = Plate::new()
+                .place(wall, Placement::Exact(RigidTransform::IDENTITY))
+                .with_cooling(CoolingProfile::pla());
+            check!(
+                wall,
+                [
+                    watertight(),
+                    no_floating_shells(),
+                    within_footprint(footprint_poly, EDGE_MARGIN_MM.mm()),
+                    fits_bed(),
+                ]
+            );
+            return BuildOutput::new(asm, plate);
+        }
+
+        // L-shaped and 120°-angled corner ruins (LargeL, AngledCenter, MediumCorner).
+        let (
+            len_a,
+            len_b,
+            angle_deg,
+            h_corner,
+            deck_dims,
+            footprint_poly,
+            asm_origin,
+            asm_rot,
+            blasts,
+            keepout_boxes,
+        ) = match arch {
+            Archetype::LargeL => {
+                let fp = vec![[0.0, 0.0], [292.1, 0.0], [292.1, 177.8], [0.0, 177.8]];
+                let orig = [26.0, 26.0];
+                let safe_fp = local_safe_footprint(&fp, EDGE_MARGIN_MM + 3.0, orig, 0.0);
+                // Protect the entire Z=82mm Plunging Fire deck ledger + locking pockets + ladder mount!
+                let protected = vec![
+                    (
+                        [-14.0, -14.0, 0.0],
+                        [108.0, WALL_T + LEDGE_W + 6.0, FLOOR_Z + 10.0],
+                    ),
+                    (
+                        [-14.0, -14.0, 0.0],
+                        [WALL_T + LEDGE_W + 6.0, 90.0, FLOOR_Z + 10.0],
+                    ),
+                ];
+                let ko = vec![([22.0, 22.0, 0.0], [136.0, 118.0, 30.0])];
+                (
+                    154.0,
+                    110.0,
+                    90.0,
+                    146.0,
+                    Some((102.0, 84.0, &[26.0, 72.0][..], &[26.0, 58.0][..])),
+                    fp,
+                    orig,
+                    0.0,
+                    vec![BlastConfig {
+                        epicenter: [136.0, 8.0, 108.0],
+                        vaporize_radius_mm: 24.0,
+                        fracture_radius_mm: 72.0,
+                        anchor_z_mm: 16.0,
+                        cell_count: 50,
+                        course_bias_z: 1.65,
+                        blast_speed_mms: 440.0,
+                        upward_lift: 0.20,
+                        sim_seconds: 2.5,
+                        min_shard_volume_mm3: 35.0,
+                        embed_mm: 0.45,
+                        footprint_polygon_mm: Some(safe_fp),
+                        protected_boxes: protected,
+                        keepout_boxes: ko.clone(),
+                        support_scree_mounds: true,
+                        seed: seed_base,
+                        ..BlastConfig::default()
+                    }],
+                    ko,
+                )
+            }
+            Archetype::AngledCenter => {
+                let fp = vec![
+                    [0.0, 0.0],
+                    [292.1, 0.0],
+                    [292.1, 203.2],
+                    [266.7, 203.2],
+                    [0.0, 50.8],
+                ];
+                let orig = [204.0, 26.0];
+                let rot = 60.0;
+                let safe_fp = local_safe_footprint(&fp, EDGE_MARGIN_MM + 3.0, orig, rot);
+                // Protect both 120°-angled deck ledgers (wing A along +X, wing B along 120°)!
+                let protected = vec![
+                    (
+                        [-16.0, -14.0, 0.0],
+                        [92.0, WALL_T + LEDGE_W + 6.0, FLOOR_Z + 10.0],
+                    ),
+                    ([-60.0, -14.0, 0.0], [20.0, 86.0, FLOOR_Z + 10.0]),
+                ];
+                let ko = vec![([-40.0, 24.0, 0.0], [125.0, 118.0, 30.0])];
+                (
+                    114.0,
+                    122.0,
+                    120.0,
+                    146.0,
+                    Some((84.0, 76.0, &[24.0, 58.0][..], &[24.0, 52.0][..])),
+                    fp,
+                    orig,
+                    rot,
+                    vec![BlastConfig {
+                        epicenter: [-54.0, 92.0, 92.0],
+                        vaporize_radius_mm: 20.0,
+                        fracture_radius_mm: 64.0,
+                        anchor_z_mm: 16.0,
+                        cell_count: 48,
+                        course_bias_z: 1.65,
+                        blast_speed_mms: 420.0,
+                        upward_lift: 0.20,
+                        sim_seconds: 2.5,
+                        min_shard_volume_mm3: 35.0,
+                        embed_mm: 0.45,
+                        footprint_polygon_mm: Some(safe_fp),
+                        protected_boxes: protected,
+                        keepout_boxes: ko.clone(),
+                        support_scree_mounds: true,
+                        seed: seed_base,
+                        ..BlastConfig::default()
+                    }],
+                    ko,
+                )
+            }
+            _ => {
+                // MediumCorner (6" × 4" / 152.4 × 101.6 mm)
+                let fp = vec![[0.0, 0.0], [152.4, 0.0], [152.4, 101.6], [0.0, 101.6]];
+                let orig = [26.0, 25.0];
+                let safe_fp = local_safe_footprint(&fp, EDGE_MARGIN_MM + 3.0, orig, 0.0);
+                (
+                    96.0,
+                    54.0,
+                    90.0,
+                    120.0,
+                    None,
+                    fp,
+                    orig,
+                    0.0,
+                    vec![BlastConfig {
+                        epicenter: [76.0, 8.0, 74.0],
+                        vaporize_radius_mm: 18.0,
+                        fracture_radius_mm: 56.0,
+                        anchor_z_mm: 14.0,
+                        cell_count: 46,
+                        course_bias_z: 1.65,
+                        blast_speed_mms: 410.0,
+                        upward_lift: 0.20,
+                        sim_seconds: 2.5,
+                        min_shard_volume_mm3: 30.0,
+                        embed_mm: 0.45,
+                        footprint_polygon_mm: Some(safe_fp),
+                        support_scree_mounds: true,
+                        seed: seed_base,
+                        ..BlastConfig::default()
+                    }],
+                    Vec::new(),
+                )
+            }
+        };
+        let _ = keepout_boxes;
+
+        let (has_deck, deck_a, deck_b, tabs_a, tabs_b) = match deck_dims {
+            Some((da, db, ta, tb)) => (true, da, db, ta, tb),
+            None => (false, 0.0, 0.0, &[][..], &[][..]),
+        };
+
+        // Start from INTACT full-height Gothic wings with all randomized stylistic features!
+        let wing_a = build_gothic_wing(&WingSpec {
+            len_x: len_a,
+            profile: RoofProfile::WingProtected {
+                h_corner,
+                h_end: h_corner - 6.0,
+            },
+            order,
+            ruin_severity: 0.0,
+            solid_ground,
+            has_deck,
+            deck_len: deck_a,
+            tab_xs: tabs_a,
+            with_conduit: true,
+            with_ladder: has_deck,
+            with_end_buttresses: false,
+            seed: 42 + arch_idx as u32 * 13,
+            tag: "wing_a",
+        });
+
+        let wing_b = build_gothic_wing(&WingSpec {
+            len_x: len_b,
+            profile: RoofProfile::WingProtected {
+                h_corner,
+                h_end: h_corner - 6.0,
+            },
+            order,
+            ruin_severity: 0.0,
+            solid_ground,
+            has_deck,
+            deck_len: deck_b,
+            tab_xs: tabs_b,
+            with_conduit: false,
+            with_ladder: false,
+            with_end_buttresses: false,
+            seed: 137 + arch_idx as u32 * 17,
+            tag: "wing_b",
+        })
+        .mirror([0.0, 1.0, 0.0])
+        .rotate(0.deg(), 0.deg(), angle_deg.deg());
+
+        let corner_tower = build_corner_tower(h_corner, order, false);
+        let mut ruin =
+            Solid::union_all(&[wing_a, wing_b, corner_tower]).align(Align::Bottom, Bed::z0());
+
+        for cfg in &blasts {
+            ruin = blast_and_settle(ruin, cfg).ruined_solid;
+        }
+        let ruin = ruin.named("gothic_physics_ruin");
+
+        let asm_xform = RigidTransform::from_parts(
+            [asm_origin[0].mm(), asm_origin[1].mm(), 0.mm()],
+            [0.deg(), 0.deg(), asm_rot.deg()],
+        );
+        let mut asm = Assembly::new().add_solid(ruin, asm_xform);
+
+        if has_deck {
+            let deck = build_detailed_floor_deck(deck_a, deck_b, angle_deg, tabs_a, tabs_b);
+            let deck_asm_xform = RigidTransform::from_parts(
+                [
+                    asm_origin[0].mm(),
+                    asm_origin[1].mm(),
+                    (FLOOR_Z - FLOOR_T).mm(),
+                ],
+                [0.deg(), 0.deg(), asm_rot.deg()],
+            );
+            asm = asm.add_solid(deck, deck_asm_xform);
+
+            let deck_plate_pos = if arch == Archetype::AngledCenter {
+                RigidTransform::translation(32.mm(), 32.mm(), 0.mm())
+            } else {
+                RigidTransform::translation(28.mm(), 28.mm(), 0.mm())
+            };
+            let plate = Plate::new()
+                .place(ruin, Placement::Exact(RigidTransform::IDENTITY))
+                .place(deck, Placement::Exact(deck_plate_pos))
+                .with_cooling(CoolingProfile::pla());
+
+            check!(
+                ruin,
+                [
+                    watertight(),
+                    no_floating_shells(),
+                    min_plate_clearance(3.0.mm()),
+                    within_footprint(footprint_poly, EDGE_MARGIN_MM.mm()),
+                    fits_bed(),
+                ]
+            );
+            BuildOutput::new(asm, plate)
+        } else {
+            let plate = Plate::new()
+                .place(ruin, Placement::Exact(RigidTransform::IDENTITY))
+                .with_cooling(CoolingProfile::pla());
+            check!(
+                ruin,
+                [
+                    watertight(),
+                    no_floating_shells(),
+                    within_footprint(footprint_poly, EDGE_MARGIN_MM.mm()),
+                    fits_bed(),
+                ]
+            );
+            BuildOutput::new(asm, plate)
+        }
+    })
+}
+
+fn run_physics_archetype_showcase(
+    printer: &Printer,
+    out_dir: &std::path::Path,
+    docs_dir: &std::path::Path,
+) {
+    // All 5 official 11th Edition archetypes with randomized stylistic orders & solid_ground!
+    // Choice tape: [archetype (0..=4), order (0=Cathedral, 1=Bastion), solid_ground (0=open, 1=solid), blast_seed]
+    let variants: [(&str, Vec<usize>, bool); 5] = [
+        (
+            "warhammer_physics_1_large_L_cathedral",
+            vec![0, 0, 0, 0],
+            true,
+        ),
+        (
+            "warhammer_physics_2_angled_bastion",
+            vec![1, 1, 1, 0],
+            false,
+        ),
+        ("warhammer_physics_3_medium_corner", vec![2, 1, 0, 1], true),
+        (
+            "warhammer_physics_4_long_nave_strip",
+            vec![3, 0, 1, 0],
+            false,
+        ),
+        (
+            "warhammer_physics_5_short_barricade",
+            vec![4, 1, 0, 0],
+            false,
+        ),
+    ];
+
+    let rotate_z90 = |out: &BuildOutput| -> BuildOutput {
+        let mut asm = out.assembly.clone();
+        for inst in &mut asm.solids {
+            inst.manifold = std::sync::Arc::new(inst.manifold.rotate(0.0, 0.0, 90.0));
+        }
+        BuildOutput::new(asm, out.plate.clone())
+    };
+
+    for (stem, choices, rot_ext) in variants {
+        let tv = Instant::now();
+        let sample = with_printer(printer.clone(), || {
+            BuildOutput::eval(choices, build_warhammer_terrain_physics)
+        });
+        let rep = verify_build(&sample, printer);
+        assert!(
+            rep.passed,
+            "{stem} failed verify_build:\n{}",
+            rep.format_human(&sample.provenance)
+        );
+        let info = inspect_build(&sample, None);
+        if stem.contains("short_barricade") {
+            assert!(
+                info.size_mm[2] <= 50.8,
+                "{stem} height {:.1} mm exceeds 11th Ed 2\" (50.8 mm) Light terrain cap",
+                info.size_mm[2]
+            );
+        }
+
+        let threemf = out_dir.join(format!("{stem}.3mf"));
+        export_3mf(&sample.plate, &threemf, ValidationLevel::Paranoid)
+            .unwrap_or_else(|e| panic!("{stem} 3MF export failed: {e}"));
+        let audit = validate_3mf_archive(&threemf)
+            .unwrap_or_else(|e| panic!("{stem} 3MF audit failed: {e}"));
+        let slicer_tag = match run_slicer_check(&threemf, None) {
+            Some(sc) => {
+                assert!(
+                    sc.ok,
+                    "{stem} failed {}:\n{}\n{}",
+                    sc.slicer, sc.stdout_tail, sc.stderr_tail
+                );
+                format!("{}:OK", sc.slicer)
+            }
+            None => "slicer:SKIPPED".to_string(),
+        };
+
+        let view_out = if rot_ext {
+            rotate_z90(&sample)
+        } else {
+            sample.clone()
+        };
+        render_assembly_single(
+            &view_out,
+            ViewKind::Iso,
+            None,
+            1024,
+            docs_dir.join(format!("{stem}.png")),
+        )
+        .expect("physics hero iso render");
+        render_assembly_sheet(
+            &sample,
+            None,
+            1024,
+            docs_dir.join(format!("{stem}_sheet.png")),
+        )
+        .expect("physics 4-view sheet render");
+
+        println!(
+            "[PHYSICS-40K OK] {stem:<38} {:.2}s | plate={:.1}x{:.1}x{:.1}mm | tris={:<6} | {slicer_tag}",
+            tv.elapsed().as_secs_f64(),
+            info.size_mm[0],
+            info.size_mm[1],
+            info.size_mm[2],
+            audit.total_triangles
+        );
+    }
+}
+
 fn main() {
     let mut printer = fdm::default_04mm();
     printer.name = "fdm-220mm".to_string();
     printer.bed_size = [220.mm(), 220.mm(), 250.mm()];
+
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/examples");
+    let docs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples");
+    std::fs::create_dir_all(&out_dir).expect("create target/examples");
+    std::fs::create_dir_all(&docs_dir).expect("create docs/examples");
+
+    if std::env::args().any(|a| a == "--physics-only") {
+        run_physics_archetype_showcase(&printer, &out_dir, &docs_dir);
+        return;
+    }
 
     let t0 = Instant::now();
     let p_clone = printer.clone();
@@ -2241,9 +2809,6 @@ fn main() {
         }
     }
 
-    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/examples");
-    let docs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples");
-
     // Default ruin_severity = 0.50 (choice 0) + devastated 0.90 (choice 1) across all 5 archetypes!
     let variants: [(&str, Vec<usize>); 5] = [
         // [archetype, order, ruin_severity(0=0.50, 1=0.90), (solid_ground)]
@@ -2276,10 +2841,6 @@ fn main() {
             .expect("assembled sheet render should succeed");
     }
 
-    // Dedicated 960x960 ASSEMBLED hero isometric renders at default ruin_severity=0.50
-    // PLUS a ruin_severity=0.90 devastated Cathedral shell!
-    // Rotate the L-ruin exterior hero +90° around Z so BOTH exterior Gothic wings and
-    // the corner tower face the (+X, -Y, +Z) ISO camera (matching OpenSCAD's framing).
     let rotate_z90 = |out: &BuildOutput| -> BuildOutput {
         let mut asm = out.assembly.clone();
         for inst in &mut asm.solids {
@@ -2344,4 +2905,7 @@ fn main() {
         exp.bytes,
         exp.triangle_count
     );
+
+    // Also run the 5-archetype physics-blasted 11th Edition showcase!
+    run_physics_archetype_showcase(&printer, &out_dir, &docs_dir);
 }
