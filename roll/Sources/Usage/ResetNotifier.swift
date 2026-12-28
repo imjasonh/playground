@@ -9,6 +9,7 @@ import UserNotifications
 @MainActor
 final class ResetNotifier {
     private var previousState: [BucketKey: QuotaBucket] = [:]
+    private var scheduledResetDates: [BucketKey: Date] = [:]
     private let epsilon = 0.0001
     private let earlyJumpThreshold = 0.05
     private let earlyWindowMarginSeconds: TimeInterval = 60
@@ -43,7 +44,15 @@ final class ResetNotifier {
 
         for bucket in buckets {
             let key = BucketKey(modelGroup: bucket.modelGroup, window: bucket.window)
-            defer { previousState[key] = bucket }
+            defer {
+                previousState[key] = bucket
+                syncScheduledResetNotification(
+                    for: bucket,
+                    key: key,
+                    now: now,
+                    enabled: notificationsEnabled && notifyExhaustedRecovery
+                )
+            }
 
             guard let prev = previousState[key] else {
                 // First observation establishes baseline; never fire on startup.
@@ -100,6 +109,50 @@ final class ResetNotifier {
         }
 
         return events
+    }
+
+    private func syncScheduledResetNotification(
+        for bucket: QuotaBucket,
+        key: BucketKey,
+        now: Date,
+        enabled: Bool
+    ) {
+        let identifier = "scheduled-reset-\(bucket.id)"
+        guard enabled,
+              bucket.isExhausted,
+              let resetAt = bucket.resetAt,
+              resetAt.timeIntervalSince(now) > 1 else {
+            if scheduledResetDates.removeValue(forKey: key) != nil, canUseUserNotifications {
+                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+            }
+            return
+        }
+
+        if let existing = scheduledResetDates[key], abs(existing.timeIntervalSince(resetAt)) < 1 {
+            return
+        }
+
+        scheduledResetDates[key] = resetAt
+        guard canUseUserNotifications else { return }
+
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+
+        let content = UNMutableNotificationContent()
+        content.title = "Antigravity Quota Reset"
+        content.body = "\(bucket.displayTitle) should be reset now."
+        content.sound = .default
+
+        let trigger = UNTimeIntervalNotificationTrigger(
+            timeInterval: resetAt.timeIntervalSince(now),
+            repeats: false
+        )
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+        center.add(request) { error in
+            if let error {
+                print("[ResetNotifier] Failed to schedule reset notification: \(error.localizedDescription)")
+            }
+        }
     }
 
     private func postNotification(title: String, body: String, identifier: String) {
