@@ -1,11 +1,9 @@
 ---
 name: marptalk
 description: >-
-  Write a narrated Marp deck for marptalk: slides plus a spoken voiceover in
-  each slide's speaker notes, read aloud by browser text-to-speech with
-  subtitles. Use when asked for a presentation, talk, explainer, lesson, or
-  slideshow with narration or voiceover, or when editing a deck under
-  marptalk/decks.
+  Write or edit narrated Marp decks under marptalk/decks with spoken voiceover
+  speaker notes and subtitles.
+disable-model-invocation: true
 ---
 
 # Marptalk decks

@@ -1,7 +1,7 @@
 name: Onramp
 
 # Discovery marker for macOS apps: project.yml with platform: macOS
-# (see discover-macos-apps.sh). Product design: docs/onramp-design.md
+# (see discover-macos-apps.sh). Product design: docs/design.md
 
 options:
   bundleIdPrefix: io.github.imjasonh

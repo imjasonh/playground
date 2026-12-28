@@ -5,7 +5,7 @@ The Lean specification in `c3-boot-proofs/Spec/` and the `verify` crate
 implement these definitions, and each must reject anything this page doesn't
 allow. The `verify` crate doesn't implement all of them yet. The
 [README](../README.md) lists what is done. The design behind the formats is in
-[the verification plan](../../docs/esp32c3-verified-ota-plan.md).
+[the verification plan](esp32c3-verified-ota-plan.md).
 
 All integers are little-endian unless a row says otherwise. Every reserved
 field must be zero, and every parser rejects a nonzero reserved field, so
@@ -13,7 +13,7 @@ that a later format version can't be confused with this one.
 
 Constants marked **(hardware)** come from the ESP32-C3 technical reference
 manual and ESP-IDF. They need checking on a real board. The plan's
-[Work that needs real hardware](../../docs/esp32c3-verified-ota-plan.md#work-that-needs-real-hardware)
+[Work that needs real hardware](esp32c3-verified-ota-plan.md#work-that-needs-real-hardware)
 section lists how.
 
 ## Flash layout

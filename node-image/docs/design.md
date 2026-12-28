@@ -1,9 +1,9 @@
 # Design: `node-image` — dockerless Node.js OCI packaging
 
 > Status: **Monorepo-ready** — usable CLI with tests in `node-image/`.
-> See [`node-image-implementation-plan.md`](./node-image-implementation-plan.md).
+> See [`implementation-plan.md`](./implementation-plan.md).
 > For the phased monorepo gap plan, see
-> [`node-image-monorepo-roadmap.md`](./node-image-monorepo-roadmap.md).
+> [`monorepo-roadmap.md`](./monorepo-roadmap.md).
 >
 > **Positioning:** node-image is a **packaging** tool complementary to pnpm.
 > pnpm (or turbo/esbuild/etc.) owns install and compile; node-image packs the

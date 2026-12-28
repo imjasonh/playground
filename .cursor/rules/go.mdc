@@ -1,0 +1,43 @@
+---
+description: Go module conventions for logging (slog and clog), environment variables (go-envconfig), CLI usage tracking (whbiab), and formatting.
+globs:
+  - "**/*.go"
+  - "**/go.mod"
+alwaysApply: false
+---
+
+# Go conventions
+
+Follow the Google Go style guide ([`.cursor/skills/google-go-style/SKILL.md`](../skills/google-go-style/SKILL.md)) and keep each Go app an independent module with its own `go.mod` and `go.sum`. Import local library modules (such as `kube` or `wehadababyitsaboy/go`) with a relative `replace` directive.
+
+Do not restyle `litestream/`. It is an upstream `git subtree` fork; see [`litestream/AGENTS.md`](../../litestream/AGENTS.md) and [`litestream/PATCHES.md`](../../litestream/PATCHES.md).
+
+## Logging (`log/slog` and `clog`)
+
+- Use `log/slog` (`slog.Info`, `slog.Warn`, `slog.Error`, `slog.Debug`, and `Context` variants) with structured attributes.
+- Use `github.com/chainguard-dev/clog` to store and read a logger on `context.Context` (`clog.WithLogger`, `clog.FromContext`, and `Context` methods). Attach shared request, reconcile, or command identity at the start of the call chain.
+- Do not pass `*slog.Logger` or `*clog.Logger` as a function parameter or store one on a struct (`pasta/analyzers/go_logger_field`). Pass `ctx` and read the logger with `clog.FromContext(ctx)`. When a third-party library requires `*slog.Logger` (such as Litestream), pass `clog.FromContext(ctx).Handler()`.
+- Use `slog` instead of package-level `clog.Info`/`Warn`/`Error`/`Debug`. `clog.Fatal` is the only allowed package-level `clog` call.
+- Do not call printf-style `clog` methods (`Infof`, `Warnf`, `Errorf`, `Debugf`, `Fatalf`, or `Contextf`) and do not wrap `slog.Info(fmt.Sprintf(...))` (`pasta/analyzers/go_clog`). Pass attributes.
+- Parse log-level flags with `github.com/chainguard-dev/clog/slag` rather than `flag.String`.
+- In `main` of programs that run on GCP (Cloud Run, GKE, Cloud Functions, App Engine), blank-import `github.com/chainguard-dev/clog/gcp/init`. Do not call `gcp.NewHandler` directly.
+- Do not log with `fmt.Print`, `fmt.Println`, or `fmt.Printf` (`pasta/analyzers/go_fmtprint`). Do not evade pasta rules with equivalent forms such as `fmt.Fprintln(os.Stdout, ...)`. Functions that write document output should accept an `io.Writer` and use `fmt.Fprint` on it, with `os.Stdout` passed once in the command entrypoint. Mark Go `// Output:` example calls with `pasta:ignore`.
+
+## Environment variables
+
+Load environment variables with `github.com/sethvargo/go-envconfig`. Put defaults in the `env` struct tag (for example, `env:"PORT, default=8080"`). Use `envconfig.MustProcess` before `main`, or `envconfig.Process` when callers or tests need the error. `pasta/analyzers/go_envconfig` flags `strconv` and `time.ParseDuration` applied to `os.Getenv` or `os.LookupEnv`.
+
+## CLI usage tracking (`whbiab`)
+
+Every human-run Go CLI uses `github.com/spf13/cobra` and records invocations with [`wehadababyitsaboy/go`](../../wehadababyitsaboy/go/README.md) (`whbiab.Execute(ctx, root)`).
+
+- `Execute` sends only the command name, subcommands, and set flag names (never values, positional arguments, or paths).
+- Call `os.Exit` or `log.Fatal` only after `Execute` returns so the ping wait completes.
+- Skip servers, in-cluster controllers, and CLIs documented for `go install ...@latest` (which rejects `replace` directives). Test binaries send nothing.
+
+## Local checks
+
+```bash
+bash .github/scripts/check-gofmt.sh <dir>
+(cd <dir> && go build ./... && go test -race ./...)
+```

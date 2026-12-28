@@ -1,10 +1,7 @@
 ---
 name: foundation-models-context
-description: >-
-  Manage Apple Foundation Models LanguageModelSession context (4096-token
-  window). Use when writing or changing on-device FM chat, tools, Generable
-  types, compaction, or AgentContextBudget in ios/ (Blather, Live Translate,
-  or any new FM experiment).
+description: Manage Apple Foundation Models LanguageModelSession context (4096-token window) in ios/.
+disable-model-invocation: true
 ---
 
 # Foundation Models context window

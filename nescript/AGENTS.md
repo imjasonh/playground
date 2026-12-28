@@ -1,8 +1,6 @@
-# CLAUDE.md
+# Agent guide: nescript
 
-Guidance for Claude Code (and any other AI agents) working in this repo.
-Keep it short and practical — it's here so the next agent doesn't have to
-re-derive the project conventions from scratch.
+Guidance for AI agents working in `nescript/`. For writing or editing games under `nescript/examples/`, also read [`.cursor/skills/nescript-games/SKILL.md`](../.cursor/skills/nescript-games/SKILL.md).
 
 ---
 

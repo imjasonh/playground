@@ -1,0 +1,20 @@
+---
+description: iOS, macOS, and watchOS conventions including the single ios/ host app rule, independent macOS apps, Apple HIG, and Foundation Models context.
+globs:
+  - "ios/**"
+  - "hello-macos/**"
+  - "onramp/**"
+  - "roll/**"
+  - "**/*.swift"
+  - "**/project.yml"
+alwaysApply: false
+---
+
+# Apple platform conventions
+
+- **One iOS host app (`ios/`).** Add iOS features as experiments under `ios/Sources/Experiments/`, never as a second top-level iOS directory. Read [`ios/AGENTS.md`](../../ios/AGENTS.md) before modifying targets, Bundle IDs, extensions, or signing.
+- **Independent macOS apps.** Each macOS app lives in its own top-level directory with `project.yml` declaring `platform: macOS`, its own Bundle ID, and `fastlane/`. Do not nest macOS apps under `ios/` and do not add `index.html`.
+- **Apple HIG.** When designing, editing, or reviewing iOS, macOS, or watchOS UI, read [`.cursor/skills/apple-hig/SKILL.md`](../skills/apple-hig/SKILL.md).
+- **Foundation Models context.** When adding or changing on-device Foundation Models chat, tools, `@Generable` types, or compaction in `ios/`, read [`.cursor/skills/foundation-models-context/SKILL.md`](../skills/foundation-models-context/SKILL.md) and follow Apple TN3193.
+- **Generated files and secrets.** Never commit `*.xcodeproj`, `DerivedData/`, `*.ipa`, `*.dmg`, `*.xcarchive`, or signing material (`*.p8`, `*.p12`, `*.mobileprovision`).
+- **No control helper text.** Never place secondary caption prose under buttons, toggles, links, or section actions that restates the control label.

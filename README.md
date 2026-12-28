@@ -225,7 +225,7 @@ them from an XcodeGen `project.yml` that declares `platform: macOS`:
   and in-app **Check for Updates…** against the gh-pages appcast.
 - **[`onramp/`](onramp/)** — Onramp offline Mac can’t-get-online triage
   (playbooks + network toolbox; optional on-device chat). Same Sparkle CD path; see
-  [`docs/onramp-design.md`](docs/onramp-design.md).
+  [`onramp/docs/design.md`](onramp/docs/design.md).
 - **[`roll/`](roll/)** is the menu bar app. Click rolls. Right-click lists
   countdowns, a fake phone photo of the screen, updates, and quit. Later menu bar features go here. No Dock icon
   and no window. Same Sparkle CD path.

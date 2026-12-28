@@ -1,7 +1,7 @@
 # Phase 0 measurements
 
 This page records the phase 0 measurements from
-[the verification plan](../../docs/esp32c3-verified-ota-plan.md) and the
+[the verification plan](esp32c3-verified-ota-plan.md) and the
 decisions they support. Rows marked **(hardware)** wait for a development
 board. Until then, the plan proceeds on the assumption that the hardware
 behaves as Espressif documents it.

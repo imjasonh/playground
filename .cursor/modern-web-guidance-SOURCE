@@ -9,3 +9,9 @@ modern-web-guidance skill fetches its guides through
 `npx modern-web-guidance`, which bundles them, so skills/modern-web-guidance/guides/
 is not copied. Refresh from that commit (or a newer release) rather than
 editing the copies.
+
+Local frontmatter overrides to preserve on refresh:
+- chrome-extensions/SKILL.md keeps `disable-model-invocation: true`
+  (chrome-extension/AGENTS.md points directly to it).
+- modern-web-guidance/SKILL.md keeps a short description and `paths:` globs
+  so it loads only for HTML, CSS, JS, and TS work.

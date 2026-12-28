@@ -2,7 +2,7 @@
 
 > Status: **implementation in progress on feature branch** — see also the
 > code in `node-image/`. Planning companion to
-> [`node-image-design.md`](./node-image-design.md).
+> [`design.md`](./design.md).
 >
 > **Positioning reminder:** node-image packages a pnpm-resolved prod graph into
 > OCI layers. It is complementary to pnpm, not a replacement.
