@@ -3,8 +3,9 @@
 //! and tapered cantilever snap-fit hooks.
 
 use crate::geometry::{
-    Align, Bed, CrossSection, Shape, Solid, Void, cuboid, cylinder_segments, cylinder_tapered,
-    extrude, extrude_options, hole_segments, polygon_section, rotate_section,
+    Align, Bed, CrossSection, Shape, Solid, Void, circle_section, cuboid, cylinder_segments,
+    cylinder_tapered, extrude, extrude_options, hole_segments, polygon_section, rect_section,
+    rotate_section, section_difference, section_union, translate_section,
 };
 use crate::units::{Angle, Diameter, Length, Radius, UnitExt};
 use serde::{Deserialize, Serialize};
@@ -656,4 +657,243 @@ pub fn snap_fit_hook(spec: &SnapFitSpec) -> Solid {
         .rotate(90.deg(), 0.deg(), 0.deg())
         .translate(0.mm(), (0.5 * w).mm(), 0.mm())
         .named("snap_fit_hook")
+}
+
+// ============================================================================
+// 5. Filament-Pin Knuckle Hinge (1.75 mm filament pin, 45° teardrop bore)
+// ============================================================================
+
+/// Parametric specification for a support-free horizontal filament-pin knuckle hinge
+/// lying flat on `Z = 0` along `Y ∈ [0, length]`.
+///
+/// Designed for standard **1.75 mm filament** pins threaded through horizontal 45°
+/// self-supporting teardrop bores with 45° self-centering lead-in chamfers, a blind
+/// bottom end-cap on knuckle `0`, and a gentle top friction pinch on the final knuckle
+/// so pins stay captively retained without glue or heat.
+///
+/// Enforces the teardrop crown wall invariant by construction:
+/// `barrel_radius() >= bore_radius() / sin(max_overhang) + min_crown_wall`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilamentPinHingeSpec {
+    /// Total hinge length along `+Y` (`Y ∈ [0, length]`).
+    pub length: Length,
+    /// Number of alternating knuckle segments along Y (odd >= 3 recommended).
+    pub segments: usize,
+    /// Nominal filament pin diameter (typically `1.75.mm().dia()`).
+    pub pin_dia: Diameter,
+    /// Radial slide clearance around the filament pin (typically `0.32.mm()`).
+    pub slide_clearance: Length,
+    /// Axial clearance along Y between interleaved knuckles (typically `0.45.mm()`).
+    pub axial_clearance: Length,
+    /// Minimum solid wall thickness at the 12-o'clock teardrop apex (`>= 1.2 mm` = 3 perimeters).
+    pub min_crown_wall: Length,
+    /// Self-supporting overhang angle for the horizontal teardrop bore (default `45.deg()`).
+    pub max_overhang: Angle,
+    /// 45° self-centering lead-in chamfer depth at each open bore entry (default `0.55.mm()`).
+    pub leadin_chamfer: Length,
+    /// Blind solid end-cap thickness at `Y = 0` on segment 0 (`0.mm()` = through-bore).
+    pub bottom_end_cap: Length,
+    /// Radial friction-pinch tightening over the last `top_pinch_length` of the top segment.
+    pub top_pinch_radial: Length,
+    /// Length of the top friction-pinch zone (`0.mm()` = disabled).
+    pub top_pinch_length: Length,
+}
+
+impl FilamentPinHingeSpec {
+    /// Standard FDM 1.75 mm filament-pin hinge (`0.32 mm` slide / `0.45 mm` axial clearances,
+    /// `1.2 mm` minimum teardrop crown wall, `1.6 mm` blind bottom cap, `0.15 mm` top pinch).
+    pub fn standard_175(length: Length, segments: usize) -> Self {
+        Self {
+            length,
+            segments: segments.max(3),
+            pin_dia: 1.75.mm().dia(),
+            slide_clearance: 0.32.mm(),
+            axial_clearance: 0.45.mm(),
+            min_crown_wall: 1.2.mm(),
+            max_overhang: 45.deg(),
+            leadin_chamfer: 0.55.mm(),
+            bottom_end_cap: 1.6.mm(),
+            top_pinch_radial: 0.15.mm(),
+            top_pinch_length: 3.5.mm(),
+        }
+    }
+
+    /// Bore radius (`pin_r + slide_clearance`).
+    pub fn bore_radius(&self) -> Radius {
+        (self.pin_dia.to_radius().as_mm_f64() + self.slide_clearance.as_mm_f64())
+            .mm()
+            .rad()
+    }
+
+    /// Distance from bore center to the pointed 12-o'clock teardrop apex (`bore_r / sin(max_overhang)`).
+    pub fn teardrop_apex_mm(&self) -> f64 {
+        let bore_r = self.bore_radius().as_mm_f64();
+        let alpha = self
+            .max_overhang
+            .as_deg_f64()
+            .clamp(20.0, 65.0)
+            .to_radians();
+        bore_r / alpha.sin()
+    }
+
+    /// Outer barrel radius guaranteed to preserve at least `min_crown_wall` above the teardrop apex.
+    pub fn barrel_radius(&self) -> Radius {
+        let apex = self.teardrop_apex_mm();
+        let min_wall = self.min_crown_wall.as_mm_f64().max(0.8);
+        (apex + min_wall + 0.06).max(2.95).mm().rad()
+    }
+
+    /// Builds the alternating **even** knuckle segments (`0, 2, 4, ...`) along `Y ∈ [0, length]`,
+    /// centered at `X = 0, Z = barrel_radius()`, with a flat connecting web of size
+    /// `(web_len, web_h)` extending in `web_dir` (`+1.0` = `+X`, `-1.0` = `-X`) from `Z = web_z0`.
+    ///
+    /// Includes the captive blind bottom end-cap on segment `0` and the top friction-pinch zone
+    /// on segment `segments - 1` (when odd).
+    #[track_caller]
+    pub fn even_knuckles(
+        &self,
+        web_dir: f64,
+        web_len: Length,
+        web_z0: Length,
+        web_h: Length,
+    ) -> Solid {
+        self.build_knuckles(true, web_dir, web_len, web_z0, web_h)
+    }
+
+    /// Builds the alternating **odd** knuckle segments (`1, 3, 5, ...`) along `Y ∈ [0, length]`,
+    /// centered at `X = 0, Z = barrel_radius()`, with a flat connecting web extending in `web_dir`.
+    #[track_caller]
+    pub fn odd_knuckles(
+        &self,
+        web_dir: f64,
+        web_len: Length,
+        web_z0: Length,
+        web_h: Length,
+    ) -> Solid {
+        self.build_knuckles(false, web_dir, web_len, web_z0, web_h)
+    }
+
+    #[track_caller]
+    fn build_knuckles(
+        &self,
+        is_even: bool,
+        web_dir: f64,
+        web_len: Length,
+        web_z0: Length,
+        web_h: Length,
+    ) -> Solid {
+        let n = self.segments.max(3);
+        let total_len = self.length.as_mm_f64().max(12.0);
+        let seg_h = total_len / n as f64;
+        let barrel_r = self.barrel_radius().as_mm_f64();
+        let bore_r = self.bore_radius().as_mm_f64();
+        let axial = self.axial_clearance.as_mm_f64().max(0.1);
+        let wl = web_len.as_mm_f64().max(1.0);
+        let wh = web_h.as_mm_f64().max(1.0);
+        let wz0 = web_z0.as_mm_f64();
+
+        let barrel = translate_section(
+            &circle_section(barrel_r.mm().rad(), 36),
+            0.mm(),
+            barrel_r.mm(),
+        );
+        let web_cx = if web_dir >= 0.0 { 0.5 * wl } else { -0.5 * wl };
+        let web = translate_section(
+            &rect_section(wl.mm(), wh.mm()),
+            web_cx.mm(),
+            (wz0 + 0.5 * wh).mm(),
+        );
+        let outer = section_union(&[barrel, web]);
+        let bore = translate_section(
+            &crate::dfam::teardrop_section(bore_r.mm().rad(), self.max_overhang, 28),
+            0.mm(),
+            barrel_r.mm(),
+        );
+        let profile = section_difference(&outer, &[bore]);
+
+        let pinch_r = (bore_r - self.top_pinch_radial.as_mm_f64().max(0.0)).max(0.4);
+        let tight_bore = translate_section(
+            &crate::dfam::teardrop_section(pinch_r.mm().rad(), self.max_overhang, 28),
+            0.mm(),
+            barrel_r.mm(),
+        );
+        let tight_profile = section_difference(&outer, &[tight_bore]);
+
+        let cap_h = self.bottom_end_cap.as_mm_f64().max(0.0);
+        let pinch_h = self.top_pinch_length.as_mm_f64().max(0.0);
+        let ch = self.leadin_chamfer.as_mm_f64().max(0.0);
+
+        let extrude_y = |sec: &CrossSection, y0: f64, y1: f64| -> Solid {
+            extrude(sec, (y1 - y0).mm())
+                .rotate(90.deg(), 0.deg(), 0.deg())
+                .translate(0.mm(), y1.mm(), 0.mm())
+        };
+        let make_chamfers = |y0: f64, y1: f64, r_bore: f64| -> (Void, Void) {
+            let eps = 0.05;
+            let h = ch + eps;
+            let low = cylinder_tapered((r_bore + ch).mm().rad(), r_bore.mm().rad(), h.mm(), 24)
+                .as_void()
+                .rotate((-90).deg(), 0.deg(), 0.deg())
+                .translate(0.mm(), (y0 - eps + 0.5 * h).mm(), barrel_r.mm());
+            let high = cylinder_tapered(r_bore.mm().rad(), (r_bore + ch).mm().rad(), h.mm(), 24)
+                .as_void()
+                .rotate((-90).deg(), 0.deg(), 0.deg())
+                .translate(0.mm(), (y1 - ch + 0.5 * h).mm(), barrel_r.mm());
+            (low, high)
+        };
+
+        let mut pieces = Vec::new();
+        for i in 0..n {
+            if (i % 2 == 0) == is_even {
+                let y0 = if i == 0 {
+                    0.0
+                } else {
+                    i as f64 * seg_h + 0.5 * axial
+                };
+                let y1 = if i == n - 1 {
+                    total_len
+                } else {
+                    (i + 1) as f64 * seg_h - 0.5 * axial
+                };
+
+                if i == 0 && cap_h > 0.05 && cap_h < (y1 - y0) - 0.5 {
+                    let cap = extrude_y(&outer, y0, y0 + cap_h + 0.1);
+                    let bore_part = extrude_y(&profile, y0 + cap_h, y1);
+                    let body = Solid::union_all(&[cap, bore_part]);
+                    if ch > 0.01 {
+                        let (_, high_c) = make_chamfers(y0, y1, bore_r);
+                        pieces.push(body.subtract(high_c));
+                    } else {
+                        pieces.push(body);
+                    }
+                } else if i == n - 1 && pinch_h > 0.05 && self.top_pinch_radial.as_mm_f64() > 0.005
+                {
+                    let split_y = (y1 - pinch_h).max(y0 + 1.0);
+                    let main_part = extrude_y(&profile, y0, split_y + 0.1);
+                    let pinch_part = extrude_y(&tight_profile, split_y, y1);
+                    let body = Solid::union_all(&[main_part, pinch_part]);
+                    if ch > 0.01 {
+                        let (low_c, _) = make_chamfers(y0, y1, bore_r);
+                        let (_, top_c) = make_chamfers(y0, y1, pinch_r);
+                        pieces.push(body.subtract_all(&[low_c, top_c]));
+                    } else {
+                        pieces.push(body);
+                    }
+                } else {
+                    let body = extrude_y(&profile, y0, y1);
+                    if ch > 0.01 {
+                        let (low_c, high_c) = make_chamfers(y0, y1, bore_r);
+                        pieces.push(body.subtract_all(&[low_c, high_c]));
+                    } else {
+                        pieces.push(body);
+                    }
+                }
+            }
+        }
+        Solid::union_all(&pieces).named(if is_even {
+            "filament_hinge_even"
+        } else {
+            "filament_hinge_odd"
+        })
+    }
 }

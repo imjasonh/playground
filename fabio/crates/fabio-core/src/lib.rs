@@ -14,9 +14,10 @@ pub mod units;
 pub mod vase;
 
 pub use check_spec::{
-    CheckKind, CheckRequest, expected_shells, fits_bed, keepout_disjoint, max_overhang,
-    min_bed_contact, min_clearance, min_plate_clearance, min_wall_thickness, no_floating_shells,
-    no_hanging_islands, no_hanging_tips, no_sealed_voids, register_checks, single_shell,
+    CheckKind, CheckRequest, JointMotion, expected_shells, fits_bed, keepout_disjoint,
+    max_overhang, min_bed_contact, min_clearance, min_plate_clearance, min_wall_thickness,
+    no_floating_shells, no_hanging_islands, no_hanging_tips, no_sealed_voids, register_checks,
+    single_shell, swept_clearance, swept_prismatic_clearance, swept_revolute_clearance,
     tip_stability, vase_mode_compatible, watertight, within_footprint,
 };
 pub use dfam::{
@@ -36,9 +37,9 @@ pub use geometry::{
     with_active_ctx_mut, with_context,
 };
 pub use mechanisms::{
-    GearSpec, PipHingeSpec, PlanetaryGearset, SnapFitSpec, ThreadSpec, external_thread,
-    herringbone_gear, herringbone_ring_gear, internal_thread_void, involute_gear_section,
-    pip_knuckle_hinge, planetary_gearset, snap_fit_hook, spur_gear,
+    FilamentPinHingeSpec, GearSpec, PipHingeSpec, PlanetaryGearset, SnapFitSpec, ThreadSpec,
+    external_thread, herringbone_gear, herringbone_ring_gear, internal_thread_void,
+    involute_gear_section, pip_knuckle_hinge, planetary_gearset, snap_fit_hook, spur_gear,
 };
 pub use printer::{Printer, fdm, with_printer};
 pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, format_span_excerpt};

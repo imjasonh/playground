@@ -2,12 +2,12 @@
 //! `parry3d-f64` BVH queries, with triangle-to-source provenance reporting.
 
 use fabio_core::{
-    Aabb3, Angle, Area, BuildOutput, CallSiteId, CheckKind, CoolingProfile, Length,
+    Aabb3, Angle, Area, BuildOutput, CallSiteId, CheckKind, CoolingProfile, JointMotion, Length,
     ModifierSettings, Plate, Printer, ProvenanceTable,
 };
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::MeshGL64;
-use parry3d_f64::math::{Pose, Vector};
+use parry3d_f64::math::{Pose, Rotation, Vector};
 use parry3d_f64::query::{self, Ray, RayCast};
 use parry3d_f64::shape::TriMesh;
 use serde::{Deserialize, Serialize};
@@ -820,6 +820,178 @@ pub fn check_min_clearance(
             None
         } else {
             Some("increase spacing or adjust layout constraints to preserve clearance".to_string())
+        },
+    };
+    apply_suppression(&mut out, prov);
+    out
+}
+
+fn motion_pose_at(motion: Option<JointMotion>, t: f64) -> Pose {
+    match motion {
+        None => Pose::IDENTITY,
+        Some(JointMotion::Revolute {
+            origin_mm,
+            axis,
+            start_deg,
+            end_deg,
+        }) => {
+            let deg = start_deg + (end_deg - start_deg) * t;
+            let o = Vector::new(origin_mm[0], origin_mm[1], origin_mm[2]);
+            let ax = Vector::new(axis[0], axis[1], axis[2]).normalize_or_zero();
+            if ax.length_squared() < 1e-12 {
+                return Pose::IDENTITY;
+            }
+            let rot = Rotation::from_axis_angle(ax, deg.to_radians());
+            let trans = o - rot * o;
+            Pose::from_parts(trans, rot)
+        }
+        Some(JointMotion::Prismatic {
+            axis,
+            start_mm,
+            end_mm,
+        }) => {
+            let d = start_mm + (end_mm - start_mm) * t;
+            let ax = Vector::new(axis[0], axis[1], axis[2]).normalize_or_zero();
+            Pose::from_parts(ax * d, Rotation::IDENTITY)
+        }
+    }
+}
+
+fn format_motion_pose(motion: Option<JointMotion>, t: f64) -> Option<String> {
+    match motion? {
+        JointMotion::Revolute {
+            start_deg, end_deg, ..
+        } => Some(format!("{:.1}°", start_deg + (end_deg - start_deg) * t)),
+        JointMotion::Prismatic {
+            start_mm, end_mm, ..
+        } => Some(format!("{:.2} mm", start_mm + (end_mm - start_mm) * t)),
+    }
+}
+
+/// 6b. `swept_clearance`: verifies that two rigid bodies maintain `>= min_gap` across
+/// `steps + 1` evenly-spaced poses (`t ∈ [0.0, 1.0]`) along optional revolute or prismatic
+/// kinematic paths, reusing `parry3d` BVHs with zero CSG rebuilds per pose.
+#[allow(clippy::too_many_arguments)]
+pub fn check_swept_clearance(
+    a: &Manifold,
+    b: &Manifold,
+    target_motion: Option<JointMotion>,
+    other_motion: Option<JointMotion>,
+    steps: usize,
+    min_gap: Length,
+    label_a: &str,
+    label_b: &str,
+    site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let min_mm = min_gap.as_mm_f64();
+    let n_steps = steps.max(1);
+
+    let (Some(ta), Some(tb)) = (manifold_to_trimesh(a), manifold_to_trimesh(b)) else {
+        let culprits = vec![site];
+        let mut out = CheckOutcome {
+            check_name: "swept_clearance".to_string(),
+            status: CheckStatus::Fail,
+            margin: -min_mm,
+            unit: "mm".to_string(),
+            region: None,
+            culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+            culprits,
+            failing_tris: Vec::new(),
+            message: format!("empty mesh in swept_clearance between `{label_a}` and `{label_b}`"),
+            help: None,
+        };
+        apply_suppression(&mut out, prov);
+        return out;
+    };
+
+    let mut worst_dist = f64::INFINITY;
+    let mut worst_t = 0.0f64;
+    let mut first_fail_t: Option<f64> = None;
+
+    for i in 0..=n_steps {
+        let t = i as f64 / n_steps as f64;
+        let pose_a = motion_pose_at(target_motion, t);
+        let pose_b = motion_pose_at(other_motion, t);
+        let dist = query::distance(&pose_a, &ta, &pose_b, &tb)
+            .map(|sd| sd.distance)
+            .unwrap_or(0.0);
+
+        if dist < worst_dist {
+            worst_dist = dist;
+            worst_t = t;
+        }
+        if first_fail_t.is_none() && (dist - min_mm) < -1e-6 {
+            first_fail_t = Some(t);
+        }
+    }
+
+    // If surfaces are disjoint at t=0, also guard against one solid completely nested inside the other.
+    if worst_dist > 1e-6 && target_motion.is_none() && other_motion.is_none() {
+        let overlap_vol = a.intersection(b).volume();
+        if overlap_vol > 1e-6 {
+            worst_dist = -overlap_vol.cbrt();
+            worst_t = 0.0;
+            first_fail_t = Some(0.0);
+        }
+    }
+
+    let margin = worst_dist - min_mm;
+    let pass = margin >= -1e-6;
+    let describe_t = |t: f64| -> String {
+        match (
+            format_motion_pose(target_motion, t),
+            format_motion_pose(other_motion, t),
+        ) {
+            (Some(sa), Some(sb)) => format!("({sa}, {sb})"),
+            (Some(sa), None) => sa,
+            (None, Some(sb)) => sb,
+            (None, None) => format!("t={t:.2}"),
+        }
+    };
+
+    let message = if pass {
+        format!(
+            "swept clearance between `{label_a}` and `{label_b}` >= {worst_dist:.3} mm across {} poses (min {min_mm:.3} mm, tightest at {})",
+            n_steps + 1,
+            describe_t(worst_t),
+        )
+    } else if worst_dist <= 1e-6 {
+        let first_str = first_fail_t
+            .map(describe_t)
+            .unwrap_or_else(|| describe_t(worst_t));
+        format!(
+            "`{label_a}` and `{label_b}` collide during joint sweep (first interference at {first_str}, min required {min_mm:.3} mm)"
+        )
+    } else {
+        format!(
+            "swept clearance between `{label_a}` and `{label_b}` drops to {worst_dist:.3} mm at {} (min {min_mm:.3} mm)",
+            describe_t(worst_t),
+        )
+    };
+
+    let culprits = vec![site];
+    let mut out = CheckOutcome {
+        check_name: "swept_clearance".to_string(),
+        status: if pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        margin,
+        unit: "mm".to_string(),
+        region: Some(Aabb3::from_manifold(a).union(&Aabb3::from_manifold(b))),
+        culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+        culprits,
+        failing_tris: Vec::new(),
+        message,
+        help: if pass {
+            None
+        } else {
+            Some(
+                "increase joint clearance, adjust pivot axis/offset, or narrow the motion range"
+                    .to_string(),
+            )
         },
     };
     apply_suppression(&mut out, prov);
@@ -1959,6 +2131,72 @@ pub fn verify_build_with_custom(
                             message: "fewer than 2 assembly solids".to_string(),
                             help: None,
                         })
+                    }
+                }
+                CheckKind::SweptClearance {
+                    other,
+                    target_motion,
+                    other_motion,
+                    steps,
+                    min,
+                } => {
+                    let asm_pair = out
+                        .assembly
+                        .solids
+                        .iter()
+                        .find(|s| s.node_id == req.target)
+                        .zip(out.assembly.solids.iter().find(|s| s.node_id == *other));
+                    let plate_pair = out
+                        .plate
+                        .items
+                        .iter()
+                        .find(|s| s.node_id == req.target)
+                        .zip(out.plate.items.iter().find(|s| s.node_id == *other));
+                    if let Some((a, b)) = asm_pair {
+                        check_swept_clearance(
+                            &a.manifold,
+                            &b.manifold,
+                            *target_motion,
+                            *other_motion,
+                            *steps,
+                            *min,
+                            &a.name,
+                            &b.name,
+                            a.call_site,
+                            &out.provenance,
+                        )
+                    } else if let Some((a, b)) = plate_pair {
+                        check_swept_clearance(
+                            &a.manifold,
+                            &b.manifold,
+                            *target_motion,
+                            *other_motion,
+                            *steps,
+                            *min,
+                            &a.name,
+                            &b.name,
+                            a.call_site,
+                            &out.provenance,
+                        )
+                    } else {
+                        CheckOutcome {
+                            check_name: "swept_clearance".to_string(),
+                            status: CheckStatus::Fail,
+                            margin: -min.as_mm_f64(),
+                            unit: "mm".to_string(),
+                            region: None,
+                            culprits: vec![target_site],
+                            culprit_spans: CheckOutcome::resolve_spans(
+                                &[target_site],
+                                &out.provenance,
+                            ),
+                            failing_tris: Vec::new(),
+                            message: "target or other solid not found in assembly or plate for swept_clearance".to_string(),
+                            help: Some(
+                                "add both solids to Assembly or Plate before checking swept_clearance"
+                                    .to_string(),
+                            ),
+                        }
                     }
                 }
             };

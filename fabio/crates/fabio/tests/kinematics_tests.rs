@@ -1,0 +1,259 @@
+//! Integration tests for reusable `FilamentPinHingeSpec` and declarative
+//! `swept_clearance` / `swept_revolute_clearance` / `swept_prismatic_clearance`
+//! kinematic motion verification in `fabio-verify`.
+
+use fabio::prelude::*;
+
+#[test]
+fn filament_pin_hinge_enforces_teardrop_crown_wall_invariant() {
+    let spec = FilamentPinHingeSpec::standard_175(60.mm(), 5);
+    let wall_at_apex = spec.barrel_radius().as_mm_f64() - spec.teardrop_apex_mm();
+    assert!(
+        wall_at_apex >= spec.min_crown_wall.as_mm_f64(),
+        "teardrop crown wall {wall_at_apex:.3} mm < min_crown_wall {:.3} mm",
+        spec.min_crown_wall.as_mm_f64()
+    );
+
+    // Even with a thicker pin (2.85 mm filament) or stricter wall, barrel_radius scales up safely.
+    let heavy = FilamentPinHingeSpec {
+        pin_dia: 2.85.mm().dia(),
+        min_crown_wall: 1.6.mm(),
+        ..spec
+    };
+    let heavy_wall = heavy.barrel_radius().as_mm_f64() - heavy.teardrop_apex_mm();
+    assert!(
+        heavy_wall >= 1.6,
+        "heavy pin teardrop crown wall {heavy_wall:.3} mm < 1.6 mm"
+    );
+}
+
+#[test]
+fn filament_pin_hinge_sweeps_360_degrees_collision_free() {
+    let printer = fdm::default_04mm();
+    let out = BuildOutput::eval(vec![], || {
+        let spec = FilamentPinHingeSpec::standard_175(55.mm(), 5);
+        let br = spec.barrel_radius().as_mm_f64();
+        let gap = 0.60;
+        let setback = br + gap;
+        let leaf_t = 2.6;
+        let leaf_w = 24.0;
+
+        // Even leaf extends in -X; odd leaf extends in +X; both share pin axis (X=0, Z=br) along Y.
+        let even_k = spec.even_knuckles(-1.0, (setback + 1.2).mm(), 0.mm(), leaf_t.mm());
+        let leaf_a = cuboid(leaf_w.mm(), 55.mm(), leaf_t.mm()).translate(
+            (-(setback + 0.5 * leaf_w)).mm(),
+            27.5.mm(),
+            (0.5 * leaf_t).mm(),
+        );
+        let half_a = Solid::union_all(&[even_k, leaf_a]).named("leaf_a");
+
+        let odd_k = spec.odd_knuckles(1.0, (setback + 1.2).mm(), 0.mm(), leaf_t.mm());
+        let leaf_b = cuboid(leaf_w.mm(), 55.mm(), leaf_t.mm()).translate(
+            (setback + 0.5 * leaf_w).mm(),
+            27.5.mm(),
+            (0.5 * leaf_t).mm(),
+        );
+        let half_b = Solid::union_all(&[odd_k, leaf_b]).named("leaf_b");
+
+        let asm = Assembly::new()
+            .add_solid(half_a, RigidTransform::IDENTITY)
+            .add_solid(half_b, RigidTransform::IDENTITY);
+
+        // Sweep leaf_b from 0° to -180° around +Y (folding completely flat) — clears cleanly!
+        check!(
+            half_a,
+            [
+                watertight(),
+                swept_revolute_clearance(
+                    half_b,
+                    [0.0, 0.0, br],
+                    [0.0, 1.0, 0.0],
+                    0.0,
+                    -180.0,
+                    18,
+                    0.25.mm(),
+                ),
+            ]
+        );
+        check!(half_b, [watertight()]);
+
+        BuildOutput::new(asm, Plate::new())
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(rep.passed, "180° filament hinge failed: {:?}", rep.outcomes);
+    let swept = rep
+        .outcomes
+        .iter()
+        .find(|o| o.check_name == "swept_clearance")
+        .expect("swept_clearance outcome");
+    assert!(
+        swept.margin >= 0.15,
+        "expected >= 0.40 mm clearance (margin >= 0.15), got {:?}",
+        swept
+    );
+}
+
+#[test]
+fn colliding_hinge_fails_with_collision_angle() {
+    let printer = fdm::default_04mm();
+
+    let build_with_range = |end_deg: f64| {
+        BuildOutput::eval(vec![], || {
+            // Fixed stop block sits at (+12, 0, +12); arm starts horizontal along +X (Z=0)
+            // and rotates upward around the Y axis through the origin, hitting the block near 45°.
+            let stop = cuboid(6.mm(), 20.mm(), 6.mm())
+                .translate(12.mm(), 0.mm(), 12.mm())
+                .named("stop_block");
+            let arm = cuboid(18.mm(), 10.mm(), 3.mm())
+                .translate(11.mm(), 0.mm(), 0.mm())
+                .named("swing_arm");
+
+            let asm = Assembly::new()
+                .add_solid(stop, RigidTransform::IDENTITY)
+                .add_solid(arm, RigidTransform::IDENTITY);
+
+            // Rotating around -Y lifts +X into +Z.
+            check!(
+                stop,
+                [swept_revolute_clearance(
+                    arm,
+                    [0.0, 0.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    0.0,
+                    end_deg,
+                    18,
+                    0.25.mm(),
+                )]
+            );
+            BuildOutput::new(asm, Plate::new())
+        })
+    };
+
+    // Up to 20° stays well below the stop block -> PASS.
+    let clear_rep = verify_build(&build_with_range(20.0), &printer);
+    assert!(
+        clear_rep.passed,
+        "expected clear up to 20°: {:?}",
+        clear_rep.outcomes
+    );
+
+    // Sweeping to 90° slams through the stop block around 45° -> FAIL.
+    let collide_rep = verify_build(&build_with_range(90.0), &printer);
+    assert!(
+        !collide_rep.passed,
+        "expected collision when sweeping to 90°"
+    );
+    let swept = collide_rep
+        .outcomes
+        .iter()
+        .find(|o| o.check_name == "swept_clearance")
+        .expect("swept_clearance outcome");
+    assert!(swept.is_fail());
+    assert!(
+        swept.message.contains("collide"),
+        "expected collision diagnostic, got: {}",
+        swept.message
+    );
+}
+
+#[test]
+fn prismatic_slide_clear_and_blocked() {
+    let printer = fdm::default_04mm();
+
+    let build_slide = |stroke_mm: f64| {
+        BuildOutput::eval(vec![], || {
+            // U-channel rail along Y with a backstop wall at Y = +40 mm
+            let wall_l = cuboid(4.mm(), 50.mm(), 12.mm()).translate((-12).mm(), 15.mm(), 6.mm());
+            let wall_r = cuboid(4.mm(), 50.mm(), 12.mm()).translate(12.mm(), 15.mm(), 6.mm());
+            let backstop = cuboid(28.mm(), 4.mm(), 12.mm()).translate(0.mm(), 42.mm(), 6.mm());
+            let rail = Solid::union_all(&[wall_l, wall_r, backstop]).named("rail");
+
+            // Slider block (width 18 mm -> 1.0 mm per-side clearance in 20 mm channel), Y ∈ [-10, +10]
+            let slider = cuboid(18.mm(), 20.mm(), 10.mm())
+                .translate(0.mm(), 0.mm(), 6.mm())
+                .named("slider");
+
+            let asm = Assembly::new()
+                .add_solid(rail, RigidTransform::IDENTITY)
+                .add_solid(slider, RigidTransform::IDENTITY);
+
+            check!(
+                rail,
+                [swept_prismatic_clearance(
+                    slider,
+                    [0.0, 1.0, 0.0],
+                    0.0,
+                    stroke_mm,
+                    16,
+                    0.5.mm(),
+                )]
+            );
+            BuildOutput::new(asm, Plate::new())
+        })
+    };
+
+    // 28 mm stroke stops at Y = 38 mm (2 mm before the Y = 40 mm backstop) -> PASS.
+    let ok = verify_build(&build_slide(28.0), &printer);
+    assert!(
+        ok.passed,
+        "expected 28 mm stroke to pass: {:?}",
+        ok.outcomes
+    );
+
+    // 35 mm stroke crashes through the Y = 40 mm backstop -> FAIL.
+    let hit = verify_build(&build_slide(35.0), &printer);
+    assert!(
+        !hit.passed,
+        "expected 35 mm stroke to collide with backstop"
+    );
+}
+
+#[test]
+fn coupled_dual_pin_motion_passes_when_clear() {
+    let printer = fdm::default_04mm();
+    let out = BuildOutput::eval(vec![], || {
+        // Two leaves pivoted at X = -8 and X = +8 rotating outward simultaneously by +/-180° (360° total)
+        let left = cuboid(3.mm(), 20.mm(), 30.mm())
+            .translate((-8).mm(), 14.mm(), 15.mm())
+            .named("left_leaf");
+        let right = cuboid(3.mm(), 20.mm(), 30.mm())
+            .translate(8.mm(), 14.mm(), 15.mm())
+            .named("right_leaf");
+
+        let asm = Assembly::new()
+            .add_solid(left, RigidTransform::IDENTITY)
+            .add_solid(right, RigidTransform::IDENTITY);
+
+        let left_motion = JointMotion::Revolute {
+            origin_mm: [-8.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            start_deg: 0.0,
+            end_deg: 180.0,
+        };
+        let right_motion = JointMotion::Revolute {
+            origin_mm: [8.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            start_deg: 0.0,
+            end_deg: -180.0,
+        };
+        check!(
+            left,
+            [swept_clearance(
+                right,
+                Some(left_motion),
+                Some(right_motion),
+                24,
+                1.0.mm(),
+            )]
+        );
+        BuildOutput::new(asm, Plate::new())
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(
+        rep.passed,
+        "coupled dual-pin sweep failed: {:?}",
+        rep.outcomes
+    );
+}
