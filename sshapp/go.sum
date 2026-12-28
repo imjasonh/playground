@@ -125,6 +125,8 @@ github.com/go-openapi/go-yaml v0.0.7 h1:oWPSFiInRH+3XzufIkwP3C5G/QQwaLj/MrikOdD1
 github.com/go-openapi/go-yaml v0.0.7/go.mod h1:pMsk2S5aHNgshYGvdTf81EYxO8xarehl354saIqGtRc=
 github.com/go-openapi/jsonpointer v1.0.4 h1:XfTtX9CznCftQuToyOA2eYhwNeeknA6ncWZt27U/rWg=
 github.com/go-openapi/jsonpointer v1.0.4/go.mod h1:rf2X/7HDNST8NkSpeV5gTOJeCZXwcIHyVbr5CPiWSDU=
+github.com/go-openapi/jsonpointer v1.0.5 h1:RTdqHggEKtuNqaO7PvlL85AMIz4wb1XpCsB0SX60KKc=
+github.com/go-openapi/jsonpointer v1.0.5/go.mod h1:SivQgDm+pN3uDCvVXQQil0IfApWrRXBZRBQJZaexDTc=
 github.com/go-openapi/jsonreference v1.0.4 h1:JQX4DkuQE12tqha53+oNxQczmHtVWHhd73MnCP4HhF8=
 github.com/go-openapi/jsonreference v1.0.4/go.mod h1:ajEi5opRM/RuQ2SnbUeyAdO5GUdpGRudLxinKVrUWG8=
 github.com/go-openapi/swag/conv v0.30.1 h1:jH9/+RgjTbRnQ71gJ2pPC5sun4Kx6m9vDYMHRKNNRE0=
@@ -147,6 +149,7 @@ github.com/go-openapi/swag/typeutils v0.31.0 h1:aMX4w/DsI3S//u+j90LKeEKDF0b3tySU
 github.com/go-openapi/swag/typeutils v0.31.0/go.mod h1:bvqNm9zs6s5+rBSzMm4R9sXri62psmbiMLHngf0wPsY=
 github.com/go-openapi/testify/v2 v2.9.0 h1:X2gpUXz8bLQdeaXm+SHwbdl5T/YoecPEM3YQYmSXL0A=
 github.com/go-openapi/testify/v2 v2.9.0/go.mod h1:4gUN8jC+RqOE2qjW/vDmfyTvl5BCht4qL7oca0odrak=
+github.com/go-openapi/testify/v2 v2.9.1 h1:sbhEDmel9hAIuGkjuXpxxbdpZvRzaLmpN1YFer5/NPw=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/gnostic-models v0.7.3 h1:nurO2rbRdtUUCjFiZ1ZjDpgb4nYGb3Bx3bcEyJtq9qw=
@@ -201,6 +204,8 @@ github.com/xo/terminfo v1.3.1 h1:4ZwPCuu4PEFw0PkNp3Hv/x3gqvgLCzYhurszsj101cM=
 github.com/xo/terminfo v1.3.1/go.mod h1:lGzkSo8Fe7IRh/w+Gqz7n5mDog4FVXCj3gy/DYTBqio=
 github.com/xo/terminfo v1.3.2 h1:DgUh0gM335rFN69FVaWQEMZmtFRcFIg3YwSJaR0wa6c=
 github.com/xo/terminfo v1.3.2/go.mod h1:lGzkSo8Fe7IRh/w+Gqz7n5mDog4FVXCj3gy/DYTBqio=
+github.com/xo/terminfo v1.4.0 h1:g3NthUACLiA3HoCctKPBxind2HldVJYNciI30qXR88Q=
+github.com/xo/terminfo v1.4.0/go.mod h1:lGzkSo8Fe7IRh/w+Gqz7n5mDog4FVXCj3gy/DYTBqio=
 go.opentelemetry.io/auto/sdk v1.2.2 h1:ErNn7NW2t1F9CFBLb9iyPMyLRbcEd07l5m/StCe9AEE=
 go.opentelemetry.io/auto/sdk v1.2.2/go.mod h1:Ca3X8ec6gdTYjAirla//dnp05ECtQPfN4Ut74OJLVsQ=
 go.opentelemetry.io/contrib/detectors/gcp v1.48.0 h1:qF3J9pOlfD5u4r6MRPhih7ib43/VzS5s3SHnkgVVBcA=
