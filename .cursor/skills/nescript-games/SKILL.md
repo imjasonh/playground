@@ -1,9 +1,7 @@
 ---
 name: nescript-games
-description: >-
-  Write or change a NEScript game under nescript/examples. Use when adding
-  screens, weapons, tables, banks, text, sprites, or CPU logic, and when
-  reviewing a NEScript game for brittle patterns. Rampart is the worked example.
+description: Write, edit, or review NEScript games under nescript/examples.
+disable-model-invocation: true
 ---
 
 # NEScript games

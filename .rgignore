@@ -1,0 +1,26 @@
+# Exclude vendored bundles, lockfiles, binary data, and generated dumps from
+# ripgrep searches so agent grep calls do not return huge single-line matches.
+**/vendor/**
+**/*.min.js
+**/*.min.css
+**/package-lock.json
+**/Cargo.lock
+**/go.sum
+**/*.wasm
+**/*.wasm.br
+**/*.stl
+**/*.pdf
+**/*.gz
+blog-archive/**
+bubble-man-rom/**
+
+# Generated machine-code extraction and proof body files in c3-boot-proofs
+# (500 KB to 1.4 MB each). Pass `-u` when searching generated proof bodies.
+c3-boot-proofs/C3BootProofs/Image/Bootloader*.lean
+c3-boot-proofs/C3BootProofs/Proofs/*Body.lean
+
+# Upstream agent configs inside the litestream subtree fork.
+litestream/.cursorrules
+litestream/.claude/**
+litestream/.agents/**
+litestream/.github/copilot-instructions.md

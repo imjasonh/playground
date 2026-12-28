@@ -1,0 +1,21 @@
+---
+description: Browser app, HTML, CSS, JavaScript, and TypeScript conventions including whbiab.js usage tracking, Modern Web Guidance, and web typography.
+globs:
+  - "**/*.html"
+  - "**/*.css"
+  - "**/*.js"
+  - "**/*.mjs"
+  - "**/*.cjs"
+  - "**/*.ts"
+  - "**/*.tsx"
+alwaysApply: false
+---
+
+# Web and browser app conventions
+
+- **Static client-side apps.** Browser apps (top-level directories with `index.html`) deploy to GitHub Pages as-is with no build step. Prefer plain HTML and JS unless an app already uses a framework, and match neighboring code style.
+- **Usage tracking (`whbiab.js`).** Every browser app must record page loads with [`wehadababyitsaboy/web/whbiab.js`](../../wehadababyitsaboy/web/README.md). When adding a browser app, run `bash .github/scripts/check-whbiab-web.sh --fix`. Each app's `whbiab.js` is a symlink to that file; edit only the target file, never a symlink.
+- **Modern Web Guidance.** Before writing or editing HTML, CSS, or client-side JS, read [`.cursor/skills/modern-web-guidance/SKILL.md`](../skills/modern-web-guidance/SKILL.md) and search its guides. Set `DISABLE_TELEMETRY=1` if your harness does not run `.cursor/hooks.json`. Follow guide fallbacks everywhere except `chrome-extension/` and `chrome-ai/`, which run only in Chrome.
+- **Typography and visual design.** When designing or restyling HTML, CSS, or Pages templates, read [`.cursor/skills/web-typography/SKILL.md`](../skills/web-typography/SKILL.md).
+- **JavaScript and TypeScript style.** Follow [`.cursor/skills/google-js-style/SKILL.md`](../skills/google-js-style/SKILL.md).
+- **No control helper text.** Never place secondary caption prose under buttons, toggles, links, or section actions that restates the control label.

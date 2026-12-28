@@ -67,6 +67,9 @@ jobs:
       - name: Check for tracked compiled binaries
         run: bash .github/scripts/check-no-binaries.sh
 
+      - name: Check AGENTS.md size budget
+        run: bash .github/scripts/check-agent-docs.sh
+
       - name: Select the kind tests
         id: kind
         env:
@@ -900,6 +903,7 @@ jobs:
           bash .github/scripts/update-go-dependencies_test.sh
           bash .github/scripts/check-whbiab-web_test.sh
           bash .github/scripts/check-no-binaries_test.sh
+          bash .github/scripts/check-agent-docs_test.sh
           bash .github/scripts/install-playwright_test.sh
 
   lean:

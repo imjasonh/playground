@@ -1,7 +1,7 @@
 # c3-boot-proofs
 
 c3-boot-proofs holds the Lean proofs for c3-boot, the verified OTA
-bootloader that [`docs/esp32c3-verified-ota-plan.md`](../docs/esp32c3-verified-ota-plan.md)
+bootloader that [`c3-boot/docs/esp32c3-verified-ota-plan.md`](../c3-boot/docs/esp32c3-verified-ota-plan.md)
 describes. This first part needs no machine model: it specifies the
 bootloader's decision logic in Lean and proves the plan's boot-safety
 theorems about it, over traces with power loss.

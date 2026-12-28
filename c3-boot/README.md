@@ -3,7 +3,7 @@
 c3-boot is the over-the-air (OTA) update verifier for an ESP32-C3 bootloader,
 written so that its compiled RISC-V machine code can be proved correct in
 Lean. The design, the theorems, and the phases are in
-[`docs/esp32c3-verified-ota-plan.md`](../docs/esp32c3-verified-ota-plan.md).
+[`docs/esp32c3-verified-ota-plan.md`](docs/esp32c3-verified-ota-plan.md).
 Every byte the bootloader reads is defined in
 [`docs/formats.md`](docs/formats.md), and phase 0 measurements are in
 [`docs/measurements.md`](docs/measurements.md).

@@ -163,3 +163,8 @@ bundle exec fastlane test
 CI: `.github/workflows/test.yml` tests the app, and `.github/workflows/ios.yml`
 ships it to TestFlight from `main`. Setup:
 [`docs/ios-testflight-setup.md`](../docs/ios-testflight-setup.md).
+
+## Related skills
+
+- UI design and accessibility: [`.cursor/skills/apple-hig/SKILL.md`](../.cursor/skills/apple-hig/SKILL.md)
+- On-device Foundation Models chat, tools, `@Generable` types, or compaction: [`.cursor/skills/foundation-models-context/SKILL.md`](../.cursor/skills/foundation-models-context/SKILL.md)

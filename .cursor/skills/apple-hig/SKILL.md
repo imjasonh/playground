@@ -1,12 +1,7 @@
 ---
 name: apple-hig
-description: >-
-  Consult Apple's Human Interface Guidelines when designing or editing iOS,
-  iPadOS, macOS, watchOS, or visionOS UI (SwiftUI or UIKit). Use for
-  accessibility labels, hit targets, Dynamic Type, empty states, buttons,
-  navigation, SF Symbols, Dark Mode, feedback, and platform controls. Also
-  trigger when reviewing Apple app UI, VoiceOver issues, or "does this feel
-  native?"
+description: Consult Apple Human Interface Guidelines when designing, editing, or reviewing iOS, macOS, or watchOS UI.
+paths: ["ios/**", "hello-macos/**", "onramp/**", "roll/**", "**/*.swift"]
 ---
 
 # Apple Human Interface Guidelines

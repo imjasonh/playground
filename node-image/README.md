@@ -9,9 +9,9 @@ turbo/esbuild/prisma/etc.) owns install and compile. node-image reads
 virtual store, and pushes OCI layers — without running dependency lifecycle
 scripts.
 
-**Design:** [`docs/node-image-design.md`](../docs/node-image-design.md) ·
-**Plan:** [`docs/node-image-implementation-plan.md`](../docs/node-image-implementation-plan.md) ·
-**Monorepo roadmap:** [`docs/node-image-monorepo-roadmap.md`](../docs/node-image-monorepo-roadmap.md)
+**Design:** [`docs/design.md`](docs/design.md) ·
+**Plan:** [`docs/implementation-plan.md`](docs/implementation-plan.md) ·
+**Monorepo roadmap:** [`docs/monorepo-roadmap.md`](docs/monorepo-roadmap.md)
 
 ## Quick start
 

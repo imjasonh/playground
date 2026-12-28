@@ -4,7 +4,7 @@ This report measures the machine-code proofs written so far against the
 bootloader image they were written for (SHA-256
 `4b0fe03668079f6a6bf085aae436104cc27d8d057f53a9e37ab4f02ef6f04cf0`, now
 `Image/BootloaderV0.lean`), as
-[the plan](../../docs/esp32c3-verified-ota-plan.md#phase-5-pilot-proofs-and-code-freeze)
+[the plan](../../c3-boot/docs/esp32c3-verified-ota-plan.md#phase-5-pilot-proofs-and-code-freeze)
 asks: proof lines per instruction, agent time per function, and Lean build
 time and memory. It then projects the cost of proving the whole image.
 Measured on 2026-11-11, with SHA-256 added the same day.

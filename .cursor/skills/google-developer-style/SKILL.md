@@ -1,6 +1,6 @@
 ---
 name: google-developer-style
-description: Apply the Google developer documentation style guide when writing or editing comments, documentation, READMEs, AGENTS.md, API docs, HTML help text, user-facing strings, and PR descriptions. Use whenever you draft or revise prose in this repo.
+description: Apply the Google developer documentation style guide to comments, READMEs, AGENTS.md, UI strings, and PR prose.
 ---
 
 # Google developer documentation style

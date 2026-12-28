@@ -1,6 +1,6 @@
 # Implementation plan: `node-image` v1
 
-Companion to [`node-image-design.md`](./node-image-design.md). This is the
+Companion to [`design.md`](./design.md). This is the
 build plan for a working alpha in `node-image/` with thorough CI tests.
 
 ## Alpha success bar
@@ -155,5 +155,5 @@ pnpm when `node-image` is in `MODULES`).
 Post-alpha monorepo work (workspace materialization, patches, catalogs,
 overrides, private registry auth, custom bases, layer bucketing at ~1.5k
 packages, etc.) is tracked in
-[`node-image-monorepo-roadmap.md`](./node-image-monorepo-roadmap.md) — planning
+[`monorepo-roadmap.md`](./monorepo-roadmap.md) — planning
 only until that roadmap’s phases are implemented.

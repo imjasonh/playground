@@ -1,0 +1,38 @@
+---
+description: Rust crate conventions for lints, toolchains, Cloudflare Worker observability and self-provisioning, and CLI usage tracking (whbiab).
+globs:
+  - "**/*.rs"
+  - "**/Cargo.toml"
+  - "**/wrangler.toml"
+alwaysApply: false
+---
+
+# Rust conventions
+
+Follow the Google Rust style guide ([`.cursor/skills/google-rust-style/SKILL.md`](../skills/google-rust-style/SKILL.md)) and keep each Rust app an independent crate with its own `Cargo.toml` and `Cargo.lock`.
+
+## Lints and toolchains
+
+- Set `[lints.rust] unused = "deny"` in `Cargo.toml` so unused methods, imports, and variables fail builds and tests. Delete dead code instead of adding `#[allow(dead_code)]`.
+- Pin application toolchains with `rust-toolchain.toml` (channel, components, and extra targets such as `wasm32-unknown-unknown` for Workers).
+- Library crates built by other projects (such as `uatu`, `uatu/rust`, and `uatu-cf`) omit `rust-toolchain.toml` and set `rust-version` in `Cargo.toml` instead.
+- Do not add `index.html` to a Rust app. If a Worker needs a browser UI, create a companion static browser app (such as `web-push-demo/`).
+
+## Cloudflare Workers (`wrangler.toml`)
+
+- Enable Workers Logs (including invocation logs), Workers Traces, and Workers Issues in every `wrangler.toml`. The `wrangler_observability` pasta rule enforces this. Issues requires Wrangler 4.134.0 or later in `.github/wrangler/package.json`. Keep head sampling at 100% for playground traffic.
+- `deploy-workers.yml` self-provisions declared resources on push to `main`: KV namespaces with placeholder IDs (`id = "REPLACE_WITH_..."`), R2 buckets under `[[r2_buckets]]`, remote D1 migrations under `[[d1_databases]]`, `VAPID_PRIVATE_KEY` when `examples/genvapid.rs` exists, and `JWT_SECRET` when `examples/gensecret.rs` exists.
+
+## CLI usage tracking (`whbiab`)
+
+Every human-run Rust CLI uses `clap`'s derive API and records invocations with [`wehadababyitsaboy/rust`](../../wehadababyitsaboy/rust/README.md):
+
+- Add `whbiab = { path = "../wehadababyitsaboy/rust" }` and parse with `let (cli, _ping) = whbiab::parse::<Cli>(env!("CARGO_PKG_VERSION"));`.
+- Call `ping.wait()` before `std::process::exit`, which skips destructors.
+- Skip Workers, servers, firmware, and crates that also target the browser unless the dependency is optional behind a CLI feature (as in `life-stl`). Debug builds send nothing.
+
+## Local checks
+
+```bash
+(cd <dir> && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
+```

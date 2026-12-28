@@ -6,7 +6,7 @@ no Apple Intelligence required. Chat (optional) uses on-device Foundation Models
 with the same read-only tools. Once you’re browsing again, search engines beat
 local tools for everything else.
 
-Design: [`docs/onramp-design.md`](../docs/onramp-design.md)
+Design: [`docs/design.md`](docs/design.md)
 
 Bundle ID: `io.github.imjasonh.onramp`
 
