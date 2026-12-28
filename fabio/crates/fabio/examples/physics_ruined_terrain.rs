@@ -155,103 +155,195 @@ fn main() {
     )
     .expect("render intact PNG");
 
-    // 2. Blast & settle with Rapier3D physics!
-    // Artillery shell impacts the upper-right section of the long nave + deck edge.
-    let t0 = Instant::now();
-    let mut stats_out = None;
-    let blasted_out = BuildOutput::eval(vec![], || {
-        let intact = build_intact_gothic_bastion();
-        let cfg = BlastConfig {
-            epicenter: [96.0, 10.0, 82.0],
-            vaporize_radius_mm: 22.0,
-            fracture_radius_mm: 68.0,
-            anchor_z_mm: 16.0,
-            cell_count: 54,
-            course_bias_z: 1.65,
-            blast_speed_mms: 460.0,
-            upward_lift: 0.22,
-            sim_seconds: 3.0,
-            min_shard_volume_mm3: 30.0,
-            embed_mm: 0.45,
-            footprint_margin_mm: 4.0,
-            footprint_polygon_mm: Some(vec![
-                [-5.0, -5.0],
-                [LONG_L + 1.0, -5.0],
-                [LONG_L + 1.0, SHORT_L + 1.0],
-                [-5.0, SHORT_L + 1.0],
-            ]),
-            support_scree_mounds: true,
-            seed: 40_011,
-        };
-        let res = blast_and_settle(intact, &cfg);
-        stats_out = Some(res.stats.clone());
-        check!(
-            res.ruined_solid,
-            [watertight(), no_floating_shells(), fits_bed()]
+    // 2. Run 4 distinct physics-blasted destruction scenarios!
+    let fp_poly = vec![
+        [-5.0, -5.0],
+        [LONG_L + 1.0, -5.0],
+        [LONG_L + 1.0, SHORT_L + 1.0],
+        [-5.0, SHORT_L + 1.0],
+    ];
+
+    let scenarios: Vec<(&str, Vec<BlastConfig>)> = vec![
+        (
+            "1_upper_nave_strike",
+            vec![BlastConfig {
+                epicenter: [96.0, 10.0, 82.0],
+                vaporize_radius_mm: 22.0,
+                fracture_radius_mm: 68.0,
+                anchor_z_mm: 16.0,
+                cell_count: 54,
+                course_bias_z: 1.65,
+                blast_speed_mms: 460.0,
+                upward_lift: 0.22,
+                sim_seconds: 3.0,
+                min_shard_volume_mm3: 30.0,
+                embed_mm: 0.45,
+                footprint_margin_mm: 4.0,
+                footprint_polygon_mm: Some(fp_poly.clone()),
+                support_scree_mounds: true,
+                seed: 40_011,
+            }],
+        ),
+        (
+            "2_corner_tower_collapse",
+            vec![BlastConfig {
+                epicenter: [16.0, 16.0, 72.0],
+                vaporize_radius_mm: 24.0,
+                fracture_radius_mm: 72.0,
+                anchor_z_mm: 14.0,
+                cell_count: 58,
+                course_bias_z: 1.55,
+                blast_speed_mms: 420.0,
+                upward_lift: 0.18,
+                sim_seconds: 3.0,
+                min_shard_volume_mm3: 30.0,
+                embed_mm: 0.45,
+                footprint_margin_mm: 4.0,
+                footprint_polygon_mm: Some(fp_poly.clone()),
+                support_scree_mounds: true,
+                seed: 40_022,
+            }],
+        ),
+        (
+            "3_ground_vehicle_breach",
+            vec![BlastConfig {
+                epicenter: [76.0, 6.0, 32.0],
+                vaporize_radius_mm: 24.0,
+                fracture_radius_mm: 64.0,
+                anchor_z_mm: 3.0,
+                cell_count: 56,
+                course_bias_z: 1.75,
+                blast_speed_mms: 500.0,
+                upward_lift: 0.28,
+                sim_seconds: 3.0,
+                min_shard_volume_mm3: 30.0,
+                embed_mm: 0.45,
+                footprint_margin_mm: 4.0,
+                footprint_polygon_mm: Some(fp_poly.clone()),
+                support_scree_mounds: true,
+                seed: 40_033,
+            }],
+        ),
+        (
+            "4_twin_shell_siege",
+            vec![
+                BlastConfig {
+                    epicenter: [104.0, 8.0, 76.0],
+                    vaporize_radius_mm: 20.0,
+                    fracture_radius_mm: 60.0,
+                    anchor_z_mm: 12.0,
+                    cell_count: 48,
+                    course_bias_z: 1.65,
+                    blast_speed_mms: 440.0,
+                    upward_lift: 0.20,
+                    sim_seconds: 2.5,
+                    min_shard_volume_mm3: 30.0,
+                    embed_mm: 0.45,
+                    footprint_margin_mm: 4.0,
+                    footprint_polygon_mm: Some(fp_poly.clone()),
+                    support_scree_mounds: true,
+                    seed: 40_044,
+                },
+                BlastConfig {
+                    epicenter: [10.0, 72.0, 68.0],
+                    vaporize_radius_mm: 20.0,
+                    fracture_radius_mm: 58.0,
+                    anchor_z_mm: 12.0,
+                    cell_count: 46,
+                    course_bias_z: 1.65,
+                    blast_speed_mms: 440.0,
+                    upward_lift: 0.20,
+                    sim_seconds: 2.5,
+                    min_shard_volume_mm3: 30.0,
+                    embed_mm: 0.45,
+                    footprint_margin_mm: 4.0,
+                    footprint_polygon_mm: Some(fp_poly.clone()),
+                    support_scree_mounds: true,
+                    seed: 40_055,
+                },
+            ],
+        ),
+    ];
+
+    for (name, blasts) in scenarios {
+        let t0 = Instant::now();
+        let mut last_stats = None;
+        let blasted_out = BuildOutput::eval(vec![], || {
+            let mut cur = build_intact_gothic_bastion();
+            for cfg in &blasts {
+                let res = blast_and_settle(cur, cfg);
+                last_stats = Some(res.stats.clone());
+                cur = res.ruined_solid;
+            }
+            check!(cur, [watertight(), no_floating_shells(), fits_bed()]);
+            BuildOutput::from_plate(
+                Plate::new()
+                    .place(cur, Placement::Exact(RigidTransform::IDENTITY))
+                    .with_cooling(CoolingProfile::pla()),
+            )
+        });
+        let elapsed = t0.elapsed();
+        let stats = last_stats.expect("blast stats");
+        let rep = verify_build(&blasted_out, &printer);
+        assert!(
+            rep.passed,
+            "{name} failed verify_build:\n{}",
+            rep.format_human(&blasted_out.provenance)
         );
-        BuildOutput::from_plate(
-            Plate::new()
-                .place(res.ruined_solid, Placement::Exact(RigidTransform::IDENTITY))
-                .with_cooling(CoolingProfile::pla()),
+
+        let three_mf = out_dir.join(format!("physics_{name}.3mf"));
+        export_3mf(&blasted_out.plate, &three_mf, ValidationLevel::Paranoid)
+            .expect("export physics terrain 3mf");
+        let audit = validate_3mf_archive(&three_mf).expect("audit physics terrain 3mf");
+        let slicer_tag = match run_slicer_check(&three_mf, None) {
+            Some(sc) => {
+                assert!(
+                    sc.ok,
+                    "prusa-slicer failed on {name}:\n{}\n{}",
+                    sc.stdout_tail, sc.stderr_tail
+                );
+                format!("{}:OK", sc.slicer)
+            }
+            None => "slicer:SKIPPED".to_string(),
+        };
+
+        render_single(
+            &blasted_out,
+            None,
+            ViewKind::Iso,
+            None,
+            1024,
+            img_dir.join(format!("physics_gallery_{name}.png")),
         )
-    });
-    let elapsed = t0.elapsed();
-    let stats = stats_out.expect("blast stats");
-    println!(
-        "[PHYSICS] elapsed={:.2}s | cells={} | spawned={} | vaporized={} | kept={} | culled={} | steps={} (asleep={})",
-        elapsed.as_secs_f64(),
-        stats.voronoi_cells,
-        stats.shards_spawned,
-        stats.shards_vaporized,
-        stats.shards_kept,
-        stats.shards_culled_footprint,
-        stats.sim_steps,
-        stats.all_asleep
-    );
+        .expect("render scenario iso PNG");
 
-    let blasted_rep = verify_build(&blasted_out, &printer);
-    assert!(
-        blasted_rep.passed,
-        "blasted bastion failed verify_build:\n{}",
-        blasted_rep.format_human(&blasted_out.provenance)
-    );
-
-    let three_mf = out_dir.join("physics_ruined_bastion.3mf");
-    export_3mf(&blasted_out.plate, &three_mf, ValidationLevel::Paranoid)
-        .expect("export physics terrain 3mf");
-    let audit = validate_3mf_archive(&three_mf).expect("audit physics terrain 3mf");
-    let slicer_tag = match run_slicer_check(&three_mf, None) {
-        Some(sc) => {
-            assert!(
-                sc.ok,
-                "prusa-slicer failed on physics ruined terrain:\n{}\n{}",
-                sc.stdout_tail, sc.stderr_tail
-            );
-            format!("{}:OK", sc.slicer)
+        if name == "1_upper_nave_strike" {
+            render_single(
+                &blasted_out,
+                None,
+                ViewKind::Iso,
+                None,
+                1024,
+                img_dir.join("physics_terrain_2_blasted_iso.png"),
+            )
+            .expect("render blasted iso PNG");
+            render_sheet(
+                &blasted_out,
+                None,
+                None,
+                1200,
+                img_dir.join("physics_terrain_3_blasted_sheet.png"),
+            )
+            .expect("render blasted 4-view sheet PNG");
         }
-        None => "slicer:SKIPPED".to_string(),
-    };
 
-    render_single(
-        &blasted_out,
-        None,
-        ViewKind::Iso,
-        None,
-        1024,
-        img_dir.join("physics_terrain_2_blasted_iso.png"),
-    )
-    .expect("render blasted iso PNG");
-    render_sheet(
-        &blasted_out,
-        None,
-        None,
-        1200,
-        img_dir.join("physics_terrain_3_blasted_sheet.png"),
-    )
-    .expect("render blasted 4-view sheet PNG");
-
-    println!(
-        "[OK] physics_ruined_bastion {:>7} B | tris={:<6} | {slicer_tag}",
-        audit.bytes, audit.total_triangles
-    );
+        println!(
+            "[OK] {name:<26} {:>5.2}s | spawned={:<2} kept={:<2} steps={:<3} | tris={:<6} | {slicer_tag}",
+            elapsed.as_secs_f64(),
+            stats.shards_spawned,
+            stats.shards_kept,
+            stats.sim_steps,
+            audit.total_triangles
+        );
+    }
 }
