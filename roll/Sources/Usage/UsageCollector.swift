@@ -76,6 +76,20 @@ struct UsageCollector: Sendable {
                 throw CollectorError.cliNotFound(path: executableURL.path)
             }
 
+            let stdoutBox = DataBox()
+            let stderrBox = DataBox()
+            let readGroup = DispatchGroup()
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                stdoutBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                stderrBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+
             let waitResult = exitSemaphore.wait(timeout: .now() + timeout)
             if waitResult == .timedOut {
                 if process.isRunning {
@@ -84,8 +98,9 @@ struct UsageCollector: Sendable {
                 throw CollectorError.timeout(seconds: timeout)
             }
 
-            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.wait()
+            let stdoutData = stdoutBox.data
+            let stderrData = stderrBox.data
             let stderrText = String(data: stderrData, encoding: .utf8) ?? ""
             let stdoutText = String(data: stdoutData, encoding: .utf8) ?? ""
 
@@ -184,4 +199,8 @@ struct UsageCollector: Sendable {
         ]
         return markers.contains { combined.contains($0) }
     }
+}
+
+private final class DataBox: @unchecked Sendable {
+    var data = Data()
 }

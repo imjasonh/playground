@@ -54,25 +54,42 @@ actor GCPMetricsExporter {
             return droppedIDs
         }
 
-        var syncedIDs = droppedIDs
-        for chunkStart in stride(from: 0, to: freshSamples.count, by: Self.maxBatchSize) {
-            let chunkEnd = min(chunkStart + Self.maxBatchSize, freshSamples.count)
-            let chunk = Array(freshSamples[chunkStart..<chunkEnd])
-            let timeSeries = chunk.map { sample in
-                makeGaugeSeries(
-                    sample: sample,
-                    projectID: trimmedProject,
-                    location: location
-                )
+        // Cloud Monitoring rejects a createTimeSeries request containing duplicate
+        // metric+resource series. Group fresh samples into waves with at most one
+        // sample per (model_group, window) per request.
+        var waves: [[UsageSample]] = []
+        var waveIndexBySeries: [String: Int] = [:]
+        for sample in freshSamples {
+            let key = "\(sample.modelGroup)|\(sample.window)"
+            let waveIndex = waveIndexBySeries[key, default: 0]
+            waveIndexBySeries[key] = waveIndex + 1
+            if waveIndex == waves.count {
+                waves.append([])
             }
+            waves[waveIndex].append(sample)
+        }
 
-            try await postTimeSeries(
-                timeSeries,
-                projectID: trimmedProject,
-                gcloudPath: gcloudPath
-            )
+        var syncedIDs = droppedIDs
+        for wave in waves {
+            for chunkStart in stride(from: 0, to: wave.count, by: Self.maxBatchSize) {
+                let chunkEnd = min(chunkStart + Self.maxBatchSize, wave.count)
+                let chunk = Array(wave[chunkStart..<chunkEnd])
+                let timeSeries = chunk.map { sample in
+                    makeGaugeSeries(
+                        sample: sample,
+                        projectID: trimmedProject,
+                        location: location
+                    )
+                }
 
-            syncedIDs.append(contentsOf: chunk.compactMap(\.id))
+                try await postTimeSeries(
+                    timeSeries,
+                    projectID: trimmedProject,
+                    gcloudPath: gcloudPath
+                )
+
+                syncedIDs.append(contentsOf: chunk.compactMap(\.id))
+            }
         }
 
         return syncedIDs
@@ -88,11 +105,14 @@ actor GCPMetricsExporter {
         let trimmedProject = projectID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedProject.isEmpty, !events.isEmpty else { return }
 
+        var pendingCounts = cumulativeResetCounts
         var allSeries: [[String: Any]] = []
+        var pendingKeys: [(key: String, count: Int64)] = []
         for event in events {
             let key = "\(event.modelGroup)|\(event.window)|\(event.kind.rawValue)"
-            let nextCount = (cumulativeResetCounts[key] ?? 0) + 1
-            cumulativeResetCounts[key] = nextCount
+            let nextCount = (pendingCounts[key] ?? 0) + 1
+            pendingCounts[key] = nextCount
+            pendingKeys.append((key, nextCount))
 
             // Cloud Monitoring requires CUMULATIVE interval.endTime > interval.startTime.
             let endTime = max(event.detectedAt, processStartTime.addingTimeInterval(1))
@@ -139,6 +159,9 @@ actor GCPMetricsExporter {
                 projectID: trimmedProject,
                 gcloudPath: gcloudPath
             )
+            for item in pendingKeys[chunkStart..<chunkEnd] {
+                cumulativeResetCounts[item.key] = item.count
+            }
         }
     }
 
@@ -245,11 +268,13 @@ actor GCPMetricsExporter {
             process.environment = env
 
             try process.run()
+            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
 
-            let out = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            let out = String(data: stdoutData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let err = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            let err = String(data: stderrData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
             guard process.terminationStatus == 0, !out.isEmpty else {

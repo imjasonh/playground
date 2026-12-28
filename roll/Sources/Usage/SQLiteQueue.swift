@@ -38,6 +38,10 @@ final class SQLiteQueue: @unchecked Sendable {
             let rc = sqlite3_open_v2(dbURL.path, &db, flags, nil)
             guard rc == SQLITE_OK, let db else {
                 let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Unknown SQLite error"
+                if let db {
+                    sqlite3_close(db)
+                    self.db = nil
+                }
                 throw SQLiteQueueError.openFailed(msg)
             }
 
@@ -80,7 +84,9 @@ final class SQLiteQueue: @unchecked Sendable {
             defer { sqlite3_finalize(stmt) }
 
             let tsEpoch = timestamp.timeIntervalSince1970
-            sqlite3_exec(db, "BEGIN TRANSACTION;", nil, nil, nil)
+            guard sqlite3_exec(db, "BEGIN TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+                throw SQLiteQueueError.executionFailed(String(cString: sqlite3_errmsg(db)))
+            }
             for bucket in buckets {
                 sqlite3_reset(stmt)
                 sqlite3_clear_bindings(stmt)
@@ -98,7 +104,10 @@ final class SQLiteQueue: @unchecked Sendable {
                     throw SQLiteQueueError.executionFailed(String(cString: sqlite3_errmsg(db)))
                 }
             }
-            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+            guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
+                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                throw SQLiteQueueError.executionFailed(String(cString: sqlite3_errmsg(db)))
+            }
 
             try pruneUnlocked(db: db, now: timestamp)
         }
