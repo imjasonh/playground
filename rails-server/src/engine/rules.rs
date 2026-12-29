@@ -428,6 +428,9 @@ pub fn connected_major_cities_list(
 pub fn effective_move_limit(map: &MapIndex, state: &GameState, pid: PlayerId) -> u32 {
     let player = &state.players[pid as usize];
     let base = player.train_tier.speed(state.config.mode);
+    if pid == state.current_player && state.turn_tracker.entered_storm {
+        return base.div_ceil(2);
+    }
     let hazards = active_hazards(map, state);
     if let Some(pos) = player.train_pos {
         if hazards.half_speed_nodes.contains(&pos) {
@@ -443,13 +446,23 @@ pub fn reachable_mileposts(map: &MapIndex, state: &GameState, pid: PlayerId) -> 
     let Some(start) = player.train_pos else {
         return Vec::new();
     };
-    let limit = effective_move_limit(map, state, pid);
-    let remaining = limit.saturating_sub(state.turn_tracker.moves_used);
-    if remaining == 0 {
+    let base = player.train_tier.speed(state.config.mode);
+    let hazards = active_hazards(map, state);
+    let start_in_storm = (pid == state.current_player && state.turn_tracker.entered_storm)
+        || hazards.half_speed_nodes.contains(&start);
+    let full_remaining = base.saturating_sub(state.turn_tracker.moves_used);
+    let storm_remaining = base
+        .div_ceil(2)
+        .saturating_sub(state.turn_tracker.moves_used);
+    let initial_cap = if start_in_storm {
+        storm_remaining
+    } else {
+        full_remaining
+    };
+    if initial_cap == 0 {
         return vec![start];
     }
 
-    let hazards = active_hazards(map, state);
     let owners = edge_owners_map(state);
     let mut paid_mask = 0u8;
     for &opp in &state.turn_tracker.paid_opponents {
@@ -457,14 +470,19 @@ pub fn reachable_mileposts(map: &MapIndex, state: &GameState, pid: PlayerId) -> 
     }
 
     let mut reached = HashSet::new();
-    let mut best: HashMap<(MilepostId, u8), u32> = HashMap::new();
+    let mut best: HashMap<(MilepostId, u8, bool), u32> = HashMap::new();
     let mut q = VecDeque::new();
-    q.push_back((start, paid_mask, 0u32, 0u32));
-    best.insert((start, paid_mask), 0);
+    q.push_back((start, paid_mask, start_in_storm, 0u32, 0u32));
+    best.insert((start, paid_mask, start_in_storm), 0);
     reached.insert(start);
 
-    while let Some((cur, mask, hops, fee)) = q.pop_front() {
-        if hops >= remaining {
+    while let Some((cur, mask, in_storm, hops, fee)) = q.pop_front() {
+        let cur_cap = if in_storm {
+            storm_remaining
+        } else {
+            full_remaining
+        };
+        if hops >= cur_cap {
             continue;
         }
         for &(next, _) in &map.adj[cur as usize] {
@@ -477,12 +495,24 @@ pub fn reachable_mileposts(map: &MapIndex, state: &GameState, pid: PlayerId) -> 
             {
                 continue;
             }
+            let next_in_storm = in_storm || hazards.half_speed_nodes.contains(&next);
+            let next_cap = if next_in_storm {
+                storm_remaining
+            } else {
+                full_remaining
+            };
+            let nh = hops + 1;
+            if nh > next_cap {
+                continue;
+            }
             if same_major {
-                let nh = hops + 1;
-                if best.get(&(next, mask)).is_none_or(|&old| nh < old) {
-                    best.insert((next, mask), nh);
+                if best
+                    .get(&(next, mask, next_in_storm))
+                    .is_none_or(|&old| nh < old)
+                {
+                    best.insert((next, mask, next_in_storm), nh);
                     reached.insert(next);
-                    q.push_back((next, mask, nh, fee));
+                    q.push_back((next, mask, next_in_storm, nh, fee));
                 }
                 continue;
             }
@@ -490,11 +520,13 @@ pub fn reachable_mileposts(map: &MapIndex, state: &GameState, pid: PlayerId) -> 
                 continue;
             };
             if edge_owners.contains(&pid) {
-                let nh = hops + 1;
-                if best.get(&(next, mask)).is_none_or(|&old| nh < old) {
-                    best.insert((next, mask), nh);
+                if best
+                    .get(&(next, mask, next_in_storm))
+                    .is_none_or(|&old| nh < old)
+                {
+                    best.insert((next, mask, next_in_storm), nh);
                     reached.insert(next);
-                    q.push_back((next, mask, nh, fee));
+                    q.push_back((next, mask, next_in_storm, nh, fee));
                 }
             } else {
                 for &opp in edge_owners {
@@ -507,11 +539,13 @@ pub fn reachable_mileposts(map: &MapIndex, state: &GameState, pid: PlayerId) -> 
                     if nfee > player.cash {
                         continue;
                     }
-                    let nh = hops + 1;
-                    if best.get(&(next, nmask)).is_none_or(|&old| nh < old) {
-                        best.insert((next, nmask), nh);
+                    if best
+                        .get(&(next, nmask, next_in_storm))
+                        .is_none_or(|&old| nh < old)
+                    {
+                        best.insert((next, nmask, next_in_storm), nh);
                         reached.insert(next);
-                        q.push_back((next, nmask, nh, nfee));
+                        q.push_back((next, nmask, next_in_storm, nh, nfee));
                     }
                 }
             }
@@ -677,7 +711,8 @@ fn handle_move_train(
         .train_tier
         .speed(state.config.mode);
 
-    let mut entered_storm = hazards.half_speed_nodes.contains(&start);
+    let mut entered_storm =
+        state.turn_tracker.entered_storm || hazards.half_speed_nodes.contains(&start);
     let mut paid_mask = 0u8;
     for &opp in &state.turn_tracker.paid_opponents {
         paid_mask |= 1u8 << opp;
@@ -780,6 +815,7 @@ fn handle_move_train(
     let dest = *path.last().unwrap();
     state.players[pid as usize].train_pos = Some(dest);
     state.turn_tracker.moves_used += steps;
+    state.turn_tracker.entered_storm = entered_storm;
     state.turn_tracker.has_acted_this_turn = true;
     state.turn_tracker.can_undo = state.undo_checkpoint.is_some();
     Ok(())
@@ -1323,6 +1359,58 @@ fn handle_end_turn(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resu
     Ok(())
 }
 
+fn resolve_final_round(map: &MapIndex, state: &mut GameState) -> bool {
+    let mut qualifiers: Vec<(PlayerId, u32)> = state
+        .players
+        .iter()
+        .filter(|p| qualifies_for_victory(map, state, p.id))
+        .map(|p| (p.id, p.cash))
+        .collect();
+    qualifiers.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+    if let Some(&(best_pid, best_cash)) = qualifiers.first() {
+        let tied = qualifiers.len() > 1 && qualifiers[1].1 == best_cash;
+        if tied {
+            // Official Page 9 tiebreaker: raise cash target by $50M and continue!
+            state.config.victory_cash += 50;
+            state.final_round = false;
+            state.push_log(
+                None,
+                format!(
+                    "Victory tie at ${best_cash}M! Target raised to ${}M — play continues!",
+                    state.config.victory_cash
+                ),
+            );
+            false
+        } else {
+            state.winner = Some(best_pid);
+            state.phase = TurnPhase::Finished;
+            clear_checkpoint(state);
+            let pname = state.players[best_pid as usize].name.clone();
+            state.push_log(Some(best_pid), format!("{pname} WINS the game!"));
+            true
+        }
+    } else {
+        state.final_round = false;
+        false
+    }
+}
+
+fn expire_events_for_player(state: &mut GameState, pid: PlayerId) {
+    state.active_events.retain_mut(|e| {
+        if e.expires_after_turn_of != Some(pid) {
+            return true;
+        }
+        if e.drawn_this_turn {
+            // Drawn during this turn: arm it so it lasts through all other players'
+            // turns and expires at the end of `pid`'s *next* turn.
+            e.drawn_this_turn = false;
+            return true;
+        }
+        false
+    });
+}
+
 fn finish_turn_and_resolve_victory(map: &MapIndex, state: &mut GameState, pid: PlayerId) {
     if state.phase != TurnPhase::InitialBuild {
         // Official rule (Page 9): declaring victory triggers the Equal Turns final round!
@@ -1339,39 +1427,8 @@ fn finish_turn_and_resolve_victory(map: &MapIndex, state: &mut GameState, pid: P
         let next_clockwise = (pid + 1) % n;
         let round_complete = next_clockwise == state.first_player;
 
-        if state.final_round && round_complete {
-            let mut qualifiers: Vec<(PlayerId, u32)> = state
-                .players
-                .iter()
-                .filter(|p| qualifies_for_victory(map, state, p.id))
-                .map(|p| (p.id, p.cash))
-                .collect();
-            qualifiers.sort_by_key(|a| std::cmp::Reverse(a.1));
-
-            if let Some(&(best_pid, best_cash)) = qualifiers.first() {
-                let tied = qualifiers.len() > 1 && qualifiers[1].1 == best_cash;
-                if tied {
-                    // Official Page 9 tiebreaker: raise cash target by $50M and continue!
-                    state.config.victory_cash += 50;
-                    state.final_round = false;
-                    state.push_log(
-                        None,
-                        format!(
-                            "Victory tie at ${best_cash}M! Target raised to ${}M — play continues!",
-                            state.config.victory_cash
-                        ),
-                    );
-                } else {
-                    state.winner = Some(best_pid);
-                    state.phase = TurnPhase::Finished;
-                    clear_checkpoint(state);
-                    let pname = state.players[best_pid as usize].name.clone();
-                    state.push_log(Some(best_pid), format!("{pname} WINS the game!"));
-                    return;
-                }
-            } else {
-                state.final_round = false;
-            }
+        if state.final_round && round_complete && resolve_final_round(map, state) {
+            return;
         }
     }
 
@@ -1392,10 +1449,8 @@ fn switchback_player(n: usize, first: PlayerId, step: usize) -> (u8, PlayerId) {
 }
 
 fn advance_turn(map: &MapIndex, state: &mut GameState, finished_pid: PlayerId) {
-    // Expire events that lasted until the end of `finished_pid`'s turn.
-    state
-        .active_events
-        .retain(|e| e.expires_after_turn_of != Some(finished_pid));
+    // Expire events that lasted until the end of `finished_pid`'s turn (arming newly drawn ones).
+    expire_events_for_player(state, finished_pid);
 
     let n = state.players.len();
 
@@ -1429,6 +1484,11 @@ fn advance_turn(map: &MapIndex, state: &mut GameState, finished_pid: PlayerId) {
     // Regular turn advancement; skip players who lost their turn to a derailment.
     for _ in 0..n_u8 {
         if next == state.first_player {
+            // If skipping derailed player(s) completed the final round, resolve victory
+            // before starting a new round!
+            if state.final_round && resolve_final_round(map, state) {
+                return;
+            }
             state.turn_number += 1;
         }
         if state.players[next as usize].skip_next_turn {
@@ -1438,16 +1498,19 @@ fn advance_turn(map: &MapIndex, state: &mut GameState, finished_pid: PlayerId) {
                 Some(next),
                 format!("{pname} skipped turn due to derailment"),
             );
-            state
-                .active_events
-                .retain(|e| e.expires_after_turn_of != Some(next));
+            expire_events_for_player(state, next);
             next = (next + 1) % n_u8;
         } else {
             break;
         }
     }
 
-    let _ = map;
+    // If every player was skipped in the loop and we landed back on `first_player`,
+    // ensure final_round is resolved before starting the next round.
+    if next == state.first_player && state.final_round && resolve_final_round(map, state) {
+        return;
+    }
+
     state.current_player = next;
     state.phase = TurnPhase::Operate;
     state.turn_tracker = TurnTracker::default();
@@ -1481,14 +1544,6 @@ fn draw_until_hand_full(map: &MapIndex, state: &mut GameState, pid: PlayerId, ta
                 effect,
             } => {
                 resolve_event(map, state, pid, id, title, description, effect);
-                state.discard_pile.push(Card::Event {
-                    id,
-                    title: String::new(),
-                    description: String::new(),
-                    effect: EventEffect::RailTax,
-                });
-                // Re-insert the exact original event card into discard_pile cleanly:
-                state.discard_pile.pop();
                 if let Some(orig) = map.data.deck.iter().find(|c| c.id() == id) {
                     state.discard_pile.push(orig.clone());
                 }
@@ -1550,6 +1605,7 @@ fn resolve_event(
                 effect,
                 drawn_by: drawer,
                 expires_after_turn_of: Some(drawer),
+                drawn_this_turn: true,
             });
         }
         EventEffect::Storm { .. } | EventEffect::Strike { .. } => {
@@ -1560,6 +1616,7 @@ fn resolve_event(
                 effect,
                 drawn_by: drawer,
                 expires_after_turn_of: Some(drawer),
+                drawn_this_turn: true,
             });
         }
         EventEffect::RailTax => {
@@ -1589,6 +1646,7 @@ fn resolve_event(
                     effect,
                     drawn_by: drawer,
                     expires_after_turn_of: None,
+                    drawn_this_turn: false,
                 });
             }
         }
@@ -1676,6 +1734,19 @@ pub fn verify_invariants(map: &MapIndex, state: &GameState) -> Result<(), String
             state.turn_tracker.build_spent,
             state.config.build_budget_per_turn()
         ));
+    }
+
+    // 6. Storm half-speed limit never exceeded once entered during a turn.
+    if state.turn_tracker.entered_storm {
+        if let Some(cur) = state.players.get(state.current_player as usize) {
+            let half = cur.train_tier.speed(state.config.mode).div_ceil(2);
+            if state.turn_tracker.moves_used > half {
+                return Err(format!(
+                    "moves_used {} exceeds storm half-speed limit {}",
+                    state.turn_tracker.moves_used, half
+                ));
+            }
+        }
     }
 
     Ok(())

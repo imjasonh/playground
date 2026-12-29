@@ -634,6 +634,43 @@ impl MapIndex {
         max_additional_fee: u32,
         trackage_fee_per_opponent: u32,
     ) -> Option<MovePathResult> {
+        let empty = HashSet::new();
+        self.shortest_move_path_with_storm(
+            start,
+            target,
+            player_id,
+            edge_owners,
+            blocked_edges,
+            blocked_nodes,
+            &empty,
+            false,
+            max_hops,
+            max_hops,
+            already_paid_mask,
+            max_additional_fee,
+            trackage_fee_per_opponent,
+        )
+    }
+
+    /// Shortest movement path that also enforces half-speed storm limits whenever
+    /// the path starts in, has already entered, or steps onto any node in `half_speed_nodes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shortest_move_path_with_storm(
+        &self,
+        start: MilepostId,
+        target: MilepostId,
+        player_id: PlayerId,
+        edge_owners: &HashMap<(MilepostId, MilepostId), Vec<PlayerId>>,
+        blocked_edges: &HashSet<(MilepostId, MilepostId)>,
+        blocked_nodes: &HashSet<MilepostId>,
+        half_speed_nodes: &HashSet<MilepostId>,
+        already_entered_storm: bool,
+        max_hops: u32,
+        half_speed_max_hops: u32,
+        already_paid_mask: u8,
+        max_additional_fee: u32,
+        trackage_fee_per_opponent: u32,
+    ) -> Option<MovePathResult> {
         if start == target {
             return Some(MovePathResult {
                 path: vec![start],
@@ -643,24 +680,27 @@ impl MapIndex {
             });
         }
 
-        // State is (node, paid_mask). Prioritize fewest hops, then lowest additional fee.
-        let mut dist: HashMap<(MilepostId, u8), (u32, u32)> = HashMap::new();
-        let mut prev: HashMap<(MilepostId, u8), (MilepostId, u8)> = HashMap::new();
+        let start_in_storm = already_entered_storm || half_speed_nodes.contains(&start);
+
+        // State is (node, paid_mask, in_storm). Prioritize fewest hops, then lowest additional fee.
+        let mut dist: HashMap<(MilepostId, u8, bool), (u32, u32)> = HashMap::new();
+        let mut prev: HashMap<(MilepostId, u8, bool), (MilepostId, u8, bool)> = HashMap::new();
         let mut heap = BinaryHeap::new();
 
-        let init = (start, already_paid_mask);
+        let init = (start, already_paid_mask, start_in_storm);
         dist.insert(init, (0, 0));
         heap.push(MoveState {
             hops: 0,
             fee: 0,
             node: start,
             mask: already_paid_mask,
+            in_storm: start_in_storm,
         });
 
-        let mut best_goal: Option<(MilepostId, u8)> = None;
+        let mut best_goal: Option<(MilepostId, u8, bool)> = None;
 
         while let Some(cur) = heap.pop() {
-            let key = (cur.node, cur.mask);
+            let key = (cur.node, cur.mask, cur.in_storm);
             if let Some(&(best_h, best_f)) = dist.get(&key) {
                 if (cur.hops, cur.fee) > (best_h, best_f) {
                     continue;
@@ -670,7 +710,12 @@ impl MapIndex {
                 best_goal = Some(key);
                 break;
             }
-            if cur.hops >= max_hops {
+            let cur_cap = if cur.in_storm {
+                half_speed_max_hops
+            } else {
+                max_hops
+            };
+            if cur.hops >= cur_cap {
                 continue;
             }
 
@@ -686,14 +731,20 @@ impl MapIndex {
                     continue;
                 }
 
+                let next_in_storm = cur.in_storm || half_speed_nodes.contains(&next);
+                let next_cap = if next_in_storm {
+                    half_speed_max_hops
+                } else {
+                    max_hops
+                };
                 let next_hops = cur.hops + 1;
-                if next_hops > max_hops {
+                if next_hops > next_cap {
                     continue;
                 }
 
                 // Determine track ownership options for this step.
                 if same_major {
-                    let nk = (next, cur.mask);
+                    let nk = (next, cur.mask, next_in_storm);
                     let cand = (next_hops, cur.fee);
                     if dist.get(&nk).is_none_or(|&old| cand < old) {
                         dist.insert(nk, cand);
@@ -703,6 +754,7 @@ impl MapIndex {
                             fee: cur.fee,
                             node: next,
                             mask: cur.mask,
+                            in_storm: next_in_storm,
                         });
                     }
                     continue;
@@ -713,7 +765,7 @@ impl MapIndex {
                 };
 
                 if owners.contains(&player_id) {
-                    let nk = (next, cur.mask);
+                    let nk = (next, cur.mask, next_in_storm);
                     let cand = (next_hops, cur.fee);
                     if dist.get(&nk).is_none_or(|&old| cand < old) {
                         dist.insert(nk, cand);
@@ -723,6 +775,7 @@ impl MapIndex {
                             fee: cur.fee,
                             node: next,
                             mask: cur.mask,
+                            in_storm: next_in_storm,
                         });
                     }
                 } else {
@@ -736,7 +789,7 @@ impl MapIndex {
                         if next_fee > max_additional_fee {
                             continue;
                         }
-                        let nk = (next, next_mask);
+                        let nk = (next, next_mask, next_in_storm);
                         let cand = (next_hops, next_fee);
                         if dist.get(&nk).is_none_or(|&old| cand < old) {
                             dist.insert(nk, cand);
@@ -746,6 +799,7 @@ impl MapIndex {
                                 fee: next_fee,
                                 node: next,
                                 mask: next_mask,
+                                in_storm: next_in_storm,
                             });
                         }
                     }
@@ -816,6 +870,7 @@ struct MoveState {
     fee: u32,
     node: MilepostId,
     mask: u8,
+    in_storm: bool,
 }
 
 impl Ord for MoveState {
@@ -825,6 +880,7 @@ impl Ord for MoveState {
             .cmp(&self.hops)
             .then_with(|| other.fee.cmp(&self.fee))
             .then_with(|| self.node.cmp(&other.node))
+            .then_with(|| other.in_storm.cmp(&self.in_storm))
     }
 }
 

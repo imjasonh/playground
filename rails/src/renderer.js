@@ -442,14 +442,21 @@ export class BoardRenderer {
       }
     }
     if (path && path.length >= 2) {
+      let started = false;
       ctx.beginPath();
-      const first = this.mpById.get(path[0]);
-      ctx.moveTo(first.x, first.y);
-      for (let i = 1; i < path.length; i++) {
+      for (let i = 0; i < path.length; i++) {
         const pt = this.mpById.get(path[i]);
-        ctx.lineTo(pt.x, pt.y);
+        if (!pt) { continue; }
+        if (!started) {
+          ctx.moveTo(pt.x, pt.y);
+          started = true;
+        } else {
+          ctx.lineTo(pt.x, pt.y);
+        }
       }
-      ctx.stroke();
+      if (started) {
+        ctx.stroke();
+      }
     }
     ctx.restore();
   }

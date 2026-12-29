@@ -41,10 +41,12 @@ pub struct WorkerOpMeta {
     pub pre_seats_len: Option<usize>,
     pub pre_game_started: bool,
     pub pre_phase: Option<TurnPhase>,
+    pub pre_turn_number: u32,
     pub pre_final_round: bool,
     pub pre_is_last_in_round: bool,
     pub pre_sender_slot: Option<rails_server::engine::map::PlayerId>,
     pub pre_can_undo_for_sender: bool,
+    pub pre_drawn_this_turn_events: Vec<u16>,
 }
 
 /// Pluggable [`Target`] implementation for testing `rails-server` under
@@ -101,10 +103,12 @@ impl Target for RailsServerTarget {
                 pre_seats_len: None,
                 pre_game_started: false,
                 pre_phase: None,
+                pre_turn_number: 0,
                 pre_final_round: false,
                 pre_is_last_in_round: false,
                 pre_sender_slot: None,
                 pre_can_undo_for_sender: false,
+                pre_drawn_this_turn_events: Vec::new(),
             },
             label,
         )
@@ -182,12 +186,22 @@ impl Target for RailsServerTarget {
                     if let Some(g) = &doc.game {
                         let n = g.players.len() as u8;
                         meta.pre_phase = Some(g.phase);
+                        meta.pre_turn_number = g.turn_number;
                         meta.pre_final_round = g.final_round;
                         meta.pre_is_last_in_round =
                             n > 0 && ((g.current_player + 1) % n) == g.first_player;
                         meta.pre_can_undo_for_sender = g.phase != TurnPhase::Finished
                             && meta.pre_sender_slot == Some(g.current_player)
                             && g.turn_tracker.can_undo;
+                        meta.pre_drawn_this_turn_events = g
+                            .active_events
+                            .iter()
+                            .filter(|e| {
+                                e.drawn_this_turn
+                                    && e.expires_after_turn_of == Some(g.current_player)
+                            })
+                            .map(|e| e.card_id)
+                            .collect();
                     }
                 }
             }
@@ -584,24 +598,73 @@ impl Target for RailsServerTarget {
                     }
 
                     if succeeded
-                        && *action_tag == "pitch_hand"
+                        && (*action_tag == "pitch_hand" || *action_tag == "end_turn")
                         && meta.pre_final_round
-                        && meta.pre_is_last_in_round
                     {
                         if let Some(doc) = self.backend.rooms.get(room).and_then(|r| r.parsed_doc())
                         {
                             if let Some(g) = &doc.game {
-                                ledger.always(
-                                    "final_round_resolves_on_pitch_hand",
-                                    !g.final_round || g.phase == TurnPhase::Finished,
-                                    step,
-                                    || {
-                                        format!(
-                                            "last player pitched hand in final_round in {room}, but final_round stayed true without resolving winner (phase={:?})",
-                                            g.phase
-                                        )
-                                    },
-                                );
+                                if meta.pre_is_last_in_round {
+                                    ledger.always(
+                                        "final_round_resolves_on_pitch_hand",
+                                        !g.final_round || g.phase == TurnPhase::Finished,
+                                        step,
+                                        || {
+                                            format!(
+                                                "last player ended turn ({action_tag}) in final_round in {room}, but final_round stayed true without resolving winner (phase={:?})",
+                                                g.phase
+                                            )
+                                        },
+                                    );
+                                }
+                                if g.turn_number > meta.pre_turn_number {
+                                    ledger.always(
+                                        "final_round_resolves_across_turn_wrap",
+                                        !g.final_round || g.phase == TurnPhase::Finished,
+                                        step,
+                                        || {
+                                            format!(
+                                                "final_round in {room} wrapped from turn {} to {} without resolving (phase={:?})",
+                                                meta.pre_turn_number, g.turn_number, g.phase
+                                            )
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if succeeded
+                        && *action_tag == "end_turn"
+                        && !meta.pre_drawn_this_turn_events.is_empty()
+                    {
+                        if let Some(doc) = self.backend.rooms.get(room).and_then(|r| r.parsed_doc())
+                        {
+                            if let Some(g) = &doc.game {
+                                // Only check when no bot turns immediately wrapped back to the drawer
+                                // and finished the drawer's *next* turn as well.
+                                if g.phase != TurnPhase::Finished
+                                    && g.turn_number <= meta.pre_turn_number + 1
+                                    && Some(g.current_player) != meta.pre_sender_slot
+                                {
+                                    for &cid in &meta.pre_drawn_this_turn_events {
+                                        let survived = g
+                                            .active_events
+                                            .iter()
+                                            .any(|e| e.card_id == cid && !e.drawn_this_turn);
+                                        ledger.always(
+                                            "active_event_survives_draw_turn",
+                                            survived,
+                                            step,
+                                            || {
+                                                format!(
+                                                    "timed event card_id={cid} drawn on turn {} in {room} expired immediately at end of draw turn!",
+                                                    meta.pre_turn_number
+                                                )
+                                            },
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -1117,6 +1180,70 @@ fn check_rails_server_invariants(
                     )
                 },
             );
+            if game.turn_tracker.entered_storm {
+                let half_speed = max_speed.div_ceil(2);
+                ledger.always(
+                    "storm_half_speed_enforced",
+                    game.turn_tracker.moves_used <= half_speed,
+                    step,
+                    || {
+                        format!(
+                            "room {code} moves_used={} > storm half_speed={half_speed}",
+                            game.turn_tracker.moves_used
+                        )
+                    },
+                );
+            }
+            if game.phase == TurnPhase::Operate {
+                if let Some(start) = cur.train_pos {
+                    let reachable =
+                        rails_server::engine::rules::reachable_mileposts(map, game, cur.id);
+                    let hazards = rails_server::engine::rules::active_hazards(map, game);
+                    let owners = rails_server::engine::rules::edge_owners_map(game);
+                    let mut paid_mask = 0u8;
+                    for &opp in &game.turn_tracker.paid_opponents {
+                        paid_mask |= 1u8 << opp;
+                    }
+                    let full_rem = max_speed.saturating_sub(game.turn_tracker.moves_used);
+                    let storm_rem = max_speed
+                        .div_ceil(2)
+                        .saturating_sub(game.turn_tracker.moves_used);
+                    let start_in_storm = game.turn_tracker.entered_storm
+                        || hazards.half_speed_nodes.contains(&start);
+                    // Spot-check up to 4 reachable mileposts to guarantee reachable_mileposts
+                    // and shortest_move_path_with_storm always agree.
+                    let stride = (reachable.len() / 4).max(1);
+                    for &mp in reachable.iter().step_by(stride).take(4) {
+                        let path_ok = map
+                            .shortest_move_path_with_storm(
+                                start,
+                                mp,
+                                cur.id,
+                                &owners,
+                                &hazards.blocked_edges,
+                                &hazards.blocked_nodes,
+                                &hazards.half_speed_nodes,
+                                start_in_storm,
+                                full_rem,
+                                storm_rem,
+                                paid_mask,
+                                cur.cash,
+                                game.config.trackage_fee(),
+                            )
+                            .is_some();
+                        ledger.always(
+                            "reachable_matches_shortest_move_path",
+                            path_ok,
+                            step,
+                            || {
+                                format!(
+                                    "room {code} reachable_mileposts included mp={mp} from start={start}, but shortest_move_path_with_storm returned None"
+                                )
+                            },
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -913,8 +913,14 @@ fn choose_game_action(
                 return (Action::UpgradeTrain { target_tier }, "upgrade_train", false);
             }
 
-            // Build legal track toward our best demand source/destination pair.
-            if choices.chance(90, 100) {
+            // Build legal track toward our best demand source/destination pair, then end turn
+            // promptly so exploration advances into Operate, deliveries, events, and victory.
+            let build_pct = if state.turn_tracker.build_spent >= 12 {
+                15
+            } else {
+                85
+            };
+            if choices.chance(build_pct, 100) {
                 if let Some(edges) = choose_build_edges(map, state, pid, choices) {
                     return (Action::BuildTrack { edges }, "build_track", false);
                 }
