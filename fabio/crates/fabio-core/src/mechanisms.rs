@@ -1263,6 +1263,9 @@ pub fn bayonet_lock(spec: &BayonetLockSpec) -> BayonetLock {
 
     let r_slot_out = r_in + lug_depth + clr;
     let entry_arc_deg = lug_w_deg + 2.0 * (clr / r_in).to_degrees() + 3.0;
+    // Ensure adjacent J-slots always leave a solid vertical wall pillar (>= 12°) so the collar stays 1 shell.
+    let max_twist_deg = (360.0 / n_lugs as f64 - entry_arc_deg - 12.0).max(15.0);
+    let twist_deg = twist_deg.min(max_twist_deg);
     let total_arc_deg = entry_arc_deg + twist_deg;
 
     let mut slot_cuts: Vec<Void> = Vec::new();
