@@ -285,11 +285,27 @@ impl RailsClientModel {
                 OpMeta::WsPing { room, ws_id },
             );
         }
-        if misc < 2 {
-            let bad = match choices.gen_range(3) {
+        if misc < 4 {
+            let bad = match choices.gen_range(14) {
                 0 => "{not valid json".to_string(),
                 1 => r#"{"type":"nonexistent_msg"}"#.to_string(),
-                _ => r#"{"type":"game_action","action":{"type":"bogus"}}"#.to_string(),
+                2 => r#"{"type":"game_action","action":{"type":"bogus"}}"#.to_string(),
+                3 => r#"{"type":"join","name":123,"color":true}"#.to_string(),
+                4 => r#"{"type":"update_config","config":{"mode":123,"events_enabled":"yes"}}"#
+                    .to_string(),
+                5 => r#"{"type":"update_config","config":{"mode":"fast","events_enabled":true,"victory_cash":1.5e2,"victory_major_cities":5}}"#.to_string(),
+                6 => r#"{"type":"game_action","action":{"type":"build_track","edges":["bad"]}}"#
+                    .to_string(),
+                7 => r#"{"type":"game_action","action":{"type":"move_train","path":"chicago"}}"#
+                    .to_string(),
+                8 => r#"{"type":"game_action","action":{"type":"place_train","milepost":1.25}}"#
+                    .to_string(),
+                9 => r#"{"type":"game_action","action":{"type":"borrow","amount":-5}}"#
+                    .to_string(),
+                10 => r#"{"type":"game_action","action":{"type":"upgrade_train","target_tier":"rocket"}}"#.to_string(),
+                11 => r#"{"type":"game_action","action":{"type":"deliver_load","slot":"zero","card_index":0,"demand_index":0}}"#.to_string(),
+                12 => r#"{"type":"remove_bot","slot":999999999999999999999}"#.to_string(),
+                _ => r#"{"type":"draft","edges":123,"move_path":true}"#.to_string(),
             };
             return (
                 GuestOp::WsMessage {
@@ -306,16 +322,24 @@ impl RailsClientModel {
             Some(ref d) if d.game.is_some() => {
                 self.next_in_game_op(&room, d, sim_room, &open_sockets, choices, op_seed)
             }
-            opt_doc => self.next_lobby_op(
-                &room,
-                opt_doc.as_ref(),
-                ws_id,
-                sender_slot,
-                &open_sockets,
-                sim_room,
-                choices,
-                op_seed,
-            ),
+            opt_doc => {
+                let other_room_fast = backend
+                    .rooms
+                    .iter()
+                    .filter(|(c, _)| c.as_str() != room.as_str())
+                    .find_map(|(_, r)| r.parsed_doc().map(|d| d.config.mode == GameMode::Fast));
+                self.next_lobby_op(
+                    &room,
+                    opt_doc.as_ref(),
+                    ws_id,
+                    sender_slot,
+                    &open_sockets,
+                    sim_room,
+                    other_room_fast,
+                    choices,
+                    op_seed,
+                )
+            }
         }
     }
 
@@ -422,6 +446,7 @@ impl RailsClientModel {
         sender_slot: Option<PlayerId>,
         open_sockets: &[WsId],
         sim_room: &crate::services::SimRoom,
+        other_room_fast: Option<bool>,
         choices: &mut Choices,
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
@@ -472,7 +497,7 @@ impl RailsClientModel {
         // events + attainable victory thresholds so games reach TrimHand, deliveries,
         // events, final_round, and Finished within exploration budgets.
         if sender_slot.is_some() && is_default_config && choices.chance(65, 100) {
-            let config = self.make_config(choices);
+            let config = self.make_config(other_room_fast, choices);
             return (
                 GuestOp::WsMessage {
                     room: room.to_string(),
@@ -497,7 +522,7 @@ impl RailsClientModel {
         }
         if roll < 24 {
             // UpdateConfig (fast, standard, events, and occasional adversarial values).
-            let config = self.make_config(choices);
+            let config = self.make_config(other_room_fast, choices);
             let mut text = serde_json::to_string(&ClientMsg::UpdateConfig {
                 config: config.clone(),
             })
@@ -641,22 +666,30 @@ impl RailsClientModel {
         )
     }
 
-    fn make_config(&self, choices: &mut Choices) -> GameConfig {
-        let mode = if choices.chance(55, 100) {
-            GameMode::Fast
-        } else {
-            GameMode::Standard
+    fn make_config(&self, other_room_fast: Option<bool>, choices: &mut Choices) -> GameConfig {
+        let mode = match other_room_fast {
+            Some(false) if choices.chance(80, 100) => GameMode::Fast,
+            Some(true) if choices.chance(80, 100) => GameMode::Standard,
+            _ if choices.chance(55, 100) => GameMode::Fast,
+            _ => GameMode::Standard,
         };
         let events_enabled = choices.chance(85, 100);
         // Mix fast-completing thresholds (so exploration reaches final_round
         // and Finished), standard (250, 5) for long event/delivery runs, and invalid configs.
-        let (victory_cash, victory_major_cities) = match choices.gen_range(20) {
-            0 => (0, 5),
-            1 => (250, 0),
-            2 => (250, 99),
-            3..=5 => (25, 1),
-            6..=8 => (75, 2),
-            _ => (250, 5),
+        let (victory_cash, victory_major_cities) = if mode == GameMode::Fast
+            && other_room_fast == Some(false)
+            && choices.chance(70, 100)
+        {
+            (25, 1)
+        } else {
+            match choices.gen_range(20) {
+                0 => (0, 5),
+                1 => (250, 0),
+                2 => (250, 99),
+                3..=6 => (25, 1),
+                7..=10 => (45, 2),
+                _ => (250, 5),
+            }
         };
         GameConfig {
             map_id: "na_classic".to_string(),
@@ -1068,9 +1101,15 @@ fn choose_game_action(
                         .iter()
                         .find(|comm| {
                             !player.cargo.contains(*comm)
-                                && player.hand.iter().any(|card| {
+                                && (player.hand.iter().any(|card| {
                                     matches!(card, Card::Demand { demands, .. } if demands.iter().any(|d| &d.commodity == *comm))
-                                })
+                                }) || state.active_events.iter().any(|ev| {
+                                    matches!(
+                                        &ev.effect,
+                                        EventEffect::HeatingFuelShortage { commodity, .. }
+                                            if commodity == *comm || *comm == "coal"
+                                    )
+                                }))
                         })
                         .cloned();
                     if let Some(comm) = demanded {
