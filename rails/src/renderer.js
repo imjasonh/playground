@@ -447,11 +447,11 @@ export class BoardRenderer {
       for (let i = 0; i < path.length; i++) {
         const pt = this.mpById.get(path[i]);
         if (!pt) { continue; }
-        if (!started) {
+        if (started) {
+          ctx.lineTo(pt.x, pt.y);
+        } else {
           ctx.moveTo(pt.x, pt.y);
           started = true;
-        } else {
-          ctx.lineTo(pt.x, pt.y);
         }
       }
       if (started) {
