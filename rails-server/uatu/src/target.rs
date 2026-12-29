@@ -1169,30 +1169,32 @@ fn check_rails_server_invariants(
 
         if let Some(cur) = game.players.get(game.current_player as usize) {
             let max_speed = cur.train_tier.speed(game.config.mode);
-            ledger.always(
-                "move_speed_not_exceeded",
-                game.turn_tracker.moves_used <= max_speed,
-                step,
-                || {
-                    format!(
-                        "room {code} moves_used={} > max_speed={max_speed}",
-                        game.turn_tracker.moves_used
-                    )
-                },
-            );
-            if game.turn_tracker.entered_storm {
-                let half_speed = max_speed.div_ceil(2);
+            if game.phase == TurnPhase::Operate {
                 ledger.always(
-                    "storm_half_speed_enforced",
-                    game.turn_tracker.moves_used <= half_speed,
+                    "move_speed_not_exceeded",
+                    game.turn_tracker.moves_used <= max_speed,
                     step,
                     || {
                         format!(
-                            "room {code} moves_used={} > storm half_speed={half_speed}",
+                            "room {code} moves_used={} > max_speed={max_speed}",
                             game.turn_tracker.moves_used
                         )
                     },
                 );
+                if game.turn_tracker.entered_storm {
+                    let half_speed = max_speed.div_ceil(2);
+                    ledger.always(
+                        "storm_half_speed_enforced",
+                        game.turn_tracker.moves_used <= half_speed,
+                        step,
+                        || {
+                            format!(
+                                "room {code} moves_used={} > storm half_speed={half_speed}",
+                                game.turn_tracker.moves_used
+                            )
+                        },
+                    );
+                }
             }
             if game.phase == TurnPhase::Operate {
                 if let Some(start) = cur.train_pos {

@@ -139,8 +139,8 @@ pub fn new_game(
                     Card::Event { .. } => Vec::new(),
                 })
                 .collect();
-            pa.sort_unstable_by(|x, y| y.cmp(x));
-            pb.sort_unstable_by(|x, y| y.cmp(x));
+            crate::engine::map::small_sort_by(&mut pa, |x, y| y.cmp(x));
+            crate::engine::map::small_sort_by(&mut pb, |x, y| y.cmp(x));
             pa.cmp(&pb).then_with(|| b.id.cmp(&a.id))
         })
         .map(|p| p.id)
@@ -170,11 +170,14 @@ pub fn new_game(
         undo_checkpoint: None,
     };
 
+    let mode_label = match state.config.mode {
+        GameMode::Standard => "Standard",
+        GameMode::Fast => "Fast",
+    };
     state.push_log(
         None,
         format!(
-            "Game started ({:?} mode, events {})",
-            state.config.mode,
+            "Game started ({mode_label} mode, events {})",
             if state.config.events_enabled {
                 "ON"
             } else {
@@ -325,15 +328,16 @@ pub fn player_build_anchors(map: &MapIndex, state: &GameState, pid: PlayerId) ->
 }
 
 /// Returns which distinct players currently have track entering `city_id`.
-pub fn players_in_city(map: &MapIndex, state: &GameState, city_id: &str) -> HashSet<PlayerId> {
-    let mut set = HashSet::new();
+pub fn players_in_city(map: &MapIndex, state: &GameState, city_id: &str) -> Vec<PlayerId> {
+    let mut set = Vec::new();
     let Some(city) = map.city(city_id) else {
         return set;
     };
-    let city_mps: HashSet<MilepostId> = city.mileposts.iter().copied().collect();
     for t in &state.tracks {
-        if city_mps.contains(&t.a) || city_mps.contains(&t.b) {
-            set.insert(t.owner);
+        if (city.mileposts.contains(&t.a) || city.mileposts.contains(&t.b))
+            && !set.contains(&t.owner)
+        {
+            set.push(t.owner);
         }
     }
     set
@@ -417,7 +421,7 @@ pub fn connected_major_cities_list(
 
         if majors.len() > best.len() {
             let mut list: Vec<String> = majors.into_iter().collect();
-            list.sort();
+            crate::engine::map::small_sort_by(&mut list, |a, b| a.cmp(b));
             best = list;
         }
     }
@@ -630,7 +634,7 @@ fn handle_discard_initial(
         )));
     }
     let mut sorted = indices.to_vec();
-    sorted.sort_unstable();
+    crate::engine::map::small_sort_by(&mut sorted, |a, b| a.cmp(b));
     sorted.dedup();
     if sorted.len() != expected || sorted.iter().any(|&i| i >= hand_len) {
         return Err(RuleError::new("Invalid card indices"));
@@ -1366,7 +1370,7 @@ fn resolve_final_round(map: &MapIndex, state: &mut GameState) -> bool {
         .filter(|p| qualifies_for_victory(map, state, p.id))
         .map(|p| (p.id, p.cash))
         .collect();
-    qualifiers.sort_by_key(|a| std::cmp::Reverse(a.1));
+    crate::engine::map::small_sort_by(&mut qualifiers, |a, b| b.1.cmp(&a.1));
 
     if let Some(&(best_pid, best_cash)) = qualifiers.first() {
         let tied = qualifiers.len() > 1 && qualifiers[1].1 == best_cash;
@@ -1688,12 +1692,15 @@ pub fn verify_invariants(map: &MapIndex, state: &GameState) -> Result<(), String
     for t in &state.tracks {
         let ek = edge_key(t.a, t.b);
         if !map.edge_map.contains_key(&ek) {
-            return Err(format!("Track edge {:?} does not exist in map", ek));
+            return Err(format!(
+                "Track edge ({}, {}) does not exist in map",
+                ek.0, ek.1
+            ));
         }
         if !seen.insert(ek) {
             return Err(format!(
-                "Right of Way violated: multiple tracks on edge {:?}",
-                ek
+                "Right of Way violated: multiple tracks on edge ({}, {})",
+                ek.0, ek.1
             ));
         }
     }
@@ -1736,8 +1743,8 @@ pub fn verify_invariants(map: &MapIndex, state: &GameState) -> Result<(), String
         ));
     }
 
-    // 6. Storm half-speed limit never exceeded once entered during a turn.
-    if state.turn_tracker.entered_storm {
+    // 6. Storm half-speed limit never exceeded once entered during an Operate phase.
+    if state.phase == TurnPhase::Operate && state.turn_tracker.entered_storm {
         if let Some(cur) = state.players.get(state.current_player as usize) {
             let half = cur.train_tier.speed(state.config.mode).div_ceil(2);
             if state.turn_tracker.moves_used > half {

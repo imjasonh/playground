@@ -14,6 +14,21 @@ pub fn edge_key(a: MilepostId, b: MilepostId) -> (MilepostId, MilepostId) {
     }
 }
 
+/// Compact insertion sort for small slices (e.g. <= 15 items) so Wasm builds do not
+/// monomorphize full quicksort/heapsort machinery for tiny game-state vectors.
+pub fn small_sort_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    for i in 1..slice.len() {
+        let mut j = i;
+        while j > 0 && cmp(&slice[j], &slice[j - 1]) == Ordering::Less {
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Terrain {
@@ -683,12 +698,12 @@ impl MapIndex {
         let start_in_storm = already_entered_storm || half_speed_nodes.contains(&start);
 
         // State is (node, paid_mask, in_storm). Prioritize fewest hops, then lowest additional fee.
-        let mut dist: HashMap<(MilepostId, u8, bool), (u32, u32)> = HashMap::new();
-        let mut prev: HashMap<(MilepostId, u8, bool), (MilepostId, u8, bool)> = HashMap::new();
+        type MoveKey = (MilepostId, u8, bool);
+        let mut best: HashMap<MoveKey, ((u32, u32), Option<MoveKey>)> = HashMap::new();
         let mut heap = BinaryHeap::new();
 
         let init = (start, already_paid_mask, start_in_storm);
-        dist.insert(init, (0, 0));
+        best.insert(init, ((0, 0), None));
         heap.push(MoveState {
             hops: 0,
             fee: 0,
@@ -697,11 +712,11 @@ impl MapIndex {
             in_storm: start_in_storm,
         });
 
-        let mut best_goal: Option<(MilepostId, u8, bool)> = None;
+        let mut best_goal: Option<MoveKey> = None;
 
         while let Some(cur) = heap.pop() {
             let key = (cur.node, cur.mask, cur.in_storm);
-            if let Some(&(best_h, best_f)) = dist.get(&key) {
+            if let Some(&((best_h, best_f), _)) = best.get(&key) {
                 if (cur.hops, cur.fee) > (best_h, best_f) {
                     continue;
                 }
@@ -746,9 +761,8 @@ impl MapIndex {
                 if same_major {
                     let nk = (next, cur.mask, next_in_storm);
                     let cand = (next_hops, cur.fee);
-                    if dist.get(&nk).is_none_or(|&old| cand < old) {
-                        dist.insert(nk, cand);
-                        prev.insert(nk, key);
+                    if best.get(&nk).is_none_or(|&(old, _)| cand < old) {
+                        best.insert(nk, (cand, Some(key)));
                         heap.push(MoveState {
                             hops: next_hops,
                             fee: cur.fee,
@@ -767,9 +781,8 @@ impl MapIndex {
                 if owners.contains(&player_id) {
                     let nk = (next, cur.mask, next_in_storm);
                     let cand = (next_hops, cur.fee);
-                    if dist.get(&nk).is_none_or(|&old| cand < old) {
-                        dist.insert(nk, cand);
-                        prev.insert(nk, key);
+                    if best.get(&nk).is_none_or(|&(old, _)| cand < old) {
+                        best.insert(nk, (cand, Some(key)));
                         heap.push(MoveState {
                             hops: next_hops,
                             fee: cur.fee,
@@ -791,9 +804,8 @@ impl MapIndex {
                         }
                         let nk = (next, next_mask, next_in_storm);
                         let cand = (next_hops, next_fee);
-                        if dist.get(&nk).is_none_or(|&old| cand < old) {
-                            dist.insert(nk, cand);
-                            prev.insert(nk, key);
+                        if best.get(&nk).is_none_or(|&(old, _)| cand < old) {
+                            best.insert(nk, (cand, Some(key)));
                             heap.push(MoveState {
                                 hops: next_hops,
                                 fee: next_fee,
@@ -808,11 +820,11 @@ impl MapIndex {
         }
 
         let goal = best_goal?;
-        let &(hops, additional_fee) = dist.get(&goal)?;
+        let &((hops, additional_fee), _) = best.get(&goal)?;
         let mut path = Vec::with_capacity(hops as usize + 1);
         let mut cur = goal;
         path.push(cur.0);
-        while let Some(&p) = prev.get(&cur) {
+        while let Some(&(_, Some(p))) = best.get(&cur) {
             path.push(p.0);
             cur = p;
         }

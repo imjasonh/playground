@@ -27,7 +27,6 @@ use rails_server::room::WsAttachment;
 use rails_server::room::WsId;
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Context;
@@ -50,7 +49,7 @@ extern "C" {
 struct IoBridge {
     next_req_id: u64,
     outbound: Vec<(u64, HostReq)>,
-    ready: BTreeMap<u64, HostResp>,
+    ready: Vec<(u64, HostResp)>,
 }
 
 type BoxedTask = Pin<Box<dyn Future<Output = GuestResult>>>;
@@ -83,9 +82,10 @@ impl Future for HostCallFuture {
         let id = self.req_id.expect("HostCallFuture polled without req_id");
         IO_BRIDGE.with(|b| {
             let mut b = b.borrow_mut();
-            match b.ready.remove(&id) {
-                Some(resp) => Poll::Ready(resp),
-                None => Poll::Pending,
+            if let Some(pos) = b.ready.iter().position(|(k, _)| *k == id) {
+                Poll::Ready(b.ready.swap_remove(pos).1)
+            } else {
+                Poll::Pending
             }
         })
     }
@@ -174,7 +174,10 @@ impl RoomBackend for SimRoomBackend {
             }
             HostResp::JsonOpt(None) => Ok(None),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for StorageGet: {other:?}")),
+            other => {
+                let _ = other;
+                Err("unexpected resp for StorageGet".to_string())
+            }
         }
     }
 
@@ -188,7 +191,7 @@ impl RoomBackend for SimRoomBackend {
         {
             HostResp::OkUnit => Ok(()),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for StoragePut: {other:?}")),
+            _ => Err("unexpected resp for StoragePut".to_string()),
         }
     }
 
@@ -206,7 +209,7 @@ impl RoomBackend for SimRoomBackend {
                 Ok(id)
             }
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for AcceptWs: {other:?}")),
+            _ => Err("unexpected resp for AcceptWs".to_string()),
         }
     }
 
@@ -224,7 +227,7 @@ impl RoomBackend for SimRoomBackend {
                 })
                 .collect()),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for ListSockets: {other:?}")),
+            _ => Err("unexpected resp for ListSockets".to_string()),
         }
     }
 
@@ -240,7 +243,7 @@ impl RoomBackend for SimRoomBackend {
         {
             HostResp::OkUnit => Ok(()),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for SetAttachment: {other:?}")),
+            _ => Err("unexpected resp for SetAttachment".to_string()),
         }
     }
 
@@ -254,7 +257,7 @@ impl RoomBackend for SimRoomBackend {
         {
             HostResp::OkUnit => Ok(()),
             HostResp::DoErr(e) => Err(e),
-            other => Err(format!("unexpected resp for SendWs: {other:?}")),
+            _ => Err("unexpected resp for SendWs".to_string()),
         }
     }
 
@@ -402,7 +405,8 @@ pub extern "C" fn guest_dealloc(ptr: u32, len: u32) {
 pub extern "C" fn guest_start(op_ptr: u32, op_len: u32) {
     // SAFETY: Host allocates and initializes `op_len` bytes at `op_ptr`.
     let bytes = unsafe { std::slice::from_raw_parts(op_ptr as *const u8, op_len as usize) };
-    let op: GuestOp = serde_json::from_slice(bytes).expect("valid GuestOp json");
+    let text = std::str::from_utf8(bytes).unwrap_or_else(|_| panic!("valid GuestOp utf8"));
+    let op: GuestOp = serde_json::from_str(text).unwrap_or_else(|_| panic!("valid GuestOp json"));
 
     IO_BRIDGE.with(|b| *b.borrow_mut() = IoBridge::default());
     ACTIVE_TASK.with(|t| *t.borrow_mut() = Some(Box::pin(run_op(op))));
@@ -412,10 +416,15 @@ pub extern "C" fn guest_start(op_ptr: u32, op_len: u32) {
 pub extern "C" fn guest_deliver(resp_ptr: u32, resp_len: u32) {
     // SAFETY: Host allocates and initializes `resp_len` bytes at `resp_ptr`.
     let bytes = unsafe { std::slice::from_raw_parts(resp_ptr as *const u8, resp_len as usize) };
-    let delivery: RawDelivery = serde_json::from_slice(bytes).expect("valid RawDelivery json");
-    let resp: HostResp = serde_json::from_slice(&delivery.resp).expect("valid HostResp json");
+    let text = std::str::from_utf8(bytes).unwrap_or_else(|_| panic!("valid RawDelivery utf8"));
+    let delivery: RawDelivery =
+        serde_json::from_str(text).unwrap_or_else(|_| panic!("valid RawDelivery json"));
+    let resp_text =
+        std::str::from_utf8(&delivery.resp).unwrap_or_else(|_| panic!("valid HostResp utf8"));
+    let resp: HostResp =
+        serde_json::from_str(resp_text).unwrap_or_else(|_| panic!("valid HostResp json"));
     IO_BRIDGE.with(|b| {
-        b.borrow_mut().ready.insert(delivery.req_id, resp);
+        b.borrow_mut().ready.push((delivery.req_id, resp));
     });
 }
 
@@ -432,21 +441,29 @@ pub extern "C" fn guest_poll() -> u64 {
         match task.as_mut().poll(&mut cx) {
             Poll::Ready(res) => {
                 *guard = None;
-                let res_bytes = serde_json::to_vec(&res).expect("serialize GuestResult");
+                let res_bytes =
+                    serde_json::to_vec(&res).unwrap_or_else(|_| panic!("serialize GuestResult"));
                 RawPollOutcome::Ready(res_bytes)
             }
             Poll::Pending => {
                 let reqs = IO_BRIDGE.with(|b| std::mem::take(&mut b.borrow_mut().outbound));
                 let raw_reqs = reqs
                     .into_iter()
-                    .map(|(id, req)| (id, serde_json::to_vec(&req).expect("serialize HostReq")))
+                    .map(|(id, req)| {
+                        (
+                            id,
+                            serde_json::to_vec(&req)
+                                .unwrap_or_else(|_| panic!("serialize HostReq")),
+                        )
+                    })
                     .collect();
                 RawPollOutcome::Pending(raw_reqs)
             }
         }
     });
 
-    let encoded = serde_json::to_vec(&outcome).expect("serialize RawPollOutcome");
+    let encoded =
+        serde_json::to_vec(&outcome).unwrap_or_else(|_| panic!("serialize RawPollOutcome"));
     let len = encoded.len() as u32;
     let ptr = encoded.as_ptr() as u32;
     std::mem::forget(encoded);

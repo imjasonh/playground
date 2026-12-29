@@ -270,11 +270,16 @@ impl RailsClientModel {
         // 2% Ping or Malformed message.
         let misc = choices.gen_range(100);
         if misc < 1 {
+            let text = if choices.chance(50, 100) {
+                serde_json::to_string(&ClientMsg::Ping).expect("serialize ping")
+            } else {
+                r#"{"type":"ping","extra_int":42,"extra_str":"ignored"}"#.to_string()
+            };
             return (
                 GuestOp::WsMessage {
                     room: room.clone(),
                     ws_id,
-                    text: serde_json::to_string(&ClientMsg::Ping).expect("serialize ping"),
+                    text,
                     rng_seed: op_seed,
                 },
                 OpMeta::WsPing { room, ws_id },
@@ -493,14 +498,19 @@ impl RailsClientModel {
         if roll < 24 {
             // UpdateConfig (fast, standard, events, and occasional adversarial values).
             let config = self.make_config(choices);
+            let mut text = serde_json::to_string(&ClientMsg::UpdateConfig {
+                config: config.clone(),
+            })
+            .expect("serialize update_config");
+            if choices.chance(30, 100) && text.ends_with("}}") {
+                text.truncate(text.len() - 2);
+                text.push_str(r#","extra_int":42,"extra_str":"ignored"}}"#);
+            }
             return (
                 GuestOp::WsMessage {
                     room: room.to_string(),
                     ws_id,
-                    text: serde_json::to_string(&ClientMsg::UpdateConfig {
-                        config: config.clone(),
-                    })
-                    .expect("serialize update_config"),
+                    text,
                     rng_seed: op_seed,
                 },
                 OpMeta::WsUpdateConfig {
@@ -632,20 +642,20 @@ impl RailsClientModel {
     }
 
     fn make_config(&self, choices: &mut Choices) -> GameConfig {
-        let mode = if choices.chance(70, 100) {
+        let mode = if choices.chance(55, 100) {
             GameMode::Fast
         } else {
             GameMode::Standard
         };
-        let events_enabled = choices.chance(75, 100);
-        // Mix fast-completing thresholds (so exploration reaches deliveries,
-        // final_round, and Finished), standard (250, 5), and invalid configs.
+        let events_enabled = choices.chance(85, 100);
+        // Mix fast-completing thresholds (so exploration reaches final_round
+        // and Finished), standard (250, 5) for long event/delivery runs, and invalid configs.
         let (victory_cash, victory_major_cities) = match choices.gen_range(20) {
             0 => (0, 5),
             1 => (250, 0),
             2 => (250, 99),
-            3..=9 => (35, 1),
-            10..=13 => (60, 2),
+            3..=5 => (25, 1),
+            6..=8 => (75, 2),
             _ => (250, 5),
         };
         GameConfig {
@@ -907,16 +917,21 @@ fn choose_game_action(
         }
         TurnPhase::InitialBuild | TurnPhase::Build => {
             // Test train upgrades & crossgrades (including HeavyFreight -> FastFreight while carrying 3 cargo!).
-            if state.phase == TurnPhase::Build && choices.chance(10, 100) {
+            let upgrade_pct = if state.phase == TurnPhase::Build {
+                22
+            } else {
+                6
+            };
+            if choices.chance(upgrade_pct, 100) {
                 let target_tier =
                     choose_upgrade_target(player.train_tier, player.cargo.len(), choices);
                 return (Action::UpgradeTrain { target_tier }, "upgrade_train", false);
             }
 
-            // Build legal track toward our best demand source/destination pair, then end turn
+            // Build legal track toward carried cargo destination or best demand pair, then end turn
             // promptly so exploration advances into Operate, deliveries, events, and victory.
-            let build_pct = if state.turn_tracker.build_spent >= 12 {
-                15
+            let build_pct = if state.turn_tracker.build_spent >= 10 {
+                10
             } else {
                 85
             };
@@ -926,14 +941,32 @@ fn choose_game_action(
                 }
             }
 
-            // Adversarial BuildTrack (empty, self-loop, out-of-bounds).
-            if choices.chance(5, 100) {
-                let bad = match choices.gen_range(3) {
-                    0 => vec![],
-                    1 => vec![(0, 0)],
-                    _ => vec![(60000, 60001)],
+            // Adversarial BuildTrack / wrong-phase probes to exercise validation branches.
+            if choices.chance(6, 100) {
+                return match choices.gen_range(6) {
+                    0 => (Action::BuildTrack { edges: vec![] }, "build_track", false),
+                    1 => (
+                        Action::BuildTrack {
+                            edges: vec![(0, 0)],
+                        },
+                        "build_track",
+                        false,
+                    ),
+                    2 => (
+                        Action::BuildTrack {
+                            edges: vec![(60000, 60001)],
+                        },
+                        "build_track",
+                        false,
+                    ),
+                    3 => (Action::EndOperatePhase, "end_operate", false),
+                    4 => (Action::PitchHand, "pitch_hand", false),
+                    _ => (
+                        Action::DiscardInitialCards { indices: vec![0] },
+                        "discard_initial",
+                        false,
+                    ),
                 };
-                return (Action::BuildTrack { edges: bad }, "build_track", false);
             }
 
             (Action::EndTurn, "end_turn", false)
@@ -962,7 +995,22 @@ fn choose_game_action(
             let pos = player.train_pos.unwrap();
             let hazards = active_hazards(map, state);
 
-            // 2. Check immediate delivery or event bonus delivery!
+            // 2. Pitch hand BEFORE pickup/drop so `!has_acted_this_turn` is actually reachable!
+            // When events are enabled and none are active yet, pitch more often to reliably draw
+            // event cards (Storm, Flood, Strike, Derailment, RailTax, HeatingFuelShortage);
+            // once events are active, focus on moving/delivering under those hazards.
+            let pitch_pct = if state.final_round {
+                45
+            } else if state.config.events_enabled && state.active_events.is_empty() {
+                55
+            } else {
+                15
+            };
+            if !state.turn_tracker.has_acted_this_turn && choices.chance(pitch_pct, 100) {
+                return (Action::PitchHand, "pitch_hand", false);
+            }
+
+            // 3. Check immediate delivery or event bonus delivery!
             if let Some(city) = map.city_at(pos) {
                 let on_strike = hazards.strike_cities.contains(&city.id);
 
@@ -1037,26 +1085,60 @@ fn choose_game_action(
                 }
 
                 // Occasionally drop a load (prefer cargo we have no demand for).
-                if !player.cargo.is_empty() && choices.chance(10, 100) {
+                if !player.cargo.is_empty() && choices.chance(15, 100) {
                     let slot = choices.gen_range(player.cargo.len());
                     return (Action::DropLoad { slot }, "drop_load", false);
                 }
             }
 
-            // 3. Pitch hand occasionally (more often in final_round to exercise resolution).
-            let pitch_pct = if state.final_round { 35 } else { 10 };
-            if !state.turn_tracker.has_acted_this_turn && choices.chance(pitch_pct, 100) {
-                return (Action::PitchHand, "pitch_hand", false);
+            // 4. Occasional adversarial Operate probes (exercise validation branches in rules.rs).
+            if choices.chance(6, 100) {
+                return match choices.gen_range(7) {
+                    0 => (Action::MoveTrain { path: vec![pos] }, "move_train", false),
+                    1 => (
+                        Action::MoveTrain {
+                            path: vec![pos, pos.saturating_add(50)],
+                        },
+                        "move_train",
+                        false,
+                    ),
+                    2 => (
+                        Action::PickupLoad {
+                            commodity: "unobtanium".into(),
+                        },
+                        "pickup_load",
+                        false,
+                    ),
+                    3 => (Action::DropLoad { slot: 99 }, "drop_load", false),
+                    4 => (
+                        Action::DeliverLoad {
+                            slot: 0,
+                            card_index: 0,
+                            demand_index: 0,
+                        },
+                        "deliver_load",
+                        false,
+                    ),
+                    5 => (
+                        Action::DeliverEventBonus {
+                            slot: 0,
+                            event_card_id: 9999,
+                        },
+                        "deliver_event_bonus",
+                        false,
+                    ),
+                    _ => (Action::PlaceTrain { milepost: pos }, "place_train", false),
+                };
             }
 
-            // 4. Move train toward a cargo destination or demand source city.
+            // 5. Move train toward a cargo destination or demand source city.
             if choices.chance(88, 100) {
                 if let Some(path) = choose_move_path(map, state, pid, choices) {
                     return (Action::MoveTrain { path }, "move_train", false);
                 }
             }
 
-            // 5. Transition to Build phase (or occasionally EndTurn directly).
+            // 6. Transition to Build phase (or occasionally EndTurn directly).
             if choices.chance(88, 100) {
                 (Action::EndOperatePhase, "end_operate", false)
             } else {
@@ -1176,6 +1258,28 @@ fn choose_build_edges(
     // players rapidly complete real source -> destination corridors!
     let mut scored_targets: Vec<(u64, MilepostId)> = Vec::new();
     let player = &state.players[pid as usize];
+    for comm in &player.cargo {
+        for card in &player.hand {
+            if let Card::Demand { demands, .. } = card {
+                for d in demands {
+                    if &d.commodity == comm {
+                        if let Some(dst_city) = map.city(&d.city_id) {
+                            let dst_connected =
+                                dst_city.mileposts.iter().any(|mp| anchor_set.contains(mp));
+                            if !dst_connected {
+                                let d_anchor = anchors
+                                    .iter()
+                                    .map(|&a| mp_dist_sq(map, a, dst_city.center_mp))
+                                    .min()
+                                    .unwrap_or(u64::MAX);
+                                scored_targets.push((d_anchor / 4, dst_city.center_mp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for card in &player.hand {
         if let Card::Demand { demands, .. } = card {
             for d in demands {

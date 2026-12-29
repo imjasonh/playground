@@ -1219,3 +1219,79 @@ fn storm_half_speed_persists_across_multi_step_moves_and_matches_reachable_and_r
     );
     verify_invariants(map, &state).unwrap();
 }
+
+#[test]
+fn room_doc_json_round_trip_preserves_full_u64_rng_seed() {
+    let backend = MemRoomBackend::new(u64::MAX);
+    let handler = RoomHandler::new(&backend);
+    block_on(handler.handle_fetch("/init", Some("code=U64X"))).unwrap();
+
+    let ws1 = block_on(backend.accept_ws(WsAttachment::default())).unwrap();
+    let ws2 = block_on(backend.accept_ws(WsAttachment::default())).unwrap();
+    send_msg(
+        &handler,
+        ws1,
+        &ClientMsg::Join {
+            name: "Alice".into(),
+            color: None,
+            token: None,
+        },
+    );
+    send_msg(
+        &handler,
+        ws2,
+        &ClientMsg::Join {
+            name: "Bob".into(),
+            color: None,
+            token: None,
+        },
+    );
+    send_msg(&handler, ws1, &ClientMsg::StartGame);
+
+    let mut doc = backend.doc();
+    let big_seed = (1u64 << 53) + 123456789;
+    doc.game.as_mut().unwrap().rng_seed = big_seed;
+    let json = serde_json::to_string(&doc).expect("RoomDoc serializes to JSON string");
+    let decoded: RoomDoc = serde_json::from_str(&json).expect("RoomDoc deserializes from JSON");
+    assert_eq!(decoded.game.unwrap().rng_seed, big_seed);
+}
+
+#[test]
+fn crossgrade_fast_to_heavy_in_build_after_high_speed_operate_passes_invariants() {
+    let map = default_server_map();
+    let specs = vec![
+        PlayerSpec {
+            name: "A".into(),
+            color: None,
+            is_bot: false,
+        },
+        PlayerSpec {
+            name: "B".into(),
+            color: None,
+            is_bot: false,
+        },
+    ];
+    let mut state = new_game(map, GameConfig::standard(), &specs, 1).unwrap();
+    let p = state.current_player;
+    state.phase = TurnPhase::Build;
+    state.players[p as usize].train_tier = TrainTier::FastFreight;
+    state.players[p as usize].cash = 50;
+    state.turn_tracker.moves_used = 16;
+
+    // Crossgrading from FastFreight (speed 16) to HeavyFreight (speed 12) in Build phase
+    // after moving 16 spaces during Operate is legal and must pass invariants.
+    apply_action(
+        map,
+        &mut state,
+        p,
+        Action::UpgradeTrain {
+            target_tier: TrainTier::HeavyFreight,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        state.players[p as usize].train_tier,
+        TrainTier::HeavyFreight
+    );
+    verify_invariants(map, &state).unwrap();
+}
