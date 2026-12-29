@@ -257,3 +257,253 @@ fn coupled_dual_pin_motion_passes_when_clear() {
         rep.outcomes
     );
 }
+
+#[test]
+fn pip_roller_bearing_print_in_place_and_rotates_cleanly() {
+    let printer = fdm::default_04mm();
+    let out = BuildOutput::eval(vec![], || {
+        let b = pip_roller_bearing(&PipBearingSpec::standard());
+        let mut plate = Plate::new()
+            .place(b.inner_race, Placement::Exact(RigidTransform::IDENTITY))
+            .place(b.outer_race, Placement::Exact(RigidTransform::IDENTITY));
+        let mut asm = Assembly::new()
+            .add_solid(b.inner_race, RigidTransform::IDENTITY)
+            .add_solid(b.outer_race, RigidTransform::IDENTITY);
+
+        for &r in &b.rollers {
+            plate = plate.place(r, Placement::Exact(RigidTransform::IDENTITY));
+            asm = asm.add_solid(r, RigidTransform::IDENTITY);
+        }
+
+        // Verify zero fusing on bed, <= 46° overhangs, no floating shells, and 360° inner race rotation!
+        check!(
+            b.inner_race,
+            [
+                watertight(),
+                no_floating_shells(),
+                max_overhang(46.deg()),
+                min_clearance(b.outer_race, 1.0.mm()),
+                min_clearance(b.rollers[0], 0.25.mm()),
+                swept_revolute_clearance(
+                    b.rollers[0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    0.0,
+                    360.0,
+                    18,
+                    0.25.mm(),
+                ),
+            ]
+        );
+        check!(
+            b.outer_race,
+            [
+                watertight(),
+                max_overhang(46.deg()),
+                min_clearance(b.rollers[0], 0.25.mm()),
+            ]
+        );
+        check!(
+            b.rollers[0],
+            [
+                watertight(),
+                max_overhang(46.deg()),
+                min_clearance(b.rollers[1], 0.25.mm()),
+            ]
+        );
+
+        BuildOutput::new(asm, plate)
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(
+        rep.passed,
+        "PIP roller bearing failed: {:?}",
+        rep.outcomes
+            .iter()
+            .filter(|o| o.is_fail())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn dovetail_slide_print_in_place_strokes_and_hits_stop() {
+    let printer = fdm::default_04mm();
+
+    let build = |extra_stroke_mm: f64| {
+        BuildOutput::eval(vec![], || {
+            let s = dovetail_slide(&DovetailSlideSpec::standard());
+            let stroke_mm = s.stroke.as_mm_f64() + extra_stroke_mm;
+
+            let plate = Plate::new()
+                .place(s.rail, Placement::Exact(RigidTransform::IDENTITY))
+                .place(s.carriage, Placement::Exact(RigidTransform::IDENTITY));
+            let asm = Assembly::new()
+                .add_solid(s.rail, RigidTransform::IDENTITY)
+                .add_solid(s.carriage, RigidTransform::IDENTITY);
+
+            check!(
+                s.rail,
+                [
+                    watertight(),
+                    no_floating_shells(),
+                    min_clearance(s.carriage, 0.25.mm()),
+                    swept_prismatic_clearance(
+                        s.carriage,
+                        [0.0, 1.0, 0.0],
+                        0.0,
+                        stroke_mm,
+                        16,
+                        0.25.mm(),
+                    ),
+                ]
+            );
+            check!(s.carriage, [watertight()]);
+            BuildOutput::new(asm, plate)
+        })
+    };
+
+    // Full usable stroke clears cleanly!
+    let ok = verify_build(&build(0.0), &printer);
+    assert!(
+        ok.passed,
+        "dovetail slide stroke failed: {:?}",
+        ok.outcomes
+            .iter()
+            .filter(|o| o.is_fail())
+            .collect::<Vec<_>>()
+    );
+
+    // Driving +6 mm past stroke hits the solid end-stop!
+    let hit = verify_build(&build(6.0), &printer);
+    assert!(
+        !hit.passed,
+        "expected dovetail carriage to collide with end-stop when over-stroked"
+    );
+}
+
+#[test]
+fn bayonet_lock_insert_twist_and_pull_lock() {
+    let printer = fdm::default_04mm();
+
+    // Stage 1 + Stage 2: axial insertion along -Z AND twist-to-lock around +Z both CLEAR!
+    let unlock_and_twist = BuildOutput::eval(vec![], || {
+        let b = bayonet_lock(&BayonetLockSpec::standard());
+        let stroke = b.insert_stroke.as_mm_f64();
+        let twist = b.twist_angle.as_deg_f64();
+
+        let asm = Assembly::new()
+            .add_solid(b.collar, RigidTransform::IDENTITY)
+            .add_solid(b.plug_inserted, RigidTransform::IDENTITY);
+
+        check!(
+            b.collar,
+            [
+                watertight(),
+                swept_prismatic_clearance(
+                    b.plug_inserted,
+                    [0.0, 0.0, 1.0],
+                    0.0,
+                    stroke,
+                    12,
+                    0.20.mm(),
+                ),
+                swept_revolute_clearance(
+                    b.plug_inserted,
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    0.0,
+                    twist,
+                    12,
+                    0.20.mm(),
+                ),
+            ]
+        );
+        check!(b.plug_inserted, [watertight()]);
+        BuildOutput::new(asm, Plate::new())
+    });
+    let rep = verify_build(&unlock_and_twist, &printer);
+    assert!(
+        rep.passed,
+        "bayonet insert/twist failed: {:?}",
+        rep.outcomes
+            .iter()
+            .filter(|o| o.is_fail())
+            .collect::<Vec<_>>()
+    );
+
+    // Stage 3: once twisted into the locked pocket, pulling straight up (+Z) MUST collide!
+    let locked_pull = BuildOutput::eval(vec![], || {
+        let b = bayonet_lock(&BayonetLockSpec::standard());
+        let plug_locked = b
+            .plug_inserted
+            .rotate(0.deg(), 0.deg(), b.twist_angle)
+            .named("bayonet_plug_locked");
+        let asm = Assembly::new()
+            .add_solid(b.collar, RigidTransform::IDENTITY)
+            .add_solid(plug_locked, RigidTransform::IDENTITY);
+
+        check!(
+            b.collar,
+            [swept_prismatic_clearance(
+                plug_locked,
+                [0.0, 0.0, 1.0],
+                0.0,
+                b.insert_stroke.as_mm_f64(),
+                12,
+                0.20.mm(),
+            )]
+        );
+        BuildOutput::new(asm, Plate::new())
+    });
+    let locked_rep = verify_build(&locked_pull, &printer);
+    assert!(
+        !locked_rep.passed,
+        "expected locked bayonet plug to resist axial pull-out"
+    );
+}
+
+#[test]
+fn pip_ratchet_print_in_place_and_rotates() {
+    let printer = fdm::default_04mm();
+    let out = BuildOutput::eval(vec![], || {
+        let r = pip_ratchet(&RatchetSpec::standard());
+        let plate = Plate::new()
+            .place(r.wheel, Placement::Exact(RigidTransform::IDENTITY))
+            .place(r.housing, Placement::Exact(RigidTransform::IDENTITY));
+        let asm = Assembly::new()
+            .add_solid(r.wheel, RigidTransform::IDENTITY)
+            .add_solid(r.housing, RigidTransform::IDENTITY);
+
+        check!(
+            r.housing,
+            [
+                watertight(),
+                no_floating_shells(),
+                min_wall_thickness(1.0.mm()),
+                min_clearance(r.wheel, 0.30.mm()),
+                swept_revolute_clearance(
+                    r.wheel,
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    0.0,
+                    360.0,
+                    24,
+                    0.25.mm(),
+                ),
+            ]
+        );
+        check!(r.wheel, [watertight()]);
+        BuildOutput::new(asm, plate)
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(
+        rep.passed,
+        "PIP ratchet failed: {:?}",
+        rep.outcomes
+            .iter()
+            .filter(|o| o.is_fail())
+            .collect::<Vec<_>>()
+    );
+}

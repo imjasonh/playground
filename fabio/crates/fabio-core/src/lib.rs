@@ -37,9 +37,11 @@ pub use geometry::{
     with_active_ctx_mut, with_context,
 };
 pub use mechanisms::{
-    FilamentPinHingeSpec, GearSpec, PipHingeSpec, PlanetaryGearset, SnapFitSpec, ThreadSpec,
-    external_thread, herringbone_gear, herringbone_ring_gear, internal_thread_void,
-    involute_gear_section, pip_knuckle_hinge, planetary_gearset, snap_fit_hook, spur_gear,
+    BayonetLock, BayonetLockSpec, DovetailSlide, DovetailSlideSpec, FilamentPinHingeSpec, GearSpec,
+    PipBearing, PipBearingSpec, PipHingeSpec, PipRatchet, PlanetaryGearset, RatchetSpec,
+    SnapFitSpec, ThreadSpec, bayonet_lock, dovetail_slide, external_thread, herringbone_gear,
+    herringbone_ring_gear, internal_thread_void, involute_gear_section, pip_knuckle_hinge,
+    pip_ratchet, pip_roller_bearing, planetary_gearset, snap_fit_hook, spur_gear,
 };
 pub use printer::{Printer, fdm, with_printer};
 pub use provenance::{CallSiteId, ProvenanceTable, SourceSpan, Suppression, format_span_excerpt};
