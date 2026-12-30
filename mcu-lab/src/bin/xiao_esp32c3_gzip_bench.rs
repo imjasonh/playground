@@ -16,6 +16,9 @@ use esp_idf_svc::sys::{
     esp_timer_start_periodic, esp_timer_stop, heap_caps_get_largest_free_block,
     xTaskGetCurrentTaskHandle, TaskHandle_t, ESP_OK, MALLOC_CAP_8BIT,
 };
+use mcu_lab::fast_gzip::{
+    crc32_slice4, gunzip_fast, inflate_fast, InflateWorkspace, INPUT_PADDING, OUTPUT_PADDING,
+};
 use mcu_lab::gzip_bench::{
     inflate_miniz_oxide, parse_gzip_frame, CORPORA, GZIP_BENCH_FIRMWARE_ID, MAX_CORPUS_RAW_LEN,
 };
@@ -151,7 +154,7 @@ fn main() -> Result<()> {
         GZIP_BENCH_FIRMWARE_ID, cpu_hz, free_heap, largest_block
     );
 
-    let mut out_buf = vec![0u8; MAX_CORPUS_RAW_LEN];
+    let mut out_buf = vec![0u8; MAX_CORPUS_RAW_LEN + OUTPUT_PADDING];
     let mut raw_corpora: Vec<(&str, usize, usize, Vec<u8>)> = Vec::new();
 
     // 1. SRAM memcpy ceiling (8 KiB SRAM -> SRAM).
@@ -249,7 +252,108 @@ fn main() -> Result<()> {
         }
     }
 
-    // 3. CRC32 comparison: ESP32-C3 ROM `esp_rom_crc32_le` vs pure-Rust bit-by-bit `protocol::crc32`.
+    // 2c. Custom RV32IMC IRAM/SWAR `fast_gzip` raw DEFLATE inflate across all corpora.
+    {
+        let mut ws = Box::new(InflateWorkspace::new());
+        let prof = PhaseProfiler::start(500);
+        for corpus in CORPORA {
+            let frame = parse_gzip_frame(corpus.gz_bytes).map_err(anyhow::Error::msg)?;
+            let mut padded = Vec::with_capacity(frame.deflate_payload.len() + INPUT_PADDING);
+            padded.extend_from_slice(frame.deflate_payload);
+            padded.resize(frame.deflate_payload.len() + INPUT_PADDING, 0);
+
+            let iters = 400usize;
+            let mut last_written = 0usize;
+            let t0 = now_us();
+            for _ in 0..iters {
+                last_written = unsafe {
+                    inflate_fast(
+                        padded.as_ptr(),
+                        frame.deflate_payload.len(),
+                        out_buf.as_mut_ptr(),
+                        MAX_CORPUS_RAW_LEN,
+                        &mut ws,
+                    )
+                }
+                .map_err(|e| anyhow::anyhow!("fast_gzip inflate failed: {:?}", e))?;
+            }
+            let us = now_us() - t0;
+            assert_eq!(last_written, corpus.raw_len);
+            assert_eq!(
+                crc32_slice4(&out_buf[..last_written]),
+                corpus.expected_crc32
+            );
+            println!(
+                "BENCH kind=inflate impl=fast_gzip corpus={} iters={} in_bytes={} out_bytes={} total_us={}",
+                corpus.name,
+                iters,
+                frame.deflate_payload.len(),
+                last_written,
+                us
+            );
+            FreeRtos::delay_ms(5);
+        }
+        prof.finish("c3_fast_gzip_inflate");
+
+        // 2d. Full RFC 1952 `gunzip_fast` (header + inflate + Slice-by-4 CRC32 + ISIZE).
+        let prof = PhaseProfiler::start(500);
+        for corpus in CORPORA {
+            let mut padded = Vec::with_capacity(corpus.gz_bytes.len() + INPUT_PADDING);
+            padded.extend_from_slice(corpus.gz_bytes);
+            padded.resize(corpus.gz_bytes.len() + INPUT_PADDING, 0);
+
+            let iters = 400usize;
+            let mut last_written = 0usize;
+            let t0 = now_us();
+            for _ in 0..iters {
+                last_written = unsafe {
+                    gunzip_fast(
+                        padded.as_ptr(),
+                        corpus.gz_bytes.len(),
+                        out_buf.as_mut_ptr(),
+                        MAX_CORPUS_RAW_LEN,
+                        &mut ws,
+                    )
+                }
+                .map_err(|e| anyhow::anyhow!("fast_gzip gunzip failed: {:?}", e))?;
+            }
+            let us = now_us() - t0;
+            assert_eq!(last_written, corpus.raw_len);
+            println!(
+                "BENCH kind=gunzip impl=fast_gzip corpus={} iters={} in_bytes={} out_bytes={} total_us={}",
+                corpus.name,
+                iters,
+                corpus.gz_bytes.len(),
+                last_written,
+                us
+            );
+            FreeRtos::delay_ms(5);
+        }
+        prof.finish("c3_fast_gunzip");
+    }
+
+    // 3. CRC32 comparison: Slice-by-4 IRAM/DRAM vs ESP32-C3 ROM `esp_rom_crc32_le` vs pure-Rust bit-by-bit.
+    {
+        let prof = PhaseProfiler::start(500);
+        for (name, _, raw_len, raw) in &raw_corpora {
+            let iters = 2000usize;
+            let t0 = now_us();
+            let mut acc = 0u32;
+            for _ in 0..iters {
+                acc ^= crc32_slice4(raw);
+            }
+            std::hint::black_box(acc);
+            let us = now_us() - t0;
+            let expected = unsafe { esp_rom_crc32_le(0, raw.as_ptr(), raw.len() as u32) };
+            assert_eq!(crc32_slice4(raw), expected);
+            println!(
+                "BENCH kind=crc32 impl=fast_crc32_slice4 corpus={} iters={} in_bytes={} out_bytes={} total_us={}",
+                name, iters, raw_len, raw_len, us
+            );
+            FreeRtos::delay_ms(5);
+        }
+        prof.finish("c3_fast_crc32_slice4");
+    }
     {
         let prof = PhaseProfiler::start(500);
         for (name, _, raw_len, raw) in &raw_corpora {

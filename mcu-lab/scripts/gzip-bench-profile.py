@@ -243,11 +243,11 @@ def main() -> int:
     print(f"\n=== Benchmark Throughput @ {cpu_mhz:.0f} MHz ===")
     for kind, impl, corpus, iters_s, in_s, out_s, us_s in benches:
         iters, in_b, out_b, us = int(iters_s), int(in_s), int(out_s), int(us_s)
-        bpi = out_b if kind == "inflate" else in_b
+        bpi = out_b if kind in ("inflate", "gunzip") else in_b
         tot_b = bpi * iters
         mbps = tot_b / max(us, 1)
         cyc_b = (us * cpu_mhz) / max(tot_b, 1)
-        ratio = (out_b / max(in_b, 1)) if kind == "inflate" else (in_b / max(out_b, 1))
+        ratio = (out_b / max(in_b, 1)) if kind in ("inflate", "gunzip") else (in_b / max(out_b, 1))
         print(
             f"  {kind:11s} {impl:22s} {corpus:14s} | {us / iters:7.1f} us/op | "
             f"{mbps:6.2f} MB/s | {cyc_b:5.1f} cyc/B | {in_b}->{out_b} ({ratio:.2f}x)"
