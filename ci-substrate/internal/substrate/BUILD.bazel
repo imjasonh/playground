@@ -30,10 +30,10 @@ go_test(
     data = [
         "//:go.mod",
         "//deploy/substrate:bazel-driver-template.yaml",
-        "//deploy/substrate:egress-bazel-driver-token-exchange.yaml",
         "//deploy/substrate:egress-bazel-driver.yaml",
-        "//deploy/substrate:egress-cas-tls.yaml",
+        "//deploy/substrate:egress-bazel-driver-token-exchange.yaml",
         "//deploy/substrate:egress-cas.yaml",
+        "//deploy/substrate:egress-cas-tls.yaml",
         "//deploy/substrate:runner-env-template.yaml",
         "//deploy/substrate:runner-template.yaml",
         "//deploy/substrate:workerpool.yaml",
