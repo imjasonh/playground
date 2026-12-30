@@ -190,8 +190,6 @@ struct KindleCaseDims {
     barrel_r: f64,
     groove_gap: f64,
     hinge_clear_axial: f64,
-    magnet_d: f64,
-    magnet_depth: f64,
     // Library binding proportions
     board_t: f64,
     board_w: f64,
@@ -229,7 +227,6 @@ impl KindleCaseDims {
         let xy_expansion = 0.0;
 
         let filament_d = 1.75;
-        let clearance_press = 0.20;
         let clearance_close = 0.25;
         let clearance_slide = 0.32;
         let hinge_clear_axial = 0.45;
@@ -242,8 +239,6 @@ impl KindleCaseDims {
         let teardrop_apex = bore_r * 2.0_f64.sqrt();
         let barrel_r = (teardrop_apex + min_wall + 0.06).max(2.95);
         let groove_gap = 0.60;
-        let magnet_d = 6.0 + clearance_press + 2.0 * xy_expansion;
-        let magnet_depth = 1.5 + 0.1;
 
         let board_t = 3.2;
         let board_overhang_h = 4.0;
@@ -312,8 +307,6 @@ impl KindleCaseDims {
             barrel_r,
             groove_gap,
             hinge_clear_axial,
-            magnet_d,
-            magnet_depth,
             board_t,
             board_w,
             board_h,
@@ -339,6 +332,44 @@ impl KindleCaseDims {
             plate_1_total_x,
         }
     }
+}
+
+/// Sealed 6 × 1.5 mm N52 auto-wake magnet inside the front cover:
+/// 3-layer (`0.48 mm`) inner skin on 0.16 mm A1 mini layers, pause at `Z = 2.40 mm`
+/// (layer 15), bridged seamlessly under 5 layers (`0.80 mm`) of buckram cover.
+fn front_magnet_insert(d: &KindleCaseDims, offset_xy: [f64; 2]) -> EmbeddedInsert {
+    EmbeddedInsert::disc_magnet(
+        "front_autowake_magnet",
+        6.0.mm().dia(),
+        1.5.mm(),
+        [
+            d.board_w - 14.0 + offset_xy[0],
+            d.board_h * 0.36 + offset_xy[1],
+        ],
+        0.48.mm(),
+        Polarity::NorthUp,
+    )
+    .with_reach(InsertReachFace::Bottom, 0.64.mm())
+    .with_min_flux(50.0, 1.8.mm())
+}
+
+/// Paired 6 × 1.5 mm N52 catch magnet sealed inside the back cover:
+/// opposite polarity (`SouthUp`) for crisp magnetic snap both when closed (0°)
+/// and folded 360° back-to-back, with a seamless 3-layer (`0.48 mm`) outer skin.
+fn back_magnet_insert(d: &KindleCaseDims, offset_xy: [f64; 2]) -> EmbeddedInsert {
+    EmbeddedInsert::disc_magnet(
+        "back_catch_magnet",
+        6.0.mm().dia(),
+        1.5.mm(),
+        [
+            d.board_w - 14.0 + offset_xy[0],
+            d.board_h * 0.36 + offset_xy[1],
+        ],
+        0.48.mm(),
+        Polarity::SouthUp,
+    )
+    .with_reach(InsertReachFace::Bottom, 0.64.mm())
+    .with_min_flux(50.0, 1.2.mm())
 }
 
 fn load_font() -> Font {
@@ -543,18 +574,10 @@ fn build_front_cover_flat(d: &KindleCaseDims, cfg: &KindleCaseConfig, font: &Fon
         (-0.05).mm(),
     ));
 
-    // 4. Optional auto-wake 6 × 1.5 mm neodymium magnet pocket on inner face (Z = 0)
+    // 4. Optional sealed pause-and-insert 6 × 1.5 mm N52 auto-wake magnet cavity
     if cfg.enable_magnet_pocket {
-        let mag_x = d.board_w - 14.0;
-        let mag_y = d.board_h * 0.36;
-        let mag_h = d.magnet_depth + 0.2;
-        cuts.push(
-            hole_segments(d.magnet_d.mm().dia(), mag_h.mm(), 32).translate(
-                mag_x.mm(),
-                mag_y.mm(),
-                (0.5 * mag_h - 0.1).mm(),
-            ),
-        );
+        let printer = Printer::current();
+        cuts.push(front_magnet_insert(d, [0.0, 0.0]).cavity_void(&printer));
     }
 
     let mut parts = vec![knuckles, slab.subtract_all(&cuts)];
@@ -812,19 +835,11 @@ fn build_back_cover_flat(d: &KindleCaseDims, enable_magnet_pocket: bool) -> Soli
         (-0.05).mm(),
     ));
 
-    // Paired 6 × 1.5 mm catch-magnet pocket on outer face (Z = 0) aligned with the front-cover
-    // magnet: gives a positive magnetic snap both when closed (0°) AND folded 360° back-to-back!
+    // Paired sealed 6 × 1.5 mm N52 catch-magnet cavity aligned with the front-cover magnet:
+    // gives a positive magnetic snap both when closed (0°) AND folded 360° back-to-back!
     if enable_magnet_pocket {
-        let mag_x = d.board_w - 14.0;
-        let mag_y = d.board_h * 0.36;
-        let mag_h = d.magnet_depth + 0.2;
-        cuts.push(
-            hole_segments(d.magnet_d.mm().dia(), mag_h.mm(), 32).translate(
-                mag_x.mm(),
-                mag_y.mm(),
-                (0.5 * mag_h - 0.1).mm(),
-            ),
-        );
+        let printer = Printer::current();
+        cuts.push(back_magnet_insert(d, [0.0, 0.0]).cavity_void(&printer));
     }
 
     Solid::union_all(&[
@@ -1053,6 +1068,8 @@ fn build_plate_1(cfg: &KindleCaseConfig, printer: &Printer, font: &Font) -> Buil
                     expected_shells(2),
                     no_floating_shells(),
                     no_hanging_islands(),
+                    no_sealed_voids(0.5.mm3()),
+                    embedded_inserts_valid(),
                     fits_bed(),
                 ]
             );
@@ -1067,9 +1084,12 @@ fn build_plate_1(cfg: &KindleCaseConfig, printer: &Printer, font: &Font) -> Buil
                 ]
             );
 
-            let plate = Plate::new()
+            let mut plate = Plate::new()
                 .place(front, Placement::Exact(RigidTransform::IDENTITY))
                 .place(spine, Placement::Exact(RigidTransform::IDENTITY));
+            if cfg.enable_magnet_pocket {
+                plate = plate.with_insert(front_magnet_insert(&d, [x_off_front, -d.board_h / 2.0]));
+            }
             BuildOutput::from_plate(plate)
         })
     })
@@ -1105,12 +1125,17 @@ fn build_plate_2(cfg: &KindleCaseConfig, printer: &Printer) -> BuildOutput {
                     single_shell(),
                     no_floating_shells(),
                     no_hanging_islands(),
+                    no_sealed_voids(0.5.mm3()),
+                    embedded_inserts_valid(),
                     fits_bed(),
                     keepout_disjoint(),
                 ]
             );
 
-            let plate = Plate::new().place(back, Placement::Exact(RigidTransform::IDENTITY));
+            let mut plate = Plate::new().place(back, Placement::Exact(RigidTransform::IDENTITY));
+            if cfg.enable_magnet_pocket {
+                plate = plate.with_insert(back_magnet_insert(&d, [x_shift, y_shift]));
+            }
             BuildOutput::new(asm, plate)
         })
     })
@@ -1702,9 +1727,15 @@ fn main() {
         ("paperwhite_13_plate2_back_cradle", &plate2),
     ] {
         let tmf = out_dir.join(format!("{tag}.3mf"));
-        export_3mf(&build.plate, &tmf, ValidationLevel::Paranoid).expect("export Paranoid 3MF");
-        let _audit =
+        with_printer(printer.clone(), || {
+            export_3mf(&build.plate, &tmf, ValidationLevel::Paranoid).expect("export Paranoid 3MF")
+        });
+        let audit =
             validate_3mf_archive(&tmf).unwrap_or_else(|e| panic!("{tag} 3MF audit failed: {e}"));
+        assert!(
+            !audit.pause_layers_mm.is_empty(),
+            "{tag} should emit pause layer in Metadata/custom_gcode_per_print_z.xml"
+        );
         let slicer_status = match run_slicer_check(&tmf, None) {
             Some(sc) => {
                 assert!(
@@ -1716,7 +1747,12 @@ fn main() {
             }
             None => "slicer:SKIPPED".to_string(),
         };
-        println!("  Exported {} ({})", tmf.display(), slicer_status);
+        println!(
+            "  Exported {} ({}, pauses={:?} mm)",
+            tmf.display(),
+            slicer_status,
+            audit.pause_layers_mm
+        );
     }
 
     // 5. Render PNG showcase gallery

@@ -62,6 +62,7 @@ pub enum CheckKind {
         min_margin: Length,
     },
     VaseModeCompatible(VaseModeConfig),
+    EmbeddedInsertsValid,
 }
 
 impl CheckKind {
@@ -85,6 +86,7 @@ impl CheckKind {
             CheckKind::WithinFootprint { .. } => "within_footprint",
             CheckKind::TipStability { .. } => "tip_stability",
             CheckKind::VaseModeCompatible(_) => "vase_mode_compatible",
+            CheckKind::EmbeddedInsertsValid => "embedded_inserts_valid",
         }
     }
 }
@@ -277,6 +279,14 @@ pub const fn tip_stability(min_margin: Length) -> CheckKind {
 /// configured [`VaseModeConfig`] step-over limit.
 pub const fn vase_mode_compatible(config: VaseModeConfig) -> CheckKind {
     CheckKind::VaseModeCompatible(config)
+}
+
+/// Verifies all [`EmbeddedInsert`](crate::inserts::EmbeddedInsert) pockets registered
+/// on the [`Plate`](crate::scene::Plate): layer-aligned pause height & nozzle clearance,
+/// floor/roof/bridge printability, open-top drop-in access at `Z <= pause_z`, exterior
+/// skin thickness, and analytical axial magnetic flux $B(z)$.
+pub const fn embedded_inserts_valid() -> CheckKind {
+    CheckKind::EmbeddedInsertsValid
 }
 
 /// Ergonomic macro matching the design doc:

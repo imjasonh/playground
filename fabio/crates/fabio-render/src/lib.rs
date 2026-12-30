@@ -688,6 +688,7 @@ fn assembly_as_plate_output(out: &BuildOutput) -> BuildOutput {
         modifiers: Vec::new(),
         cooling: None,
         vase_mode: None,
+        inserts: Vec::new(),
     };
     BuildOutput::from_plate(plate)
 }
