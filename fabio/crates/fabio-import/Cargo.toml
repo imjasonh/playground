@@ -1,0 +1,19 @@
+[package]
+name = "fabio-import"
+description = "Pure-Rust SVG, custom-font TTF/OTF text, STL/OBJ/3MF mesh, and grayscale heightmap/lithophane ingestion for Fabio."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fabio-core.workspace = true
+manifold-rust.workspace = true
+image.workspace = true
+lib3mf-core.workspace = true
+ttf-parser.workspace = true
+usvg.workspace = true
+thiserror.workspace = true

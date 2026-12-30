@@ -1,0 +1,19 @@
+[package]
+name = "fabio-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fabio-core.workspace = true
+fabio-verify.workspace = true
+manifold-rust.workspace = true
+tiny-skia.workspace = true
+image.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true

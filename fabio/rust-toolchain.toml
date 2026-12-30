@@ -1,0 +1,5 @@
+# Toolchain pin (repo convention: every Rust app pins its toolchain so local
+# builds and CI agree).
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
