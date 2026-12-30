@@ -3,7 +3,7 @@ module github.com/imjasonh/playground/sshapp
 go 1.27.0
 
 require (
-	charm.land/bubbletea/v2 v2.4.1
+	charm.land/bubbletea/v2 v2.4.2
 	charm.land/ssh v0.4.3
 	charm.land/wish/v2 v2.0.6
 	cloud.google.com/go/storage v1.72.0
@@ -19,7 +19,7 @@ require (
 require (
 	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20261204210525-474a40234d2e.2 // indirect
 	cel.dev/expr v0.27.0 // indirect
-	charm.land/lipgloss/v2 v2.1.1 // indirect
+	charm.land/lipgloss/v2 v2.1.2 // indirect
 	charm.land/log/v2 v2.0.1 // indirect
 	cloud.google.com/go v0.123.0 // indirect
 	cloud.google.com/go/auth v0.24.8 // indirect
@@ -33,8 +33,8 @@ require (
 	github.com/bits-and-blooms/bitset v1.30.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/charmbracelet/keygen v0.5.4 // indirect
-	github.com/charmbracelet/ultraviolet v0.0.0-20261216112014-4a8c41abade1 // indirect
-	github.com/charmbracelet/x/ansi v0.12.2 // indirect
+	github.com/charmbracelet/ultraviolet v0.0.0-20261229074204-f495e02b24d4 // indirect
+	github.com/charmbracelet/x/ansi v0.12.4 // indirect
 	github.com/charmbracelet/x/conpty v0.2.0 // indirect
 	github.com/charmbracelet/x/term v0.2.2 // indirect
 	github.com/charmbracelet/x/termios v0.1.1 // indirect
@@ -42,7 +42,7 @@ require (
 	github.com/charmbracelet/x/xpty v0.1.4 // indirect
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
-	github.com/cncf/xds/go v0.0.0-20261218164300-4d933fe32d2f // indirect
+	github.com/cncf/xds/go v0.0.0-20261229163640-f084f7676d01 // indirect
 	github.com/creack/pty v1.1.24 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419 // indirect
@@ -54,8 +54,8 @@ require (
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-openapi/go-yaml v0.0.7 // indirect
-	github.com/go-openapi/jsonpointer v1.0.5 // indirect
-	github.com/go-openapi/jsonreference v1.0.4 // indirect
+	github.com/go-openapi/jsonpointer v1.0.6 // indirect
+	github.com/go-openapi/jsonreference v1.0.5 // indirect
 	github.com/go-openapi/swag/jsonutils v0.31.0 // indirect
 	github.com/go-openapi/swag/pools v0.31.0 // indirect
 	github.com/go-openapi/swag/typeutils v0.31.0 // indirect
@@ -74,7 +74,7 @@ require (
 	github.com/spf13/pflag v1.1.0 // indirect
 	github.com/spiffe/go-spiffe/v2 v2.11.0 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
-	github.com/xo/terminfo v1.4.0 // indirect
+	github.com/xo/terminfo v1.7.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/contrib/detectors/gcp v1.48.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.73.0 // indirect
@@ -105,7 +105,7 @@ require (
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-openapi v0.0.0-20261124193638-7c5f465a2be7 // indirect
-	k8s.io/utils v0.0.0-20261209134722-0fdc4ec4e9cd // indirect
+	k8s.io/utils v0.0.0-20261228143213-df350c747765 // indirect
 	sigs.k8s.io/json v0.0.0-20260909141634-11ed52e25bc5 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v7 v7.0.1 // indirect

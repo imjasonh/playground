@@ -12,7 +12,7 @@ replace (
 require (
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/imjasonh/playground/git-k8s v0.0.0-00010101000000-000000000000
-	github.com/imjasonh/playground/kube v0.0.0-20261227063427-a7734fafe09f
+	github.com/imjasonh/playground/kube v0.0.0-20261228230116-4c80f85c5d06
 	github.com/imjasonh/playground/uatu-k8s v0.0.0-00010101000000-000000000000
 	github.com/imjasonh/playground/uatu/go v0.0.0-00010101000000-000000000000
 	k8s.io/api v0.38.0
@@ -38,8 +38,8 @@ require (
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
-	github.com/go-openapi/jsonpointer v1.0.5 // indirect
-	github.com/go-openapi/jsonreference v1.0.4 // indirect
+	github.com/go-openapi/jsonpointer v1.0.6 // indirect
+	github.com/go-openapi/jsonreference v1.0.5 // indirect
 	github.com/go-openapi/swag/jsonutils v0.31.0 // indirect
 	github.com/go-openapi/swag/pools v0.31.0 // indirect
 	github.com/go-openapi/swag/typeutils v0.31.0 // indirect
@@ -106,7 +106,7 @@ require (
 	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-openapi v0.0.0-20261124193638-7c5f465a2be7 // indirect
 	k8s.io/streaming v0.38.0 // indirect
-	k8s.io/utils v0.0.0-20261209134722-0fdc4ec4e9cd // indirect
+	k8s.io/utils v0.0.0-20261228143213-df350c747765 // indirect
 	sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.37.3 // indirect
 	sigs.k8s.io/json v0.0.0-20260909141634-11ed52e25bc5 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
