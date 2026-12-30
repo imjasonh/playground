@@ -21,9 +21,11 @@ type fakeControl struct {
 	ateapi.UnimplementedControlServer
 	actors map[string][]string // atespace -> uids
 	denied map[string]bool
+	calls  int
 }
 
 func (f *fakeControl) ListActors(_ context.Context, req *ateapi.ListActorsRequest) (*ateapi.ListActorsResponse, error) {
+	f.calls++
 	if f.denied[req.GetAtespace()] {
 		return nil, status.Error(codes.PermissionDenied, "no role")
 	}
@@ -85,5 +87,37 @@ func TestDirectoryInAtespace(t *testing.T) {
 	// No role in the atespace is an error, never "not there".
 	if got, err := dir.InAtespace(t.Context(), "tenant-c", "a1"); err == nil || got {
 		t.Errorf("InAtespace in a denied atespace = %v, %v; want an error", got, err)
+	}
+}
+
+func TestDirectoryCachesPositiveLookup(t *testing.T) {
+	ctrl := &fakeControl{
+		actors: map[string][]string{"tenant-a": {"a1", "a2"}},
+	}
+	dir := substrate.NewDirectory(serve(t, ctrl))
+
+	ok, err := dir.InAtespace(t.Context(), "tenant-a", "a1")
+	if err != nil || !ok {
+		t.Fatalf("first InAtespace(a1) = %v, %v", ok, err)
+	}
+	afterFirst := ctrl.calls
+	if afterFirst == 0 {
+		t.Fatal("expected at least one ListActors call")
+	}
+	// Second lookup of a1 hits the positive cache without calling ListActors.
+	ok, err = dir.InAtespace(t.Context(), "tenant-a", "a1")
+	if err != nil || !ok {
+		t.Fatalf("cached InAtespace(a1) = %v, %v", ok, err)
+	}
+	if ctrl.calls != afterFirst {
+		t.Fatalf("cached positive lookup made ListActors calls: %d -> %d", afterFirst, ctrl.calls)
+	}
+	// Negative lookups are never cached, so a missing UID still queries ListActors.
+	ok, err = dir.InAtespace(t.Context(), "tenant-a", "missing")
+	if err != nil || ok {
+		t.Fatalf("InAtespace(missing) = %v, %v; want false, nil", ok, err)
+	}
+	if ctrl.calls <= afterFirst {
+		t.Fatalf("negative lookup did not query ListActors: calls stayed at %d", ctrl.calls)
 	}
 }

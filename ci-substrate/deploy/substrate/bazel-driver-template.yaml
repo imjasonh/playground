@@ -26,7 +26,9 @@ containers:
   - -input-mode=copy
   env:
   - name: CAS_HTTP_ADDR
-    value: http://cas.ci-substrate.svc.cluster.local:8981
+    value: http://cas.ci-substrate.svc.cluster.local:8080
+  - name: SSL_CERT_FILE
+    value: /system/trust-bundle.pem
   - name: BAZEL_OUTPUT_BASE
     value: /var/cache/bazel
   - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -49,6 +51,11 @@ volumes:
         items:
         - field: ACTOR_METADATA_FIELD_NAME
           path: name
+    - trustBundle:
+        names:
+        - egress-mitm.ate.dev
+        - system-roots.ate.dev
+        path: trust-bundle.pem
 resources:
   limits:
     cpuMillicores: 2000

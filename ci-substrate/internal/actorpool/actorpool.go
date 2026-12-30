@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -563,39 +564,82 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		errs = append(errs, err)
 	}
 
+	const maxReconcileConcurrency = 8
+	sem := make(chan struct{}, maxReconcileConcurrency)
+	var wg sync.WaitGroup
+	var opMu sync.Mutex
+	run := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			fn()
+		}()
+	}
+	appendErr := func(e error) {
+		opMu.Lock()
+		errs = append(errs, e)
+		opMu.Unlock()
+	}
+
 	for _, key := range keys {
 		g := groups[key]
 		queued := queuedByPlatform[key]
 		for _, name := range g.unprimed {
-			slog.InfoContext(ctx, "resuming new actor again", "actor", name)
-			if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
-				if errors.Is(err, ErrActorDoesNotFit) {
-					slog.ErrorContext(ctx, "actor exceeds worker capacity; stopping resume retries", "actor", name, "err", err)
-					delete(p.unprimed, name)
-					p.oversized[name] = true
+			name := name
+			run(func() {
+				slog.InfoContext(ctx, "resuming new actor again", "actor", name)
+				if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
+					if errors.Is(err, ErrActorDoesNotFit) {
+						slog.ErrorContext(ctx, "actor exceeds worker capacity; stopping resume retries", "actor", name, "err", err)
+						opMu.Lock()
+						delete(p.unprimed, name)
+						p.oversized[name] = true
+						opMu.Unlock()
+					}
+					appendErr(fmt.Errorf("resuming new %s: %w", name, err))
+					return
 				}
-				errs = append(errs, fmt.Errorf("resuming new %s: %w", name, err))
-				continue
-			}
-			delete(p.unprimed, name)
-			p.lastBusy[name] = now
+				opMu.Lock()
+				delete(p.unprimed, name)
+				p.lastBusy[name] = now
+				opMu.Unlock()
+			})
 		}
 		for _, name := range g.resumes {
-			if err := clearDirty(name); err != nil {
-				errs = append(errs, err)
-				continue
+			name := name
+			opMu.Lock()
+			isDirty := hasDirtyCleaner && dirty[name]
+			if isDirty {
+				delete(dirty, name)
 			}
-			slog.InfoContext(ctx, "resuming actor for queued work", "actor", name, "platform", key, "queued", queued)
-			if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
-				if errors.Is(err, ErrActorDoesNotFit) {
-					slog.ErrorContext(ctx, "actor exceeds worker capacity; stopping resume retries", "actor", name, "err", err)
-					p.oversized[name] = true
+			opMu.Unlock()
+			run(func() {
+				if isDirty {
+					if err := dirtyCleaner.ClearDirty(ctx, name); err != nil {
+						appendErr(fmt.Errorf("clearing dirty %s: %w", name, err))
+						return
+					}
 				}
-				errs = append(errs, fmt.Errorf("resuming %s: %w", name, err))
-				continue
-			}
-			p.lastBusy[name] = now
+				slog.InfoContext(ctx, "resuming actor for queued work", "actor", name, "platform", key, "queued", queued)
+				if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
+					if errors.Is(err, ErrActorDoesNotFit) {
+						slog.ErrorContext(ctx, "actor exceeds worker capacity; stopping resume retries", "actor", name, "err", err)
+						opMu.Lock()
+						p.oversized[name] = true
+						opMu.Unlock()
+					}
+					appendErr(fmt.Errorf("resuming %s: %w", name, err))
+					return
+				}
+				opMu.Lock()
+				p.lastBusy[name] = now
+				opMu.Unlock()
+			})
 		}
+		// Pre-allocate actor names deterministically before fanning out creates.
+		createNames := make([]string, 0, g.creates)
 		for range g.creates {
 			var name string
 			if key == "" {
@@ -606,30 +650,46 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 			names[name] = true
 			g.total++
 			total++
-			slog.InfoContext(ctx, "creating actor", "actor", name, "platform", key, "sourceTag", g.spec.Env, "queued", queued, "total", total)
-			createFn := p.cfg.Actors.Create
-			if g.spec.Env != "" {
-				tag := g.spec.Env
-				createFn = func(ctx context.Context, n string) error {
-					return tagActors.CreateFromTag(ctx, n, tag)
+			createNames = append(createNames, name)
+		}
+		var groupOversized atomic.Bool
+		for _, name := range createNames {
+			name := name
+			specEnv := g.spec.Env
+			curTotal := total
+			run(func() {
+				if groupOversized.Load() {
+					return
 				}
-			}
-			if err := p.do(ctx, "create", name, createFn); err != nil {
-				errs = append(errs, fmt.Errorf("creating %s: %w", name, err))
-				continue
-			}
-			if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
-				if errors.Is(err, ErrActorDoesNotFit) {
-					slog.ErrorContext(ctx, "actor exceeds worker capacity; not retrying or scaling burst pool", "actor", name, "err", err)
-					p.oversized[name] = true
-					errs = append(errs, fmt.Errorf("resuming new %s: %w", name, err))
-					break
+				slog.InfoContext(ctx, "creating actor", "actor", name, "platform", key, "sourceTag", specEnv, "queued", queued, "total", curTotal)
+				createFn := p.cfg.Actors.Create
+				if specEnv != "" {
+					tag := specEnv
+					createFn = func(ctx context.Context, n string) error {
+						return tagActors.CreateFromTag(ctx, n, tag)
+					}
 				}
-				p.unprimed[name] = true
-				errs = append(errs, fmt.Errorf("resuming new %s: %w", name, err))
-				continue
-			}
-			p.lastBusy[name] = now
+				if err := p.do(ctx, "create", name, createFn); err != nil {
+					appendErr(fmt.Errorf("creating %s: %w", name, err))
+					return
+				}
+				if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
+					opMu.Lock()
+					if errors.Is(err, ErrActorDoesNotFit) {
+						slog.ErrorContext(ctx, "actor exceeds worker capacity; not retrying or scaling burst pool", "actor", name, "err", err)
+						p.oversized[name] = true
+						groupOversized.Store(true)
+					} else {
+						p.unprimed[name] = true
+					}
+					opMu.Unlock()
+					appendErr(fmt.Errorf("resuming new %s: %w", name, err))
+					return
+				}
+				opMu.Lock()
+				p.lastBusy[name] = now
+				opMu.Unlock()
+			})
 		}
 
 		// Keep as many idle runners as there are queued jobs still waiting for
@@ -641,10 +701,14 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 				keep--
 				continue
 			}
-			slog.InfoContext(ctx, "suspending idle actor", "actor", name, "idle", now.Sub(p.lastBusy[name]).Round(time.Second))
-			if err := p.do(ctx, "suspend", name, p.cfg.Actors.Suspend); err != nil {
-				errs = append(errs, fmt.Errorf("suspending %s: %w", name, err))
-			}
+			name := name
+			idleFor := now.Sub(p.lastBusy[name]).Round(time.Second)
+			run(func() {
+				slog.InfoContext(ctx, "suspending idle actor", "actor", name, "idle", idleFor)
+				if err := p.do(ctx, "suspend", name, p.cfg.Actors.Suspend); err != nil {
+					appendErr(fmt.Errorf("suspending %s: %w", name, err))
+				}
+			})
 		}
 
 		warm := 0
@@ -655,16 +719,22 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		for g.total > warm && len(surplus) > 0 {
 			name := surplus[len(surplus)-1]
 			surplus = surplus[:len(surplus)-1]
-			slog.InfoContext(ctx, "deleting surplus actor", "actor", name, "platform", key, "total", g.total, "warm", warm)
-			if err := p.do(ctx, "delete", name, p.cfg.Actors.Delete); err != nil {
-				errs = append(errs, fmt.Errorf("deleting %s: %w", name, err))
-				continue
-			}
-			delete(p.oversized, name)
+			curTotal := g.total
 			g.total--
 			total--
+			run(func() {
+				slog.InfoContext(ctx, "deleting surplus actor", "actor", name, "platform", key, "total", curTotal, "warm", warm)
+				if err := p.do(ctx, "delete", name, p.cfg.Actors.Delete); err != nil {
+					appendErr(fmt.Errorf("deleting %s: %w", name, err))
+					return
+				}
+				opMu.Lock()
+				delete(p.oversized, name)
+				opMu.Unlock()
+			})
 		}
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 

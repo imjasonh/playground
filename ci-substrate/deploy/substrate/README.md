@@ -26,6 +26,7 @@ caching, and remote execution with the runner Deployment in
 | `runner-template.yaml` | The `ActorTemplate` for default and clean-room runner actors: non-root `securityContext` (`65532:65532`), `GOLDEN_SNAPSHOT_MODE_ENABLED` memory snapshots, actor name projected into `/system/name` (re-read per lease), and an external `inputs` volume of the tenant's `ExternalVolumeClass` mounted at `/inputs`. |
 | `runner-env-template.yaml` | Companion volume-free `ActorTemplate` (`ci-runner-env`, `-input-mode=copy`, non-root `65532:65532`) used for pre-warmed Substrate Tag environments (`ci-substrate/env=<tag>`), since Substrate Tag cloning does not support external volumes. |
 | `pool.yaml` | The `pool` Deployment for the tenant, its per-tenant ServiceAccount (`ci-substrate-pool-tenant-a`) in `ci-substrate`, and a Role letting that ServiceAccount change only the burst `WorkerPool`'s scale. It sizes the tenant's actors across RBE platform queues (`default`, `ci-substrate/env=<tag>`, `ci-substrate/isolation=clean`) and sizes the burst `WorkerPool` to its actors. |
+| `networkpolicy.yaml` | Optional Kubernetes `NetworkPolicy`s restricting `casfs-csi:9095` to `ate-system`, `cas:8980/:8080` and `otel-collector:4317` to `ci-substrate` and `ate-system`, and `cascache:9092` to `ci-substrate`. |
 
 `../../e2e/run-substrate.sh` applies all of it for `tenant-a` and runs the
 Go e2e tests (`e2e/`) against the result. `../../e2e/run-substrate-kind.sh` builds a

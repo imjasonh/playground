@@ -57,3 +57,24 @@ spec:
       ci-substrate.imjasonh.com/burst: "true"
     resources:
       limits: {cpu: "2", memory: 4Gi}
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: ci-bazel-driver
+  namespace: ci-substrate-workers
+  labels:
+    workload: ci-bazel-driver
+spec:
+  replicas: 0
+  workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.1.0
+  sandboxClasses:
+    - name: gvisor
+  template:
+    nodeSelector:
+      ci-substrate.imjasonh.com/burst: "true"
+    resources:
+      # Leave headroom above bazel-driver-template.yaml's 2 CPU / 4Gi actor
+      # limits for Substrate's per-worker runtime overhead.
+      limits: {cpu: "3", memory: 6Gi}
+

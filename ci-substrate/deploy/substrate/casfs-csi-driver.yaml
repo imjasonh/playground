@@ -1,6 +1,7 @@
 # Registers the casfs driver with Substrate, with kubectl ate --preview create
 # csi-driver. ateapi dials the controller endpoint through the Service in
-# casfs-csi.yaml, in plaintext like the rest of this demo's gRPC. atelet dials
+# casfs-csi.yaml using pod-identity mTLS (servicedns.podcert.ate.dev/identity
+# server cert, podidentity.podcert.ate.dev/identity client cert). atelet dials
 # the node socket at /var/lib/kubelet/plugins/<driverName>/csi.sock.
 metadata:
   name: casfs
@@ -8,3 +9,6 @@ driverName: casfs.ci-substrate.imjasonh.com
 controllerEndpoint:
   host: casfs-csi.ci-substrate.svc.cluster.local
   port: 9095
+tls:
+  # servicednssigner issues the serving certificate for <service>.<namespace>.svc.
+  serverName: casfs-csi.ci-substrate.svc

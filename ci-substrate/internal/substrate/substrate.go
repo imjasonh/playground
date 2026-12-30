@@ -133,37 +133,83 @@ func (a *Actors) SetEnvTemplate(template string) {
 	a.envTemplate = template
 }
 
+const (
+	directoryCacheTTL = 5 * time.Minute
+	directoryMaxCache = 10000
+)
+
+type directoryKey struct {
+	atespace string
+	uid      string
+}
+
 // Directory answers where actors are, for a caller that holds a viewer role
-// on the atespaces it asks about.
+// on the atespaces it asks about. Positive lookups are cached briefly because
+// an actor UID never moves between atespaces; negative lookups are never
+// cached so newly created actors are immediately visible.
 type Directory struct {
 	client ateapi.ControlClient
+
+	mu    sync.Mutex
+	cache map[directoryKey]time.Time
 }
 
 // NewDirectory returns a Directory that asks client.
 func NewDirectory(client ateapi.ControlClient) *Directory {
-	return &Directory{client: client}
+	return &Directory{
+		client: client,
+		cache:  map[directoryKey]time.Time{},
+	}
 }
 
 // InAtespace reports whether an actor with uid is in atespace. It lists only
 // that atespace, so the caller needs no role outside it, and a caller with
 // none gets the API's PermissionDenied as an error rather than "no".
 func (d *Directory) InAtespace(ctx context.Context, atespace, uid string) (bool, error) {
+	now := time.Now()
+	d.mu.Lock()
+	if exp, ok := d.cache[directoryKey{atespace: atespace, uid: uid}]; ok && now.Before(exp) {
+		d.mu.Unlock()
+		return true, nil
+	}
+	d.mu.Unlock()
+
 	var token string
+	found := false
+	exp := now.Add(directoryCacheTTL)
+	var seen []string
 	for {
 		resp, err := d.client.ListActors(ctx, &ateapi.ListActorsRequest{Atespace: atespace, Options: &ateapi.ListOptions{PageToken: token}})
 		if err != nil {
 			return false, err
 		}
 		for _, actor := range resp.GetActors() {
-			if actor.GetMetadata().GetUid() == uid {
-				return true, nil
+			if id := actor.GetMetadata().GetUid(); id != "" {
+				seen = append(seen, id)
+				if id == uid {
+					found = true
+				}
 			}
+		}
+		if found {
+			break
 		}
 		token = resp.GetNextPageToken()
 		if token == "" {
-			return false, nil
+			break
 		}
 	}
+	if len(seen) > 0 {
+		d.mu.Lock()
+		if len(d.cache)+len(seen) > directoryMaxCache {
+			d.cache = map[directoryKey]time.Time{}
+		}
+		for _, id := range seen {
+			d.cache[directoryKey{atespace: atespace, uid: id}] = exp
+		}
+		d.mu.Unlock()
+	}
+	return found, nil
 }
 
 // ParseEgressPolicy reads an EgressPolicy manifest. The metadata is set at

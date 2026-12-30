@@ -74,7 +74,13 @@ func Mount(dir string, t *tree.Tree, f tree.Fetcher, instance string) (*fuse.Ser
 // The mount allows other users, since the sandbox that reads it is not the
 // user that serves it.
 func MountVolume(dir string, f tree.Fetcher, instance string) (*fuse.Server, error) {
-	return mount(dir, &volumeNode{fetcher: f, instance: instance}, true)
+	return MountVolumeWithGID(dir, f, instance, 0)
+}
+
+// MountVolumeWithGID serves an inputs volume like MountVolume and reports gid
+// as the volume root's group owner (for CSI VOLUME_MOUNT_GROUP).
+func MountVolumeWithGID(dir string, f tree.Fetcher, instance string, gid uint32) (*fuse.Server, error) {
+	return mount(dir, &volumeNode{fetcher: f, instance: instance, gid: gid}, true)
 }
 
 func mount(dir string, root fs.InodeEmbedder, allowOther bool) (*fuse.Server, error) {
@@ -133,6 +139,7 @@ type volumeNode struct {
 	fs.Inode
 	fetcher  tree.Fetcher
 	instance string
+	gid      uint32
 }
 
 var (
@@ -176,6 +183,7 @@ func (o *owner) set(in *fuse.SetAttrIn) {
 
 func (v *volumeNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Mode = dirMode
+	out.Gid = v.gid
 	return 0
 }
 

@@ -570,14 +570,20 @@ func TestKeepsWorkersForWarmActorsThatHaveNotRun(t *testing.T) {
 	if got := h.reconcileErr(t); !slices.Equal(got, []string{"create ci-runner-0", "create ci-runner-1", "resume ci-runner-0", "resume ci-runner-1", "scale 1"}) {
 		t.Fatalf("prewarm %v", got)
 	}
-	if got := h.reconcileErr(t); !slices.Equal(got, []string{"resume ci-runner-1"}) {
+	// Either actor may have claimed the single base slot when creates run
+	// concurrently; the other stays unprimed until the burst worker is ready.
+	unprimed := "ci-runner-1"
+	if h.sub.actors["ci-runner-0"] == actorpool.StateSuspended {
+		unprimed = "ci-runner-0"
+	}
+	if got := h.reconcileErr(t); !slices.Equal(got, []string{"resume " + unprimed}) {
 		t.Fatalf("starting worker %v", got)
 	}
 	h.workers.ready = 1
-	if got := h.reconcile(t); !slices.Equal(got, []string{"resume ci-runner-1"}) {
+	if got := h.reconcile(t); !slices.Equal(got, []string{"resume " + unprimed}) {
 		t.Fatalf("worker ready %v", got)
 	}
-	if got := h.sub.placed["ci-runner-1"]; got != burstPool {
+	if got := h.sub.placed[unprimed]; got != burstPool {
 		t.Fatalf("resumed on %q, want the burst pool", got)
 	}
 	h.now = h.now.Add(2 * time.Minute)
@@ -841,15 +847,88 @@ func TestOversizedActorDoesNotRetryOrScaleBurst(t *testing.T) {
 	h.sub.calls = nil
 	h.workers.replicas = 0
 
-	// Second reconcile must NOT retry resuming the oversized actor, must NOT
-	// create additional actors for that platform, and must NOT scale up burst.
+	// Second reconcile must NOT retry resuming oversized actors, must NOT
+	// create additional actors, and must NOT scale up burst (surplus oversized
+	// actors above warm may be deleted).
 	if err := h.pool.Reconcile(t.Context()); err != nil {
 		t.Fatalf("second Reconcile = %v, want nil", err)
 	}
-	if len(h.sub.calls) != 0 {
-		t.Fatalf("second Reconcile made calls %v, want none", h.sub.calls)
+	for _, c := range h.sub.calls {
+		if strings.HasPrefix(c, "resume ") || strings.HasPrefix(c, "create ") {
+			t.Fatalf("second Reconcile made unexpected call %q in %v", c, h.sub.calls)
+		}
 	}
 	if h.workers.replicas != 0 {
 		t.Fatalf("burst replicas = %d, want 0", h.workers.replicas)
+	}
+	// Once trimmed to warm, subsequent reconciles are a complete no-op.
+	h.sub.calls = nil
+	if err := h.pool.Reconcile(t.Context()); err != nil {
+		t.Fatalf("third Reconcile = %v, want nil", err)
+	}
+	if len(h.sub.calls) != 0 {
+		t.Fatalf("third Reconcile made calls %v, want none", h.sub.calls)
+	}
+	if h.workers.replicas != 0 {
+		t.Fatalf("burst replicas = %d, want 0", h.workers.replicas)
+	}
+}
+
+type barrierActors struct {
+	*fakeSubstrate
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *barrierActors) Resume(ctx context.Context, name string) error {
+	b.entered <- struct{}{}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.fakeSubstrate.Resume(ctx, name)
+}
+
+func TestReconcileResumesConcurrently(t *testing.T) {
+	sub := newFake()
+	sub.actors["ci-runner-0"] = actorpool.StateSuspended
+	sub.actors["ci-runner-1"] = actorpool.StateSuspended
+	sub.actors["ci-runner-2"] = actorpool.StateSuspended
+	ba := &barrierActors{
+		fakeSubstrate: sub,
+		entered:       make(chan struct{}, 3),
+		release:       make(chan struct{}),
+	}
+	q := &fakeQueue{queued: 3}
+	p, err := actorpool.New(actorpool.Config{
+		Actors:    ba,
+		Queue:     q,
+		Prefix:    "ci-runner-",
+		Warm:      1,
+		Max:       4,
+		IdleAfter: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- p.Reconcile(ctx) }()
+
+	// All 3 Resume calls must be in flight simultaneously; sequential execution
+	// would deadlock waiting on release.
+	for range 3 {
+		select {
+		case <-ba.entered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for 3 concurrent Resume calls")
+		}
+	}
+	close(ba.release)
+	if err := <-done; err != nil {
+		t.Fatalf("Reconcile: %v", err)
 	}
 }

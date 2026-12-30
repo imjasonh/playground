@@ -17,6 +17,7 @@ spec:
     metadata:
       labels: {app: cas}
     spec:
+      automountServiceAccountToken: false
       tolerations:
         - key: ci-substrate.imjasonh.com/always-on
           operator: Exists

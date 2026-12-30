@@ -236,6 +236,10 @@ for app in cas otel-collector jaeger; do
   fi
 done
 
+echo "==> NetworkPolicy enforcement (kube-network-policies)"
+kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/kube-network-policies/v1.2.0/install.yaml
+kubectl -n kube-system rollout status daemonset/kube-network-policies --timeout=180s
+
 echo "==> Substrate actors"
 # Both kind nodes report all of the host's CPUs and share them, and a 4-CPU
 # CI runner's always-on node has less than 2 CPUs unrequested once Substrate

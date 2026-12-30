@@ -16,6 +16,7 @@ spec:
     metadata:
       labels: {app: cascache}
     spec:
+      automountServiceAccountToken: false
       tolerations:
         - key: ci-substrate.imjasonh.com/always-on
           operator: Exists

@@ -63,6 +63,16 @@ spec:
               value: /csi/csi.sock
             - name: CONTROLLER_ADDR
               value: ":9095"
+            - name: HEALTH_ADDR
+              value: ":9096"
+            - name: TLS_CERT_FILE
+              value: /run/servicedns/credential-bundle.pem
+            - name: TLS_KEY_FILE
+              value: /run/servicedns/credential-bundle.pem
+            - name: TLS_CLIENT_CA_FILE
+              value: /run/podidentity-ca/trust-bundle.pem
+            - name: TLS_ALLOWED_CLIENT_SPIFFE_IDS
+              value: spiffe://cluster.local/ns/ate-system/sa/ate-api-server
             - name: CACHE_ADDR
               value: cascache.ci-substrate.svc.cluster.local:9092
             - name: NODE_ID
@@ -73,6 +83,7 @@ spec:
                 secretKeyRef: {name: tenants, key: TENANTS}
           ports:
             - {name: grpc, containerPort: 9095}
+            - {name: health, containerPort: 9096}
           # The base image runs as nonroot. The driver needs root to mount
           # FUSE with allow_other (so the sandbox's user can read the
           # volume), to bind its socket in the kubelet plugins directory,
@@ -85,7 +96,7 @@ spec:
             requests: {cpu: 100m, memory: 256Mi}
             limits: {memory: 2Gi}
           readinessProbe:
-            grpc: {port: 9095}
+            grpc: {port: 9096}
           volumeMounts:
             - {name: plugin-dir, mountPath: /csi}
             # Where atelet puts each actor's volume mount points. Bidirectional
@@ -93,6 +104,10 @@ spec:
             - {name: ate-base, mountPath: /var/lib/ate, mountPropagation: Bidirectional}
             # The token and trust bundle for Substrate's API, as the pool's.
             - {name: ate, mountPath: /run/ate, readOnly: true}
+            # Serving certificate for casfs-csi.ci-substrate.svc and client CA
+            # for pod-identity mTLS with ate-api-server (CsiDriver.tls).
+            - {name: servicedns-certs, mountPath: /run/servicedns, readOnly: true}
+            - {name: podidentity-ca, mountPath: /run/podidentity-ca, readOnly: true}
       volumes:
         - name: ate
           projected:
@@ -107,6 +122,22 @@ spec:
                     matchLabels:
                       podcert.ate.dev/canarying: live
                   path: trust-bundle.pem
+        - name: servicedns-certs
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        - name: podidentity-ca
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: trust-bundle.pem
         - name: plugin-dir
           hostPath:
             path: /var/lib/kubelet/plugins/casfs.ci-substrate.imjasonh.com
@@ -116,14 +147,16 @@ spec:
             path: /var/lib/ate
             type: DirectoryOrCreate
 ---
-# ateapi dials the Controller service here. Volumes have nothing to
-# provision, so any pod of the DaemonSet can answer.
+# ateapi dials the Controller service here. Making the Service headless lets
+# Substrate v1.1 spread gRPC CreateVolume/DeleteVolume calls across every
+# DaemonSet pod instead of pinning HTTP/2 to a single pod via a ClusterIP.
 apiVersion: v1
 kind: Service
 metadata:
   name: casfs-csi
   namespace: ci-substrate
 spec:
+  clusterIP: None
   selector: {app: casfs-csi}
   ports:
     - {name: grpc, port: 9095, targetPort: 9095}
