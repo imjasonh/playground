@@ -15,6 +15,7 @@ import (
 	"errors"
 	"strings"
 
+	"go.ate.dev/substrate/pkg/oidcjwt"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -123,6 +124,9 @@ func (r *Registry) authenticate(ctx context.Context) (instances map[string]bool,
 	if r.actorJWT != nil && strings.Count(tok, ".") == 2 {
 		id, err := r.actorJWT.Verify(ctx, tok)
 		if err != nil {
+			if errors.Is(err, oidcjwt.ErrSigningKeysUnavailable) {
+				return nil, nil, false, status.Errorf(codes.Unavailable, "actor JWT signing keys unavailable: %v", err)
+			}
 			return nil, nil, false, status.Errorf(codes.Unauthenticated, "invalid actor JWT: %v", err)
 		}
 		set := r.instancesForAtespace(id.Atespace)

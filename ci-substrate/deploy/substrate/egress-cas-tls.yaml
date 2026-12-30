@@ -1,0 +1,35 @@
+# TLS/mTLS EgressPolicy for a CI runner actor when cas and otel-collector serve
+# TLS (cas TLS_CERT_FILE/TLS_KEY_FILE/TLS_CLIENT_CA_FILE).
+#
+# Requires Substrate v1.1+:
+#   - Install Substrate with --egress-upstream-ca-bundle-configmap=<cm> holding
+#     the CA bundle that signs cas's and otel-collector's serving certificates
+#     (merged with public roots if actors also reach public HTTPS origins).
+#   - Enable the EgressClientCertificates preview gate on ate-api-server when
+#     using tlsEffects.clientCertificate (mTLS), and mount Substrate's
+#     egress-mitm.ate.dev trust bundle in the runner ActorTemplate so the
+#     runner trusts the gateway's MITM CA.
+#   - Point the runner at -origin-addr=cas.ci-substrate.svc.cluster.local:8980
+#     with TLS enabled (-tls-ca-file=/etc/ssl/certs/ca-certificates.crt).
+#
+# Substrate's egress gateway mints an ECDSA P-384 client certificate per actor
+# UID (tlsEffects) and binds the injected Actor JWT to that certificate.
+rules:
+- https:
+    hostnames: ["cas.ci-substrate.svc.cluster.local"]
+    ports:
+      numbers: [8980]
+    effects:
+      replaceHeaders:
+      - header: x-ci-substrate-tenant
+        actorJwt:
+          audiences: ["cas.ci-substrate.svc.cluster.local"]
+          expirationSeconds: 600
+    tlsEffects:
+      clientCertificate:
+        actorCertificate:
+          keyType: ACTOR_CERTIFICATE_KEY_TYPE_ECDSA_P384
+- https:
+    hostnames: ["otel-collector.ci-substrate.svc.cluster.local"]
+    ports:
+      numbers: [4317]

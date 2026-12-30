@@ -1,0 +1,53 @@
+# EgressPolicy for a bazel-driver actor using Substrate v1.1's RFC 8693 token
+# exchange (tokenExchange) on egress.
+#
+# Instead of passing GitHub credentials or OctoSTS tokens into the sandbox,
+# atenet-egress mints a short-lived Actor JWT for the bazel-driver actor,
+# exchanges it at an RFC 8693 STS endpoint (such as OctoSTS or GCP STS), caches
+# the resulting access token in the gateway broker, and injects it into the
+# Authorization header on outbound HTTPS requests to GitHub. The actor sends a
+# placeholder Authorization header and never holds the exchanged token.
+#
+# Actors using https rules must trust the egress-mitm.ate.dev trust bundle.
+# Replace tokenUrl, audiences, and scopes with your STS endpoint's values.
+rules:
+- http:
+    hostnames: ["cas.ci-substrate.svc.cluster.local"]
+    ports:
+      numbers: [8980, 8981]
+    effects:
+      replaceHeaders:
+      - header: x-ci-substrate-tenant
+        actorJwt:
+          audiences: ["cas.ci-substrate.svc.cluster.local"]
+          expirationSeconds: 600
+- http:
+    hostnames: ["otel-collector.ci-substrate.svc.cluster.local"]
+    ports:
+      numbers: [4317]
+- https:
+    hostnames:
+    - "github.com"
+    - "api.github.com"
+    - "codeload.github.com"
+    ports:
+      numbers: [443]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Bearer "
+        tokenExchange:
+          tokenUrl: "https://octo-sts.dev/sts/exchange"
+          subjectActorJwt:
+            audiences: ["octo-sts.dev"]
+            expirationSeconds: 300
+          audiences: ["https://api.github.com"]
+          scopes: ["contents:read"]
+          requestedTokenType: "urn:ietf:params:oauth:token-type:access_token"
+- tlsPassthrough:
+    hostnames:
+    - "bcr.bazel.build"
+    - "releases.bazel.build"
+    - "storage.googleapis.com"
+    ports:
+      numbers: [443]

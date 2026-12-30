@@ -118,7 +118,7 @@ func main() {
 		os.Exit(1)
 	}
 	if c.ActorJWTIssuer != "" {
-		v, err := tenant.NewActorJWTVerifier(tenant.ActorJWTConfig{
+		v, err := tenant.NewActorJWTVerifier(ctx, tenant.ActorJWTConfig{
 			Issuer:   c.ActorJWTIssuer,
 			Audience: c.ActorJWTAudience,
 			CAFile:   c.ActorJWTCAFile,

@@ -33,6 +33,9 @@ containers:
     value: "10000"
   - name: OTEL_RESOURCE_ATTRIBUTES
     value: ci_substrate.atespace=tenant-a
+  securityContext:
+    runAsUser: 65532
+    runAsGroup: 65532
   volumeMounts:
   - name: system
     mountPath: /system

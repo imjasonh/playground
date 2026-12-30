@@ -20,8 +20,11 @@ caching, and remote execution with the runner Deployment in
 | `casfs-csi-driver.yaml` | The `CsiDriver` that tells Substrate where the driver's controller listens. Created with `kubectl ate --preview create csi-driver`. |
 | `casfs-volume-class.yaml` | The tenant's `ExternalVolumeClass` (`casfs-tenant-a`, parameters `instance: tenant-a` and `atespace: tenant-a`). Created with `kubectl ate --preview create external-volume-class`. |
 | `egress-cas.yaml` | The egress policy every runner actor gets: plain gRPC to the `cas` Service only, with Substrate's egress gateway injecting a short-lived signed Actor JWT (`actorJwt`) into `x-ci-substrate-tenant` — no per-tenant token Secrets or `k8s-credential-provider-namespace-policy` needed. |
-| `runner-template.yaml` | The `ActorTemplate` for default and clean-room runner actors: `GOLDEN_SNAPSHOT_MODE_ENABLED` memory snapshots, actor name projected into `/system/name` (re-read per lease), and an external `inputs` volume of the tenant's `ExternalVolumeClass` mounted at `/inputs`. |
-| `runner-env-template.yaml` | Companion volume-free `ActorTemplate` (`ci-runner-env`, `-input-mode=copy`) used for pre-warmed Substrate Tag environments (`ci-substrate/env=<tag>`), since Substrate Tag cloning does not support external volumes. |
+| `egress-cas-tls.yaml` | Optional TLS/mTLS egress policy for `cas` and `otel-collector` using Substrate v1.1's custom upstream CA bundle (`--egress-upstream-ca-bundle-configmap`) and per-actor ECDSA P-384 client certificate injection (`tlsEffects.clientCertificate`). |
+| `egress-bazel-driver.yaml` | Egress policy for `bazel-driver` actors: `cas` gRPC/HTTP with Actor JWT injection, telemetry, and `tlsPassthrough` to GitHub and Bazel Central Registry. |
+| `egress-bazel-driver-token-exchange.yaml` | Optional `bazel-driver` egress policy using Substrate v1.1's RFC 8693 `tokenExchange` to exchange an Actor JWT at an STS endpoint (e.g. OctoSTS) and inject the bearer token on outbound GitHub HTTPS requests without exposing the token inside the sandbox. |
+| `runner-template.yaml` | The `ActorTemplate` for default and clean-room runner actors: non-root `securityContext` (`65532:65532`), `GOLDEN_SNAPSHOT_MODE_ENABLED` memory snapshots, actor name projected into `/system/name` (re-read per lease), and an external `inputs` volume of the tenant's `ExternalVolumeClass` mounted at `/inputs`. |
+| `runner-env-template.yaml` | Companion volume-free `ActorTemplate` (`ci-runner-env`, `-input-mode=copy`, non-root `65532:65532`) used for pre-warmed Substrate Tag environments (`ci-substrate/env=<tag>`), since Substrate Tag cloning does not support external volumes. |
 | `pool.yaml` | The `pool` Deployment for the tenant, its per-tenant ServiceAccount (`ci-substrate-pool-tenant-a`) in `ci-substrate`, and a Role letting that ServiceAccount change only the burst `WorkerPool`'s scale. It sizes the tenant's actors across RBE platform queues (`default`, `ci-substrate/env=<tag>`, `ci-substrate/isolation=clean`) and sizes the burst `WorkerPool` to its actors. |
 
 `../../e2e/run-substrate.sh` applies all of it for `tenant-a` and runs the
@@ -224,3 +227,32 @@ count on the burst pool emptying.
 - `ate-api-server` must reach the `casfs-csi` Service on port 9095 for
   `CreateVolume`, and the worker pod must see mounts made under
   `/var/lib/ate` on the host. Both hold on kind.
+- Because `ci-substrate` runners pull leases over egress and authenticate with
+  Actor JWTs, Substrate can be installed without the built-in ingress router or
+  `k8s.io` credential provider (`--no-atenet-router` and
+  `--credential-provider='{"enabled":false}'`), saving control-plane memory and
+  CPU on the always-on node.
+
+## Worker capacity metrics
+
+Substrate v1.1's `ate-api-server` emits per-worker capacity and allocation OTel
+metrics labeled by pool (`ate.worker_pool.name`) and sandbox class:
+
+- `ate.worker.cpu.capacity` / `ate.worker.cpu.allocated`
+- `ate.worker.memory.capacity` / `ate.worker.memory.allocated`
+- `ate.worker.actor.capacity` / `ate.worker.actor.allocated`
+
+Use these alongside `pool`'s own `ci_substrate_pool_*` metrics to monitor
+`ci-runner-base` and `ci-runner` saturation without relying solely on
+`WorkerPool` replica counts:
+
+```promql
+# Fraction of booked CPU capacity per ci-runner WorkerPool
+sum by (ate_worker_pool_name) (ate_worker_cpu_allocated{ate_worker_pool_name=~"ci-runner.*"})
+  /
+sum by (ate_worker_pool_name) (ate_worker_cpu_capacity{ate_worker_pool_name=~"ci-runner.*"})
+
+# Remaining actor slots across ci-runner pools
+sum by (ate_worker_pool_name) (ate_worker_actor_capacity{ate_worker_pool_name=~"ci-runner.*"} - ate_worker_actor_allocated{ate_worker_pool_name=~"ci-runner.*"})
+```
+
