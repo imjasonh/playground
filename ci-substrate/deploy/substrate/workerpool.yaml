@@ -74,5 +74,7 @@ spec:
     nodeSelector:
       ci-substrate.imjasonh.com/burst: "true"
     resources:
-      limits: {cpu: "2", memory: 4Gi}
+      # Leave headroom above bazel-driver-template.yaml's 2 CPU / 4Gi actor
+      # limits for Substrate's per-worker runtime overhead.
+      limits: {cpu: "3", memory: 6Gi}
 
