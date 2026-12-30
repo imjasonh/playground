@@ -2,8 +2,9 @@
 //! `parry3d-f64` BVH queries, with triangle-to-source provenance reporting.
 
 use fabio_core::{
-    Aabb3, Angle, Area, BuildOutput, CallSiteId, CheckKind, CoolingProfile, InsertReachFace,
-    JointMotion, Length, ModifierSettings, Plate, Printer, ProvenanceTable, UnitExt,
+    Aabb3, Angle, Area, BuildOutput, CallSiteId, CheckKind, CoolingProfile, InsertKind,
+    InsertReachFace, JointMotion, Length, ModifierSettings, Plate, Printer, ProvenanceTable,
+    UnitExt,
 };
 use manifold_rust::linalg::Vec3;
 use manifold_rust::manifold::Manifold;
@@ -3043,17 +3044,53 @@ pub fn check_embedded_inserts(
         }
 
         // 2. Bridge span across pocket roof.
-        let bridge_margin = max_bridge_mm - span_mm;
+        // Thin flat NFC inlays (<= 0.5 mm thick with <= 0.35 mm headroom) directly support
+        // the bridging roof across their flat surface, allowing up to 35 mm diameter inlays.
+        let effective_max_bridge = match ins.kind {
+            InsertKind::NfcTag { height, .. } if height.as_mm_f64() <= 0.55 && headroom <= 0.35 => {
+                max_bridge_mm.max(35.0)
+            }
+            _ => max_bridge_mm,
+        };
+        let bridge_margin = effective_max_bridge - span_mm;
         if bridge_margin < -1e-4 {
             ins_ok = false;
             worst_margin = worst_margin.min(bridge_margin);
             worst_region = Some(cav_bb);
             issues.push(format!(
-                "{}: pocket bridge span {span_mm:.2} mm exceeds printer max_bridge ({max_bridge_mm:.2} mm)",
+                "{}: pocket bridge span {span_mm:.2} mm exceeds max_bridge ({effective_max_bridge:.2} mm)",
                 ins.label
             ));
         } else {
             worst_margin = worst_margin.min(bridge_margin);
+        }
+
+        // 2b. NFC RF metal-detuning clearance: keep 13.56 MHz NFC antennas at least 5 mm clear
+        // of metallic magnets or steel ballast on the same plate.
+        if let InsertKind::NfcTag { diameter, .. } = ins.kind {
+            let nfc_r = diameter.to_radius().as_mm_f64();
+            for other in &plate.inserts {
+                let metal_r = match other.kind {
+                    InsertKind::DiscMagnet { diameter: d, .. }
+                    | InsertKind::Ballast { diameter: d, .. } => d.to_radius().as_mm_f64(),
+                    _ => continue,
+                };
+                let dx = cx - other.center_xy_mm[0];
+                let dy = cy - other.center_xy_mm[1];
+                let edge_gap = (dx * dx + dy * dy).sqrt() - (nfc_r + metal_r);
+                let rf_margin = edge_gap - 5.0;
+                if rf_margin < -1e-4 {
+                    ins_ok = false;
+                    worst_margin = worst_margin.min(rf_margin);
+                    worst_region = Some(cav_bb);
+                    issues.push(format!(
+                        "{}: NFC tag is only {edge_gap:.2} mm from metallic insert '{}' (require >= 5.0 mm RF clearance to prevent 13.56 MHz detuning)",
+                        ins.label, other.label
+                    ));
+                } else {
+                    worst_margin = worst_margin.min(rf_margin);
+                }
+            }
         }
 
         // 3. Vertical probe column at (cx, cy) to measure exact floor skin, roof skin, and cavity openness.

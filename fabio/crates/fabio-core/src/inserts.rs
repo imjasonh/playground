@@ -251,6 +251,33 @@ impl EmbeddedInsert {
         }
     }
 
+    /// Creates a sealed circular NFC / RFID inlay sticker (e.g. standard 25 × 0.30 mm NTAG215).
+    ///
+    /// Uses `0.35 mm` XY drop-in clearance, `1` layer Z headroom so the bridging roof rests
+    /// cleanly on the flat inlay without sagging, and defaults to `InsertReachFace::Top`
+    /// with `1.20 mm` max plastic skin for reliable 13.56 MHz smartphone tap reads.
+    pub fn nfc_tag(
+        label: impl Into<String>,
+        diameter: Diameter,
+        height: Length,
+        center_xy_mm: [f64; 2],
+        floor_z: Length,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            kind: InsertKind::NfcTag { diameter, height },
+            center_xy_mm,
+            floor_z,
+            xy_clearance: 0.35.mm(),
+            z_clearance_layers: 1,
+            anti_jump_ribs: false,
+            max_skin: Some(1.20.mm()),
+            active_face: InsertReachFace::Top,
+            min_flux_mt: None,
+            external_gap: 0.mm(),
+        }
+    }
+
     /// Sets the target exterior reach face and maximum plastic skin thickness.
     pub fn with_reach(mut self, face: InsertReachFace, max_skin: Length) -> Self {
         self.active_face = face;

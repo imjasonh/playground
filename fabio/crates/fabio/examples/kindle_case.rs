@@ -31,7 +31,10 @@
 use fabio::export::{ValidationLevel, export_3mf, run_slicer_check, validate_3mf_archive};
 use fabio::prelude::*;
 use fabio::rand;
-use fabio::render::{ViewKind, render_assembly_sheet, render_assembly_single, render_single};
+use fabio::render::{
+    CutPlane, ViewKind, render_assembly_sheet, render_assembly_single, render_inserts_view,
+    render_single,
+};
 use fabio::verify::{DstMode, inspect_build, verify_procedural};
 use std::f64::consts::PI;
 use std::path::PathBuf;
@@ -372,6 +375,23 @@ fn back_magnet_insert(d: &KindleCaseDims, offset_xy: [f64; 2]) -> EmbeddedInsert
     .with_min_flux(50.0, 1.2.mm())
 }
 
+/// Sealed 25 × 0.30 mm NTAG215 NFC inlay centered beneath the front cover's outer buckram
+/// skin (below the title cartouche): `floor_z = 1.92 mm` (12 layers) snaps to the exact same
+/// `Z = 2.40 mm` (layer 15) pause as the auto-wake magnet, leaving a seamless `0.80 mm` outer
+/// skin for instant smartphone tap reads while keeping >29 mm RF clearance from the magnet.
+fn front_nfc_tag_insert(d: &KindleCaseDims, offset_xy: [f64; 2]) -> EmbeddedInsert {
+    let x_start = d.barrel_r + d.groove_gap;
+    let panel_cx = x_start + (d.board_w - x_start) / 2.0;
+    EmbeddedInsert::nfc_tag(
+        "front_nfc_tag",
+        25.0.mm().dia(),
+        0.30.mm(),
+        [panel_cx + offset_xy[0], d.board_h * 0.42 + offset_xy[1]],
+        1.92.mm(),
+    )
+    .with_reach(InsertReachFace::Top, 1.20.mm())
+}
+
 fn load_font() -> Font {
     Font::from_file("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf")
         .or_else(|_| Font::from_file("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"))
@@ -574,10 +594,11 @@ fn build_front_cover_flat(d: &KindleCaseDims, cfg: &KindleCaseConfig, font: &Fon
         (-0.05).mm(),
     ));
 
-    // 4. Optional sealed pause-and-insert 6 × 1.5 mm N52 auto-wake magnet cavity
+    // 4. Optional sealed pause-and-insert 6 × 1.5 mm N52 auto-wake magnet + 25 × 0.3 mm NTAG215 NFC inlay
     if cfg.enable_magnet_pocket {
         let printer = Printer::current();
         cuts.push(front_magnet_insert(d, [0.0, 0.0]).cavity_void(&printer));
+        cuts.push(front_nfc_tag_insert(d, [0.0, 0.0]).cavity_void(&printer));
     }
 
     let mut parts = vec![knuckles, slab.subtract_all(&cuts)];
@@ -1088,7 +1109,10 @@ fn build_plate_1(cfg: &KindleCaseConfig, printer: &Printer, font: &Font) -> Buil
                 .place(front, Placement::Exact(RigidTransform::IDENTITY))
                 .place(spine, Placement::Exact(RigidTransform::IDENTITY));
             if cfg.enable_magnet_pocket {
-                plate = plate.with_insert(front_magnet_insert(&d, [x_off_front, -d.board_h / 2.0]));
+                let off = [x_off_front, -d.board_h / 2.0];
+                plate = plate
+                    .with_insert(front_magnet_insert(&d, off))
+                    .with_insert(front_nfc_tag_insert(&d, off));
             }
             BuildOutput::from_plate(plate)
         })
@@ -1813,6 +1837,30 @@ fn main() {
         docs_dir.join("kindle_case_sheet.png"),
     )
     .expect("render assembled 4-view sheet");
+
+    // Highlighted embedded-hardware visualizations (25 mm NTAG215 NFC tag + 6 mm auto-wake magnet)
+    render_inserts_view(
+        &plate1,
+        &printer,
+        ViewKind::Top,
+        None,
+        1200,
+        docs_dir.join("kindle_case_embedded_inserts.png"),
+    )
+    .expect("render embedded inserts top X-ray");
+
+    render_inserts_view(
+        &plate1,
+        &printer,
+        ViewKind::Iso,
+        Some(CutPlane {
+            axis: 2,
+            value: 2.38,
+        }),
+        1200,
+        docs_dir.join("kindle_case_pause_layer.png"),
+    )
+    .expect("render pause-layer cutaway");
 
     println!(
         "\nDone in {:.2}s — renders saved to {}",

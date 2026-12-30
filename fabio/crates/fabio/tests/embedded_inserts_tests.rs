@@ -317,3 +317,111 @@ fn coalesced_pauses_merge_same_z_and_sort_distinct_heights() {
     assert!((audit.pause_layers_mm[0] - 3.0).abs() < 1e-3);
     assert!((audit.pause_layers_mm[1] - 4.0).abs() < 1e-3);
 }
+
+#[test]
+fn valid_nfc_tag_coalesces_with_magnet_and_passes_verification() {
+    let printer = Printer {
+        layer_h: 0.16.mm(),
+        ..fdm::default_04mm()
+    };
+    let out = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let cover = cuboid(80.mm(), 80.mm(), 3.2.mm()).align(Align::Bottom, Bed::z0());
+            // 6x1.5 mm magnet at floor_z=0.48 -> pause_z = 2.40 mm (layer 15)
+            let mag = EmbeddedInsert::disc_magnet(
+                "autowake_mag",
+                6.0.mm().dia(),
+                1.5.mm(),
+                [28.0, 0.0],
+                0.48.mm(),
+                Polarity::NorthUp,
+            )
+            .with_reach(InsertReachFace::Bottom, 0.64.mm());
+            // 25x0.30 mm NTAG215 inlay at floor_z=1.92 -> pause_z = 2.40 mm (layer 15, SAME PAUSE!)
+            let nfc = EmbeddedInsert::nfc_tag(
+                "cover_nfc",
+                25.0.mm().dia(),
+                0.30.mm(),
+                [-10.0, 0.0],
+                1.92.mm(),
+            );
+            let body = cover
+                .subtract(mag.cavity_void(&printer))
+                .subtract(nfc.cavity_void(&printer));
+            check!(
+                body,
+                [
+                    single_shell(),
+                    watertight(),
+                    no_sealed_voids(0.5.mm3()),
+                    embedded_inserts_valid(),
+                ]
+            );
+            BuildOutput::from_plate(Plate::new().place(body, OnBed).with_inserts([mag, nfc]))
+        })
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(
+        rep.passed,
+        "valid 25mm NFC tag + magnet should pass: {:#?}",
+        rep.outcomes
+    );
+    let pauses = out.plate.coalesced_pauses(&printer);
+    assert_eq!(
+        pauses.len(),
+        1,
+        "magnet and NFC tag should coalesce into 1 pause at Z=2.40 mm"
+    );
+    assert!((pauses[0].print_z_mm - 2.40).abs() < 1e-3);
+    assert_eq!(pauses[0].insert_count, 2);
+}
+
+#[test]
+fn nfc_tag_overlapping_magnet_fails_rf_detuning_check() {
+    let printer = Printer {
+        layer_h: 0.16.mm(),
+        ..fdm::default_04mm()
+    };
+    let out = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let cover = cuboid(60.mm(), 60.mm(), 3.2.mm()).align(Align::Bottom, Bed::z0());
+            let mag = EmbeddedInsert::disc_magnet(
+                "too_close_mag",
+                6.0.mm().dia(),
+                1.5.mm(),
+                [14.0, 0.0],
+                0.48.mm(),
+                Polarity::NorthUp,
+            );
+            let nfc = EmbeddedInsert::nfc_tag(
+                "detuned_nfc",
+                25.0.mm().dia(),
+                0.30.mm(),
+                [0.0, 0.0],
+                1.92.mm(),
+            );
+            let body = cover
+                .subtract(mag.cavity_void(&printer))
+                .subtract(nfc.cavity_void(&printer));
+            check!(body, [embedded_inserts_valid()]);
+            BuildOutput::from_plate(Plate::new().place(body, OnBed).with_inserts([mag, nfc]))
+        })
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(
+        !rep.passed,
+        "NFC tag < 5mm from magnet must fail RF detuning"
+    );
+    let outcome = rep
+        .outcomes
+        .iter()
+        .find(|o| o.check_name == "embedded_inserts_valid")
+        .unwrap();
+    assert!(
+        outcome.message.contains("detuning"),
+        "expected RF detuning message, got: {}",
+        outcome.message
+    );
+}
