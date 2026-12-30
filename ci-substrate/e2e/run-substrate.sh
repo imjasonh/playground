@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Run tenant-a's CI runners as Substrate actors. Needs a cluster with Agent
-# Substrate installed (with the k8s.io credential provider) and the cas and
-# cascache control plane from deploy/ already running; run-kind.sh with
-# CI_SUBSTRATE_KIND_KEEP=1 leaves such a control plane behind, and the
-# Substrate install is documented in deploy/substrate/README.md. Needs
-# kubectl, kubectl-ate, ko, and KO_DOCKER_REPO.
+# Substrate installed and the cas and cascache control plane from deploy/
+# already running; run-kind.sh with CI_SUBSTRATE_KIND_KEEP=1 leaves such a
+# control plane behind, and the Substrate install is documented in
+# deploy/substrate/README.md. Needs kubectl, kubectl-ate, ko, and
+# KO_DOCKER_REPO.
 #
 # atelet pulls actor images itself, from inside its pod, so the registry in
 # the template must be reachable from pods. A kind registry published on
@@ -20,10 +20,9 @@
 # and a node labeled ci-substrate.imjasonh.com/burst=true;
 # run-substrate-kind.sh makes a kind cluster with both.
 #
-# It creates the tenant-a atespace, the token Secret the egress gateway
-# injects, the credential provider's grant of that Secret's namespace to the
-# atespace, the WorkerPools, the casfs CSI driver with tenant-a's
-# external volume class, the runner ActorTemplate, and the pool Deployment.
+# It creates the tenant-a atespace, configures cas to verify Substrate Actor
+# JWTs, creates the WorkerPools, the casfs CSI driver with tenant-a's
+# external volume class, the runner ActorTemplates, and the pool Deployment.
 # External volumes are behind Substrate's ExternalVolumes preview gate, so it
 # turns that on in ate-api-server. Then it runs the Go e2e tests against cas and checks that
 # an actor executed the action (the ActionResult's worker is an actor name,

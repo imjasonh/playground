@@ -14,11 +14,13 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -39,7 +41,8 @@ const PreviewHeader = "Ate-Preview-Allowed"
 // from tokenFile on every call. In the cluster both files are projected
 // volumes: the servicedns ClusterTrustBundle and a ServiceAccount token whose
 // audience is the API's Service name. Every call opts in to preview
-// features.
+// features and enables gRPC keepalive matching ate-api-server's policy so
+// dead connections fail in ~70s rather than hanging.
 func Dial(addr, serverName, caFile, tokenFile string) (*grpc.ClientConn, error) {
 	pem, err := os.ReadFile(caFile)
 	if err != nil {
@@ -53,6 +56,11 @@ func Dial(addr, serverName, caFile, tokenFile string) (*grpc.ClientConn, error) 
 		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`),
 		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: serverName})),
 		grpc.WithPerRPCCredentials(bearerFile(tokenFile)),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                time.Minute,
+			Timeout:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
 		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 			return invoker(metadata.AppendToOutgoingContext(ctx, PreviewHeader, "true"), method, req, reply, cc, opts...)
 		}),
@@ -77,6 +85,11 @@ func (f bearerFile) GetRequestMetadata(context.Context, ...string) (map[string]s
 
 func (bearerFile) RequireTransportSecurity() bool { return true }
 
+type actorPrecondition struct {
+	uid     string
+	version int64
+}
+
 // Actors implements actorpool.Actors for one atespace and template.
 type Actors struct {
 	client      ateapi.ControlClient
@@ -85,8 +98,9 @@ type Actors struct {
 	envTemplate string
 	policy      *ateapi.EgressPolicy
 
-	mu        sync.Mutex
-	hasPolicy map[string]bool
+	mu            sync.Mutex
+	hasPolicy     map[string]bool
+	preconditions map[string]actorPrecondition
 }
 
 // NewActors returns an adapter that creates actors in atespace from template
@@ -102,11 +116,12 @@ func NewActors(ctx context.Context, client ateapi.ControlClient, atespace, templ
 		return nil, fmt.Errorf("actor template %s/%s: %w", atespace, template, err)
 	}
 	return &Actors{
-		client:    client,
-		atespace:  atespace,
-		template:  template,
-		policy:    policy,
-		hasPolicy: map[string]bool{},
+		client:        client,
+		atespace:      atespace,
+		template:      template,
+		policy:        policy,
+		hasPolicy:     map[string]bool{},
+		preconditions: map[string]actorPrecondition{},
 	}, nil
 }
 
@@ -175,10 +190,42 @@ func (a *Actors) ref(name string) *ateapi.ObjectRef {
 	return &ateapi.ObjectRef{Atespace: a.atespace, Name: name}
 }
 
+func (a *Actors) precondition(name string) (actorPrecondition, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p, ok := a.preconditions[name]
+	if !ok || (p.uid == "" && p.version <= 0) {
+		return actorPrecondition{}, false
+	}
+	return p, true
+}
+
+func (a *Actors) recordPrecondition(meta *ateapi.ResourceMetadata) {
+	if meta == nil || meta.GetName() == "" {
+		return
+	}
+	a.mu.Lock()
+	if meta.GetUid() == "" && meta.GetVersion() <= 0 {
+		delete(a.preconditions, meta.GetName())
+	} else {
+		a.preconditions[meta.GetName()] = actorPrecondition{uid: meta.GetUid(), version: meta.GetVersion()}
+	}
+	a.mu.Unlock()
+}
+
+func (a *Actors) clearPrecondition(name string) {
+	a.mu.Lock()
+	delete(a.preconditions, name)
+	a.mu.Unlock()
+}
+
 // List returns every actor in the atespace with the pool's view of its
-// state and the WorkerPool hosting it. The pool filters by name.
+// state and the WorkerPool hosting it. The pool filters by name. It also
+// records each actor's uid and version so subsequent lifecycle calls send
+// optimistic preconditions.
 func (a *Actors) List(ctx context.Context) ([]actorpool.Actor, error) {
 	var out []actorpool.Actor
+	seen := map[string]actorPrecondition{}
 	var token string
 	for {
 		resp, err := a.client.ListActors(ctx, &ateapi.ListActorsRequest{Atespace: a.atespace, Options: &ateapi.ListOptions{PageToken: token}})
@@ -186,14 +233,26 @@ func (a *Actors) List(ctx context.Context) ([]actorpool.Actor, error) {
 			return nil, err
 		}
 		for _, actor := range resp.GetActors() {
-			a := actorpool.Actor{Name: actor.GetMetadata().GetName(), State: State(actor.GetStatus().GetState())}
-			if w := actor.GetStatus().GetWorkerAssignment(); w != nil {
-				a.WorkerPool = w.GetWorkerNamespace() + "/" + w.GetWorkerPool()
+			meta := actor.GetMetadata()
+			item := actorpool.Actor{
+				Name:    meta.GetName(),
+				UID:     meta.GetUid(),
+				Version: meta.GetVersion(),
+				State:   State(actor.GetStatus().GetState()),
 			}
-			out = append(out, a)
+			if w := actor.GetStatus().GetWorkerAssignment(); w != nil {
+				item.WorkerPool = w.GetWorkerNamespace() + "/" + w.GetWorkerPool()
+			}
+			out = append(out, item)
+			if item.UID != "" || item.Version > 0 {
+				seen[item.Name] = actorPrecondition{uid: item.UID, version: item.Version}
+			}
 		}
 		token = resp.GetNextPageToken()
 		if token == "" {
+			a.mu.Lock()
+			a.preconditions = seen
+			a.mu.Unlock()
 			return out, nil
 		}
 	}
@@ -243,8 +302,12 @@ func (a *Actors) create(ctx context.Context, name, sourceTag string) error {
 	if sourceTag != "" {
 		actor.SourceTag = a.ref(sourceTag)
 	}
-	if _, err := a.client.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: actor}); err != nil && status.Code(err) != codes.AlreadyExists {
+	created, err := a.client.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: actor})
+	if err != nil && status.Code(err) != codes.AlreadyExists {
 		return err
+	}
+	if err == nil && created != nil {
+		a.recordPrecondition(created.GetMetadata())
 	}
 	if err := a.ensureEgressPolicy(ctx, name); err != nil {
 		return err
@@ -283,29 +346,64 @@ func (a *Actors) Resume(ctx context.Context, name string) error {
 		a.hasPolicy[name] = true
 		a.mu.Unlock()
 	}
-	_, err := a.client.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: a.ref(name)})
-	return err
+	req := &ateapi.ResumeActorRequest{Actor: a.ref(name)}
+	if p, ok := a.precondition(name); ok {
+		req.Options = &ateapi.ResumeActorRequest_Options{Uid: p.uid, Version: p.version}
+	}
+	resp, err := a.client.ResumeActor(ctx, req)
+	if err != nil {
+		a.clearPrecondition(name)
+		if status.Code(err) == codes.FailedPrecondition {
+			return fmt.Errorf("%w: %w", actorpool.ErrActorDoesNotFit, err)
+		}
+		return err
+	}
+	a.recordPrecondition(resp.GetActor().GetMetadata())
+	return nil
 }
 
 // Suspend checkpoints the actor and frees its worker.
 func (a *Actors) Suspend(ctx context.Context, name string) error {
-	_, err := a.client.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: a.ref(name)})
-	return err
+	req := &ateapi.SuspendActorRequest{Actor: a.ref(name)}
+	if p, ok := a.precondition(name); ok {
+		req.Options = &ateapi.SuspendOptions{Uid: p.uid, Version: p.version}
+	}
+	resp, err := a.client.SuspendActor(ctx, req)
+	if err != nil {
+		a.clearPrecondition(name)
+		return err
+	}
+	a.recordPrecondition(resp.GetActor().GetMetadata())
+	return nil
 }
 
 // Revert rolls the actor back to SUSPENDED at its clean durable snapshot,
 // discarding any filesystem or memory mutations from its last run.
 func (a *Actors) Revert(ctx context.Context, name string) error {
-	_, err := a.client.RevertActor(ctx, &ateapi.RevertActorRequest{Actor: a.ref(name)})
-	return err
+	req := &ateapi.RevertActorRequest{Actor: a.ref(name)}
+	if p, ok := a.precondition(name); ok {
+		req.Options = &ateapi.RevertActorRequest_Options{Uid: p.uid, Version: p.version}
+	}
+	resp, err := a.client.RevertActor(ctx, req)
+	if err != nil {
+		a.clearPrecondition(name)
+		return err
+	}
+	a.recordPrecondition(resp.GetActor().GetMetadata())
+	return nil
 }
 
 // Delete removes the actor. A missing actor is not an error.
 func (a *Actors) Delete(ctx context.Context, name string) error {
-	_, err := a.client.DeleteActor(ctx, &ateapi.DeleteActorRequest{Actor: a.ref(name)})
+	req := &ateapi.DeleteActorRequest{Actor: a.ref(name)}
+	if p, ok := a.precondition(name); ok {
+		req.Options = &ateapi.DeleteOptions{Uid: p.uid, Version: p.version}
+	}
+	_, err := a.client.DeleteActor(ctx, req)
 	if status.Code(err) == codes.NotFound {
 		err = nil
 	}
+	a.clearPrecondition(name)
 	if err == nil {
 		a.mu.Lock()
 		delete(a.hasPolicy, name)

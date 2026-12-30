@@ -2,11 +2,16 @@ package substrate_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"testing"
 
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"sigs.k8s.io/yaml"
 
 	"github.com/imjasonh/playground/ci-substrate/internal/actorpool"
 	"github.com/imjasonh/playground/ci-substrate/internal/substrate"
@@ -169,5 +174,179 @@ func TestCreateFromTagUsesEnvTemplate(t *testing.T) {
 	}
 	if got := ctrl.created[1].GetSourceTag().GetName(); got != "warm" {
 		t.Errorf("CreateFromTag sourceTag = %q, want warm", got)
+	}
+}
+
+type lifecycleControl struct {
+	ateapi.UnimplementedControlServer
+	actors     []*ateapi.Actor
+	resumeReq  *ateapi.ResumeActorRequest
+	suspendReq *ateapi.SuspendActorRequest
+	revertReq  *ateapi.RevertActorRequest
+	deleteReq  *ateapi.DeleteActorRequest
+	resumeErr  error
+}
+
+func (c *lifecycleControl) GetActorTemplate(context.Context, *ateapi.GetActorTemplateRequest) (*ateapi.ActorTemplate, error) {
+	return &ateapi.ActorTemplate{}, nil
+}
+
+func (c *lifecycleControl) ListActors(context.Context, *ateapi.ListActorsRequest) (*ateapi.ListActorsResponse, error) {
+	return &ateapi.ListActorsResponse{Actors: c.actors}, nil
+}
+
+func (c *lifecycleControl) CreateActorEgressPolicy(_ context.Context, req *ateapi.CreateActorEgressPolicyRequest) (*ateapi.EgressPolicy, error) {
+	return req.GetEgressPolicy(), nil
+}
+
+func (c *lifecycleControl) ResumeActor(_ context.Context, req *ateapi.ResumeActorRequest) (*ateapi.ResumeActorResponse, error) {
+	c.resumeReq = req
+	if c.resumeErr != nil {
+		return nil, c.resumeErr
+	}
+	return &ateapi.ResumeActorResponse{Actor: &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Name: req.GetActor().GetName(), Uid: "uid-1", Version: 3},
+	}}, nil
+}
+
+func (c *lifecycleControl) SuspendActor(_ context.Context, req *ateapi.SuspendActorRequest) (*ateapi.SuspendActorResponse, error) {
+	c.suspendReq = req
+	return &ateapi.SuspendActorResponse{Actor: &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Name: req.GetActor().GetName(), Uid: "uid-1", Version: 4},
+	}}, nil
+}
+
+func (c *lifecycleControl) RevertActor(_ context.Context, req *ateapi.RevertActorRequest) (*ateapi.RevertActorResponse, error) {
+	c.revertReq = req
+	return &ateapi.RevertActorResponse{Actor: &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Name: req.GetActor().GetName(), Uid: "uid-1", Version: 5},
+	}}, nil
+}
+
+func (c *lifecycleControl) DeleteActor(_ context.Context, req *ateapi.DeleteActorRequest) (*ateapi.Actor, error) {
+	c.deleteReq = req
+	return &ateapi.Actor{}, nil
+}
+
+func TestLifecycleSendsPreconditions(t *testing.T) {
+	ctrl := &lifecycleControl{actors: []*ateapi.Actor{{
+		Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-0", Uid: "uid-1", Version: 2},
+		Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
+	}}}
+	client := serve(t, ctrl)
+	manifest, err := os.ReadFile("../../deploy/substrate/egress-cas.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actors, err := substrate.NewActors(t.Context(), client, "tenant-a", "ci-runner", manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := actors.List(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].UID != "uid-1" || list[0].Version != 2 {
+		t.Fatalf("List() = %+v, want UID=uid-1 Version=2", list)
+	}
+
+	if err := actors.Resume(t.Context(), "ci-runner-0"); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if got := ctrl.resumeReq.GetOptions(); got.GetUid() != "uid-1" || got.GetVersion() != 2 {
+		t.Errorf("Resume options = %v, want uid=uid-1 version=2", got)
+	}
+
+	if err := actors.Suspend(t.Context(), "ci-runner-0"); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if got := ctrl.suspendReq.GetOptions(); got.GetUid() != "uid-1" || got.GetVersion() != 3 {
+		t.Errorf("Suspend options = %v, want uid=uid-1 version=3", got)
+	}
+
+	if err := actors.Revert(t.Context(), "ci-runner-0"); err != nil {
+		t.Fatalf("Revert: %v", err)
+	}
+	if got := ctrl.revertReq.GetOptions(); got.GetUid() != "uid-1" || got.GetVersion() != 4 {
+		t.Errorf("Revert options = %v, want uid=uid-1 version=4", got)
+	}
+
+	if err := actors.Delete(t.Context(), "ci-runner-0"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got := ctrl.deleteReq.GetOptions(); got.GetUid() != "uid-1" || got.GetVersion() != 5 {
+		t.Errorf("Delete options = %v, want uid=uid-1 version=5", got)
+	}
+}
+
+func TestResumeFailedPreconditionWrapsErrActorDoesNotFit(t *testing.T) {
+	ctrl := &lifecycleControl{
+		resumeErr: status.Error(codes.FailedPrecondition, "actor exceeds worker capacity"),
+	}
+	client := serve(t, ctrl)
+	manifest, err := os.ReadFile("../../deploy/substrate/egress-cas.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actors, err := substrate.NewActors(t.Context(), client, "tenant-a", "ci-runner", manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = actors.Resume(t.Context(), "ci-runner-0")
+	if !errors.Is(err, actorpool.ErrActorDoesNotFit) {
+		t.Fatalf("Resume error = %v, want errors.Is(_, actorpool.ErrActorDoesNotFit)", err)
+	}
+}
+
+func TestParsesAllDeployedEgressPolicies(t *testing.T) {
+	for _, file := range []string{
+		"../../deploy/substrate/egress-cas.yaml",
+		"../../deploy/substrate/egress-cas-tls.yaml",
+		"../../deploy/substrate/egress-bazel-driver.yaml",
+		"../../deploy/substrate/egress-bazel-driver-token-exchange.yaml",
+	} {
+		t.Run(file, func(t *testing.T) {
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := substrate.ParseEgressPolicy(raw)
+			if err != nil {
+				t.Fatalf("ParseEgressPolicy(%s): %v", file, err)
+			}
+			if len(policy.GetRules()) == 0 {
+				t.Fatalf("%s: no rules", file)
+			}
+		})
+	}
+}
+
+func TestParsesDeployedActorTemplates(t *testing.T) {
+	for _, file := range []string{
+		"../../deploy/substrate/runner-template.yaml",
+		"../../deploy/substrate/runner-env-template.yaml",
+		"../../deploy/substrate/bazel-driver-template.yaml",
+	} {
+		t.Run(file, func(t *testing.T) {
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			j, err := yaml.YAMLToJSON(raw)
+			if err != nil {
+				t.Fatalf("YAMLToJSON(%s): %v", file, err)
+			}
+			tmpl := &ateapi.ActorTemplate{}
+			if err := protojson.Unmarshal(j, tmpl); err != nil {
+				t.Fatalf("protojson.Unmarshal(%s): %v", file, err)
+			}
+			if len(tmpl.GetContainers()) == 0 {
+				t.Fatalf("%s: no containers", file)
+			}
+			sc := tmpl.GetContainers()[0].GetSecurityContext()
+			if sc == nil || sc.GetRunAsUser() == 0 || sc.GetRunAsGroup() == 0 {
+				t.Errorf("%s: container[0] securityContext = %v, want non-root runAsUser and runAsGroup", file, sc)
+			}
+		})
 	}
 }

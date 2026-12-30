@@ -24,7 +24,7 @@ rules:
     hostnames: ["otel-collector.ci-substrate.svc.cluster.local"]
     ports:
       numbers: [4317]
-- tls:
+- tlsPassthrough:
     hostnames:
     - "github.com"
     - "api.github.com"

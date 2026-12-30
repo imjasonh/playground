@@ -827,3 +827,29 @@ func TestCleanIsolationRevertsActorBetweenActions(t *testing.T) {
 		t.Fatalf("clean actor still exists after idle cleanup: %v", h.sub.actors)
 	}
 }
+
+func TestOversizedActorDoesNotRetryOrScaleBurst(t *testing.T) {
+	h := newScalingHarness(t, 1, 4, 1, 1, 4)
+	h.sub.fail["resume"] = actorpool.ErrActorDoesNotFit
+	h.queue.queued = 3
+
+	// First reconcile tries to create and resume, hits ErrActorDoesNotFit.
+	err := h.pool.Reconcile(t.Context())
+	if !errors.Is(err, actorpool.ErrActorDoesNotFit) {
+		t.Fatalf("first Reconcile = %v, want ErrActorDoesNotFit", err)
+	}
+	h.sub.calls = nil
+	h.workers.replicas = 0
+
+	// Second reconcile must NOT retry resuming the oversized actor, must NOT
+	// create additional actors for that platform, and must NOT scale up burst.
+	if err := h.pool.Reconcile(t.Context()); err != nil {
+		t.Fatalf("second Reconcile = %v, want nil", err)
+	}
+	if len(h.sub.calls) != 0 {
+		t.Fatalf("second Reconcile made calls %v, want none", h.sub.calls)
+	}
+	if h.workers.replicas != 0 {
+		t.Fatalf("burst replicas = %d, want 0", h.workers.replicas)
+	}
+}

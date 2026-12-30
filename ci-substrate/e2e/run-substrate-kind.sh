@@ -147,8 +147,8 @@ if ! kubectl -n ate-system get deployment ate-api-server >/dev/null 2>&1; then
     cd "${SUBSTRATE_SRC}"
     ATE_INSTALL_KIND=true KIND_CLUSTER_NAME="${CLUSTER_NAME}" KUBECONFIG="${KUBECONFIG}" \
       go run ./cmd/ate-setup deploy ate-system \
-      --credential-provider='{"name":"k8s.io"}' \
-      --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-system/sa/atenet-client \
+      --no-atenet-router \
+      --credential-provider='{"enabled":false}' \
       --image-repo ghcr.io/agent-substrate/substrate \
       --image-tag "${SUBSTRATE_VERSION}" \
       --sandbox-classes=gvisor \

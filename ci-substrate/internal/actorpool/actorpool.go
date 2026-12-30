@@ -80,10 +80,17 @@ func (s State) String() string {
 	}
 }
 
+// ErrActorDoesNotFit reports that an actor's resource limits exceed every
+// eligible worker's capacity (Substrate ResumeActor FAILED_PRECONDITION).
+// Retrying or scaling the burst pool cannot place it.
+var ErrActorDoesNotFit = errors.New("actor exceeds worker capacity")
+
 // Actor is one actor the pool may own.
 type Actor struct {
-	Name  string
-	State State
+	Name    string
+	UID     string
+	Version int64
+	State   State
 	// WorkerPool is the namespace/name of the WorkerPool whose worker hosts
 	// the actor, or empty when no worker does.
 	WorkerPool string
@@ -199,7 +206,11 @@ type Pool struct {
 	// unprimed holds the actors created without a successful first resume.
 	// They have no snapshot yet, so the queue alone would not wake them.
 	unprimed map[string]bool
-	metrics  metrics
+	// oversized holds actors whose Resume failed with ErrActorDoesNotFit
+	// (Substrate FAILED_PRECONDITION: actor limits exceed every worker).
+	// They are not retried or counted toward burst scaling.
+	oversized map[string]bool
+	metrics   metrics
 
 	// mu guards what the last reconcile saw, which the gauges report.
 	mu       sync.Mutex
@@ -237,7 +248,12 @@ func New(cfg Config) (*Pool, error) {
 		prefix := cfg.Prefix
 		cfg.NewName = func() string { return prefix + uuid.NewString() }
 	}
-	p := &Pool{cfg: cfg, lastBusy: map[string]time.Time{}, unprimed: map[string]bool{}}
+	p := &Pool{
+		cfg:       cfg,
+		lastBusy:  map[string]time.Time{},
+		unprimed:  map[string]bool{},
+		oversized: map[string]bool{},
+	}
 	p.metrics = newMetrics(p)
 	return p, nil
 }
@@ -347,6 +363,7 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		suspended, unprimed, idle, crashed, dirty []string
 		resumes                                   []string
 		running, busyCount, total, creates        int
+		oversized                                 int
 	}
 	groups := map[string]*platformGroup{"": {}}
 	groupFor := func(key string) *platformGroup {
@@ -375,12 +392,16 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		g := groupFor(spec.Key())
 		if a.State != StateSuspended {
 			delete(p.unprimed, a.Name)
+			delete(p.oversized, a.Name)
 		}
 		switch a.State {
 		case StateSuspended:
-			if p.unprimed[a.Name] {
+			switch {
+			case p.oversized[a.Name]:
+				g.oversized++
+			case p.unprimed[a.Name]:
 				g.unprimed = append(g.unprimed, a.Name)
-			} else {
+			default:
 				g.suspended = append(g.suspended, a.Name)
 			}
 		case StateCrashed:
@@ -417,6 +438,11 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 	for name := range p.unprimed {
 		if !names[name] {
 			delete(p.unprimed, name)
+		}
+	}
+	for name := range p.oversized {
+		if !names[name] {
+			delete(p.oversized, name)
 		}
 	}
 
@@ -526,7 +552,7 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		if key == "" {
 			warm = p.cfg.Warm
 		}
-		if g.spec.Env == "" || hasTagActors {
+		if g.oversized == 0 && (g.spec.Env == "" || hasTagActors) {
 			for (need-g.creates > 0 || g.total+g.creates < warm) && plannedTotal < p.cfg.Max {
 				g.creates++
 				plannedTotal++
@@ -544,6 +570,11 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		for _, name := range g.unprimed {
 			slog.InfoContext(ctx, "resuming new actor again", "actor", name)
 			if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
+				if errors.Is(err, ErrActorDoesNotFit) {
+					slog.ErrorContext(ctx, "actor exceeds worker capacity; stopping resume retries", "actor", name, "err", err)
+					delete(p.unprimed, name)
+					p.oversized[name] = true
+				}
 				errs = append(errs, fmt.Errorf("resuming new %s: %w", name, err))
 				continue
 			}
@@ -557,6 +588,10 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 			}
 			slog.InfoContext(ctx, "resuming actor for queued work", "actor", name, "platform", key, "queued", queued)
 			if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
+				if errors.Is(err, ErrActorDoesNotFit) {
+					slog.ErrorContext(ctx, "actor exceeds worker capacity; stopping resume retries", "actor", name, "err", err)
+					p.oversized[name] = true
+				}
 				errs = append(errs, fmt.Errorf("resuming %s: %w", name, err))
 				continue
 			}
@@ -585,6 +620,12 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 				continue
 			}
 			if err := p.do(ctx, "resume", name, p.cfg.Actors.Resume); err != nil {
+				if errors.Is(err, ErrActorDoesNotFit) {
+					slog.ErrorContext(ctx, "actor exceeds worker capacity; not retrying or scaling burst pool", "actor", name, "err", err)
+					p.oversized[name] = true
+					errs = append(errs, fmt.Errorf("resuming new %s: %w", name, err))
+					break
+				}
 				p.unprimed[name] = true
 				errs = append(errs, fmt.Errorf("resuming new %s: %w", name, err))
 				continue

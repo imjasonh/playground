@@ -10,10 +10,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,6 +73,16 @@ func rsaJWK(kid string, pub *rsa.PublicKey) map[string]string {
 	}
 }
 
+func writeCertPEM(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caFile, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return caFile
+}
+
 func incomingCtx(t *testing.T, tok string) context.Context {
 	t.Helper()
 	return metadata.NewIncomingContext(t.Context(), metadata.Pairs(MetadataKey, tok))
@@ -89,7 +102,7 @@ func TestActorJWTVerifierAndRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var jwksFetches atomic.Int32
+	var mu sync.Mutex
 	keys := []map[string]string{ecJWK("ec-1", &ecKey.PublicKey), rsaJWK("rsa-1", &rsaKey.PublicKey)}
 
 	var srv *httptest.Server
@@ -102,21 +115,21 @@ func TestActorJWTVerifierAndRegistry(t *testing.T) {
 				"jwks_uri": srv.URL + "/openid/v1/jwks",
 			})
 		case "/openid/v1/jwks":
-			jwksFetches.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+			mu.Lock()
+			snapshot := append([]map[string]string(nil), keys...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": snapshot})
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	now := time.Unix(1_760_400_000, 0)
-	v, err := NewActorJWTVerifier(ActorJWTConfig{
-		Issuer:             srv.URL,
-		Audience:           "cas.ci-substrate.svc.cluster.local",
-		HTTPClient:         srv.Client(),
-		MinRefreshInterval: 10 * time.Second,
-		Now:                func() time.Time { return now },
+	caFile := writeCertPEM(t, srv)
+	v, err := NewActorJWTVerifier(t.Context(), ActorJWTConfig{
+		Issuer:   srv.URL,
+		Audience: "cas.ci-substrate.svc.cluster.local",
+		CAFile:   caFile,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -128,6 +141,7 @@ func TestActorJWTVerifierAndRegistry(t *testing.T) {
 	reg.Allow("tok-admin", "tenant-a", "tenant-b")
 	reg.SetActorJWTVerifier(v)
 
+	now := time.Now()
 	validClaims := func(atespace, actor string) map[string]any {
 		return map[string]any{
 			"iss": srv.URL,
@@ -171,7 +185,8 @@ func TestActorJWTVerifierAndRegistry(t *testing.T) {
 		})
 	}
 
-	// Reject invalid tokens.
+	// Reject invalid tokens, including worker-for-actor tokens signed by the
+	// same issuer.
 	badCases := map[string]struct {
 		tok  string
 		want codes.Code
@@ -199,17 +214,26 @@ func TestActorJWTVerifierAndRegistry(t *testing.T) {
 		"expired": {
 			tok: signES256(t, ecKey, "ec-1", func() map[string]any {
 				c := validClaims("tenant-a", "ci-runner-abc")
-				c["exp"] = now.Add(-time.Second).Unix()
+				c["exp"] = now.Add(-5 * time.Minute).Unix()
 				return c
 			}()),
 			want: codes.Unauthenticated,
 		},
-		"worker_for_actor_subject": {
-			tok: signES256(t, ecKey, "ec-1", func() map[string]any {
-				c := validClaims("tenant-a", "ci-runner-abc")
-				c["sub"] = "worker-for-actor/tenant-a/ci-runner-abc"
-				return c
-			}()),
+		"worker_for_actor": {
+			tok: signES256(t, ecKey, "ec-1", map[string]any{
+				"iss": srv.URL,
+				"sub": "worker-for-actor/tenant-a/ci-runner-abc",
+				"aud": []string{"cas.ci-substrate.svc.cluster.local"},
+				"iat": now.Unix(),
+				"nbf": now.Add(-5 * time.Minute).Unix(),
+				"exp": now.Add(10 * time.Minute).Unix(),
+				"worker-for-actor.ate.dev": map[string]string{
+					"atespace":  "tenant-a",
+					"actorName": "ci-runner-abc",
+					"actorUID":  "4f9c3a1e-8d2b-4c77-9e0a-6b5f1d2c3e4a",
+					"node":      "node-1",
+				},
+			}),
 			want: codes.Unauthenticated,
 		},
 		"unknown_atespace": {
@@ -225,20 +249,47 @@ func TestActorJWTVerifierAndRegistry(t *testing.T) {
 			}
 		})
 	}
+}
 
-	// Unknown kid is rate-limited within MinRefreshInterval, then refreshes
-	// once the interval passes (key rotation).
-	before := jwksFetches.Load()
-	rotatedTok := signES256(t, ecKey2, "ec-2", validClaims("tenant-a", "ci-runner-abc"))
-	if err := reg.Authorize(incomingCtx(t, rotatedTok), "tenant-a"); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("unrotated kid = %v, want Unauthenticated", err)
+func TestActorJWTVerifierUnavailableWhenIssuerDown(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if jwksFetches.Load() != before {
-		t.Fatalf("unknown kid bypassed MinRefreshInterval: fetches %d -> %d", before, jwksFetches.Load())
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	caFile := writeCertPEM(t, srv)
+	issuer := srv.URL
+	srv.Close()
+
+	// NewActorJWTVerifier tolerates an unreachable issuer at startup; Verify
+	// retries on demand and surfaces Unavailable (not Unauthenticated).
+	v, err := NewActorJWTVerifier(t.Context(), ActorJWTConfig{
+		Issuer:   issuer,
+		Audience: "cas.ci-substrate.svc.cluster.local",
+		CAFile:   caFile,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	keys = append(keys, ecJWK("ec-2", &ecKey2.PublicKey))
-	now = now.Add(11 * time.Second)
-	if err := reg.Authorize(incomingCtx(t, rotatedTok), "tenant-a"); err != nil {
-		t.Fatalf("rotated kid after refresh interval: %v", err)
+	reg := NewRegistry()
+	reg.Allow("tok-a", "tenant-a")
+	reg.SetActorJWTVerifier(v)
+
+	now := time.Now()
+	tok := signES256(t, ecKey, "ec-1", map[string]any{
+		"iss": issuer,
+		"sub": "actor/tenant-a/ci-runner-abc",
+		"aud": []string{"cas.ci-substrate.svc.cluster.local"},
+		"iat": now.Unix(),
+		"nbf": now.Add(-time.Minute).Unix(),
+		"exp": now.Add(10 * time.Minute).Unix(),
+		"actor.ate.dev": map[string]string{
+			"atespace":  "tenant-a",
+			"actorName": "ci-runner-abc",
+			"actorUID":  "4f9c3a1e-8d2b-4c77-9e0a-6b5f1d2c3e4a",
+		},
+	})
+	if err := reg.Authorize(incomingCtx(t, tok), "tenant-a"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Authorize with unreachable issuer = %v (%v), want Unavailable", status.Code(err), err)
 	}
 }
