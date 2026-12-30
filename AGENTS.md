@@ -16,6 +16,7 @@ Keep this file short. CI enforces a 12 KiB limit on root `AGENTS.md` so every ag
 ## Pull requests and verification
 
 - **Target `main` and open a PR.** Unless asked otherwise, commit changes on a branch off `main`, push the branch, and open a pull request.
+- **Watch CI after opening or pushing to a PR.** After creating a PR or pushing new commits to one, watch the workflow runs (for example, `gh run list --branch <branch>` and `gh run watch <run-id> --exit-status` in the background) until checks finish, and inspect/fix any failures before wrapping up.
 - **No stacked PRs.** Branch every PR directly off `main` so each PR is independently mergeable in any order.
 - **Treat merged PRs as immutable.** Before pushing more commits to an existing PR branch, check that the PR is still open with `gh pr view <number> --json state`. If it is merged or closed, create a new branch off `main` and open a new PR.
 - **Run a dead-code pass before opening a PR.** Run `pasta facts dead_code --no-tests <dir>` (and `pasta facts unused_symbols --no-tests --min-confidence high <dir>` or `pasta facts unused_imports <dir>`) over the directories you touched. Delete high-confidence first-party dead code instead of adding `#[allow(dead_code)]`. Findings are name-and-arity leads, not proofs, so keep C/dlopen entrypoints and skip `litestream/`.
