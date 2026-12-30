@@ -20,7 +20,6 @@ See [`docs/tour.md`](docs/tour.md) for the end-to-end tour, code snippets, and v
 | `crates/fabio-export` | Strict Core 3MF v1.4.0 exporter (`lib3mf-core`) with locked composite multi-body grouping, spiral-vase metadata, & optional `prusa-slicer` check |
 | `crates/fabio` | Thin model-facing facade (`use fabio::prelude::*;`) and 23 runnable examples |
 | `crates/fabio-cli` | `fab` binary (`init`, `check`, `verify`, `inspect`, `render`, `export`, `mcp`) |
-| `crates/fabio-wasm` | WebAssembly bindings for browser-side evaluation |
 
 ## Quick start
 

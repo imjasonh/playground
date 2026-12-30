@@ -11,7 +11,6 @@ members = [
     "crates/fabio-export",
     "crates/fabio",
     "crates/fabio-cli",
-    "crates/fabio-wasm",
 ]
 
 [workspace.package]

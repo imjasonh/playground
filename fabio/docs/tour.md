@@ -2,7 +2,7 @@
 
 **Fabio** is a Rust eDSL for **verifiable, print-ready 3D CAD**: you author parametric and procedural geometry in Rust with fixed-point physical units, attach declarative FDM and kinematic invariants (`check!`), verify entire parameter spaces via **Deterministic Simulation Testing (DST)**, and export **Paranoid-validated 3MF** files verified directly against `prusa-slicer`.
 
-## Architecture at a Glance (11 Workspace Crates)
+## Architecture at a Glance (10 Workspace Crates)
 
 ```mermaid
 flowchart LR
@@ -13,7 +13,7 @@ flowchart LR
     Solve["fabio-solve\n2D Sketch & Layout Solver"] --> Core
     Verify --> Export["fabio-export\nParanoid 3MF, STL,\nPrusaSlicer Check"]
     Verify --> Render["fabio-render\nCPU Orthographic / Iso /\nCutaway PNG Renderer"]
-    Core --> Facade["fabio (facade)\n+ fabio-cli + fabio-wasm"]
+    Core --> Facade["fabio (facade)\n+ fabio-cli"]
 ```
 
 ---
