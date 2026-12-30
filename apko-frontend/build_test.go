@@ -319,8 +319,13 @@ func TestBuildLayersRejectsTamperedPackage(t *testing.T) {
 	u := testRepo + "/x86_64/bar-0.1-r0.apk"
 	repo.files[u] = evil.files[u]
 	_, err = buildLayers(ctx, locked[amd64].ic, amd64, writeLock(t, locked[amd64].lockData), fetchDir(t, repo, locked[amd64].pkgs), t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "hash mismatch") {
-		t.Fatalf("buildLayers() = %v, want a control hash mismatch", err)
+	// apko expands and installs packages concurrently in an errgroup; when
+	// expansion fails on the tampered package, defer close(done[i]) can wake
+	// the installer goroutine before the expander's error is recorded, so
+	// either the underlying hash mismatch or "expansion of {bar ...} failed"
+	// may win errgroup.Wait.
+	if err == nil || (!strings.Contains(err.Error(), "hash mismatch") && !strings.Contains(err.Error(), "expansion of {bar ")) {
+		t.Fatalf("buildLayers() = %v, want a control hash mismatch or expansion failure for bar", err)
 	}
 }
 

@@ -855,14 +855,17 @@ func (e *Engine) finalize(ag *activeGraph, finalStatus Status, errMsg string) {
 	ag.rec.Error = errMsg
 	ag.rec.FinishedAt = &now
 	snap := ag.rec.clone()
-	if e.active[key] == ag {
-		delete(e.active, key)
-	}
 	e.mu.Unlock()
 
 	if err := e.persist(snap); err != nil {
 		slog.Error("persisting graph record", "graph", snap.GraphID, "instance", snap.Instance, "err", err)
 	}
+
+	e.mu.Lock()
+	if e.active[key] == ag {
+		delete(e.active, key)
+	}
+	e.mu.Unlock()
 
 	e.graphsCounter.Add(context.Background(), 1, metric.WithAttributes(
 		telemetry.AttrInstance.String(snap.Instance),
