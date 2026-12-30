@@ -1,10 +1,12 @@
 exports_files(
     [
         "bazel-driver-template.yaml",
-        "egress-bazel-driver-token-exchange.yaml",
+        "casfs-csi.yaml",
         "egress-bazel-driver.yaml",
-        "egress-cas-tls.yaml",
+        "egress-bazel-driver-token-exchange.yaml",
         "egress-cas.yaml",
+        "egress-cas-tls.yaml",
+        "networkpolicy.yaml",
         "runner-env-template.yaml",
         "runner-template.yaml",
         "workerpool.yaml",

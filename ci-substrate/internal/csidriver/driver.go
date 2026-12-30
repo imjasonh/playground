@@ -32,6 +32,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -87,9 +89,18 @@ type Config struct {
 	Tenants *tenant.Registry
 	// Actors checks that a volume's actor is in its ExternalVolumeClass's atespace.
 	Actors ActorDirectory
+	// TargetBaseDir, when non-empty, restricts NodePublishVolume and
+	// NodeUnpublishVolume target paths to descendants of that directory
+	// (e.g. /var/lib/ate) so a compromised caller cannot mount or unmount
+	// arbitrary host paths.
+	TargetBaseDir string
 	// Mount serves an inputs volume at dir. It defaults to
 	// casfs.MountVolume; tests replace it.
 	Mount func(dir string, f tree.Fetcher, instance string) (Unmounter, error)
+	// MountWithGID serves an inputs volume at dir with an explicit root GID
+	// (from CSI volume_mount_group). When unset, Mount is used if set,
+	// otherwise casfs.MountVolumeWithGID.
+	MountWithGID func(dir string, f tree.Fetcher, instance string, gid uint32) (Unmounter, error)
 }
 
 // Driver serves the CSI Identity, Controller, and Node services.
@@ -114,9 +125,19 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.NodeID == "" || cfg.Fetcher == nil || cfg.Tenants == nil || cfg.Actors == nil {
 		return nil, errors.New("csidriver: NodeID, Fetcher, Tenants, and Actors are required")
 	}
-	if cfg.Mount == nil {
-		cfg.Mount = func(dir string, f tree.Fetcher, instance string) (Unmounter, error) {
-			return casfs.MountVolume(dir, f, instance)
+	if cfg.TargetBaseDir != "" {
+		cfg.TargetBaseDir = filepath.Clean(cfg.TargetBaseDir)
+	}
+	if cfg.MountWithGID == nil {
+		if cfg.Mount != nil {
+			mountFn := cfg.Mount
+			cfg.MountWithGID = func(dir string, f tree.Fetcher, instance string, _ uint32) (Unmounter, error) {
+				return mountFn(dir, f, instance)
+			}
+		} else {
+			cfg.MountWithGID = func(dir string, f tree.Fetcher, instance string, gid uint32) (Unmounter, error) {
+				return casfs.MountVolumeWithGID(dir, f, instance, gid)
+			}
 		}
 	}
 	d := &Driver{cfg: cfg, mounts: map[string]mounted{}}
@@ -133,10 +154,26 @@ func New(cfg Config) (*Driver, error) {
 	return d, nil
 }
 
-// Register adds the three CSI services to srv.
+// Register adds all three CSI services to srv (used in tests). Production
+// callers should register Controller and Node on separate servers via
+// RegisterController (TCP) and RegisterNode (host Unix socket).
 func (d *Driver) Register(srv *grpc.Server) {
 	csi.RegisterIdentityServer(srv, d)
 	csi.RegisterControllerServer(srv, d)
+	csi.RegisterNodeServer(srv, d)
+}
+
+// RegisterController adds only the CSI Identity and Controller services to srv,
+// for the TCP listener that ate-api-server dials.
+func (d *Driver) RegisterController(srv *grpc.Server) {
+	csi.RegisterIdentityServer(srv, d)
+	csi.RegisterControllerServer(srv, d)
+}
+
+// RegisterNode adds only the CSI Identity and Node services to srv, for the
+// host-local Unix socket that atelet dials.
+func (d *Driver) RegisterNode(srv *grpc.Server) {
+	csi.RegisterIdentityServer(srv, d)
 	csi.RegisterNodeServer(srv, d)
 }
 
@@ -282,10 +319,41 @@ func (d *Driver) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.Nod
 	return &csi.NodeGetInfoResponse{NodeId: d.cfg.NodeID}, nil
 }
 
-// NodeGetCapabilities reports none: the driver stages nothing. A caller that
-// tries NodeStageVolume anyway gets Unimplemented.
+// NodeGetCapabilities advertises VOLUME_MOUNT_GROUP so atelet passes the
+// container's primary GID instead of attempting a best-effort chgrp on FUSE.
 func (d *Driver) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
-	return &csi.NodeGetCapabilitiesResponse{}, nil
+	return &csi.NodeGetCapabilitiesResponse{Capabilities: []*csi.NodeServiceCapability{{
+		Type: &csi.NodeServiceCapability_Rpc{Rpc: &csi.NodeServiceCapability_RPC{
+			Type: csi.NodeServiceCapability_RPC_VOLUME_MOUNT_GROUP,
+		}},
+	}}}, nil
+}
+
+func (d *Driver) validateTargetPath(target string) (string, error) {
+	clean := filepath.Clean(target)
+	if !filepath.IsAbs(clean) {
+		return "", status.Errorf(codes.InvalidArgument, "target path %q must be absolute", target)
+	}
+	if d.cfg.TargetBaseDir == "" {
+		return clean, nil
+	}
+	rel, err := filepath.Rel(d.cfg.TargetBaseDir, clean)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", status.Errorf(codes.InvalidArgument, "target path %q must be under %s", target, d.cfg.TargetBaseDir)
+	}
+	return clean, nil
+}
+
+func parseMountGID(cap *csi.VolumeCapability) (uint32, error) {
+	group := cap.GetMount().GetVolumeMountGroup()
+	if group == "" {
+		return 0, nil
+	}
+	gid, err := strconv.ParseUint(group, 10, 32)
+	if err != nil {
+		return 0, status.Errorf(codes.InvalidArgument, "invalid volume_mount_group %q: %v", group, err)
+	}
+	return uint32(gid), nil
 }
 
 // NodePublishVolume mounts an inputs volume at the target path for the
@@ -293,14 +361,22 @@ func (d *Driver) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRe
 // succeeds without a second mount. A mount at the path whose server is gone
 // (this process restarted) is detached first.
 func (d *Driver) NodePublishVolume(_ context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
-	volumeID, target := req.GetVolumeId(), req.GetTargetPath()
-	if volumeID == "" || target == "" {
+	volumeID, rawTarget := req.GetVolumeId(), req.GetTargetPath()
+	if volumeID == "" || rawTarget == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and target path are required")
+	}
+	target, err := d.validateTargetPath(rawTarget)
+	if err != nil {
+		return nil, err
 	}
 	if req.GetVolumeCapability() == nil {
 		return nil, status.Error(codes.InvalidArgument, "volume capability is required")
 	}
 	if err := mountCapabilities([]*csi.VolumeCapability{req.GetVolumeCapability()}); err != nil {
+		return nil, err
+	}
+	gid, err := parseMountGID(req.GetVolumeCapability())
+	if err != nil {
 		return nil, err
 	}
 	instance, err := d.instanceOf(req.GetVolumeContext())
@@ -323,12 +399,12 @@ func (d *Driver) NodePublishVolume(_ context.Context, req *csi.NodePublishVolume
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		return nil, status.Errorf(codes.Internal, "creating %s: %v", target, err)
 	}
-	server, err := d.cfg.Mount(target, tree.WithToken(d.cfg.Fetcher, token), instance)
+	server, err := d.cfg.MountWithGID(target, tree.WithToken(d.cfg.Fetcher, token), instance, gid)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "mounting %s: %v", target, err)
 	}
 	d.mounts[target] = mounted{volumeID: volumeID, server: server}
-	slog.Info("published inputs volume", "volume", volumeID, "instance", instance, "target", target)
+	slog.Info("published inputs volume", "volume", volumeID, "instance", instance, "target", target, "gid", gid)
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
@@ -336,9 +412,13 @@ func (d *Driver) NodePublishVolume(_ context.Context, req *csi.NodePublishVolume
 // the path. A path this process does not serve, such as one left by an
 // earlier process, is detached if it is a mount point.
 func (d *Driver) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
-	volumeID, target := req.GetVolumeId(), req.GetTargetPath()
-	if volumeID == "" || target == "" {
+	volumeID, rawTarget := req.GetVolumeId(), req.GetTargetPath()
+	if volumeID == "" || rawTarget == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and target path are required")
+	}
+	target, err := d.validateTargetPath(rawTarget)
+	if err != nil {
+		return nil, err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()

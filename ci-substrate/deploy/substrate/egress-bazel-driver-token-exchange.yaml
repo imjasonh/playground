@@ -14,7 +14,7 @@ rules:
 - http:
     hostnames: ["cas.ci-substrate.svc.cluster.local"]
     ports:
-      numbers: [8980, 8981]
+      numbers: [8980, 8080]
     effects:
       replaceHeaders:
       - header: x-ci-substrate-tenant

@@ -1,0 +1,94 @@
+# Kubernetes NetworkPolicies for the ci-substrate namespace when running with
+# Agent Substrate. Restricts ingress to each control-plane service to only its
+# legitimate callers:
+#
+#   - casfs-csi (:9095): ate-system only (ate-api-server CSI Controller calls).
+#   - cas (:8980, :8080): ci-substrate pods and ate-system (atenet-egress).
+#   - cascache (:9092): ci-substrate pods only (casfs-csi, runners).
+#   - otel-collector (:4317): ci-substrate pods and ate-system (atenet-egress).
+#
+# Apply with: kubectl apply -f deploy/substrate/networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: casfs-csi-controller-ingress
+  namespace: ci-substrate
+spec:
+  podSelector:
+    matchLabels:
+      app: casfs-csi
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+      ports:
+        - protocol: TCP
+          port: 9095
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cas-ingress
+  namespace: ci-substrate
+spec:
+  podSelector:
+    matchLabels:
+      app: cas
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+      ports:
+        - protocol: TCP
+          port: 8980
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cascache-ingress
+  namespace: ci-substrate
+spec:
+  podSelector:
+    matchLabels:
+      app: cascache
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 9092
+        - protocol: TCP
+          port: 9090
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: otel-collector-ingress
+  namespace: ci-substrate
+spec:
+  podSelector:
+    matchLabels:
+      app: otel-collector
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+      ports:
+        - protocol: TCP
+          port: 4317
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8889

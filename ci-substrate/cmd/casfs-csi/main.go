@@ -33,6 +33,7 @@ import (
 	"github.com/imjasonh/playground/ci-substrate/internal/substrate"
 	"github.com/imjasonh/playground/ci-substrate/internal/telemetry"
 	"github.com/imjasonh/playground/ci-substrate/internal/tenant"
+	"github.com/imjasonh/playground/ci-substrate/internal/tlscfg"
 )
 
 type config struct {
@@ -43,6 +44,14 @@ type config struct {
 	// ControllerAddr is the TCP address ateapi dials for the Controller
 	// service, through the driver's Service.
 	ControllerAddr string `env:"CONTROLLER_ADDR, default=:9095"`
+	// TargetBaseDir confines NodePublishVolume and NodeUnpublishVolume to
+	// paths under this directory.
+	TargetBaseDir string `env:"TARGET_BASE_DIR, default=/var/lib/ate"`
+	// TLS server credentials for the TCP Controller service (CsiDriver.tls);
+	// when unset, the Controller listener serves plaintext gRPC.
+	TLSCertFile     string `env:"TLS_CERT_FILE"`
+	TLSKeyFile      string `env:"TLS_KEY_FILE"`
+	TLSClientCAFile string `env:"TLS_CLIENT_CA_FILE"`
 	// CacheAddr is the node-local cascache that volumes read from.
 	CacheAddr string `env:"CACHE_ADDR, required"`
 	// NodeID is the node's name, from the downward API.
@@ -100,20 +109,40 @@ func main() {
 	defer ateConn.Close()
 
 	driver, err := csidriver.New(csidriver.Config{
-		NodeID:  c.NodeID,
-		Fetcher: remote.NewClient(conn),
-		Tenants: tenants,
-		Actors:  substrate.NewDirectory(ateapi.NewControlClient(ateConn)),
+		NodeID:        c.NodeID,
+		Fetcher:       remote.NewClient(conn),
+		Tenants:       tenants,
+		Actors:        substrate.NewDirectory(ateapi.NewControlClient(ateConn)),
+		TargetBaseDir: c.TargetBaseDir,
 	})
 	if err != nil {
 		slog.Error("configuring driver", "err", err)
 		os.Exit(1)
 	}
-	srv := grpc.NewServer(telemetry.ServerOptions()...)
-	driver.Register(srv)
+
+	// Serve the privileged Node service ONLY on the host-local Unix socket
+	// that atelet dials, never on the cluster-reachable TCP Controller port.
+	nodeSrv := grpc.NewServer(telemetry.ServerOptions()...)
+	driver.RegisterNode(nodeSrv)
+
+	ctrlOpts := telemetry.ServerOptions()
+	tlsOpt, err := (tlscfg.ServerConfig{
+		CertFile:     c.TLSCertFile,
+		KeyFile:      c.TLSKeyFile,
+		ClientCAFile: c.TLSClientCAFile,
+	}).ServerOption()
+	if err != nil {
+		slog.Error("configuring controller TLS", "err", err)
+		os.Exit(1)
+	}
+	if tlsOpt != nil {
+		ctrlOpts = append(ctrlOpts, tlsOpt)
+	}
+	ctrlSrv := grpc.NewServer(ctrlOpts...)
+	driver.RegisterController(ctrlSrv)
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-	healthpb.RegisterHealthServer(srv, hs)
+	healthpb.RegisterHealthServer(ctrlSrv, hs)
 
 	if err := os.MkdirAll(filepath.Dir(c.Socket), 0o755); err != nil {
 		slog.Error("creating socket directory", "dir", filepath.Dir(c.Socket), "err", err)
@@ -134,11 +163,11 @@ func main() {
 		slog.Error("listen", "addr", c.ControllerAddr, "err", err)
 		os.Exit(1)
 	}
-	slog.Info("casfs-csi serving", "driver", csidriver.DriverName, "node", c.NodeID, "socket", c.Socket, "controller", c.ControllerAddr, "cache", c.CacheAddr)
+	slog.Info("casfs-csi serving", "driver", csidriver.DriverName, "node", c.NodeID, "socket", c.Socket, "controller", c.ControllerAddr, "cache", c.CacheAddr, "tls", tlsOpt != nil)
 
 	errc := make(chan error, 2)
-	go func() { errc <- srv.Serve(unixLis) }()
-	go func() { errc <- srv.Serve(tcpLis) }()
+	go func() { errc <- nodeSrv.Serve(unixLis) }()
+	go func() { errc <- ctrlSrv.Serve(tcpLis) }()
 	select {
 	case <-ctx.Done():
 		slog.Info("shutting down")
@@ -146,7 +175,8 @@ func main() {
 		slog.Error("serve", "err", err)
 	}
 	hs.Shutdown()
-	srv.GracefulStop()
+	ctrlSrv.GracefulStop()
+	nodeSrv.GracefulStop()
 	// A mount this process leaves behind would hang the sandbox that reads
 	// it, so drop them all; atelet publishes again when the actor resumes.
 	if err := driver.Close(); err != nil {

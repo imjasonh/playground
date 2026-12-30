@@ -116,14 +116,16 @@ spec:
             path: /var/lib/ate
             type: DirectoryOrCreate
 ---
-# ateapi dials the Controller service here. Volumes have nothing to
-# provision, so any pod of the DaemonSet can answer.
+# ateapi dials the Controller service here. Making the Service headless lets
+# Substrate v1.1 spread gRPC CreateVolume/DeleteVolume calls across every
+# DaemonSet pod instead of pinning HTTP/2 to a single pod via a ClusterIP.
 apiVersion: v1
 kind: Service
 metadata:
   name: casfs-csi
   namespace: ci-substrate
 spec:
+  clusterIP: None
   selector: {app: casfs-csi}
   ports:
     - {name: grpc, port: 9095, targetPort: 9095}

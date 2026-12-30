@@ -26,7 +26,7 @@ containers:
   - -input-mode=copy
   env:
   - name: CAS_HTTP_ADDR
-    value: http://cas.ci-substrate.svc.cluster.local:8981
+    value: http://cas.ci-substrate.svc.cluster.local:8080
   - name: BAZEL_OUTPUT_BASE
     value: /var/cache/bazel
   - name: OTEL_EXPORTER_OTLP_ENDPOINT

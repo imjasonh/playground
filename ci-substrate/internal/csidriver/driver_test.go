@@ -192,7 +192,7 @@ func TestIdentity(t *testing.T) {
 		t.Fatalf("ControllerGetCapabilities: %v, %v", ccaps, err)
 	}
 	ncaps, err := c.node.NodeGetCapabilities(t.Context(), &csi.NodeGetCapabilitiesRequest{})
-	if err != nil || len(ncaps.GetCapabilities()) != 0 {
+	if err != nil || len(ncaps.GetCapabilities()) != 1 || ncaps.GetCapabilities()[0].GetRpc().GetType() != csi.NodeServiceCapability_RPC_VOLUME_MOUNT_GROUP {
 		t.Fatalf("NodeGetCapabilities: %v, %v", ncaps, err)
 	}
 	if _, err := c.node.NodeStageVolume(t.Context(), &csi.NodeStageVolumeRequest{}); status.Code(err) != codes.Unimplemented {
@@ -415,5 +415,153 @@ func TestPublishServesExecRoots(t *testing.T) {
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("target after unpublish: %v", err)
+	}
+}
+
+func serveWith(t *testing.T, cfg csidriver.Config, register func(*csidriver.Driver, *grpc.Server)) (*csidriver.Driver, clients) {
+	t.Helper()
+	d, err := csidriver.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	register(d, srv)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufconn",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return d, clients{
+		identity:   csi.NewIdentityClient(conn),
+		controller: csi.NewControllerClient(conn),
+		node:       csi.NewNodeClient(conn),
+	}
+}
+
+func TestControllerServerDoesNotExposeNodeService(t *testing.T) {
+	fm := newFakeMount()
+	_, c := serveWith(t, csidriver.Config{
+		NodeID: "node-1", Fetcher: newMemFetcher(), Tenants: tenants(), Actors: actors(), Mount: fm.mount,
+	}, (*csidriver.Driver).RegisterController)
+
+	if _, err := c.node.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+		VolumeId: "v1", TargetPath: filepath.Join(t.TempDir(), "x"), VolumeCapability: mountCap(),
+		VolumeContext: map[string]string{csidriver.InstanceParameter: "tenant-a"},
+	}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("NodePublishVolume on controller server = %v, want Unimplemented", err)
+	}
+	if _, err := c.node.NodeUnpublishVolume(t.Context(), &csi.NodeUnpublishVolumeRequest{
+		VolumeId: "v1", TargetPath: filepath.Join(t.TempDir(), "x"),
+	}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("NodeUnpublishVolume on controller server = %v, want Unimplemented", err)
+	}
+}
+
+func TestNodeServerDoesNotExposeControllerService(t *testing.T) {
+	fm := newFakeMount()
+	_, c := serveWith(t, csidriver.Config{
+		NodeID: "node-1", Fetcher: newMemFetcher(), Tenants: tenants(), Actors: actors(), Mount: fm.mount,
+	}, (*csidriver.Driver).RegisterNode)
+
+	if _, err := c.controller.CreateVolume(t.Context(), &csi.CreateVolumeRequest{
+		Name:               volumeFor(actorUID),
+		VolumeCapabilities: []*csi.VolumeCapability{mountCap()},
+		Parameters:         map[string]string{csidriver.InstanceParameter: "tenant-a", csidriver.AtespaceParameter: "tenant-a"},
+	}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("CreateVolume on node server = %v, want Unimplemented", err)
+	}
+}
+
+func TestNodeRejectsTargetPathOutsideBaseDir(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	fm := newFakeMount()
+	_, c := serveWith(t, csidriver.Config{
+		NodeID: "node-1", Fetcher: newMemFetcher(), Tenants: tenants(), Actors: actors(),
+		TargetBaseDir: base, Mount: fm.mount,
+	}, (*csidriver.Driver).RegisterNode)
+
+	for _, bad := range []string{
+		outside,
+		filepath.Join(outside, "escape"),
+		base,
+		filepath.Join(base, "..", "escape"),
+		"relative/path",
+	} {
+		if _, err := c.node.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+			VolumeId: "v1", TargetPath: bad, VolumeCapability: mountCap(),
+			VolumeContext: map[string]string{csidriver.InstanceParameter: "tenant-a"},
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("NodePublishVolume(%q) = %v, want InvalidArgument", bad, err)
+		}
+		if _, err := c.node.NodeUnpublishVolume(t.Context(), &csi.NodeUnpublishVolumeRequest{
+			VolumeId: "v1", TargetPath: bad,
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("NodeUnpublishVolume(%q) = %v, want InvalidArgument", bad, err)
+		}
+	}
+
+	good := filepath.Join(base, "actor-1", "inputs")
+	if _, err := c.node.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+		VolumeId: "v1", TargetPath: good, VolumeCapability: mountCap(),
+		VolumeContext: map[string]string{csidriver.InstanceParameter: "tenant-a"},
+	}); err != nil {
+		t.Fatalf("NodePublishVolume(%q) = %v, want nil", good, err)
+	}
+}
+
+func TestNodeVolumeMountGroup(t *testing.T) {
+	var gotGID uint32
+	fm := newFakeMount()
+	_, c := serveWith(t, csidriver.Config{
+		NodeID: "node-1", Fetcher: newMemFetcher(), Tenants: tenants(), Actors: actors(),
+		MountWithGID: func(dir string, f tree.Fetcher, instance string, gid uint32) (csidriver.Unmounter, error) {
+			gotGID = gid
+			return fm.mount(dir, f, instance)
+		},
+	}, (*csidriver.Driver).RegisterNode)
+
+	caps, err := c.node.NodeGetCapabilities(t.Context(), &csi.NodeGetCapabilitiesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, cap := range caps.GetCapabilities() {
+		if cap.GetRpc().GetType() == csi.NodeServiceCapability_RPC_VOLUME_MOUNT_GROUP {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("NodeGetCapabilities = %v, want VOLUME_MOUNT_GROUP", caps.GetCapabilities())
+	}
+
+	capWithGID := &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{VolumeMountGroup: "65532"}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+	if _, err := c.node.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+		VolumeId: "v1", TargetPath: filepath.Join(t.TempDir(), "inputs"), VolumeCapability: capWithGID,
+		VolumeContext: map[string]string{csidriver.InstanceParameter: "tenant-a"},
+	}); err != nil {
+		t.Fatalf("NodePublishVolume with GID: %v", err)
+	}
+	if gotGID != 65532 {
+		t.Fatalf("mounted GID = %d, want 65532", gotGID)
+	}
+
+	badCap := &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{VolumeMountGroup: "not-a-gid"}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+	if _, err := c.node.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+		VolumeId: "v2", TargetPath: filepath.Join(t.TempDir(), "inputs2"), VolumeCapability: badCap,
+		VolumeContext: map[string]string{csidriver.InstanceParameter: "tenant-a"},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("NodePublishVolume with invalid GID = %v, want InvalidArgument", err)
 	}
 }

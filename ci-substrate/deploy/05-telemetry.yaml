@@ -68,6 +68,7 @@ spec:
     metadata:
       labels: {app: otel-collector}
     spec:
+      automountServiceAccountToken: false
       tolerations:
         - key: ci-substrate.imjasonh.com/always-on
           operator: Exists
@@ -132,6 +133,7 @@ spec:
     metadata:
       labels: {app: jaeger}
     spec:
+      automountServiceAccountToken: false
       tolerations:
         - key: ci-substrate.imjasonh.com/always-on
           operator: Exists
