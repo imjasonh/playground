@@ -280,22 +280,34 @@ func TestLifecycleSendsPreconditions(t *testing.T) {
 }
 
 func TestResumeFailedPreconditionWrapsErrActorDoesNotFit(t *testing.T) {
-	ctrl := &lifecycleControl{
-		resumeErr: status.Error(codes.FailedPrecondition, "actor exceeds worker capacity"),
-	}
-	client := serve(t, ctrl)
 	manifest, err := os.ReadFile("../../deploy/substrate/egress-cas.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	actors, err := substrate.NewActors(t.Context(), client, "tenant-a", "ci-runner", manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = actors.Resume(t.Context(), "ci-runner-0")
-	if !errors.Is(err, actorpool.ErrActorDoesNotFit) {
-		t.Fatalf("Resume error = %v, want errors.Is(_, actorpool.ErrActorDoesNotFit)", err)
-	}
+	t.Run("oversized", func(t *testing.T) {
+		ctrl := &lifecycleControl{
+			resumeErr: status.Error(codes.FailedPrecondition, "the actor is larger than every eligible worker"),
+		}
+		actors, err := substrate.NewActors(t.Context(), serve(t, ctrl), "tenant-a", "ci-runner", manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := actors.Resume(t.Context(), "ci-runner-0"); !errors.Is(err, actorpool.ErrActorDoesNotFit) {
+			t.Fatalf("Resume error = %v, want errors.Is(_, actorpool.ErrActorDoesNotFit)", err)
+		}
+	})
+	t.Run("state_mismatch", func(t *testing.T) {
+		ctrl := &lifecycleControl{
+			resumeErr: status.Error(codes.FailedPrecondition, "actor is RESUMING, not SUSPENDED"),
+		}
+		actors, err := substrate.NewActors(t.Context(), serve(t, ctrl), "tenant-a", "ci-runner", manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := actors.Resume(t.Context(), "ci-runner-0"); err == nil || errors.Is(err, actorpool.ErrActorDoesNotFit) {
+			t.Fatalf("Resume error = %v, want non-ErrActorDoesNotFit error", err)
+		}
+	})
 }
 
 func TestParsesAllDeployedEgressPolicies(t *testing.T) {

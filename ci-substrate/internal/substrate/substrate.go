@@ -353,7 +353,8 @@ func (a *Actors) Resume(ctx context.Context, name string) error {
 	resp, err := a.client.ResumeActor(ctx, req)
 	if err != nil {
 		a.clearPrecondition(name)
-		if status.Code(err) == codes.FailedPrecondition {
+		if st, ok := status.FromError(err); ok && st.Code() == codes.FailedPrecondition &&
+			strings.Contains(st.Message(), "larger than every eligible worker") {
 			return fmt.Errorf("%w: %w", actorpool.ErrActorDoesNotFit, err)
 		}
 		return err

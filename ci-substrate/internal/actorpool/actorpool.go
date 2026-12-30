@@ -361,9 +361,8 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 	type platformGroup struct {
 		spec                                      platform.Spec
 		suspended, unprimed, idle, crashed, dirty []string
-		resumes                                   []string
+		oversized, resumes                        []string
 		running, busyCount, total, creates        int
-		oversized                                 int
 	}
 	groups := map[string]*platformGroup{"": {}}
 	groupFor := func(key string) *platformGroup {
@@ -398,7 +397,7 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		case StateSuspended:
 			switch {
 			case p.oversized[a.Name]:
-				g.oversized++
+				g.oversized = append(g.oversized, a.Name)
 			case p.unprimed[a.Name]:
 				g.unprimed = append(g.unprimed, a.Name)
 			default:
@@ -552,7 +551,7 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		if key == "" {
 			warm = p.cfg.Warm
 		}
-		if g.oversized == 0 && (g.spec.Env == "" || hasTagActors) {
+		if len(g.oversized) == 0 && (g.spec.Env == "" || hasTagActors) {
 			for (need-g.creates > 0 || g.total+g.creates < warm) && plannedTotal < p.cfg.Max {
 				g.creates++
 				plannedTotal++
@@ -652,14 +651,16 @@ func (p *Pool) Reconcile(ctx context.Context) (err error) {
 		if key == "" {
 			warm = p.cfg.Warm
 		}
-		for g.total > warm && len(g.suspended) > 0 {
-			name := g.suspended[len(g.suspended)-1]
-			g.suspended = g.suspended[:len(g.suspended)-1]
+		surplus := append(g.suspended, g.oversized...)
+		for g.total > warm && len(surplus) > 0 {
+			name := surplus[len(surplus)-1]
+			surplus = surplus[:len(surplus)-1]
 			slog.InfoContext(ctx, "deleting surplus actor", "actor", name, "platform", key, "total", g.total, "warm", warm)
 			if err := p.do(ctx, "delete", name, p.cfg.Actors.Delete); err != nil {
 				errs = append(errs, fmt.Errorf("deleting %s: %w", name, err))
 				continue
 			}
+			delete(p.oversized, name)
 			g.total--
 			total--
 		}
