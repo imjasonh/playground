@@ -41,6 +41,7 @@ const (
 	hydrationWriteBatchSize = 4 * 1024 * 1024
 )
 
+var errPageNotFound = errors.New("page not found")
 var (
 	//go:linkname sqlite3vfsFileMap github.com/psanford/sqlite3vfs.fileMap
 	sqlite3vfsFileMap map[uint64]sqlite3vfs.File
@@ -2439,14 +2440,24 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 		return 0, sqlite3vfs.ReadOnlyError
 	}
 
-	page := make([]byte, pageSize)
-	if err := f.readPageForWrite(pgno, page); err != nil {
-		// If page doesn't exist, use zero-filled page
-		f.logger.Debug("page not found, using empty page", "pgno", pgno)
-	}
+	var page []byte
+	if pageOffset == 0 && len(b) == int(pageSize) {
+		// Full-page aligned write overwrites the entire page; skip reading existing data.
+		page = b
+		n = len(b)
+	} else {
+		page = make([]byte, pageSize)
+		if err := f.readPageForWrite(pgno, page); err != nil {
+			if !errors.Is(err, errPageNotFound) {
+				return 0, fmt.Errorf("read page for write: %w", err)
+			}
+			// If page doesn't exist, use zero-filled page
+			f.logger.Debug("page not found, using empty page", "pgno", pgno)
+		}
 
-	// Apply write to page
-	n = copy(page[pageOffset:], b)
+		// Apply write to page
+		n = copy(page[pageOffset:], b)
+	}
 
 	// Write to buffer for durability (this updates f.dirty with the offset)
 	if err := f.writeToBuffer(pgno, page); err != nil {
@@ -2485,7 +2496,7 @@ func (f *VFSFile) readPageForWrite(pgno uint32, buf []byte) error {
 	// Get page index element
 	elem, ok := f.index[pgno]
 	if !ok {
-		return fmt.Errorf("page not found: %d", pgno)
+		return fmt.Errorf("%w: %d", errPageNotFound, pgno)
 	}
 
 	// Fetch from remote
