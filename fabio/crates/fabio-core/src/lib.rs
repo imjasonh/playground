@@ -5,6 +5,7 @@
 pub mod check_spec;
 pub mod dfam;
 pub mod geometry;
+pub mod inserts;
 pub mod mechanisms;
 pub mod printer;
 pub mod provenance;
@@ -14,11 +15,11 @@ pub mod units;
 pub mod vase;
 
 pub use check_spec::{
-    CheckKind, CheckRequest, JointMotion, expected_shells, fits_bed, keepout_disjoint,
-    max_overhang, min_bed_contact, min_clearance, min_plate_clearance, min_wall_thickness,
-    no_floating_shells, no_hanging_islands, no_hanging_tips, no_sealed_voids, register_checks,
-    single_shell, swept_clearance, swept_prismatic_clearance, swept_revolute_clearance,
-    tip_stability, vase_mode_compatible, watertight, within_footprint,
+    CheckKind, CheckRequest, JointMotion, embedded_inserts_valid, expected_shells, fits_bed,
+    keepout_disjoint, max_overhang, min_bed_contact, min_clearance, min_plate_clearance,
+    min_wall_thickness, no_floating_shells, no_hanging_islands, no_hanging_tips, no_sealed_voids,
+    register_checks, single_shell, swept_clearance, swept_prismatic_clearance,
+    swept_revolute_clearance, tip_stability, vase_mode_compatible, watertight, within_footprint,
 };
 pub use dfam::{
     HeatSetInsert, elephants_foot_extrude, heat_set_insert_hole, mouse_ears,
@@ -36,6 +37,7 @@ pub use geometry::{
     spacer, sphere, square_grid_points, stadium_section, translate_section, with_active_ctx,
     with_active_ctx_mut, with_context,
 };
+pub use inserts::{EmbeddedInsert, InsertKind, InsertReachFace, PauseLayer, Polarity};
 pub use mechanisms::{
     BayonetLock, BayonetLockSpec, DovetailSlide, DovetailSlideSpec, FilamentPinHingeSpec, GearSpec,
     PipBearing, PipBearingSpec, PipHingeSpec, PipRatchet, PlanetaryGearset, RatchetSpec,

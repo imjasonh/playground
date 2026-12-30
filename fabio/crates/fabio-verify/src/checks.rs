@@ -2,9 +2,11 @@
 //! `parry3d-f64` BVH queries, with triangle-to-source provenance reporting.
 
 use fabio_core::{
-    Aabb3, Angle, Area, BuildOutput, CallSiteId, CheckKind, CoolingProfile, JointMotion, Length,
-    ModifierSettings, Plate, Printer, ProvenanceTable,
+    Aabb3, Angle, Area, BuildOutput, CallSiteId, CheckKind, CoolingProfile, InsertKind,
+    InsertReachFace, JointMotion, Length, ModifierSettings, Plate, Printer, ProvenanceTable,
+    UnitExt,
 };
+use manifold_rust::linalg::Vec3;
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::MeshGL64;
 use parry3d_f64::math::{Pose, Rotation, Vector};
@@ -234,14 +236,35 @@ fn apply_suppression(outcome: &mut CheckOutcome, prov: &ProvenanceTable) {
     }
 }
 
-/// 1. `single_shell`: verifies the manifold consists of exactly one connected shell.
+fn signed_mesh_volume(m: &Manifold) -> f64 {
+    let gl = m.get_mesh_gl64(0);
+    let num_tris = gl.tri_verts.len() / 3;
+    let mut vol6 = 0.0;
+    for t in 0..num_tris {
+        let Some(pts) = tri_positions(&gl, t) else {
+            continue;
+        };
+        let (a, b, c) = (pts[0], pts[1], pts[2]);
+        let cx = b[1] * c[2] - b[2] * c[1];
+        let cy = b[2] * c[0] - b[0] * c[2];
+        let cz = b[0] * c[1] - b[1] * c[0];
+        vol6 += a[0] * cx + a[1] * cy + a[2] * cz;
+    }
+    vol6 / 6.0
+}
+
+/// 1. `single_shell`: verifies the manifold consists of exactly one connected solid shell
+///    (ignoring negative-volume internal cavity shells, which are checked by `no_sealed_voids`).
 pub fn check_single_shell(
     m: &Manifold,
     fallback_site: CallSiteId,
     prov: &ProvenanceTable,
 ) -> CheckOutcome {
     let shells = m.decompose();
-    let count = shells.len();
+    let count = shells
+        .iter()
+        .filter(|s| signed_mesh_volume(s) > 0.0)
+        .count();
     let margin = 1.0 - (count as f64 - 1.0).max(0.0) - if count == 0 { 1.0 } else { 0.0 };
     let pass = count == 1;
     let culprits = vec![fallback_site];
@@ -275,14 +298,18 @@ pub fn check_single_shell(
     }
 }
 
-/// 2. `no_floating_shells`: verifies every disconnected shell touches the build bed.
+/// 2. `no_floating_shells`: verifies every disconnected positive-volume shell touches the build bed.
 pub fn check_no_floating_shells(
     m: &Manifold,
     printer: &Printer,
     fallback_site: CallSiteId,
     prov: &ProvenanceTable,
 ) -> CheckOutcome {
-    let shells = m.decompose();
+    let shells: Vec<Manifold> = m
+        .decompose()
+        .into_iter()
+        .filter(|s| signed_mesh_volume(s) > 0.0)
+        .collect();
     let probe_z = (printer.layer_h.as_mm_f64() * 0.5).max(0.05);
     let mut floating = 0usize;
     let mut worst_min_z = f64::INFINITY;
@@ -1285,7 +1312,10 @@ pub fn check_expected_shells(
     prov: &ProvenanceTable,
 ) -> CheckOutcome {
     let shells = m.decompose();
-    let count = shells.len();
+    let count = shells
+        .iter()
+        .filter(|s| signed_mesh_volume(s) > 0.0)
+        .count();
     let pass = count == expected;
     let margin = -((count as isize - expected as isize).abs() as f64);
     let culprits = vec![fallback_site];
@@ -1327,6 +1357,16 @@ pub fn check_expected_shells(
 pub fn check_no_sealed_voids(
     m: &Manifold,
     max_void_mm3: f64,
+    fallback_site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    check_no_sealed_voids_with_allowed(m, max_void_mm3, &[], fallback_site, prov)
+}
+
+fn check_no_sealed_voids_with_allowed(
+    m: &Manifold,
+    max_void_mm3: f64,
+    allowed_voids: &[Aabb3],
     fallback_site: CallSiteId,
     prov: &ProvenanceTable,
 ) -> CheckOutcome {
@@ -1372,6 +1412,7 @@ pub fn check_no_sealed_voids(
     }
 
     let mut big_voids = 0usize;
+    let mut whitelisted_voids = 0usize;
     let mut worst_void_vol = 0.0f64;
     let mut failing_tris = Vec::new();
     let mut culprit_set = HashSet::new();
@@ -1379,6 +1420,7 @@ pub fn check_no_sealed_voids(
 
     for tris in groups.values() {
         let mut vol6 = 0.0f64;
+        let mut void_box: Option<Aabb3> = None;
         for &t in tris {
             let Some(pts) = tri_positions(&gl, t) else {
                 continue;
@@ -1390,9 +1432,26 @@ pub fn check_no_sealed_voids(
             let cy = b[2] * c[0] - b[0] * c[2];
             let cz = b[0] * c[1] - b[1] * c[0];
             vol6 += a[0] * cx + a[1] * cy + a[2] * cz;
+            check_aabb_union(&mut void_box, pts);
         }
         let vol = vol6 / 6.0;
         if vol < -max_void_mm3 {
+            // Whitelist intentional sealed pockets registered via `Plate::with_insert`.
+            let is_registered_insert = void_box.is_some_and(|vb| {
+                const TOL: f64 = 0.35;
+                allowed_voids.iter().any(|ab| {
+                    vb.min[0] >= ab.min[0] - TOL
+                        && vb.max[0] <= ab.max[0] + TOL
+                        && vb.min[1] >= ab.min[1] - TOL
+                        && vb.max[1] <= ab.max[1] + TOL
+                        && vb.min[2] >= ab.min[2] - TOL
+                        && vb.max[2] <= ab.max[2] + TOL
+                })
+            });
+            if is_registered_insert {
+                whitelisted_voids += 1;
+                continue;
+            }
             big_voids += 1;
             let abs_v = -vol;
             if abs_v > worst_void_vol {
@@ -1430,7 +1489,13 @@ pub fn check_no_sealed_voids(
         culprits,
         failing_tris,
         message: if pass {
-            format!("no sealed internal voids > {max_void_mm3:.2} mm³")
+            if whitelisted_voids > 0 {
+                format!(
+                    "no unregistered sealed internal voids > {max_void_mm3:.2} mm³ ({whitelisted_voids} registered insert cavity/cavities whitelisted)"
+                )
+            } else {
+                format!("no sealed internal voids > {max_void_mm3:.2} mm³")
+            }
         } else {
             format!(
                 "found {big_voids} sealed internal void(s) up to {worst_void_vol:.2} mm³ (limit {max_void_mm3:.2} mm³)"
@@ -1958,12 +2023,21 @@ pub fn verify_build_with_custom(
                 CheckKind::NoFloatingShells => {
                     check_no_floating_shells(&combined, printer, target_site, &out.provenance)
                 }
-                CheckKind::NoSealedVoids { max_void_mm3 } => check_no_sealed_voids(
-                    target_manifold,
-                    *max_void_mm3,
-                    target_site,
-                    &out.provenance,
-                ),
+                CheckKind::NoSealedVoids { max_void_mm3 } => {
+                    let insert_aabbs: Vec<Aabb3> = out
+                        .plate
+                        .inserts
+                        .iter()
+                        .map(|ins| ins.cavity_aabb(printer))
+                        .collect();
+                    check_no_sealed_voids_with_allowed(
+                        target_manifold,
+                        *max_void_mm3,
+                        &insert_aabbs,
+                        target_site,
+                        &out.provenance,
+                    )
+                }
                 CheckKind::NoHangingTips => {
                     check_no_hanging_tips(target_manifold, printer, target_site, &out.provenance)
                 }
@@ -2001,6 +2075,9 @@ pub fn verify_build_with_custom(
                 }
                 CheckKind::VaseModeCompatible(cfg) => {
                     check_vase_mode_compatible(target_manifold, cfg, target_site, &out.provenance)
+                }
+                CheckKind::EmbeddedInsertsValid => {
+                    check_embedded_inserts(&out.plate, printer, target_site, &out.provenance)
                 }
                 CheckKind::KeepoutDisjoint => {
                     let mut worst: Option<CheckOutcome> = None;
@@ -2257,6 +2334,19 @@ pub fn verify_build_with_custom(
     }
     if let Some(vase_cfg) = &out.plate.vase_mode {
         outcomes.push(check_vase_mode_plate(&out.plate, vase_cfg));
+    }
+    if !out.plate.inserts.is_empty()
+        && !out
+            .checks
+            .iter()
+            .any(|c| matches!(c.kind, CheckKind::EmbeddedInsertsValid))
+    {
+        outcomes.push(check_embedded_inserts(
+            &out.plate,
+            printer,
+            default_site,
+            &out.provenance,
+        ));
     }
 
     for validator in custom {
@@ -2864,6 +2954,356 @@ pub fn check_vase_mode_plate(plate: &Plate, cfg: &fabio_core::VaseModeConfig) ->
             message: issues.join("; "),
             help: Some(
                 "place exactly 1 part on a vase-mode plate with no modifier volumes and valid layer/wall dimensions".to_string(),
+            ),
+        }
+    }
+}
+
+/// Validates all [`EmbeddedInsert`](fabio_core::EmbeddedInsert) pockets registered on `plate`:
+/// 1. Layer-snapped pause height with `>= 1` layer nozzle clearance above the hardware.
+/// 2. Solid floor (`>= 2` layers) beneath the pocket and solid bridging roof (`>= 2` layers) above.
+/// 3. Pocket cavity actually subtracted from the part (no solid plastic obstructing the pocket).
+/// 4. Bridge span across the pocket stays within `printer.max_bridge`.
+/// 5. Open-top drop-in access at `Z <= pause_z` verified via a vertical `Prismatic` swept clearance
+///    lowering the physical hardware solid straight down into the pocket.
+/// 6. External magnetic reachability: plastic skin thickness `<= max_skin` and analytical N52 axial
+///    magnetic flux $B(z) \ge \text{min\_flux\_mt}$ at `face_distance + external_gap`.
+pub fn check_embedded_inserts(
+    plate: &Plate,
+    printer: &Printer,
+    fallback_site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let culprit_spans = CheckOutcome::resolve_spans(&[fallback_site], prov);
+    if plate.inserts.is_empty() {
+        return CheckOutcome {
+            check_name: "embedded_inserts_valid".to_string(),
+            status: CheckStatus::Pass,
+            margin: 0.0,
+            unit: "mm".to_string(),
+            region: None,
+            culprits: vec![fallback_site],
+            culprit_spans,
+            failing_tris: vec![],
+            message: "no embedded inserts registered on plate".to_string(),
+            help: None,
+        };
+    }
+
+    let combined = plate.combined_manifold();
+    if combined.is_empty() {
+        return CheckOutcome {
+            check_name: "embedded_inserts_valid".to_string(),
+            status: CheckStatus::Fail,
+            margin: -1.0,
+            unit: "mm".to_string(),
+            region: None,
+            culprits: vec![fallback_site],
+            culprit_spans,
+            failing_tris: vec![],
+            message: "plate has embedded inserts registered but no placed geometry".to_string(),
+            help: Some(
+                "place at least one solid containing the subtracted insert cavity".to_string(),
+            ),
+        };
+    }
+
+    let bounds = Aabb3::from_manifold(&combined);
+    let lh = printer.layer_h.as_mm_f64().max(0.05);
+    let min_skin_mm = 2.0 * lh;
+    let max_bridge_mm = printer.max_bridge.as_mm_f64();
+
+    let mut issues: Vec<String> = Vec::new();
+    let mut worst_margin = f64::INFINITY;
+    let mut worst_region: Option<Aabb3> = None;
+    let mut summaries: Vec<String> = Vec::new();
+
+    for ins in &plate.inserts {
+        let floor_z = ins.floor_z.as_mm_f64();
+        let insert_h = ins.kind.height().as_mm_f64();
+        let pause_z = ins.pause_z(printer).as_mm_f64();
+        let headroom = pause_z - (floor_z + insert_h);
+        let span_mm = ins.cavity_span_mm();
+        let cav_bb = ins.cavity_aabb(printer);
+        let [cx, cy] = ins.center_xy_mm;
+
+        let mut ins_ok = true;
+
+        // 1. Nozzle Z clearance above seated insert.
+        let headroom_margin = headroom - lh;
+        if headroom_margin < -1e-4 {
+            ins_ok = false;
+            worst_margin = worst_margin.min(headroom_margin);
+            worst_region = Some(cav_bb);
+            issues.push(format!(
+                "{}: nozzle clearance {:.2} mm < 1 layer ({lh:.2} mm)",
+                ins.label, headroom
+            ));
+        } else {
+            worst_margin = worst_margin.min(headroom_margin);
+        }
+
+        // 2. Bridge span across pocket roof.
+        // Thin flat NFC inlays (<= 0.5 mm thick with <= 0.35 mm headroom) directly support
+        // the bridging roof across their flat surface, allowing up to 35 mm diameter inlays.
+        let effective_max_bridge = match ins.kind {
+            InsertKind::NfcTag { height, .. } if height.as_mm_f64() <= 0.55 && headroom <= 0.35 => {
+                max_bridge_mm.max(35.0)
+            }
+            _ => max_bridge_mm,
+        };
+        let bridge_margin = effective_max_bridge - span_mm;
+        if bridge_margin < -1e-4 {
+            ins_ok = false;
+            worst_margin = worst_margin.min(bridge_margin);
+            worst_region = Some(cav_bb);
+            issues.push(format!(
+                "{}: pocket bridge span {span_mm:.2} mm exceeds max_bridge ({effective_max_bridge:.2} mm)",
+                ins.label
+            ));
+        } else {
+            worst_margin = worst_margin.min(bridge_margin);
+        }
+
+        // 2b. NFC RF metal-detuning clearance: keep 13.56 MHz NFC antennas at least 5 mm clear
+        // of metallic magnets or steel ballast on the same plate.
+        if let InsertKind::NfcTag { diameter, .. } = ins.kind {
+            let nfc_r = diameter.to_radius().as_mm_f64();
+            for other in &plate.inserts {
+                let metal_r = match other.kind {
+                    InsertKind::DiscMagnet { diameter: d, .. }
+                    | InsertKind::Ballast { diameter: d, .. } => d.to_radius().as_mm_f64(),
+                    _ => continue,
+                };
+                let dx = cx - other.center_xy_mm[0];
+                let dy = cy - other.center_xy_mm[1];
+                let edge_gap = (dx * dx + dy * dy).sqrt() - (nfc_r + metal_r);
+                let rf_margin = edge_gap - 5.0;
+                if rf_margin < -1e-4 {
+                    ins_ok = false;
+                    worst_margin = worst_margin.min(rf_margin);
+                    worst_region = Some(cav_bb);
+                    issues.push(format!(
+                        "{}: NFC tag is only {edge_gap:.2} mm from metallic insert '{}' (require >= 5.0 mm RF clearance to prevent 13.56 MHz detuning)",
+                        ins.label, other.label
+                    ));
+                } else {
+                    worst_margin = worst_margin.min(rf_margin);
+                }
+            }
+        }
+
+        // 3. Vertical probe column at (cx, cy) to measure exact floor skin, roof skin, and cavity openness.
+        let probe_w = 0.6;
+        let probe_h = (bounds.max[2] - bounds.min[2]) + 4.0;
+        let probe = Manifold::cube(Vec3::new(probe_w, probe_w, probe_h), false).translate(
+            Vec3::new(cx - 0.5 * probe_w, cy - 0.5 * probe_w, bounds.min[2] - 2.0),
+        );
+        let col = combined.intersection(&probe);
+        let mut cavity_blocked = false;
+        let mut floor_seg: Option<(f64, f64)> = None;
+        let mut roof_seg: Option<(f64, f64)> = None;
+
+        for piece in col.decompose() {
+            let pb = Aabb3::from_manifold(&piece);
+            if pb.max[2] <= floor_z + 0.05 {
+                // Solid segment below pocket floor; keep the segment closest to floor_z.
+                if floor_seg.is_none_or(|(_, hi)| pb.max[2] > hi) {
+                    floor_seg = Some((pb.min[2], pb.max[2]));
+                }
+            } else if pb.min[2] >= pause_z - 0.05 {
+                // Solid segment above pocket roof; keep the segment closest to pause_z.
+                if roof_seg.is_none_or(|(lo, _)| pb.min[2] < lo) {
+                    roof_seg = Some((pb.min[2], pb.max[2]));
+                }
+            } else if pb.max[2] > floor_z + 0.05 && pb.min[2] < pause_z - 0.05 {
+                cavity_blocked = true;
+            }
+        }
+
+        if cavity_blocked {
+            ins_ok = false;
+            worst_margin = worst_margin.min(-1.0);
+            worst_region = Some(cav_bb);
+            issues.push(format!(
+                "{}: solid material detected inside pocket Z=[{floor_z:.2}, {pause_z:.2}] mm (did you subtract insert.cavity_void(printer)?)",
+                ins.label
+            ));
+        }
+
+        let (floor_skin_mm, floor_bot_z) = match floor_seg {
+            Some((lo, hi)) => ((hi - lo).max(0.0), lo),
+            None => (0.0, 0.0),
+        };
+        let (roof_skin_mm, roof_top_z) = match roof_seg {
+            Some((lo, hi)) => ((hi - lo).max(0.0), hi),
+            None => (0.0, pause_z),
+        };
+
+        let floor_margin = floor_skin_mm - min_skin_mm;
+        if floor_margin < -0.02 {
+            ins_ok = false;
+            worst_margin = worst_margin.min(floor_margin);
+            worst_region = Some(cav_bb);
+            issues.push(format!(
+                "{}: bottom floor skin {floor_skin_mm:.2} mm < 2 layers ({min_skin_mm:.2} mm)",
+                ins.label
+            ));
+        } else {
+            worst_margin = worst_margin.min(floor_margin);
+        }
+
+        let roof_margin = roof_skin_mm - min_skin_mm;
+        if roof_margin < -0.02 {
+            ins_ok = false;
+            worst_margin = worst_margin.min(roof_margin);
+            worst_region = Some(cav_bb);
+            issues.push(format!(
+                "{}: top bridging roof {roof_skin_mm:.2} mm < 2 layers ({min_skin_mm:.2} mm)",
+                ins.label
+            ));
+        } else {
+            worst_margin = worst_margin.min(roof_margin);
+        }
+
+        // 4. Open-top drop-in access at Z <= pause_z via vertical prismatic swept clearance.
+        let half_h = (pause_z - 0.02) - (bounds.min[2] - 2.0);
+        if half_h > 0.1 {
+            let half_space = Manifold::cube(
+                Vec3::new(
+                    (bounds.max[0] - bounds.min[0]) + 4.0,
+                    (bounds.max[1] - bounds.min[1]) + 4.0,
+                    half_h,
+                ),
+                false,
+            )
+            .translate(Vec3::new(
+                bounds.min[0] - 2.0,
+                bounds.min[1] - 2.0,
+                bounds.min[2] - 2.0,
+            ));
+            let printed_at_pause = combined.intersection(&half_space);
+            let hw = ins.hardware_manifold();
+            let drop_in = check_swept_clearance(
+                &printed_at_pause,
+                &hw,
+                None,
+                Some(JointMotion::Prismatic {
+                    axis: [0.0, 0.0, 1.0],
+                    start_mm: 0.05,
+                    end_mm: (pause_z - floor_z) + 12.0,
+                }),
+                12,
+                0.03.mm(),
+                "printed_at_pause",
+                &ins.label,
+                fallback_site,
+                prov,
+            );
+            if drop_in.is_fail() {
+                ins_ok = false;
+                worst_margin = worst_margin.min(drop_in.margin);
+                worst_region = Some(cav_bb);
+                issues.push(format!(
+                    "{}: drop-in path at pause Z={pause_z:.2} mm is obstructed ({})",
+                    ins.label, drop_in.message
+                ));
+            }
+        }
+
+        // 5. External magnetic reachability: max_skin and analytical N52 axial flux B(z).
+        let bottom_dist_mm = (floor_z - floor_bot_z).max(0.0);
+        let top_dist_mm = (roof_top_z - (floor_z + insert_h)).max(0.0);
+        let (active_skin_mm, active_flux_dist_mm) = match ins.active_face {
+            InsertReachFace::Bottom => (floor_skin_mm, bottom_dist_mm),
+            InsertReachFace::Top => (roof_skin_mm, top_dist_mm),
+            InsertReachFace::NearestExterior => {
+                if bottom_dist_mm <= top_dist_mm {
+                    (floor_skin_mm, bottom_dist_mm)
+                } else {
+                    (roof_skin_mm, top_dist_mm)
+                }
+            }
+        };
+
+        if let Some(max_skin) = ins.max_skin {
+            let skin_margin = max_skin.as_mm_f64() - active_skin_mm;
+            if skin_margin < -0.02 {
+                ins_ok = false;
+                worst_margin = worst_margin.min(skin_margin);
+                worst_region = Some(cav_bb);
+                issues.push(format!(
+                    "{}: active-face skin {active_skin_mm:.2} mm exceeds max_skin ({:.2} mm)",
+                    ins.label,
+                    max_skin.as_mm_f64()
+                ));
+            } else {
+                worst_margin = worst_margin.min(skin_margin);
+            }
+        }
+
+        let flux_note = if let Some(min_flux) = ins.min_flux_mt {
+            let total_dist = active_flux_dist_mm + ins.external_gap.as_mm_f64();
+            let flux_mt = ins.axial_flux_mt(total_dist).unwrap_or(0.0);
+            if flux_mt < min_flux {
+                ins_ok = false;
+                worst_margin = worst_margin.min(flux_mt - min_flux);
+                worst_region = Some(cav_bb);
+                issues.push(format!(
+                    "{}: axial flux {flux_mt:.1} mT at {total_dist:.2} mm (skin {active_flux_dist_mm:.2} + gap {:.2} mm) < required {min_flux:.1} mT",
+                    ins.label,
+                    ins.external_gap.as_mm_f64()
+                ));
+            }
+            format!(", B={flux_mt:.1} mT @ {total_dist:.2} mm")
+        } else {
+            String::new()
+        };
+
+        if ins_ok {
+            summaries.push(format!(
+                "{} @ Z={pause_z:.2} mm (floor={floor_skin_mm:.2}, roof={roof_skin_mm:.2} mm{flux_note})",
+                ins.label
+            ));
+        }
+    }
+
+    if !worst_margin.is_finite() {
+        worst_margin = 0.0;
+    }
+
+    if issues.is_empty() {
+        let pauses = plate.coalesced_pauses(printer);
+        CheckOutcome {
+            check_name: "embedded_inserts_valid".to_string(),
+            status: CheckStatus::Pass,
+            margin: worst_margin.max(0.0),
+            unit: "mm".to_string(),
+            region: None,
+            culprits: vec![fallback_site],
+            culprit_spans,
+            failing_tris: vec![],
+            message: format!(
+                "{} embedded insert(s) valid across {} pause layer(s): {}",
+                plate.inserts.len(),
+                pauses.len(),
+                summaries.join("; ")
+            ),
+            help: None,
+        }
+    } else {
+        CheckOutcome {
+            check_name: "embedded_inserts_valid".to_string(),
+            status: CheckStatus::Fail,
+            margin: worst_margin.min(-0.01),
+            unit: "mm".to_string(),
+            region: worst_region,
+            culprits: vec![fallback_site],
+            culprit_spans,
+            failing_tris: vec![],
+            message: issues.join("; "),
+            help: Some(
+                "subtract insert.cavity_void(printer), ensure >=2 layers of floor & roof, keep drop-in path open at Z <= pause_z, and keep active magnetic skin thin enough to meet min_flux_mt".to_string(),
             ),
         }
     }

@@ -5,6 +5,8 @@ use crate::check_spec::CheckRequest;
 use crate::geometry::{
     Aabb3, Context, EvalWarning, KeepOut, NodeId, Solid, with_active_ctx, with_context,
 };
+use crate::inserts::{EmbeddedInsert, PauseLayer};
+use crate::printer::Printer;
 use crate::provenance::{ProvenanceTable, Suppression};
 use crate::rand::ChoiceTape;
 use crate::units::{Angle, Length};
@@ -752,6 +754,9 @@ pub struct Plate {
     /// Optional Spiral Vase Mode configuration exported to slicer 3MF metadata
     /// and validated automatically during `verify_build`.
     pub vase_mode: Option<VaseModeConfig>,
+    /// Registered pause-and-insert captive hardware pockets (`M601` pauses exported
+    /// to `Metadata/custom_gcode_per_print_z.xml` and verified by `fabio-verify`).
+    pub inserts: Vec<EmbeddedInsert>,
 }
 
 impl Plate {
@@ -846,6 +851,44 @@ impl Plate {
     pub fn with_vase_mode(mut self, vase_mode: VaseModeConfig) -> Self {
         self.vase_mode = Some(vase_mode);
         self
+    }
+
+    /// Registers an [`EmbeddedInsert`] on this build plate so `fabio-verify` validates
+    /// its pocket printability/reachability and `fabio-export` emits slicer pause G-code.
+    pub fn with_insert(mut self, insert: EmbeddedInsert) -> Self {
+        self.inserts.push(insert);
+        self
+    }
+
+    /// Registers multiple [`EmbeddedInsert`]s on this build plate.
+    pub fn with_inserts(mut self, inserts: impl IntoIterator<Item = EmbeddedInsert>) -> Self {
+        self.inserts.extend(inserts);
+        self
+    }
+
+    /// Groups all registered inserts by their quantized `pause_z` (in micrometers),
+    /// returning sorted [`PauseLayer`] entries so multiple magnets sharing the same
+    /// roof height trigger a single slicer pause (`M601`) instead of duplicate pauses.
+    pub fn coalesced_pauses(&self, printer: &Printer) -> Vec<PauseLayer> {
+        let mut by_z: std::collections::BTreeMap<i64, Vec<&EmbeddedInsert>> =
+            std::collections::BTreeMap::new();
+        for ins in &self.inserts {
+            let pz = ins.pause_z(printer);
+            by_z.entry(pz.um()).or_default().push(ins);
+        }
+        by_z.into_iter()
+            .map(|(z_um, group)| {
+                let items: Vec<String> = group
+                    .iter()
+                    .map(|ins| format!("{} ({})", ins.label, ins.kind.short_desc()))
+                    .collect();
+                PauseLayer {
+                    print_z_mm: (z_um as f64) / 1000.0,
+                    message: format!("Insert {}", items.join("; ")),
+                    insert_count: group.len(),
+                }
+            })
+            .collect()
     }
 
     /// Attaches a slicer modifier volume (`Metadata/model_settings.config` in 3MF)

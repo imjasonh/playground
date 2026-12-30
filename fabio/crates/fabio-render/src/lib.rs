@@ -688,6 +688,7 @@ fn assembly_as_plate_output(out: &BuildOutput) -> BuildOutput {
         modifiers: Vec::new(),
         cooling: None,
         vase_mode: None,
+        inserts: Vec::new(),
     };
     BuildOutput::from_plate(plate)
 }
@@ -796,6 +797,242 @@ pub fn render_seed_grid(
             .map(|r| r.failing_triangles().len())
             .sum(),
         tile_count: variants.len(),
+    })
+}
+
+/// Renders a single view PNG of `out.plate` (optionally sliced at a pause-layer [`CutPlane`])
+/// with every registered [`EmbeddedInsert`](fabio_core::EmbeddedInsert) highlighted in a
+/// distinct translucent color, perimeter outline, NFC concentric RF rings, leader line, and
+/// callout badge showing the insert name, dimensions, and exact pause Z height.
+pub fn render_inserts_view(
+    out: &BuildOutput,
+    printer: &fabio_core::Printer,
+    view: ViewKind,
+    cutaway: Option<CutPlane>,
+    size: u32,
+    output_path: impl AsRef<Path>,
+) -> Result<RenderMetadata, image::ImageError> {
+    let dim = size.max(128) as usize;
+    let m = out.plate.combined_manifold();
+    let bounds = Aabb3::from_manifold(&m);
+    let label = match cutaway {
+        Some(cp) if cp.axis == 2 => format!("EMBEDDED INSERTS (Z <= {:.2} MM)", cp.value),
+        _ => "EMBEDDED INSERTS X-RAY".to_string(),
+    };
+    let spec = TileSpec {
+        view,
+        label: &label,
+        cutaway,
+        focus_bounds: None,
+        width: dim,
+        height: dim,
+    };
+    let mut buf = render_tile(out, &HashSet::new(), &spec);
+
+    // Draw vector highlight overlays onto a transparent tiny_skia Pixmap and composite over `buf`.
+    if let Some(mut pix) = Pixmap::new(dim as u32, dim as u32) {
+        let cam = make_camera(bounds, view, dim, dim);
+        let mut callouts: Vec<(f32, f32, String, [u8; 4])> = Vec::new();
+
+        for (idx, ins) in out.plate.inserts.iter().enumerate() {
+            let (fill_rgba, stroke_rgba, is_nfc) = match ins.kind {
+                fabio_core::InsertKind::NfcTag { .. } => {
+                    ([255u8, 170, 0, 145], [220u8, 95, 0, 255], true)
+                }
+                fabio_core::InsertKind::DiscMagnet { .. } => {
+                    ([0u8, 175, 255, 165], [0u8, 95, 200, 255], false)
+                }
+                fabio_core::InsertKind::HexNut { .. } => {
+                    ([45u8, 200, 110, 160], [20u8, 130, 65, 255], false)
+                }
+                fabio_core::InsertKind::Ballast { .. } => {
+                    ([165u8, 95, 240, 160], [105u8, 45, 185, 255], false)
+                }
+            };
+
+            let r_mm = 0.5 * ins.kind.nominal_span_mm();
+            let segs = match ins.kind {
+                fabio_core::InsertKind::HexNut { .. } => 6usize,
+                _ => 48usize,
+            };
+            let [cx, cy] = ins.center_xy_mm;
+            let z_mid = ins.floor_z.as_mm_f64() + 0.5 * ins.kind.height().as_mm_f64();
+
+            let build_ring = |radius_mm: f64| {
+                let mut pb = PathBuilder::new();
+                for k in 0..segs {
+                    let ang = std::f64::consts::TAU * (k as f64) / (segs as f64);
+                    let pt = [
+                        cx + radius_mm * ang.cos(),
+                        cy + radius_mm * ang.sin(),
+                        z_mid,
+                    ];
+                    let (px, py, _) = project(&cam, pt, dim, dim);
+                    if k == 0 {
+                        pb.move_to(px as f32, py as f32);
+                    } else {
+                        pb.line_to(px as f32, py as f32);
+                    }
+                }
+                pb.close();
+                pb.finish()
+            };
+
+            if let Some(path) = build_ring(r_mm) {
+                let mut fill_paint = Paint::default();
+                fill_paint.set_color_rgba8(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
+                fill_paint.anti_alias = true;
+                pix.fill_path(
+                    &path,
+                    &fill_paint,
+                    tiny_skia::FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+
+                let mut stroke_paint = Paint::default();
+                stroke_paint.set_color_rgba8(
+                    stroke_rgba[0],
+                    stroke_rgba[1],
+                    stroke_rgba[2],
+                    stroke_rgba[3],
+                );
+                stroke_paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: 3.0,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                pix.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+
+            // Concentric antenna coil rings for NFC tags so they read unmistakably as RFID/NFC.
+            if is_nfc {
+                let mut coil_paint = Paint::default();
+                coil_paint.set_color_rgba8(255, 245, 210, 230);
+                coil_paint.anti_alias = true;
+                let coil_stroke = Stroke {
+                    width: 1.8,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                for frac in [0.74, 0.52, 0.30] {
+                    if let Some(ring) = build_ring(r_mm * frac) {
+                        pix.stroke_path(
+                            &ring,
+                            &coil_paint,
+                            &coil_stroke,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+
+            // Compute leader-line anchor & badge position.
+            let (pcx, pcy, _) = project(&cam, [cx, cy, z_mid], dim, dim);
+            let badge_x = ((dim as f64) * 0.04) as f32;
+            let badge_y = (dim as f64 * (0.14 + 0.08 * (idx as f64))) as f32;
+            let mut leader = PathBuilder::new();
+            leader.move_to(pcx as f32, pcy as f32);
+            leader.line_to(badge_x + 280.0, badge_y + 10.0);
+            if let Some(lpath) = leader.finish() {
+                let mut lp = Paint::default();
+                lp.set_color_rgba8(stroke_rgba[0], stroke_rgba[1], stroke_rgba[2], 235);
+                lp.anti_alias = true;
+                let ls = Stroke {
+                    width: 2.2,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                pix.stroke_path(&lpath, &lp, &ls, Transform::identity(), None);
+            }
+
+            // Anchor dot at insert center.
+            let mut dot_pb = PathBuilder::new();
+            dot_pb.push_circle(pcx as f32, pcy as f32, 4.5);
+            if let Some(dpath) = dot_pb.finish() {
+                let mut dp = Paint::default();
+                dp.set_color_rgba8(stroke_rgba[0], stroke_rgba[1], stroke_rgba[2], 255);
+                dp.anti_alias = true;
+                pix.fill_path(
+                    &dpath,
+                    &dp,
+                    tiny_skia::FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+
+            let pz = ins.pause_z(printer).as_mm_f64();
+            let text = format!(
+                "{} ({}) Z={:.2}MM",
+                ins.label.to_ascii_uppercase(),
+                ins.kind.short_desc().to_ascii_uppercase(),
+                pz
+            );
+            callouts.push((badge_x, badge_y, text, stroke_rgba));
+        }
+
+        // Draw dark pill backgrounds for each callout badge before compositing.
+        for &(bx, by, ref text, accent) in &callouts {
+            let pill_w = (text.len() as f32 * 12.0 + 22.0).max(160.0);
+            let pill_h = 26.0f32;
+            if let Some(rect) = tiny_skia::Rect::from_xywh(bx - 6.0, by - 4.0, pill_w, pill_h) {
+                let mut bg = Paint::default();
+                bg.set_color_rgba8(24, 30, 38, 225);
+                pix.fill_rect(rect, &bg, Transform::identity(), None);
+            }
+            if let Some(bar) = tiny_skia::Rect::from_xywh(bx - 6.0, by - 4.0, 5.0, pill_h) {
+                let mut ap = Paint::default();
+                ap.set_color_rgba8(accent[0], accent[1], accent[2], 255);
+                pix.fill_rect(bar, &ap, Transform::identity(), None);
+            }
+        }
+
+        // Alpha-composite premultiplied tiny_skia Pixmap over RGBA `buf`.
+        let pdata = pix.data();
+        for i in 0..(dim * dim) {
+            let o = i * 4;
+            let sa = pdata[o + 3] as f32 / 255.0;
+            if sa > 0.0 {
+                let inv = 1.0 - sa;
+                buf[o] = (pdata[o] as f32 + buf[o] as f32 * inv).min(255.0) as u8;
+                buf[o + 1] = (pdata[o + 1] as f32 + buf[o + 1] as f32 * inv).min(255.0) as u8;
+                buf[o + 2] = (pdata[o + 2] as f32 + buf[o + 2] as f32 * inv).min(255.0) as u8;
+                buf[o + 3] = 255;
+            }
+        }
+
+        // Stamp crisp bitmap callout text on top of the pill badges.
+        for &(bx, by, ref text, _) in &callouts {
+            font::draw_text(
+                &mut buf,
+                (dim, dim),
+                ((bx + 6.0) as usize, (by + 2.0) as usize),
+                2,
+                text,
+                [248, 250, 252, 255],
+            );
+        }
+    }
+
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(dim as u32, dim as u32, buf).expect("buffer size matches");
+    if let Some(parent) = output_path.as_ref().parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    img.save(output_path)?;
+
+    Ok(RenderMetadata {
+        width: dim as u32,
+        height: dim as u32,
+        bounds,
+        cutaway,
+        failing_tri_count: 0,
+        tile_count: 1,
     })
 }
 

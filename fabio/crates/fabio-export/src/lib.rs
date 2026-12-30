@@ -90,6 +90,42 @@ fn manifold_to_3mf_mesh(m: &Manifold) -> Mesh {
     mesh
 }
 
+fn manifold_has_internal_cavity(shells: &[Manifold]) -> bool {
+    shells.iter().any(|s| {
+        let gl = s.get_mesh_gl64(0);
+        let np = gl.num_prop as usize;
+        if np < 3 {
+            return false;
+        }
+        let mut vol6 = 0.0;
+        for tri in gl.tri_verts.as_chunks::<3>().0 {
+            let i0 = tri[0] as usize * np;
+            let i1 = tri[1] as usize * np;
+            let i2 = tri[2] as usize * np;
+            let a = [
+                gl.vert_properties[i0],
+                gl.vert_properties[i0 + 1],
+                gl.vert_properties[i0 + 2],
+            ];
+            let b = [
+                gl.vert_properties[i1],
+                gl.vert_properties[i1 + 1],
+                gl.vert_properties[i1 + 2],
+            ];
+            let c = [
+                gl.vert_properties[i2],
+                gl.vert_properties[i2 + 1],
+                gl.vert_properties[i2 + 2],
+            ];
+            let cx = b[1] * c[2] - b[2] * c[1];
+            let cy = b[2] * c[0] - b[0] * c[2];
+            let cz = b[0] * c[1] - b[1] * c[0];
+            vol6 += a[0] * cx + a[1] * cy + a[2] * cz;
+        }
+        vol6 < 0.0
+    })
+}
+
 /// Builds a `lib3mf_core::model::Model` from a [`Plate`] in millimeters.
 ///
 /// Multi-body plates export each sub-body as its own mesh `Object` grouped as
@@ -147,7 +183,7 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         let mut has_normal = false;
         for item in &plate.items {
             let shells = item.manifold.decompose();
-            let bodies = if shells.is_empty() {
+            let bodies = if shells.is_empty() || manifold_has_internal_cavity(&shells) {
                 vec![(*item.manifold).clone()]
             } else {
                 shells
@@ -224,7 +260,7 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
 
         for item in &plate.items {
             let shells = item.manifold.decompose();
-            let bodies = if shells.is_empty() {
+            let bodies = if shells.is_empty() || manifold_has_internal_cavity(&shells) {
                 vec![(*item.manifold).clone()]
             } else {
                 shells
@@ -320,6 +356,16 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         model
             .attachments
             .insert("Metadata/Slic3r_PE.config".to_string(), ini.into_bytes());
+    }
+    if !plate.inserts.is_empty() {
+        let pauses = plate.coalesced_pauses(&fabio_core::Printer::current());
+        if !pauses.is_empty() {
+            let xml = build_custom_gcode_per_print_z_xml(&pauses);
+            model.attachments.insert(
+                "Metadata/custom_gcode_per_print_z.xml".to_string(),
+                xml.into_bytes(),
+            );
+        }
     }
 
     Ok((model, total_tris))
@@ -526,6 +572,23 @@ fn build_slic3r_vase_config_ini(vm: &fabio_core::VaseModeConfig) -> String {
         vm.outer_wall_line_width.as_mm_f64(),
         vm.layer_height.as_mm_f64(),
     )
+}
+
+/// Builds a PrusaSlicer / OrcaSlicer / Bambu Studio `Metadata/custom_gcode_per_print_z.xml`
+/// payload emitting native `PausePrint` (`type="2"`) markers at each coalesced insert roof height.
+fn build_custom_gcode_per_print_z_xml(pauses: &[fabio_core::PauseLayer]) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<custom_gcodes_per_print_z>\n  <mode value=\"SingleExtruder\"/>\n",
+    );
+    for p in pauses {
+        out.push_str(&format!(
+            "  <code print_z=\"{:.3}\" type=\"2\" extruder=\"1\" color=\"\" extra=\"{}\"/>\n",
+            p.print_z_mm,
+            xml_escape(&p.message)
+        ));
+    }
+    out.push_str("</custom_gcodes_per_print_z>\n");
+    out
 }
 
 /// Converts, validates, and writes a [`Plate`] to a `.3mf` archive at `path`.
@@ -743,6 +806,7 @@ pub struct ArchiveAudit {
     pub modifier_parts: usize,
     pub model_settings_keys: usize,
     pub project_settings_keys: usize,
+    pub pause_layers_mm: Vec<f64>,
     pub validation_errors: usize,
     pub validation_warnings: usize,
 }
@@ -1003,6 +1067,56 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
         }
     }
 
+    let mut pause_layers_mm = Vec::new();
+    if let Ok(xml_bytes) = archiver.read_entry("Metadata/custom_gcode_per_print_z.xml") {
+        let xml = std::str::from_utf8(&xml_bytes).map_err(|e| {
+            ExportError::ArchiveAuditFailed(format!(
+                "Metadata/custom_gcode_per_print_z.xml is not valid UTF-8: {e}"
+            ))
+        })?;
+        let mut pos = 0usize;
+        while let Some(rel) = xml[pos..].find("<code ") {
+            let start = pos + rel;
+            let Some(rel_end) = xml[start..].find('>') else {
+                return Err(ExportError::ArchiveAuditFailed(
+                    "unclosed <code> tag in Metadata/custom_gcode_per_print_z.xml".to_string(),
+                ));
+            };
+            let tag = &xml[start..start + rel_end + 1];
+            let needle = "print_z=\"";
+            let Some(pz_idx) = tag.find(needle) else {
+                return Err(ExportError::ArchiveAuditFailed(
+                    "Metadata/custom_gcode_per_print_z.xml <code> missing print_z".to_string(),
+                ));
+            };
+            let rest = &tag[pz_idx + needle.len()..];
+            let Some(quote_end) = rest.find('"') else {
+                return Err(ExportError::ArchiveAuditFailed(
+                    "unterminated print_z attribute in Metadata/custom_gcode_per_print_z.xml"
+                        .to_string(),
+                ));
+            };
+            let z_mm: f64 = rest[..quote_end].parse().map_err(|e| {
+                ExportError::ArchiveAuditFailed(format!(
+                    "invalid print_z value '{}' in Metadata/custom_gcode_per_print_z.xml: {e}",
+                    &rest[..quote_end]
+                ))
+            })?;
+            if !z_mm.is_finite() || z_mm <= 0.0 {
+                return Err(ExportError::ArchiveAuditFailed(format!(
+                    "non-positive or non-finite print_z={z_mm} in Metadata/custom_gcode_per_print_z.xml"
+                )));
+            }
+            pause_layers_mm.push(z_mm);
+            pos = start + rel_end + 1;
+        }
+        if pause_layers_mm.is_empty() {
+            return Err(ExportError::ArchiveAuditFailed(
+                "Metadata/custom_gcode_per_print_z.xml contains zero <code> entries".to_string(),
+            ));
+        }
+    }
+
     Ok(ArchiveAudit {
         bytes: bytes.len(),
         mesh_objects: mesh_ids.len(),
@@ -1011,6 +1125,7 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
         modifier_parts,
         model_settings_keys,
         project_settings_keys,
+        pause_layers_mm,
         validation_errors,
         validation_warnings,
     })
