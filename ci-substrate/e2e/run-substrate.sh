@@ -512,7 +512,7 @@ KO_DOCKER_REPO="${ACTOR_IMAGE_REPO}" ko resolve -f "${OVERLAY}/bazel-driver-temp
 cp "${OVERLAY}/egress-bazel-driver.yaml" "${WORKDIR}/egress-bazel-driver-e2e.yaml"
 cat >>"${WORKDIR}/egress-bazel-driver-e2e.yaml" <<'EOF'
 - https:
-    hostnames: ["egress-probe.ci-substrate.svc"]
+    hostnames: ["egress-probe.ci-substrate.svc", "egress-probe.ci-substrate.svc.cluster.local"]
     ports:
       numbers: [8443]
     effects:
