@@ -4,12 +4,12 @@ go 1.27.0
 
 require (
 	cuelang.org/go v0.18.1
-	github.com/alex-pinkus/tree-sitter-swift v0.0.0-20261004031734-82bb3a533e08
+	github.com/alex-pinkus/tree-sitter-swift/bindings/go v0.7.6
 	github.com/andybalholm/brotli v1.3.0
 	github.com/tetratelabs/wazero v1.12.0
 	github.com/tree-sitter-grammars/tree-sitter-hcl v1.2.0
 	github.com/tree-sitter-grammars/tree-sitter-toml v0.7.0
-	github.com/tree-sitter-grammars/tree-sitter-yaml v0.7.2
+	github.com/tree-sitter-grammars/tree-sitter-yaml v0.8.0
 	github.com/tree-sitter/tree-sitter-bash v0.25.1
 	github.com/tree-sitter/tree-sitter-c v0.24.2
 	github.com/tree-sitter/tree-sitter-cpp v0.23.4

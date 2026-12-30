@@ -35,10 +35,7 @@ grammar_versions() {
 }
 
 before=$(grammar_versions)
-# Swift tags its releases without a v, so `go get -u` alone would move it to
-# its default branch, which doesn't commit the generated parser.
-swift=$(newest_tag alex-pinkus/tree-sitter-swift 0.0.0-with-generated-files)
-go get -u ./... "github.com/alex-pinkus/tree-sitter-swift@$swift"
+go get -u ./...
 changed=0
 if [ "$(grammar_versions)" != "$before" ]; then
   changed=1
