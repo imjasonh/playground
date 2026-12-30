@@ -41,14 +41,7 @@ const (
 	hydrationWriteBatchSize = 4 * 1024 * 1024
 )
 
-<<<<<<< HEAD
-=======
-// ErrConflict is returned when the remote replica has newer transactions than expected.
-var ErrConflict = errors.New("remote has newer transactions than expected")
-
 var errPageNotFound = errors.New("page not found")
-
->>>>>>> ba973d49637630025bca558e72b029c442c889e0
 var (
 	//go:linkname sqlite3vfsFileMap github.com/psanford/sqlite3vfs.fileMap
 	sqlite3vfsFileMap map[uint64]sqlite3vfs.File
@@ -2447,37 +2440,20 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 		return 0, sqlite3vfs.ReadOnlyError
 	}
 
-<<<<<<< HEAD
-	page := make([]byte, pageSize)
-	if err := f.readPageForWrite(pgno, page); err != nil {
-		// If page doesn't exist, use zero-filled page
-		f.logger.Debug("page not found, using empty page", "pgno", pgno)
-	}
-=======
 	var page []byte
 	if pageOffset == 0 && len(b) == int(pageSize) {
 		// Full-page aligned write overwrites the entire page; skip reading existing data.
 		page = b
 		n = len(b)
 	} else {
-		// Get page data - either from buffer file (if dirty) or from cache/remote
 		page = make([]byte, pageSize)
-		if bufferOff, ok := f.dirty[pgno]; ok {
-			// Page is already dirty - read from buffer file
-			if _, err := f.bufferFile.ReadAt(page, bufferOff); err != nil {
-				return 0, fmt.Errorf("read dirty page from buffer: %w", err)
+		if err := f.readPageForWrite(pgno, page); err != nil {
+			if !errors.Is(err, errPageNotFound) {
+				return 0, fmt.Errorf("read page for write: %w", err)
 			}
-		} else {
-			// Page is not dirty - read from cache/remote
-			if err := f.readPageForWrite(pgno, page); err != nil {
-				if !errors.Is(err, errPageNotFound) {
-					return 0, fmt.Errorf("read page for write: %w", err)
-				}
-				// If page doesn't exist, use zero-filled page
-				f.logger.Debug("page not found, using empty page", "pgno", pgno)
-			}
+			// If page doesn't exist, use zero-filled page
+			f.logger.Debug("page not found, using empty page", "pgno", pgno)
 		}
->>>>>>> ba973d49637630025bca558e72b029c442c889e0
 
 		// Apply write to page
 		n = copy(page[pageOffset:], b)
