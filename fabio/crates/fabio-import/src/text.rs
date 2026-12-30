@@ -46,13 +46,22 @@ impl Font {
     /// Discovers a clean bold sans-serif system font (Linux/macOS/Windows) for quick prototypes.
     pub fn system_default() -> Result<Self, ImportError> {
         const CANDIDATES: &[&str] = &[
+            // Linux (Debian/Ubuntu/Fedora/Arch)
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            // macOS
             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/SFNS.ttf",
+            // Windows
             "C:\\Windows\\Fonts\\arialbd.ttf",
+            "C:\\Windows\\Fonts\\segoeuib.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
         ];
         for cand in CANDIDATES {
             if Path::new(cand).exists()
