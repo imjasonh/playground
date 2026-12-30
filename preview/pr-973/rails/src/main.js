@@ -243,8 +243,10 @@ function renderHud() {
     if (s.phase === "trim_hand") { return `Trim Hand (discard ${cur.hand.length - 3} to keep 3)`; }
     if (s.phase === "operate") {
       if (cur.train_pos == null) { return "Place Locomotive at any City"; }
-      const maxSpd = trainSpeed(cur.train_tier, s.config.mode);
-      return `Operate (${s.turn_tracker.moves_used}/${maxSpd} moves)`;
+      const baseSpd = trainSpeed(cur.train_tier, s.config.mode);
+      const maxSpd = effectiveMoveLimit(cur.id, baseSpd);
+      const stormTag = maxSpd < baseSpd ? " · Storm" : "";
+      return `Operate (${s.turn_tracker.moves_used}/${maxSpd} moves${stormTag})`;
     }
     if (s.phase === "build") {
       const rem = 20 - s.turn_tracker.build_spent;
@@ -315,13 +317,15 @@ function renderHud() {
   // Locomotive & Cargo panel (for viewed player)
   const vp = s.players[activeViewPlayerId()];
   const isVpTurn = mine && vp.id === s.current_player;
-  const maxSpd = trainSpeed(vp.train_tier, s.config.mode);
+  const baseSpd = trainSpeed(vp.train_tier, s.config.mode);
+  const maxSpd = effectiveMoveLimit(vp.id, baseSpd);
   const cap = trainCapacity(vp.train_tier);
-  els.moveCounter.textContent = `${tierLabel(vp.train_tier)} · ${maxSpd} mp/turn`;
+  els.moveCounter.textContent = `${tierLabel(vp.train_tier)} · ${maxSpd} mp/turn${maxSpd < baseSpd ? " (Storm)" : ""}`;
 
   const curCity = vp.train_pos != null ? app.renderer.cityById.get(app.renderer.mpById.get(vp.train_pos)?.city_id) : null;
+  const onStrike = curCity ? isCityOnStrike(s, curCity.id) : false;
   let trainLoc = "Not placed";
-  if (curCity) { trainLoc = `At ${curCity.name}`; }
+  if (curCity) { trainLoc = `At ${curCity.name}${onStrike ? " (Strike)" : ""}`; }
   else if (vp.train_pos != null) { trainLoc = `Milepost #${vp.train_pos}`; }
   const trainNodes = [
     h(
@@ -366,14 +370,18 @@ function renderHud() {
   // Pickup buttons when at a producing city
   if (isVpTurn && s.phase === "operate" && curCity && curCity.commodities.length > 0) {
     trainNodes.push(
-      h("div", { style: { fontSize: "11px", color: "var(--muted)", marginBottom: "4px" } }, `Pick up at ${curCity.name}:`),
+      h(
+        "div",
+        { style: { fontSize: "11px", color: "var(--muted)", marginBottom: "4px" } },
+        onStrike ? `${curCity.name} is on strike — no pickups or deliveries` : `Pick up at ${curCity.name}:`
+      ),
       h(
         "div",
         { className: "city-goods" },
         ...curCity.commodities.map((cid) => {
           const c = app.renderer.commById.get(cid);
           const left = s.chip_supply[cid] ?? 0;
-          const disabled = vp.cargo.length >= cap || left <= 0;
+          const disabled = onStrike || vp.cargo.length >= cap || left <= 0;
           return h(
             "button",
             {
@@ -390,7 +398,7 @@ function renderHud() {
   }
 
   // Heating Fuel Shortage bonus delivery button
-  if (isVpTurn && s.phase === "operate" && curCity) {
+  if (isVpTurn && s.phase === "operate" && curCity && !onStrike) {
     for (const ev of s.active_events) {
       if (ev.effect.type === "heating_fuel_shortage" && ev.effect.target_cities.includes(curCity.id)) {
         const slot = vp.cargo.findIndex((c) => c === ev.effect.commodity || c === "coal");
@@ -495,7 +503,7 @@ function renderHud() {
         const comm = app.renderer.commById.get(d.commodity);
         const destCity = app.renderer.cityById.get(d.city_id);
         const matchingSlot =
-          isVpTurn && s.phase === "operate" && curCity && curCity.id === d.city_id
+          isVpTurn && s.phase === "operate" && curCity && !onStrike && curCity.id === d.city_id
             ? vp.cargo.findIndex((c) => c === d.commodity)
             : -1;
         const deliverable = matchingSlot >= 0;
@@ -552,7 +560,13 @@ function showVictoryModal() {
   const w = s.players[s.winner];
   els.victoryTitle.textContent = `🏆 ${w.name} Wins!`;
   els.victorySubtitle.textContent = `Connected ${app.majorProgress[w.id]?.length ?? 5} Major Cities with $${w.cash}M in ${s.turn_number} turns.`;
-  const sorted = [...s.players].sort((a, b) => b.cash - a.cash);
+  const sorted = [...s.players].sort((a, b) => {
+    if (a.id === s.winner) { return -1; }
+    if (b.id === s.winner) { return 1; }
+    const majorsDiff = (app.majorProgress[b.id]?.length ?? 0) - (app.majorProgress[a.id]?.length ?? 0);
+    if (majorsDiff !== 0) { return majorsDiff; }
+    return b.cash - a.cash;
+  });
   els.victoryStandings.replaceChildren(
     ...sorted.map((p, i) =>
       h(
@@ -890,6 +904,7 @@ function setupControls() {
     const file = e.target.files?.[0];
     if (!file) { return; }
     try {
+      clearTimeout(app.aiTimer);
       const text = await file.text();
       const mapJson = app.engine.load_ebm_map(text);
       app.mapData = JSON.parse(mapJson);
@@ -917,10 +932,14 @@ function setupControls() {
   });
 
   els.btnStartLocal.addEventListener("click", () => {
+    clearTimeout(app.aiTimer);
     app.roomClient?.close();
+    app.roomClient = null;
     app.sessionType = "local";
     app.mySlot = null;
     els.roomBadge.style.display = "none";
+    els.onlineConnectActions.style.display = "";
+    els.onlineLobbyView.style.display = "none";
     const opts = {
       mode: els.localMode.value,
       events_enabled: els.localEvents.value === "on",
@@ -946,9 +965,11 @@ function setupControls() {
     const name = els.onlineName.value.trim() || "Conductor";
     let code = els.onlineRoom.value.trim().toUpperCase();
 
+    clearTimeout(app.aiTimer);
     app.roomClient?.close();
     app.roomClient = new RoomClient(serverUrl, {
       onWelcome: (msg) => {
+        clearTimeout(app.aiTimer);
         app.sessionType = "online";
         app.mySlot = msg.slot ?? null;
         els.onlineConnectActions.style.display = "none";
@@ -1072,6 +1093,23 @@ function trainSpeed(tier, mode) {
   const fast = mode === "fast";
   if (tier === "fast_freight" || tier === "superfreight") { return fast ? 16 : 12; }
   return fast ? 12 : 9;
+}
+
+function effectiveMoveLimit(pid, fallback) {
+  if (app.engine && typeof app.engine.effective_move_limit_for === "function") {
+    try {
+      return app.engine.effective_move_limit_for(pid);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
+function isCityOnStrike(state, cityId) {
+  return (state.active_events || []).some(
+    (ev) => ev.effect?.type === "strike" && Array.isArray(ev.effect.cities) && ev.effect.cities.includes(cityId)
+  );
 }
 
 function trainCapacity(tier) {

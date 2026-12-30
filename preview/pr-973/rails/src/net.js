@@ -9,6 +9,7 @@ export class RoomClient {
     this.slot = null;
     this.token = null;
     this.pingTimer = null;
+    this.reconnectTimer = null;
     this.closedIntentionally = false;
     this.lastDraftSentAt = 0;
   }
@@ -24,13 +25,24 @@ export class RoomClient {
 
   connect(code, name, color = null) {
     this.closedIntentionally = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      old.close();
+    }
     this.code = code.toUpperCase();
     const savedToken = localStorage.getItem(`rails_token_${this.code}`) || null;
     const wsBase = this.serverUrl.replace(/^http/, "ws");
     const url = `${wsBase}/api/rooms/${this.code}/ws`;
 
-    this.ws = new WebSocket(url);
-    this.ws.addEventListener("open", () => {
+    const ws = new WebSocket(url);
+    this.ws = ws;
+    ws.addEventListener("open", () => {
+      if (this.ws !== ws) { return; }
       this.send({
         type: "join",
         name,
@@ -40,7 +52,8 @@ export class RoomClient {
       this.startPing();
     });
 
-    this.ws.addEventListener("message", (ev) => {
+    ws.addEventListener("message", (ev) => {
+      if (this.ws !== ws) { return; }
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "welcome") {
@@ -64,11 +77,13 @@ export class RoomClient {
       }
     });
 
-    this.ws.addEventListener("close", () => {
+    ws.addEventListener("close", () => {
+      if (this.ws !== ws) { return; }
       this.stopPing();
       if (!this.closedIntentionally) {
         this.cb.onDisconnect?.();
-        setTimeout(() => {
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
           if (!this.closedIntentionally && this.code) {
             this.connect(this.code, name, color);
           }
@@ -97,9 +112,14 @@ export class RoomClient {
   close() {
     this.closedIntentionally = true;
     this.stopPing();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
-      this.ws.close();
+      const old = this.ws;
       this.ws = null;
+      old.close();
     }
   }
 
