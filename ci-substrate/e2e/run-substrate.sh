@@ -368,6 +368,7 @@ printf "GET /graphs/cache/e2e-driver-probe?instance=tenant-b HTTP/1.1\r\nHost: %
 resp_b="$(cat <&3)"
 exec 3>&-
 grep -q "403 Forbidden" <<<"${resp_b}"
+echo "bazel-driver-ok"
 '
 kubectl ate delete actor "${bazel_actor}" -a "${ATESPACE}" >/dev/null 2>&1 || true
 kubectl ate delete actor-template ci-bazel-driver -a "${ATESPACE}" >/dev/null 2>&1 || true
@@ -428,7 +429,7 @@ kubectl ate get actors -a "${ATESPACE}"
 echo "==> Verifying ci-runner actor runs non-root (65532:65532) with writable /inputs volume"
 go run "${ROOT}/cmd/rbe-run" \
   -addr localhost:18980 -instance "${ATESPACE}" -token tok-a -runs 1 \
-  -script 'test "$(id -u)" = "65532" && test "$(id -g)" = "65532"'
+  -script 'test "$(id -u)" = "65532" && test "$(id -g)" = "65532" && echo nonroot-ok'
 
 echo "==> Executing an action through the pool"
 CI_SUBSTRATE_E2E_ORIGIN_ADDR=localhost:18980 \
