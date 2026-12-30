@@ -7,12 +7,18 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1237,43 +1243,224 @@ func TestE2EReconcilerCrossCommitAndForcePush(t *testing.T) {
 	}
 }
 
-// TestE2ECasfsControllerRejectsNodeRPC dials the live casfs-csi TCP Controller
-// Service and verifies it serves Identity/Controller only and rejects
-// privileged Node RPCs (NodePublishVolume / NodeUnpublishVolume) with
-// Unimplemented.
-func TestE2ECasfsControllerRejectsNodeRPC(t *testing.T) {
+// TestE2ECasfsControllerEnforcesMTLS dials the live casfs-csi TCP Controller
+// Service and verifies that:
+//  1. Plaintext gRPC calls (GetPluginInfo and NodePublishVolume) are rejected.
+//  2. The server presents a TLS 1.3 serving certificate with DNS SAN
+//     casfs-csi.ci-substrate.svc (from servicedns.podcert.ate.dev/identity).
+//  3. TLS clients without an authorized ate-api-server mTLS client certificate
+//     are rejected.
+func TestE2ECasfsControllerEnforcesMTLS(t *testing.T) {
 	addr := os.Getenv("CI_SUBSTRATE_E2E_CASFS_CTRL_ADDR")
 	if addr == "" {
 		t.Skip("set CI_SUBSTRATE_E2E_CASFS_CTRL_ADDR to run against a live casfs-csi Service")
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial %s: %v", addr, err)
-	}
-	defer conn.Close()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	info, err := csi.NewIdentityClient(conn).GetPluginInfo(ctx, &csi.GetPluginInfoRequest{})
+	// 1. Plaintext gRPC must be rejected.
+	plainConn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		t.Fatalf("GetPluginInfo on %s: %v", addr, err)
+		t.Fatalf("dial plaintext %s: %v", addr, err)
 	}
-	if info.GetName() != "casfs.ci-substrate.imjasonh.com" {
-		t.Fatalf("GetPluginInfo name = %q, want casfs.ci-substrate.imjasonh.com", info.GetName())
+	defer plainConn.Close()
+	if _, err := csi.NewIdentityClient(plainConn).GetPluginInfo(ctx, &csi.GetPluginInfoRequest{}); err == nil {
+		t.Fatalf("plaintext GetPluginInfo on %s succeeded, want mTLS rejection", addr)
+	}
+	if _, err := csi.NewNodeClient(plainConn).NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+		VolumeId:   "e2e-probe",
+		TargetPath: "/var/lib/ate/e2e-probe",
+	}); err == nil {
+		t.Fatalf("plaintext NodePublishVolume on %s succeeded, want mTLS rejection", addr)
 	}
 
-	node := csi.NewNodeClient(conn)
-	if _, err := node.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
-		VolumeId:   "e2e-probe",
-		TargetPath: "/var/lib/ate/e2e-probe",
-	}); status.Code(err) != codes.Unimplemented {
-		t.Fatalf("NodePublishVolume over TCP = %v, want Unimplemented", err)
+	// 2. TLS without a client cert must present casfs-csi.ci-substrate.svc
+	// and reject the unauthenticated client when it attempts an RPC/write.
+	var sawSAN bool
+	var gotSANs []string
+	tlsConn, err := tls.Dial("tcp", addr, &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		NextProtos:         []string{"h2"},
+		InsecureSkipVerify: true, //nolint:gosec // probing server cert SANs from outside cluster
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return fmt.Errorf("no server certificate presented")
+			}
+			leaf, err := x509.ParseCertificate(rawCerts[0])
+			if err != nil {
+				return err
+			}
+			gotSANs = leaf.DNSNames
+			for _, name := range leaf.DNSNames {
+				if name == "casfs-csi.ci-substrate.svc" {
+					sawSAN = true
+				}
+			}
+			return nil
+		},
+	})
+	if err == nil {
+		// In TLS 1.3 the client's Dial can return before reading the server's
+		// post-handshake certificate_required alert; reading must fail.
+		_ = tlsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 1)
+		_, rerr := tlsConn.Read(buf)
+		_ = tlsConn.Close()
+		if rerr == nil {
+			t.Fatalf("unauthenticated TLS connection to %s was not rejected", addr)
+		}
 	}
-	if _, err := node.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
-		VolumeId:   "e2e-probe",
-		TargetPath: "/var/lib/ate/e2e-probe",
-	}); status.Code(err) != codes.Unimplemented {
-		t.Fatalf("NodeUnpublishVolume over TCP = %v, want Unimplemented", err)
+	if !sawSAN {
+		t.Fatalf("casfs-csi serving cert DNS SANs = %v, want casfs-csi.ci-substrate.svc (dial err=%v)", gotSANs, err)
+	}
+}
+
+// TestE2EEgressTLSAndTokenExchange executes a tiny static Go HTTPS client
+// inside a live Substrate actor and verifies end-to-end:
+//  1. The actor's mounted egress-mitm.ate.dev trust bundle validates the
+//     egress gateway's MITM certificate (strict TLS, no InsecureSkipVerify).
+//  2. atenet-egress trusts the in-cluster servicedns CA for both the upstream
+//     HTTPS origin and the RFC 8693 tokenExchange STS endpoint.
+//  3. tokenExchange swaps the actor's JWT at /sts/exchange and injects the
+//     exchanged Bearer token into the outbound Authorization header.
+//  4. tlsEffects.clientCertificate.actorCertificate (EgressClientCertificates
+//     preview gate) presents an ECDSA P-384 SPIFFE client certificate for the
+//     actor to the upstream HTTPS server.
+func TestE2EEgressTLSAndTokenExchange(t *testing.T) {
+	probeURL := os.Getenv("CI_SUBSTRATE_E2E_EGRESS_PROBE_URL")
+	if probeURL == "" {
+		t.Skip("set CI_SUBSTRATE_E2E_EGRESS_PROBE_URL to run against a live egress-probe Service")
+	}
+	wantSPIFFE := os.Getenv("CI_SUBSTRATE_E2E_EGRESS_EXPECT_SPIFFE")
+	if wantSPIFFE == "" {
+		wantSPIFFE = "spiffe://substrate-actor.local/actor/tenant-a/bazel-driver-e2e"
+	}
+
+	e := dialE2E(t)
+	ctxA := e.ctxA(t)
+
+	// Compile a tiny static HTTPS client so the action needs no curl/openssl in
+	// the minimal bash runner image.
+	dir := t.TempDir()
+	src := `package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: https-probe <url> <ca-file>")
+		os.Exit(2)
+	}
+	pem, err := os.ReadFile(os.Args[2])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read CA %s: %v\n", os.Args[2], err)
+		os.Exit(1)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		fmt.Fprintf(os.Stderr, "parse CA %s failed\n", os.Args[2])
+		os.Exit(1)
+	}
+	cli := &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    pool,
+			},
+		},
+	}
+	req, err := http.NewRequest(http.MethodGet, os.Args[1], nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	req.Header.Set("Authorization", "Bearer placeholder")
+	resp, err := cli.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "GET %s: %v\n", os.Args[1], err)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "status %d: %s\n", resp.StatusCode, body)
+		os.Exit(1)
+	}
+	_, _ = os.Stdout.Write(body)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module probe\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(dir, "https-probe")
+	build := exec.Command("go", "build", "-o", binPath, ".")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("building https-probe: %v\n%s", err, out)
+	}
+	binBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDigest, err := e.origin.Upload(ctxA, e.InstanceA, binBytes)
+	if err != nil {
+		t.Fatalf("uploading https-probe: %v", err)
+	}
+	root := mustUploadProto(ctxA, t, e.origin, e.InstanceA, &repb.Directory{
+		Files: []*repb.FileNode{{Name: "https-probe", Digest: binDigest, IsExecutable: true}},
+	})
+	cmd := mustUploadProto(ctxA, t, e.origin, e.InstanceA, &repb.Command{
+		Arguments: []string{"./https-probe", probeURL, "/system/trust-bundle.pem"},
+	})
+	action := mustUploadProto(ctxA, t, e.origin, e.InstanceA, &repb.Action{
+		CommandDigest:   cmd,
+		InputRootDigest: root,
+		DoNotCache:      true,
+	})
+
+	execer := repb.NewExecutionClient(e.originConn)
+	_, resp, err := runAction(ctxA, execer, e.InstanceA, action, e.ExecTimeout)
+	if err != nil {
+		t.Fatalf("Execute https-probe: %v", err)
+	}
+	ar := resp.GetResult()
+	if ar.GetExitCode() != 0 {
+		var stderr string
+		if ar.GetStderrDigest() != nil {
+			stderr = mustFetchString(ctxA, t, e.origin, e.InstanceA, ar.GetStderrDigest())
+		}
+		t.Fatalf("https-probe exited %d, stderr=%q", ar.GetExitCode(), stderr)
+	}
+	raw := mustFetchString(ctxA, t, e.origin, e.InstanceA, ar.GetStdoutDigest())
+	var echo struct {
+		Authorization string   `json:"authorization"`
+		PeerURIs      []string `json:"peer_uris"`
+		PeerCurve     string   `json:"peer_curve"`
+	}
+	if err := json.Unmarshal([]byte(raw), &echo); err != nil {
+		t.Fatalf("unmarshaling echo %q: %v", raw, err)
+	}
+	if echo.Authorization != "Bearer e2e-exchanged-token" {
+		t.Errorf("Authorization = %q, want %q", echo.Authorization, "Bearer e2e-exchanged-token")
+	}
+	if !slices.Contains(echo.PeerURIs, wantSPIFFE) {
+		t.Errorf("PeerURIs = %v, want %q", echo.PeerURIs, wantSPIFFE)
+	}
+	if echo.PeerCurve != "P-384" {
+		t.Errorf("PeerCurve = %q, want P-384", echo.PeerCurve)
 	}
 }

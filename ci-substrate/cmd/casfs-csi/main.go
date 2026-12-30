@@ -44,14 +44,19 @@ type config struct {
 	// ControllerAddr is the TCP address ateapi dials for the Controller
 	// service, through the driver's Service.
 	ControllerAddr string `env:"CONTROLLER_ADDR, default=:9095"`
+	// HealthAddr is the plaintext TCP address for kubelet gRPC readiness
+	// probes when ControllerAddr requires mTLS. Empty disables the separate
+	// health listener.
+	HealthAddr string `env:"HEALTH_ADDR, default=:9096"`
 	// TargetBaseDir confines NodePublishVolume and NodeUnpublishVolume to
 	// paths under this directory.
 	TargetBaseDir string `env:"TARGET_BASE_DIR, default=/var/lib/ate"`
 	// TLS server credentials for the TCP Controller service (CsiDriver.tls);
 	// when unset, the Controller listener serves plaintext gRPC.
-	TLSCertFile     string `env:"TLS_CERT_FILE"`
-	TLSKeyFile      string `env:"TLS_KEY_FILE"`
-	TLSClientCAFile string `env:"TLS_CLIENT_CA_FILE"`
+	TLSCertFile               string   `env:"TLS_CERT_FILE"`
+	TLSKeyFile                string   `env:"TLS_KEY_FILE"`
+	TLSClientCAFile           string   `env:"TLS_CLIENT_CA_FILE"`
+	TLSAllowedClientSPIFFEIDs []string `env:"TLS_ALLOWED_CLIENT_SPIFFE_IDS"`
 	// CacheAddr is the node-local cascache that volumes read from.
 	CacheAddr string `env:"CACHE_ADDR, required"`
 	// NodeID is the node's name, from the downward API.
@@ -127,9 +132,10 @@ func main() {
 
 	ctrlOpts := telemetry.ServerOptions()
 	tlsOpt, err := (tlscfg.ServerConfig{
-		CertFile:     c.TLSCertFile,
-		KeyFile:      c.TLSKeyFile,
-		ClientCAFile: c.TLSClientCAFile,
+		CertFile:               c.TLSCertFile,
+		KeyFile:                c.TLSKeyFile,
+		ClientCAFile:           c.TLSClientCAFile,
+		AllowedClientSPIFFEIDs: c.TLSAllowedClientSPIFFEIDs,
 	}).ServerOption()
 	if err != nil {
 		slog.Error("configuring controller TLS", "err", err)
@@ -143,6 +149,18 @@ func main() {
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(ctrlSrv, hs)
+
+	var healthSrv *grpc.Server
+	var healthLis net.Listener
+	if c.HealthAddr != "" {
+		healthSrv = grpc.NewServer()
+		healthpb.RegisterHealthServer(healthSrv, hs)
+		healthLis, err = net.Listen("tcp", c.HealthAddr)
+		if err != nil {
+			slog.Error("listen", "health", c.HealthAddr, "err", err)
+			os.Exit(1)
+		}
+	}
 
 	if err := os.MkdirAll(filepath.Dir(c.Socket), 0o755); err != nil {
 		slog.Error("creating socket directory", "dir", filepath.Dir(c.Socket), "err", err)
@@ -163,11 +181,14 @@ func main() {
 		slog.Error("listen", "addr", c.ControllerAddr, "err", err)
 		os.Exit(1)
 	}
-	slog.Info("casfs-csi serving", "driver", csidriver.DriverName, "node", c.NodeID, "socket", c.Socket, "controller", c.ControllerAddr, "cache", c.CacheAddr, "tls", tlsOpt != nil)
+	slog.Info("casfs-csi serving", "driver", csidriver.DriverName, "node", c.NodeID, "socket", c.Socket, "controller", c.ControllerAddr, "health", c.HealthAddr, "cache", c.CacheAddr, "tls", tlsOpt != nil)
 
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
 	go func() { errc <- nodeSrv.Serve(unixLis) }()
 	go func() { errc <- ctrlSrv.Serve(tcpLis) }()
+	if healthSrv != nil {
+		go func() { errc <- healthSrv.Serve(healthLis) }()
+	}
 	select {
 	case <-ctx.Done():
 		slog.Info("shutting down")
@@ -175,6 +196,9 @@ func main() {
 		slog.Error("serve", "err", err)
 	}
 	hs.Shutdown()
+	if healthSrv != nil {
+		healthSrv.GracefulStop()
+	}
 	ctrlSrv.GracefulStop()
 	nodeSrv.GracefulStop()
 	// A mount this process leaves behind would hang the sandbox that reads

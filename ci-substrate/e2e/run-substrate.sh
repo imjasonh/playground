@@ -159,17 +159,23 @@ kubectl -n ci-substrate-workers rollout status deployment/ci-runner-base --timeo
   exit 1
 }
 
-echo "==> ExternalVolumes preview gate"
-# ate-api-server takes --preview=<gate,...>. The template's external volume
-# needs ExternalVolumes on.
+echo "==> Preview gates (ExternalVolumes, EgressClientCertificates)"
+# ate-api-server takes --preview=<gate,...>. External volumes need
+# ExternalVolumes and actor client certificates on egress need
+# EgressClientCertificates.
 preview="$(kubectl -n ate-system get deployment ate-api-server -o json |
   python3 -c 'import json,sys; print(next((a for c in json.load(sys.stdin)["spec"]["template"]["spec"]["containers"] for a in c["args"] if a.startswith("--preview=")), ""))')"
-if [[ "${preview}" != *ExternalVolumes* ]]; then
-  if [[ -z "${preview}" || "${preview}" == "--preview=" ]]; then
-    want="--preview=ExternalVolumes"
-  else
-    want="${preview},ExternalVolumes"
-  fi
+if [[ "${preview}" != *ExternalVolumes* || "${preview}" != *EgressClientCertificates* ]]; then
+  want="$(python3 - "${preview}" <<'PY'
+import sys
+cur = sys.argv[1]
+gates = [g for g in cur.removeprefix("--preview=").split(",") if g]
+for req in ("ExternalVolumes", "EgressClientCertificates"):
+    if req not in gates:
+        gates.append(req)
+print("--preview=" + ",".join(gates))
+PY
+)"
   kubectl -n ate-system get deployment ate-api-server -o json |
     python3 -c "import json,sys
 d=json.load(sys.stdin)
@@ -179,6 +185,71 @@ for c in d['spec']['template']['spec']['containers']:
         c['args'].append('${want}')
 print(json.dumps(d))" | kubectl apply -f -
   kubectl -n ate-system rollout status deployment/ate-api-server --timeout=180s
+fi
+
+echo "==> Configure atenet-egress to trust cluster servicedns CA for HTTPS origins & tokenExchange"
+egress_gateway="$(kubectl -n ate-system get deployment atenet-egress -o jsonpath='{.spec.template.spec.containers[?(@.name=="envoy")].name}')"
+if [[ -z "${egress_gateway}" ]]; then
+  egress_gateway="$(kubectl -n ate-system get deployment atenet-egress -o jsonpath='{.spec.template.spec.containers[?(@.name=="agentgateway")].name}')"
+fi
+egress_image="$(kubectl -n ate-system get deployment atenet-egress -o jsonpath="{.spec.template.spec.containers[?(@.name==\"${egress_gateway}\")].image}")"
+if [[ -n "${egress_gateway}" && -n "${egress_image}" ]]; then
+  servicedns_ctb="$(kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+    -o jsonpath='{range .items[?(@.spec.signerName=="servicedns.podcert.ate.dev/identity")]}{.metadata.name}{"\n"}{end}' | head -n1)"
+  if [[ -n "${servicedns_ctb}" ]]; then
+    ctb_api_version="$(kubectl get clustertrustbundle "${servicedns_ctb}" -o jsonpath='{.apiVersion}')"
+    indented_bundle="$(kubectl get clustertrustbundle "${servicedns_ctb}" -o jsonpath='{.spec.trustBundle}' | sed 's/^/    /')"
+    kubectl apply -f - <<EOF
+apiVersion: ${ctb_api_version}
+kind: ClusterTrustBundle
+metadata:
+  name: atenet-token-exchange-ca
+spec:
+  trustBundle: |
+${indented_bundle}
+EOF
+  fi
+  if ! kubectl -n ate-system get deployment atenet-egress -o jsonpath='{.spec.template.spec.initContainers[*].name}' | grep -qw e2e-egress-upstream-roots; then
+    root_image="${egress_image}"
+    if [[ "${egress_gateway}" == agentgateway ]]; then
+      root_image="envoyproxy/envoy:v1.40.0@sha256:459f2a6404c340fe6afccd69d85527012d47f3c036765493e6f8f3113fa384de"
+    fi
+    kubectl -n ate-system patch deployment atenet-egress --type=strategic --patch "$(cat <<EOF
+spec:
+  template:
+    spec:
+      initContainers:
+      - name: e2e-egress-upstream-roots
+        image: ${root_image}
+        command:
+        - sh
+        - -ec
+        - cat /etc/ssl/certs/ca-certificates.crt /run/servicedns.podcert.ate.dev/trust-bundle.pem > /run/e2e-egress-roots/ca-certificates.crt
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        volumeMounts:
+        - name: servicedns
+          mountPath: /run/servicedns.podcert.ate.dev
+          readOnly: true
+        - name: e2e-egress-upstream-roots
+          mountPath: /run/e2e-egress-roots
+      containers:
+      - name: ${egress_gateway}
+        volumeMounts:
+        - name: e2e-egress-upstream-roots
+          mountPath: /etc/ssl/certs/ca-certificates.crt
+          subPath: ca-certificates.crt
+          readOnly: true
+      volumes:
+      - name: e2e-egress-upstream-roots
+        emptyDir: {}
+EOF
+)"
+    kubectl -n ate-system rollout status deployment/atenet-egress --timeout=180s
+  fi
 fi
 
 echo "==> Access policy in ${ATESPACE} (casfs-csi viewer, pool editor) and API access label"
@@ -228,12 +299,20 @@ PY
   fi
 fi
 
-echo "==> casfs CSI driver"
+echo "==> casfs CSI driver (pod-identity mTLS)"
 ko apply -f "${OVERLAY}/casfs-csi.yaml"
 kubectl -n ci-substrate rollout status daemonset/casfs-csi --timeout=180s
+echo "==> Applying ci-substrate NetworkPolicies"
+kubectl apply -f "${OVERLAY}/networkpolicy.yaml"
 # Substrate keeps CSI drivers and external volume classes in its own database,
-# not in Kubernetes. A class is immutable, so one with other parameters than
-# the manifest's is replaced.
+# not in Kubernetes. Recreate CsiDriver if its TLS config differs from the
+# manifest.
+if kubectl ate get csi-drivers -o json | grep -q '"name": *"casfs"' &&
+  ! kubectl ate get csi-driver casfs -o json |
+    python3 -c 'import json,sys
+sys.exit(0 if json.load(sys.stdin).get("tls",{}).get("serverName")=="casfs-csi.ci-substrate.svc" else 1)'; then
+  kubectl ate delete csi-driver casfs
+fi
 if ! kubectl ate get csi-drivers -o json | grep -q '"name": *"casfs"'; then
   kubectl ate --preview create csi-driver -f "${OVERLAY}/casfs-csi-driver.yaml"
 fi
@@ -332,21 +411,134 @@ kubectl -n ci-substrate port-forward svc/casfs-csi 19095:9095 >/dev/null 2>&1 &
 PORT_FORWARD_PIDS+=("$!")
 sleep 2
 
-echo "==> Verifying casfs-csi TCP Controller rejects privileged Node RPCs"
+echo "==> Verifying casfs-csi TCP Controller enforces pod-identity mTLS"
 CI_SUBSTRATE_E2E_CASFS_CTRL_ADDR=localhost:19095 \
-  go test -v -count=1 -run '^TestE2ECasfsControllerRejectsNodeRPC$' "${ROOT}/e2e"
+  go test -v -count=1 -run '^TestE2ECasfsControllerEnforcesMTLS$' "${ROOT}/e2e"
 
-echo "==> Verifying bazel-driver template, egress-bazel-driver.yaml, and cas HTTP API with Actor JWT"
-KO_DOCKER_REPO="${ACTOR_IMAGE_REPO}" ko resolve -f "${OVERLAY}/bazel-driver-template.yaml" |
-  sed -e 's/workload: ci-bazel-driver/workload: ci-runner/' \
-      -e 's/cpuMillicores: 2000/cpuMillicores: 1000/' \
-      -e 's/memoryBytes: 4294967296.*/memoryBytes: 1073741824/' >"${WORKDIR}/bazel-driver-template.yaml"
+if kubectl -n kube-system get daemonset kube-network-policies >/dev/null 2>&1; then
+  echo "==> Verifying NetworkPolicy blocks unauthorized cross-namespace ingress to casfs-csi and cascache"
+  runner_image="$(awk '/image:/ {print $2; exit}' "${WORKDIR}/runner-template.yaml")"
+  netpol_ok=""
+  for attempt in 1 2 3; do
+    kubectl -n default delete pod netpol-probe --ignore-not-found >/dev/null 2>&1 || true
+    if kubectl -n default run netpol-probe --rm -i --restart=Never --image="${runner_image}" \
+      --command -- bash -c '
+set -euo pipefail
+for target in casfs-csi.ci-substrate.svc.cluster.local:9095 cascache.ci-substrate.svc.cluster.local:9092; do
+  host="${target%:*}"
+  port="${target##*:}"
+  if timeout 3 bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
+    echo "UNEXPECTED: default namespace reached ${target}" >&2
+    exit 1
+  fi
+  echo "blocked as expected: ${target}"
+done
+'; then
+      netpol_ok=1
+      break
+    fi
+    sleep 3
+  done
+  if [[ -z "${netpol_ok}" ]]; then
+    echo "NetworkPolicy did not block cross-namespace ingress from default namespace" >&2
+    exit 1
+  fi
+fi
+
+echo "==> Verifying ci-bazel-driver WorkerPool, verbatim bazel-driver-template.yaml, cas HTTP API, and TLS/mTLS + tokenExchange egress"
+kubectl -n ci-substrate-workers patch workerpool ci-bazel-driver --type=merge -p '{"spec":{"replicas":1}}'
+deadline=$((SECONDS + 60))
+while ! kubectl -n ci-substrate-workers get deployment/ci-bazel-driver >/dev/null 2>&1; do
+  if ((SECONDS >= deadline)); then
+    echo "deployment/ci-bazel-driver did not appear within 60s" >&2
+    kubectl -n ci-substrate-workers get workerpools -o wide || true
+    exit 1
+  fi
+  sleep 1
+done
+kubectl -n ci-substrate-workers rollout status deployment/ci-bazel-driver --timeout=300s
+
+cat >"${WORKDIR}/egress-probe.yaml" <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-probe
+  namespace: ci-substrate
+spec:
+  selector: {app: egress-probe}
+  ports:
+    - {name: https, port: 8443, targetPort: 8443}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-probe
+  namespace: ci-substrate
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: egress-probe}
+  template:
+    metadata:
+      labels: {app: egress-probe}
+    spec:
+      automountServiceAccountToken: false
+      tolerations:
+        - key: ci-substrate.imjasonh.com/always-on
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: probe
+          image: ko://github.com/imjasonh/playground/ci-substrate/e2e/cmd/egress-probe
+          ports:
+            - {name: https, containerPort: 8443}
+          readinessProbe:
+            tcpSocket: {port: 8443}
+          volumeMounts:
+            - {name: servicedns-certs, mountPath: /run/servicedns, readOnly: true}
+      volumes:
+        - name: servicedns-certs
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+EOF
+ko apply -f "${WORKDIR}/egress-probe.yaml"
+kubectl -n ci-substrate rollout status deployment/egress-probe --timeout=180s
+
+KO_DOCKER_REPO="${ACTOR_IMAGE_REPO}" ko resolve -f "${OVERLAY}/bazel-driver-template.yaml" >"${WORKDIR}/bazel-driver-template.yaml"
+cp "${OVERLAY}/egress-bazel-driver.yaml" "${WORKDIR}/egress-bazel-driver-e2e.yaml"
+cat >>"${WORKDIR}/egress-bazel-driver-e2e.yaml" <<'EOF'
+- https:
+    hostnames: ["egress-probe.ci-substrate.svc"]
+    ports:
+      numbers: [8443]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Bearer "
+        tokenExchange:
+          tokenUrl: "https://egress-probe.ci-substrate.svc:8443/sts/exchange"
+          subjectActorJwt:
+            audiences: ["egress-probe.ci-substrate.svc"]
+            expirationSeconds: 300
+          audiences: ["https://egress-probe.ci-substrate.svc"]
+          scopes: ["e2e:read"]
+          requestedTokenType: "urn:ietf:params:oauth:token-type:access_token"
+    tlsEffects:
+      clientCertificate:
+        actorCertificate:
+          keyType: ACTOR_CERTIFICATE_KEY_TYPE_ECDSA_P384
+EOF
+
 bazel_actor="bazel-driver-e2e"
 kubectl ate delete actor "${bazel_actor}" -a "${ATESPACE}" >/dev/null 2>&1 || true
 kubectl ate delete actor-template ci-bazel-driver -a "${ATESPACE}" >/dev/null 2>&1 || true
 kubectl ate create actor-template -f "${WORKDIR}/bazel-driver-template.yaml"
 kubectl ate create actor "${bazel_actor}" -a "${ATESPACE}" --template ci-bazel-driver
-kubectl ate create egress-policy "${bazel_actor}" -a "${ATESPACE}" -f "${OVERLAY}/egress-bazel-driver.yaml"
+kubectl ate --preview create egress-policy "${bazel_actor}" -a "${ATESPACE}" -f "${WORKDIR}/egress-bazel-driver-e2e.yaml"
 kubectl ate resume actor "${bazel_actor}" -a "${ATESPACE}"
 go run "${ROOT}/cmd/rbe-run" \
   -addr localhost:18980 -instance "${ATESPACE}" -token tok-a -runs 1 \
@@ -370,8 +562,14 @@ exec 3>&-
 grep -q "403 Forbidden" <<<"${resp_b}"
 echo "bazel-driver-ok"
 '
+CI_SUBSTRATE_E2E_ORIGIN_ADDR=localhost:18980 \
+CI_SUBSTRATE_E2E_EGRESS_PROBE_URL="https://egress-probe.ci-substrate.svc:8443/echo" \
+CI_SUBSTRATE_E2E_EGRESS_EXPECT_SPIFFE="spiffe://substrate-actor.local/actor/${ATESPACE}/${bazel_actor}" \
+  go test -v -count=1 -run '^TestE2EEgressTLSAndTokenExchange$' "${ROOT}/e2e"
 kubectl ate delete actor "${bazel_actor}" -a "${ATESPACE}" >/dev/null 2>&1 || true
 kubectl ate delete actor-template ci-bazel-driver -a "${ATESPACE}" >/dev/null 2>&1 || true
+kubectl -n ci-substrate delete deployment egress-probe service egress-probe --ignore-not-found >/dev/null 2>&1 || true
+kubectl -n ci-substrate-workers patch workerpool ci-bazel-driver --type=merge -p '{"spec":{"replicas":0}}'
 
 echo "==> Seeding pre-warmed build environment Tag (warm-env)"
 warm_marker="prewarmed-toolchain-v1"
