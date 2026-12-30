@@ -270,21 +270,42 @@ impl RailsClientModel {
         // 2% Ping or Malformed message.
         let misc = choices.gen_range(100);
         if misc < 1 {
+            let text = if choices.chance(50, 100) {
+                serde_json::to_string(&ClientMsg::Ping).expect("serialize ping")
+            } else {
+                r#"{"type":"ping","extra_int":42,"extra_str":"ignored"}"#.to_string()
+            };
             return (
                 GuestOp::WsMessage {
                     room: room.clone(),
                     ws_id,
-                    text: serde_json::to_string(&ClientMsg::Ping).expect("serialize ping"),
+                    text,
                     rng_seed: op_seed,
                 },
                 OpMeta::WsPing { room, ws_id },
             );
         }
-        if misc < 2 {
-            let bad = match choices.gen_range(3) {
+        if misc < 4 {
+            let bad = match choices.gen_range(14) {
                 0 => "{not valid json".to_string(),
                 1 => r#"{"type":"nonexistent_msg"}"#.to_string(),
-                _ => r#"{"type":"game_action","action":{"type":"bogus"}}"#.to_string(),
+                2 => r#"{"type":"game_action","action":{"type":"bogus"}}"#.to_string(),
+                3 => r#"{"type":"join","name":123,"color":true}"#.to_string(),
+                4 => r#"{"type":"update_config","config":{"mode":123,"events_enabled":"yes"}}"#
+                    .to_string(),
+                5 => r#"{"type":"update_config","config":{"mode":"fast","events_enabled":true,"victory_cash":1.5e2,"victory_major_cities":5}}"#.to_string(),
+                6 => r#"{"type":"game_action","action":{"type":"build_track","edges":["bad"]}}"#
+                    .to_string(),
+                7 => r#"{"type":"game_action","action":{"type":"move_train","path":"chicago"}}"#
+                    .to_string(),
+                8 => r#"{"type":"game_action","action":{"type":"place_train","milepost":1.25}}"#
+                    .to_string(),
+                9 => r#"{"type":"game_action","action":{"type":"borrow","amount":-5}}"#
+                    .to_string(),
+                10 => r#"{"type":"game_action","action":{"type":"upgrade_train","target_tier":"rocket"}}"#.to_string(),
+                11 => r#"{"type":"game_action","action":{"type":"deliver_load","slot":"zero","card_index":0,"demand_index":0}}"#.to_string(),
+                12 => r#"{"type":"remove_bot","slot":999999999999999999999}"#.to_string(),
+                _ => r#"{"type":"draft","edges":123,"move_path":true}"#.to_string(),
             };
             return (
                 GuestOp::WsMessage {
@@ -301,16 +322,24 @@ impl RailsClientModel {
             Some(ref d) if d.game.is_some() => {
                 self.next_in_game_op(&room, d, sim_room, &open_sockets, choices, op_seed)
             }
-            opt_doc => self.next_lobby_op(
-                &room,
-                opt_doc.as_ref(),
-                ws_id,
-                sender_slot,
-                &open_sockets,
-                sim_room,
-                choices,
-                op_seed,
-            ),
+            opt_doc => {
+                let other_room_fast = backend
+                    .rooms
+                    .iter()
+                    .filter(|(c, _)| c.as_str() != room.as_str())
+                    .find_map(|(_, r)| r.parsed_doc().map(|d| d.config.mode == GameMode::Fast));
+                self.next_lobby_op(
+                    &room,
+                    opt_doc.as_ref(),
+                    ws_id,
+                    sender_slot,
+                    &open_sockets,
+                    sim_room,
+                    other_room_fast,
+                    choices,
+                    op_seed,
+                )
+            }
         }
     }
 
@@ -417,6 +446,7 @@ impl RailsClientModel {
         sender_slot: Option<PlayerId>,
         open_sockets: &[WsId],
         sim_room: &crate::services::SimRoom,
+        other_room_fast: Option<bool>,
         choices: &mut Choices,
         op_seed: u64,
     ) -> (GuestOp, OpMeta) {
@@ -467,7 +497,7 @@ impl RailsClientModel {
         // events + attainable victory thresholds so games reach TrimHand, deliveries,
         // events, final_round, and Finished within exploration budgets.
         if sender_slot.is_some() && is_default_config && choices.chance(65, 100) {
-            let config = self.make_config(choices);
+            let config = self.make_config(other_room_fast, choices);
             return (
                 GuestOp::WsMessage {
                     room: room.to_string(),
@@ -492,15 +522,20 @@ impl RailsClientModel {
         }
         if roll < 24 {
             // UpdateConfig (fast, standard, events, and occasional adversarial values).
-            let config = self.make_config(choices);
+            let config = self.make_config(other_room_fast, choices);
+            let mut text = serde_json::to_string(&ClientMsg::UpdateConfig {
+                config: config.clone(),
+            })
+            .expect("serialize update_config");
+            if choices.chance(30, 100) && text.ends_with("}}") {
+                text.truncate(text.len() - 2);
+                text.push_str(r#","extra_int":42,"extra_str":"ignored"}}"#);
+            }
             return (
                 GuestOp::WsMessage {
                     room: room.to_string(),
                     ws_id,
-                    text: serde_json::to_string(&ClientMsg::UpdateConfig {
-                        config: config.clone(),
-                    })
-                    .expect("serialize update_config"),
+                    text,
                     rng_seed: op_seed,
                 },
                 OpMeta::WsUpdateConfig {
@@ -631,22 +666,30 @@ impl RailsClientModel {
         )
     }
 
-    fn make_config(&self, choices: &mut Choices) -> GameConfig {
-        let mode = if choices.chance(70, 100) {
-            GameMode::Fast
-        } else {
-            GameMode::Standard
+    fn make_config(&self, other_room_fast: Option<bool>, choices: &mut Choices) -> GameConfig {
+        let mode = match other_room_fast {
+            Some(false) if choices.chance(80, 100) => GameMode::Fast,
+            Some(true) if choices.chance(80, 100) => GameMode::Standard,
+            _ if choices.chance(55, 100) => GameMode::Fast,
+            _ => GameMode::Standard,
         };
-        let events_enabled = choices.chance(75, 100);
-        // Mix fast-completing thresholds (so exploration reaches deliveries,
-        // final_round, and Finished), standard (250, 5), and invalid configs.
-        let (victory_cash, victory_major_cities) = match choices.gen_range(20) {
-            0 => (0, 5),
-            1 => (250, 0),
-            2 => (250, 99),
-            3..=9 => (35, 1),
-            10..=13 => (60, 2),
-            _ => (250, 5),
+        let events_enabled = choices.chance(85, 100);
+        // Mix fast-completing thresholds (so exploration reaches final_round
+        // and Finished), standard (250, 5) for long event/delivery runs, and invalid configs.
+        let (victory_cash, victory_major_cities) = if mode == GameMode::Fast
+            && other_room_fast == Some(false)
+            && choices.chance(70, 100)
+        {
+            (25, 1)
+        } else {
+            match choices.gen_range(20) {
+                0 => (0, 5),
+                1 => (250, 0),
+                2 => (250, 99),
+                3..=6 => (25, 1),
+                7..=10 => (45, 2),
+                _ => (250, 5),
+            }
         };
         GameConfig {
             map_id: "na_classic".to_string(),
@@ -907,27 +950,56 @@ fn choose_game_action(
         }
         TurnPhase::InitialBuild | TurnPhase::Build => {
             // Test train upgrades & crossgrades (including HeavyFreight -> FastFreight while carrying 3 cargo!).
-            if state.phase == TurnPhase::Build && choices.chance(10, 100) {
+            let upgrade_pct = if state.phase == TurnPhase::Build {
+                22
+            } else {
+                6
+            };
+            if choices.chance(upgrade_pct, 100) {
                 let target_tier =
                     choose_upgrade_target(player.train_tier, player.cargo.len(), choices);
                 return (Action::UpgradeTrain { target_tier }, "upgrade_train", false);
             }
 
-            // Build legal track toward our best demand source/destination pair.
-            if choices.chance(90, 100) {
+            // Build legal track toward carried cargo destination or best demand pair, then end turn
+            // promptly so exploration advances into Operate, deliveries, events, and victory.
+            let build_pct = if state.turn_tracker.build_spent >= 10 {
+                10
+            } else {
+                85
+            };
+            if choices.chance(build_pct, 100) {
                 if let Some(edges) = choose_build_edges(map, state, pid, choices) {
                     return (Action::BuildTrack { edges }, "build_track", false);
                 }
             }
 
-            // Adversarial BuildTrack (empty, self-loop, out-of-bounds).
-            if choices.chance(5, 100) {
-                let bad = match choices.gen_range(3) {
-                    0 => vec![],
-                    1 => vec![(0, 0)],
-                    _ => vec![(60000, 60001)],
+            // Adversarial BuildTrack / wrong-phase probes to exercise validation branches.
+            if choices.chance(6, 100) {
+                return match choices.gen_range(6) {
+                    0 => (Action::BuildTrack { edges: vec![] }, "build_track", false),
+                    1 => (
+                        Action::BuildTrack {
+                            edges: vec![(0, 0)],
+                        },
+                        "build_track",
+                        false,
+                    ),
+                    2 => (
+                        Action::BuildTrack {
+                            edges: vec![(60000, 60001)],
+                        },
+                        "build_track",
+                        false,
+                    ),
+                    3 => (Action::EndOperatePhase, "end_operate", false),
+                    4 => (Action::PitchHand, "pitch_hand", false),
+                    _ => (
+                        Action::DiscardInitialCards { indices: vec![0] },
+                        "discard_initial",
+                        false,
+                    ),
                 };
-                return (Action::BuildTrack { edges: bad }, "build_track", false);
             }
 
             (Action::EndTurn, "end_turn", false)
@@ -956,7 +1028,22 @@ fn choose_game_action(
             let pos = player.train_pos.unwrap();
             let hazards = active_hazards(map, state);
 
-            // 2. Check immediate delivery or event bonus delivery!
+            // 2. Pitch hand BEFORE pickup/drop so `!has_acted_this_turn` is actually reachable!
+            // When events are enabled and none are active yet, pitch more often to reliably draw
+            // event cards (Storm, Flood, Strike, Derailment, RailTax, HeatingFuelShortage);
+            // once events are active, focus on moving/delivering under those hazards.
+            let pitch_pct = if state.final_round {
+                45
+            } else if state.config.events_enabled && state.active_events.is_empty() {
+                55
+            } else {
+                15
+            };
+            if !state.turn_tracker.has_acted_this_turn && choices.chance(pitch_pct, 100) {
+                return (Action::PitchHand, "pitch_hand", false);
+            }
+
+            // 3. Check immediate delivery or event bonus delivery!
             if let Some(city) = map.city_at(pos) {
                 let on_strike = hazards.strike_cities.contains(&city.id);
 
@@ -1014,9 +1101,15 @@ fn choose_game_action(
                         .iter()
                         .find(|comm| {
                             !player.cargo.contains(*comm)
-                                && player.hand.iter().any(|card| {
+                                && (player.hand.iter().any(|card| {
                                     matches!(card, Card::Demand { demands, .. } if demands.iter().any(|d| &d.commodity == *comm))
-                                })
+                                }) || state.active_events.iter().any(|ev| {
+                                    matches!(
+                                        &ev.effect,
+                                        EventEffect::HeatingFuelShortage { commodity, .. }
+                                            if commodity == *comm || *comm == "coal"
+                                    )
+                                }))
                         })
                         .cloned();
                     if let Some(comm) = demanded {
@@ -1031,26 +1124,60 @@ fn choose_game_action(
                 }
 
                 // Occasionally drop a load (prefer cargo we have no demand for).
-                if !player.cargo.is_empty() && choices.chance(10, 100) {
+                if !player.cargo.is_empty() && choices.chance(15, 100) {
                     let slot = choices.gen_range(player.cargo.len());
                     return (Action::DropLoad { slot }, "drop_load", false);
                 }
             }
 
-            // 3. Pitch hand occasionally (more often in final_round to exercise resolution).
-            let pitch_pct = if state.final_round { 35 } else { 10 };
-            if !state.turn_tracker.has_acted_this_turn && choices.chance(pitch_pct, 100) {
-                return (Action::PitchHand, "pitch_hand", false);
+            // 4. Occasional adversarial Operate probes (exercise validation branches in rules.rs).
+            if choices.chance(6, 100) {
+                return match choices.gen_range(7) {
+                    0 => (Action::MoveTrain { path: vec![pos] }, "move_train", false),
+                    1 => (
+                        Action::MoveTrain {
+                            path: vec![pos, pos.saturating_add(50)],
+                        },
+                        "move_train",
+                        false,
+                    ),
+                    2 => (
+                        Action::PickupLoad {
+                            commodity: "unobtanium".into(),
+                        },
+                        "pickup_load",
+                        false,
+                    ),
+                    3 => (Action::DropLoad { slot: 99 }, "drop_load", false),
+                    4 => (
+                        Action::DeliverLoad {
+                            slot: 0,
+                            card_index: 0,
+                            demand_index: 0,
+                        },
+                        "deliver_load",
+                        false,
+                    ),
+                    5 => (
+                        Action::DeliverEventBonus {
+                            slot: 0,
+                            event_card_id: 9999,
+                        },
+                        "deliver_event_bonus",
+                        false,
+                    ),
+                    _ => (Action::PlaceTrain { milepost: pos }, "place_train", false),
+                };
             }
 
-            // 4. Move train toward a cargo destination or demand source city.
+            // 5. Move train toward a cargo destination or demand source city.
             if choices.chance(88, 100) {
                 if let Some(path) = choose_move_path(map, state, pid, choices) {
                     return (Action::MoveTrain { path }, "move_train", false);
                 }
             }
 
-            // 5. Transition to Build phase (or occasionally EndTurn directly).
+            // 6. Transition to Build phase (or occasionally EndTurn directly).
             if choices.chance(88, 100) {
                 (Action::EndOperatePhase, "end_operate", false)
             } else {
@@ -1170,6 +1297,28 @@ fn choose_build_edges(
     // players rapidly complete real source -> destination corridors!
     let mut scored_targets: Vec<(u64, MilepostId)> = Vec::new();
     let player = &state.players[pid as usize];
+    for comm in &player.cargo {
+        for card in &player.hand {
+            if let Card::Demand { demands, .. } = card {
+                for d in demands {
+                    if &d.commodity == comm {
+                        if let Some(dst_city) = map.city(&d.city_id) {
+                            let dst_connected =
+                                dst_city.mileposts.iter().any(|mp| anchor_set.contains(mp));
+                            if !dst_connected {
+                                let d_anchor = anchors
+                                    .iter()
+                                    .map(|&a| mp_dist_sq(map, a, dst_city.center_mp))
+                                    .min()
+                                    .unwrap_or(u64::MAX);
+                                scored_targets.push((d_anchor / 4, dst_city.center_mp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for card in &player.hand {
         if let Card::Demand { demands, .. } = card {
             for d in demands {

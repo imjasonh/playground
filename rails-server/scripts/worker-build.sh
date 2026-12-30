@@ -20,7 +20,9 @@ trap cleanup EXIT
 [[ -f package.json ]] && mv package.json "$stash_dir/"
 [[ -f package-lock.json ]] && mv package-lock.json "$stash_dir/"
 
-touch src/lib.rs
+if [[ -n "${CI:-}" ]]; then
+  touch src/lib.rs
+fi
 
 cargo +stable install -q "worker-build@$(cargo pkgid worker | cut -d@ -f2)"
 worker-build --release

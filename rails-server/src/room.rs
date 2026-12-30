@@ -234,7 +234,7 @@ pub async fn handle_worker_http<C: RoomDoClient>(
             if reply.status >= 400 {
                 return Ok(reply);
             }
-            let body = serde_json::json!({ "code": code }).to_string();
+            let body = format!(r#"{{"code":"{code}"}}"#);
             return Ok(HttpReply::ok(body));
         }
         return Ok(HttpReply::error(
@@ -245,7 +245,7 @@ pub async fn handle_worker_http<C: RoomDoClient>(
 
     // Routes: /api/rooms/<CODE>/ws or /api/rooms/<CODE>
     if let Some((raw_code, _is_ws)) = parse_room_route(path) {
-        let code = raw_code.to_uppercase();
+        let code = raw_code.to_ascii_uppercase();
         if !valid_room_code(&code) {
             return Ok(HttpReply::error(400, "Invalid room code"));
         }
@@ -395,7 +395,7 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
                     q.split('&')
                         .filter_map(|pair| pair.split_once('='))
                         .find(|(k, _)| *k == "code")
-                        .map(|(_, v)| v.to_uppercase())
+                        .map(|(_, v)| v.to_ascii_uppercase())
                 })
                 .unwrap_or_else(|| "ROOM".to_string());
             let doc = RoomDoc::new(code);
@@ -406,7 +406,7 @@ impl<'a, B: RoomBackend> RoomHandler<'a, B> {
         let Some((raw_code, is_ws)) = parse_room_route(path) else {
             return Ok(HttpReply::error(404, "Not found"));
         };
-        let code = raw_code.to_uppercase();
+        let code = raw_code.to_ascii_uppercase();
 
         if is_ws {
             if self.backend.load_doc().await?.is_none() {

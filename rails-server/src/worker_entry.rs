@@ -161,7 +161,7 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // OPTIONS preflight still goes through handle_worker_http for 204 + CORS.
     if method != "OPTIONS" {
         if let Some((raw_code, true)) = parse_room_route(&path) {
-            let code = raw_code.to_uppercase();
+            let code = raw_code.to_ascii_uppercase();
             if !valid_room_code(&code) {
                 return Ok(with_cors(Response::error("Invalid room code", 400)?));
             }
@@ -192,6 +192,14 @@ struct CfWsAttachment {
     inner: WsAttachment,
 }
 
+/// Largest integer representable losslessly as a JavaScript `Number` (`2^53 - 1`).
+/// `serde_wasm_bindgen` rejects `u64` values above this limit.
+const MAX_JS_SAFE_INT: u64 = (1u64 << 53) - 1;
+
+fn random_ws_id() -> WsId {
+    (random_u64() & MAX_JS_SAFE_INT).max(1)
+}
+
 fn read_cf_attachment(ws: &WebSocket) -> CfWsAttachment {
     ws.deserialize_attachment::<CfWsAttachment>()
         .ok()
@@ -204,7 +212,7 @@ fn ensure_ws_id(ws: &WebSocket) -> (WsId, WsAttachment) {
     if let Some(id) = att.ws_id {
         return (id, att.inner);
     }
-    let id = random_u64().max(1);
+    let id = random_ws_id();
     let _ = ws.serialize_attachment(CfWsAttachment {
         ws_id: Some(id),
         inner: att.inner.clone(),
@@ -255,17 +263,29 @@ impl<'a> CfRoomBackend<'a> {
 #[async_trait(?Send)]
 impl RoomBackend for CfRoomBackend<'_> {
     async fn load_doc(&self) -> std::result::Result<Option<RoomDoc>, String> {
-        self.state
-            .storage()
-            .get::<RoomDoc>(ROOM_KEY)
-            .await
-            .map_err(|e| e.to_string())
+        match self.state.storage().get::<String>(ROOM_KEY).await {
+            Ok(Some(raw)) => serde_json::from_str(&raw)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            Ok(None) => Ok(None),
+            Err(_) => {
+                // Backward compatibility for rooms persisted as structured JS objects.
+                self.state
+                    .storage()
+                    .get::<RoomDoc>(ROOM_KEY)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        }
     }
 
     async fn save_doc(&self, doc: &RoomDoc) -> std::result::Result<(), String> {
+        // Store as JSON string so 64-bit fields like `GameState.rng_seed` never hit
+        // `serde_wasm_bindgen`'s JS `MAX_SAFE_INTEGER` (2^53 - 1) limit.
+        let raw = serde_json::to_string(doc).map_err(|e| e.to_string())?;
         self.state
             .storage()
-            .put(ROOM_KEY, doc)
+            .put(ROOM_KEY, raw)
             .await
             .map_err(|e| e.to_string())
     }
@@ -276,7 +296,7 @@ impl RoomBackend for CfRoomBackend<'_> {
     ) -> std::result::Result<WsId, String> {
         let pair = WebSocketPair::new().map_err(|e| e.to_string())?;
         self.state.accept_web_socket(&pair.server);
-        let id = random_u64().max(1);
+        let id = random_ws_id();
         pair.server
             .serialize_attachment(CfWsAttachment {
                 ws_id: Some(id),

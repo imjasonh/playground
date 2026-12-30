@@ -56,7 +56,7 @@ pub fn default_server_map() -> &'static MapIndex {
     static MAP: OnceLock<MapIndex> = OnceLock::new();
     MAP.get_or_init(|| {
         MapIndex::new(
-            parse_ebm_with_geography(DEFAULT_EBM, false)
+            parse_ebm_with_geography::<false>(DEFAULT_EBM)
                 .expect("embedded USAMAP.EBM must parse cleanly"),
         )
     })
@@ -64,7 +64,7 @@ pub fn default_server_map() -> &'static MapIndex {
 
 /// Parse any EB Pronto / EBPEdit `.ebm` text map file into a `MapData` graph & deck.
 pub fn parse_ebm(text: &str) -> Result<MapData, String> {
-    parse_ebm_with_geography(text, true)
+    parse_ebm_with_geography::<true>(text)
 }
 
 const FLAG_O: u8 = 1 << 0;
@@ -86,7 +86,7 @@ fn encode_lower_flags(s: &str) -> u8 {
     f
 }
 
-fn parse_ebm_with_geography(text: &str, include_geography: bool) -> Result<MapData, String> {
+fn parse_ebm_with_geography<const INCLUDE_GEOGRAPHY: bool>(text: &str) -> Result<MapData, String> {
     let mut section = String::new();
     let mut map_kv: HashMap<String, String> = HashMap::new();
     let mut win_kv: HashMap<String, String> = HashMap::new();
@@ -139,7 +139,7 @@ fn parse_ebm_with_geography(text: &str, include_geography: bool) -> Result<MapDa
                             max_dot_y = y;
                         }
                         lower_raw.push((x, y, encode_lower_flags(first)));
-                        if include_geography {
+                        if INCLUDE_GEOGRAPHY {
                             lower_dots.insert((x, y), first.to_string());
                         }
                     }
@@ -674,7 +674,7 @@ fn parse_ebm_with_geography(text: &str, include_geography: bool) -> Result<MapDa
     }
 
     // 9. Build crisp vector geography directly from the .ebm sub-grid (when requested).
-    let geography = if include_geography {
+    let geography = if INCLUDE_GEOGRAPHY {
         build_ebm_geography(w, h, &ocean, &lower_dots)
     } else {
         let (world_w, world_h) = sub_to_world(w as i32, h as i32);

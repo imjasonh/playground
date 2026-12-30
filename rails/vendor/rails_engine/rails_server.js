@@ -47,6 +47,18 @@ export class WasmEngine {
         return ret;
     }
     /**
+     * Return the effective movement limit for `pid` (halved if slowed by an active Storm).
+     * @param {number} pid
+     * @returns {number}
+     */
+    effective_move_limit_for(pid) {
+        const ret = wasm.wasmengine_effective_move_limit_for(this.__wbg_ptr, pid);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
+    }
+    /**
      * Return the active map definition as JSON for the Canvas renderer.
      * @returns {string}
      */
@@ -256,7 +268,7 @@ if (Symbol.dispose) WasmEngine.prototype[Symbol.dispose] = WasmEngine.prototype.
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
-        __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
+        __wbg___wbindgen_throw_a69a1cfc42edeaa0: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
@@ -285,6 +297,22 @@ const WasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
 
 function getStringFromWasm0(ptr, len) {
     ptr = ptr >>> 0;
+    if (len <= 12) {
+        const mem = getUint8ArrayMemory0();
+        const end = ptr + len;
+        let str = '';
+        let i = ptr;
+        for (; i + 4 <= end; i += 4) {
+            const a = mem[i], b = mem[i + 1], c = mem[i + 2], d = mem[i + 3];
+            if ((a | b | c | d) > 0x7F) break;
+            str += String.fromCharCode(a, b, c, d);
+        }
+        for (; i < end; i++) {
+            if (mem[i] > 0x7F) break;
+            str += String.fromCharCode(mem[i]);
+        }
+        if (i === end) return str;
+    }
     return decodeText(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
 

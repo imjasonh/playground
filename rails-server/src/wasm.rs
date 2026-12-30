@@ -140,23 +140,59 @@ impl WasmEngine {
             .local_state
             .as_mut()
             .ok_or_else(|| JsValue::from_str("No local game active"))?;
-        play_ai_turn(&self.map, state).map_err(|e| JsValue::from_str(&e))?;
+        let before_player = state.current_player;
+        let before_phase = state.phase;
+        let ai_res = play_ai_turn(&self.map, state);
+        let stalled = state.phase != crate::engine::state::TurnPhase::Finished
+            && state.current_player == before_player
+            && state.phase == before_phase;
+        if ai_res.is_err() || stalled {
+            let pid = state.current_player;
+            let fallback = match state.phase {
+                crate::engine::state::TurnPhase::TrimHand => {
+                    let excess = state.players[pid as usize].hand.len().saturating_sub(3);
+                    Action::DiscardInitialCards {
+                        indices: (0..excess).collect(),
+                    }
+                }
+                crate::engine::state::TurnPhase::InitialBuild
+                | crate::engine::state::TurnPhase::Operate
+                | crate::engine::state::TurnPhase::Build => Action::EndTurn,
+                crate::engine::state::TurnPhase::Finished => {
+                    return serde_json::to_string(&state.to_public())
+                        .map_err(|e| JsValue::from_str(&e.to_string()));
+                }
+            };
+            apply_action(&self.map, state, pid, fallback)
+                .map_err(|e| JsValue::from_str(&e.message))?;
+        }
         serde_json::to_string(&state.to_public()).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Preview shortest track build path from player's network/major cities to `target_mp`.
     pub fn preview_build(&self, pid: PlayerId, target_mp: MilepostId) -> Result<String, JsValue> {
         let state = self.active_state_shim()?;
+        let rem_budget = state
+            .config
+            .build_budget_per_turn()
+            .saturating_sub(state.turn_tracker.build_spent);
+        if state.turn_tracker.upgraded_this_turn {
+            let preview = BuildPreview {
+                edges: Vec::new(),
+                total_cost: 0,
+                affordable: false,
+                remaining_budget: rem_budget,
+                error: Some("Cannot build track in the same turn you upgraded your train".into()),
+            };
+            return serde_json::to_string(&preview).map_err(|e| JsValue::from_str(&e.to_string()));
+        }
+
         let owned = player_owned_edges(&state, pid);
         let anchors = player_build_anchors(&self.map, &state, pid);
         let mut hazards = active_hazards(&self.map, &state);
         hazards
             .blocked_edges
             .extend(opponent_occupied_edges(&state, pid));
-        let rem_budget = state
-            .config
-            .build_budget_per_turn()
-            .saturating_sub(state.turn_tracker.build_spent);
         let cash = state.players[pid as usize].cash;
 
         let preview = match self.map.shortest_build_path(
@@ -168,9 +204,29 @@ impl WasmEngine {
             |cid| can_enter_city(&self.map, &state, pid, cid),
         ) {
             Some((edges, total_cost)) => {
-                let affordable = total_cost <= rem_budget && total_cost <= cash;
+                let mut major_exits = state.turn_tracker.major_city_exits;
+                for &(from, to) in &edges {
+                    if !self.map.is_same_major_city(from, to)
+                        && self
+                            .map
+                            .city_at(from)
+                            .is_some_and(|c| c.size == crate::engine::map::CitySize::Major)
+                    {
+                        major_exits = major_exits.saturating_add(1);
+                    }
+                }
+                let exceeds_major_exits = major_exits > 2;
+                let affordable = !edges.is_empty()
+                    && !exceeds_major_exits
+                    && total_cost <= rem_budget
+                    && total_cost <= cash;
                 let error = if edges.is_empty() {
                     Some("Already connected".into())
+                } else if exceeds_major_exits {
+                    Some(
+                        "May not build more than 2 track segments out of Major Cities in one turn"
+                            .into(),
+                    )
                 } else if total_cost > rem_budget {
                     Some(format!(
                         "Cost ${total_cost}M exceeds ${rem_budget}M remaining turn budget"
@@ -216,23 +272,32 @@ impl WasmEngine {
             .map_err(|e| JsValue::from_str(&e.to_string()));
         };
 
-        let limit = effective_move_limit(&self.map, &state, pid);
-        let remaining = limit.saturating_sub(state.turn_tracker.moves_used);
+        let base = p.train_tier.speed(state.config.mode);
+        let full_remaining = base.saturating_sub(state.turn_tracker.moves_used);
+        let storm_remaining = base
+            .div_ceil(2)
+            .saturating_sub(state.turn_tracker.moves_used);
         let hazards = active_hazards(&self.map, &state);
+        let already_entered_storm = (pid == state.current_player
+            && state.turn_tracker.entered_storm)
+            || hazards.half_speed_nodes.contains(&start);
         let owners = edge_owners_map(&state);
         let mut paid_mask = 0u8;
         for &opp in &state.turn_tracker.paid_opponents {
             paid_mask |= 1u8 << opp;
         }
 
-        let preview = match self.map.shortest_move_path(
+        let preview = match self.map.shortest_move_path_with_storm(
             start,
             target_mp,
             pid,
             &owners,
             &hazards.blocked_edges,
             &hazards.blocked_nodes,
-            remaining,
+            &hazards.half_speed_nodes,
+            already_entered_storm,
+            full_remaining,
+            storm_remaining,
             paid_mask,
             p.cash,
             state.config.trackage_fee(),
@@ -256,6 +321,15 @@ impl WasmEngine {
         };
 
         serde_json::to_string(&preview).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Return the effective movement limit for `pid` (halved if slowed by an active Storm).
+    pub fn effective_move_limit_for(&self, pid: PlayerId) -> Result<u32, JsValue> {
+        let state = self.active_state_shim()?;
+        if (pid as usize) >= state.players.len() {
+            return Err(JsValue::from_str("Invalid player id"));
+        }
+        Ok(effective_move_limit(&self.map, &state, pid))
     }
 
     /// Return all milepost IDs reachable by `pid` during the current Operate phase.

@@ -170,6 +170,10 @@ pub struct ActiveEvent {
     pub drawn_by: PlayerId,
     /// If `Some(pid)`, expires at the end of `pid`'s next turn. If `None`, persists until resolved.
     pub expires_after_turn_of: Option<PlayerId>,
+    /// True during the turn the event was drawn so it survives past the drawer's current turn
+    /// and expires at the end of the drawer's *next* turn.
+    #[serde(default)]
+    pub drawn_this_turn: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +200,8 @@ pub struct TurnTracker {
     pub upgraded_this_turn: bool,
     pub has_acted_this_turn: bool,
     pub can_undo: bool,
+    #[serde(default)]
+    pub entered_storm: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

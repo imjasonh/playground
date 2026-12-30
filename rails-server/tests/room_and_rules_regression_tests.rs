@@ -744,6 +744,7 @@ fn deliver_event_bonus_rejected_on_strike_city() {
         },
         drawn_by: p,
         expires_after_turn_of: None,
+        drawn_this_turn: false,
     });
     state.active_events.push(ActiveEvent {
         card_id: 901,
@@ -755,6 +756,7 @@ fn deliver_event_bonus_rejected_on_strike_city() {
         },
         drawn_by: p,
         expires_after_turn_of: Some(p),
+        drawn_this_turn: false,
     });
 
     let res = apply_action(
@@ -943,4 +945,353 @@ fn join_validates_color_and_rejects_mismatched_token_on_seated_socket() {
     assert!(sent
         .iter()
         .any(|(ws, m)| *ws == ws1 && matches!(m, ServerMsg::Error { .. })));
+}
+
+#[test]
+fn timed_event_drawn_on_deliver_and_pitch_survives_draw_turn_and_expires_after_next_turn() {
+    let map = default_server_map();
+    let specs = vec![
+        PlayerSpec {
+            name: "Alice".into(),
+            color: None,
+            is_bot: false,
+        },
+        PlayerSpec {
+            name: "Bob".into(),
+            color: None,
+            is_bot: false,
+        },
+    ];
+    let mut cfg = GameConfig::standard();
+    cfg.events_enabled = true;
+    let mut state = new_game(map, cfg, &specs, 17).unwrap();
+    state.phase = TurnPhase::Operate;
+    let p0 = state.current_player;
+    let p1 = (p0 + 1) % 2;
+
+    // Put a Storm card at the top of draw_pile (popped first on PitchHand).
+    let storm_card = map
+        .data
+        .deck
+        .iter()
+        .find(|c| {
+            matches!(
+                c,
+                rails_server::engine::map::Card::Event {
+                    effect: EventEffect::Storm { .. },
+                    ..
+                }
+            )
+        })
+        .expect("map has a Storm event")
+        .clone();
+    let storm_id = storm_card.id();
+    state.draw_pile.push(storm_card);
+
+    // PitchHand draws the Storm and immediately ends p0's turn.
+    apply_action(map, &mut state, p0, Action::PitchHand).unwrap();
+    assert_eq!(state.current_player, p1);
+    assert!(
+        state
+            .active_events
+            .iter()
+            .any(|e| e.card_id == storm_id && !e.drawn_this_turn),
+        "Storm drawn during PitchHand must remain active during p1's turn"
+    );
+
+    // After p1 ends their turn, Storm must STILL be active for p0's next turn.
+    apply_action(map, &mut state, p1, Action::EndTurn).unwrap();
+    assert_eq!(state.current_player, p0);
+    assert!(
+        state.active_events.iter().any(|e| e.card_id == storm_id),
+        "Storm must remain active through p0's next turn"
+    );
+
+    // After p0 finishes their next turn, Storm expires!
+    apply_action(map, &mut state, p0, Action::EndTurn).unwrap();
+    assert_eq!(state.current_player, p1);
+    assert!(
+        !state.active_events.iter().any(|e| e.card_id == storm_id),
+        "Storm must expire at the end of p0's next turn"
+    );
+    verify_invariants(map, &state).unwrap();
+}
+
+#[test]
+fn final_round_resolves_when_remaining_players_are_skipped_by_derailment() {
+    let map = default_server_map();
+    let specs = vec![
+        PlayerSpec {
+            name: "Alice".into(),
+            color: None,
+            is_bot: false,
+        },
+        PlayerSpec {
+            name: "Bob".into(),
+            color: None,
+            is_bot: false,
+        },
+    ];
+    let mut cfg = GameConfig::standard();
+    cfg.victory_cash = 50;
+    cfg.victory_major_cities = 1;
+    let mut state = new_game(map, cfg, &specs, 23).unwrap();
+    state.phase = TurnPhase::Build;
+    let first = state.first_player;
+    let second = (first + 1) % 2;
+    state.current_player = first;
+
+    // Give `first` qualifying cash + 1 connected major city (Chicago).
+    let chicago = map.city("chicago").unwrap().center_mp;
+    let nb = map.adj[chicago as usize][0].0;
+    state
+        .tracks
+        .push(rails_server::engine::state::TrackSegment {
+            a: chicago,
+            b: nb,
+            owner: first,
+        });
+    state.players[first as usize].cash = 80;
+    // `second` lost their turn to a derailment!
+    state.players[second as usize].skip_next_turn = true;
+
+    apply_action(map, &mut state, first, Action::EndTurn).unwrap();
+    assert_eq!(
+        state.phase,
+        TurnPhase::Finished,
+        "final_round must resolve immediately when skipping derailed player(s) completes the round"
+    );
+    assert_eq!(state.winner, Some(first));
+    verify_invariants(map, &state).unwrap();
+}
+
+#[test]
+fn storm_half_speed_persists_across_multi_step_moves_and_matches_reachable_and_routing() {
+    let map = default_server_map();
+    let specs = vec![
+        PlayerSpec {
+            name: "Alice".into(),
+            color: None,
+            is_bot: false,
+        },
+        PlayerSpec {
+            name: "Bob".into(),
+            color: None,
+            is_bot: false,
+        },
+    ];
+    let mut state = new_game(map, GameConfig::standard(), &specs, 31).unwrap();
+    state.phase = TurnPhase::Operate;
+    let p = state.current_player;
+
+    // Build a 7-hop chain of tracks starting outside Chicago's radius-2 Storm and ending
+    // at Chicago (inside the storm) using BFS from Chicago's perimeter mileposts.
+    let storm_nodes = map.mileposts_within_radius("chicago", 2);
+    let chicago_city = map.city("chicago").unwrap();
+    let mut parent: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
+    let mut dist: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+    let mut q = std::collections::VecDeque::new();
+    for &mp in &chicago_city.mileposts {
+        dist.insert(mp, 0);
+        q.push_back(mp);
+    }
+    let mut far_node = None;
+    while let Some(cur) = q.pop_front() {
+        let d = dist[&cur];
+        if d == 7 {
+            far_node = Some(cur);
+            break;
+        }
+        for &(next, _) in &map.adj[cur as usize] {
+            if let std::collections::hash_map::Entry::Vacant(e) = dist.entry(next) {
+                e.insert(d + 1);
+                parent.insert(next, cur);
+                q.push_back(next);
+            }
+        }
+    }
+    let mut chain = Vec::new();
+    let mut cur = far_node.expect("found node at distance 7 from Chicago");
+    chain.push(cur);
+    while let Some(&p_node) = parent.get(&cur) {
+        chain.push(p_node);
+        cur = p_node;
+    }
+    assert_eq!(chain.len(), 8, "7-hop path has 8 nodes");
+    assert!(
+        !storm_nodes.contains(&chain[0]),
+        "start must be outside storm"
+    );
+    assert!(
+        storm_nodes.contains(chain.last().unwrap()),
+        "end must be inside storm"
+    );
+
+    for win in chain.windows(2) {
+        state
+            .tracks
+            .push(rails_server::engine::state::TrackSegment {
+                a: win[0],
+                b: win[1],
+                owner: p,
+            });
+    }
+    state.players[p as usize].train_pos = Some(chain[0]);
+    state.active_events.push(ActiveEvent {
+        card_id: 950,
+        title: "Blizzard".into(),
+        description: "Half speed near Chicago".into(),
+        effect: EventEffect::Storm {
+            city_id: "chicago".into(),
+            radius: 2,
+            block_terrain: None,
+        },
+        drawn_by: p,
+        expires_after_turn_of: Some(p),
+        drawn_this_turn: false,
+    });
+
+    // Standard Freight speed is 9, half-speed is ceil(9/2) = 5.
+    // The 7-hop path into the storm must NOT be in reachable_mileposts or shortest_move_path_with_storm.
+    let reachable = rails_server::engine::rules::reachable_mileposts(map, &state, p);
+    let far_storm_mp = *chain.last().unwrap();
+    assert!(
+        !reachable.contains(&far_storm_mp),
+        "milepost 7 hops away inside a storm must not be reported reachable"
+    );
+
+    let hazards = rails_server::engine::rules::active_hazards(map, &state);
+    let owners = rails_server::engine::rules::edge_owners_map(&state);
+    assert!(
+        map.shortest_move_path_with_storm(
+            chain[0],
+            far_storm_mp,
+            p,
+            &owners,
+            &hazards.blocked_edges,
+            &hazards.blocked_nodes,
+            &hazards.half_speed_nodes,
+            false,
+            9,
+            5,
+            0,
+            state.players[p as usize].cash,
+            state.config.trackage_fee(),
+        )
+        .is_none(),
+        "shortest_move_path_with_storm must reject 7-hop path into storm"
+    );
+
+    // Now place train 1 hop outside the storm, move 1 hop INTO the storm, then 1 hop back OUT,
+    // and verify that `entered_storm` persists so total moves cannot exceed 5!
+    let entry_idx = chain
+        .iter()
+        .position(|mp| storm_nodes.contains(mp))
+        .expect("chain enters storm");
+    assert!(entry_idx >= 1);
+    let just_outside = chain[entry_idx - 1];
+    let just_inside = chain[entry_idx];
+    state.players[p as usize].train_pos = Some(just_outside);
+
+    // Move 1: outside -> inside -> outside (2 hops, enters storm).
+    apply_action(
+        map,
+        &mut state,
+        p,
+        Action::MoveTrain {
+            path: vec![just_outside, just_inside, just_outside],
+        },
+    )
+    .unwrap();
+    assert!(state.turn_tracker.entered_storm);
+    assert_eq!(state.turn_tracker.moves_used, 2);
+    assert_eq!(
+        rails_server::engine::rules::effective_move_limit(map, &state, p),
+        5
+    );
+
+    // Move 2: trying to bounce 4 more hops outside the storm (total 6 > 5) must be rejected!
+    let outer_nb = chain[entry_idx - 2];
+    let bounce_4 = vec![just_outside, outer_nb, just_outside, outer_nb, just_outside];
+    assert!(
+        apply_action(map, &mut state, p, Action::MoveTrain { path: bounce_4 }).is_err(),
+        "entering a storm earlier in the turn must cap total turn movement to half speed"
+    );
+    verify_invariants(map, &state).unwrap();
+}
+
+#[test]
+fn room_doc_json_round_trip_preserves_full_u64_rng_seed() {
+    let backend = MemRoomBackend::new(u64::MAX);
+    let handler = RoomHandler::new(&backend);
+    block_on(handler.handle_fetch("/init", Some("code=U64X"))).unwrap();
+
+    let ws1 = block_on(backend.accept_ws(WsAttachment::default())).unwrap();
+    let ws2 = block_on(backend.accept_ws(WsAttachment::default())).unwrap();
+    send_msg(
+        &handler,
+        ws1,
+        &ClientMsg::Join {
+            name: "Alice".into(),
+            color: None,
+            token: None,
+        },
+    );
+    send_msg(
+        &handler,
+        ws2,
+        &ClientMsg::Join {
+            name: "Bob".into(),
+            color: None,
+            token: None,
+        },
+    );
+    send_msg(&handler, ws1, &ClientMsg::StartGame);
+
+    let mut doc = backend.doc();
+    let big_seed = (1u64 << 53) + 123456789;
+    doc.game.as_mut().unwrap().rng_seed = big_seed;
+    let json = serde_json::to_string(&doc).expect("RoomDoc serializes to JSON string");
+    let decoded: RoomDoc = serde_json::from_str(&json).expect("RoomDoc deserializes from JSON");
+    assert_eq!(decoded.game.unwrap().rng_seed, big_seed);
+}
+
+#[test]
+fn crossgrade_fast_to_heavy_in_build_after_high_speed_operate_passes_invariants() {
+    let map = default_server_map();
+    let specs = vec![
+        PlayerSpec {
+            name: "A".into(),
+            color: None,
+            is_bot: false,
+        },
+        PlayerSpec {
+            name: "B".into(),
+            color: None,
+            is_bot: false,
+        },
+    ];
+    let mut state = new_game(map, GameConfig::standard(), &specs, 1).unwrap();
+    let p = state.current_player;
+    state.phase = TurnPhase::Build;
+    state.players[p as usize].train_tier = TrainTier::FastFreight;
+    state.players[p as usize].cash = 50;
+    state.turn_tracker.moves_used = 16;
+
+    // Crossgrading from FastFreight (speed 16) to HeavyFreight (speed 12) in Build phase
+    // after moving 16 spaces during Operate is legal and must pass invariants.
+    apply_action(
+        map,
+        &mut state,
+        p,
+        Action::UpgradeTrain {
+            target_tier: TrainTier::HeavyFreight,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        state.players[p as usize].train_tier,
+        TrainTier::HeavyFreight
+    );
+    verify_invariants(map, &state).unwrap();
 }

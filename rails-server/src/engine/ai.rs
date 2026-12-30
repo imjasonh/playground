@@ -149,7 +149,7 @@ fn choose_trim_discards(map: &MapIndex, state: &GameState, pid: PlayerId) -> Vec
             (ci, best)
         })
         .collect();
-    card_scores.sort_by(|a, b| a.1.total_cmp(&b.1));
+    crate::engine::map::small_sort_by(&mut card_scores, |a, b| a.1.total_cmp(&b.1));
     card_scores
         .into_iter()
         .take(to_discard)
@@ -273,7 +273,7 @@ fn evaluate_demands_from_costs(
         }
     }
 
-    plans.sort_by(|a, b| b.score.total_cmp(&a.score));
+    crate::engine::map::small_sort_by(&mut plans, |a, b| b.score.total_cmp(&a.score));
     plans
 }
 
@@ -634,7 +634,7 @@ fn ai_build_phase(map: &MapIndex, state: &mut GameState, pid: PlayerId) -> Resul
                 }
             }
         }
-        major_cands.sort_by_key(|x| x.0);
+        crate::engine::map::small_sort_by(&mut major_cands, |a, b| a.0.cmp(&b.0));
         for (_, mp) in major_cands {
             build_targets.push(mp);
         }
