@@ -546,6 +546,8 @@ go run "${ROOT}/cmd/rbe-run" \
 set -euo pipefail
 test "$(id -u)" = "65532"
 test "$(id -g)" = "65532"
+CAS_HTTP_ADDR="$(tr "\0" "\n" < /proc/1/environ | sed -n "s/^CAS_HTTP_ADDR=//p")"
+test -n "${CAS_HTTP_ADDR}"
 addr="${CAS_HTTP_ADDR#http://}"
 host="${addr%:*}"
 port="${addr##*:}"
