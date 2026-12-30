@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	assetpb "github.com/bazelbuild/remote-apis/build/bazel/remote/asset/v1"
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	logstreampb "github.com/bazelbuild/remote-apis/build/bazel/remote/logstream/v1"
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"github.com/sethvargo/go-envconfig"
@@ -1232,5 +1234,46 @@ func TestE2EReconcilerCrossCommitAndForcePush(t *testing.T) {
 	crSlow := reconcileUntilDone(reconciler.WorkItem{Owner: "octo", Repo: "e2e", PRNumber: 99, SHA: "revslow-" + salt})
 	if crSlow.Status != "completed" || crSlow.Conclusion != "cancelled" {
 		t.Fatalf("revslow after force-push = (%s, %s), want (completed, cancelled)", crSlow.Status, crSlow.Conclusion)
+	}
+}
+
+// TestE2ECasfsControllerRejectsNodeRPC dials the live casfs-csi TCP Controller
+// Service and verifies it serves Identity/Controller only and rejects
+// privileged Node RPCs (NodePublishVolume / NodeUnpublishVolume) with
+// Unimplemented.
+func TestE2ECasfsControllerRejectsNodeRPC(t *testing.T) {
+	addr := os.Getenv("CI_SUBSTRATE_E2E_CASFS_CTRL_ADDR")
+	if addr == "" {
+		t.Skip("set CI_SUBSTRATE_E2E_CASFS_CTRL_ADDR to run against a live casfs-csi Service")
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	info, err := csi.NewIdentityClient(conn).GetPluginInfo(ctx, &csi.GetPluginInfoRequest{})
+	if err != nil {
+		t.Fatalf("GetPluginInfo on %s: %v", addr, err)
+	}
+	if info.GetName() != "casfs.ci-substrate.imjasonh.com" {
+		t.Fatalf("GetPluginInfo name = %q, want casfs.ci-substrate.imjasonh.com", info.GetName())
+	}
+
+	node := csi.NewNodeClient(conn)
+	if _, err := node.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+		VolumeId:   "e2e-probe",
+		TargetPath: "/var/lib/ate/e2e-probe",
+	}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("NodePublishVolume over TCP = %v, want Unimplemented", err)
+	}
+	if _, err := node.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
+		VolumeId:   "e2e-probe",
+		TargetPath: "/var/lib/ate/e2e-probe",
+	}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("NodeUnpublishVolume over TCP = %v, want Unimplemented", err)
 	}
 }

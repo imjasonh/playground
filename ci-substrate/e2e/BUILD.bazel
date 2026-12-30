@@ -19,6 +19,7 @@ go_test(
         "@com_github_bazelbuild_remote_apis//build/bazel/remote/asset/v1:asset",
         "@com_github_bazelbuild_remote_apis//build/bazel/remote/execution/v2:execution",
         "@com_github_bazelbuild_remote_apis//build/bazel/remote/logstream/v1:logstream",
+        "@com_github_container_storage_interface_spec//lib/go/csi",
         "@com_github_google_uuid//:uuid",
         "@com_github_klauspost_compress//zstd",
         "@com_github_sethvargo_go_envconfig//:go-envconfig",

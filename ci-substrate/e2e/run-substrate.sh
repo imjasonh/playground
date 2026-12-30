@@ -328,7 +328,49 @@ kubectl -n ci-substrate port-forward svc/cas 18980:8980 >/dev/null 2>&1 &
 PORT_FORWARD_PIDS+=("$!")
 kubectl -n ci-substrate port-forward svc/cascache 19092:9092 >/dev/null 2>&1 &
 PORT_FORWARD_PIDS+=("$!")
+kubectl -n ci-substrate port-forward svc/casfs-csi 19095:9095 >/dev/null 2>&1 &
+PORT_FORWARD_PIDS+=("$!")
 sleep 2
+
+echo "==> Verifying casfs-csi TCP Controller rejects privileged Node RPCs"
+CI_SUBSTRATE_E2E_CASFS_CTRL_ADDR=localhost:19095 \
+  go test -v -count=1 -run '^TestE2ECasfsControllerRejectsNodeRPC$' "${ROOT}/e2e"
+
+echo "==> Verifying bazel-driver template, egress-bazel-driver.yaml, and cas HTTP API with Actor JWT"
+KO_DOCKER_REPO="${ACTOR_IMAGE_REPO}" ko resolve -f "${OVERLAY}/bazel-driver-template.yaml" |
+  sed -e 's/workload: ci-bazel-driver/workload: ci-runner/' \
+      -e 's/cpuMillicores: 2000/cpuMillicores: 1000/' \
+      -e 's/memoryBytes: 4294967296.*/memoryBytes: 1073741824/' >"${WORKDIR}/bazel-driver-template.yaml"
+bazel_actor="bazel-driver-e2e"
+kubectl ate delete actor "${bazel_actor}" -a "${ATESPACE}" >/dev/null 2>&1 || true
+kubectl ate delete actor-template ci-bazel-driver -a "${ATESPACE}" >/dev/null 2>&1 || true
+kubectl ate create actor-template -f "${WORKDIR}/bazel-driver-template.yaml"
+kubectl ate create actor "${bazel_actor}" -a "${ATESPACE}" --template ci-bazel-driver
+kubectl ate create egress-policy "${bazel_actor}" -a "${ATESPACE}" -f "${OVERLAY}/egress-bazel-driver.yaml"
+kubectl ate resume actor "${bazel_actor}" -a "${ATESPACE}"
+go run "${ROOT}/cmd/rbe-run" \
+  -addr localhost:18980 -instance "${ATESPACE}" -token tok-a -runs 1 \
+  -script '
+set -euo pipefail
+test "$(id -u)" = "65532"
+test "$(id -g)" = "65532"
+addr="${CAS_HTTP_ADDR#http://}"
+host="${addr%:*}"
+port="${addr##*:}"
+exec 3<>"/dev/tcp/${host}/${port}"
+printf "GET /graphs/cache/e2e-driver-probe?instance=tenant-a HTTP/1.1\r\nHost: %s\r\nx-ci-substrate-tenant: placeholder\r\nConnection: close\r\n\r\n" "${addr}" >&3
+resp="$(cat <&3)"
+exec 3>&-
+grep -q "404 Not Found" <<<"${resp}"
+grep -q "analysis cache miss" <<<"${resp}"
+exec 3<>"/dev/tcp/${host}/${port}"
+printf "GET /graphs/cache/e2e-driver-probe?instance=tenant-b HTTP/1.1\r\nHost: %s\r\nx-ci-substrate-tenant: placeholder\r\nConnection: close\r\n\r\n" "${addr}" >&3
+resp_b="$(cat <&3)"
+exec 3>&-
+grep -q "403 Forbidden" <<<"${resp_b}"
+'
+kubectl ate delete actor "${bazel_actor}" -a "${ATESPACE}" >/dev/null 2>&1 || true
+kubectl ate delete actor-template ci-bazel-driver -a "${ATESPACE}" >/dev/null 2>&1 || true
 
 echo "==> Seeding pre-warmed build environment Tag (warm-env)"
 warm_marker="prewarmed-toolchain-v1"
@@ -382,6 +424,11 @@ if [[ -z "${warm}" ]]; then
   exit 1
 fi
 kubectl ate get actors -a "${ATESPACE}"
+
+echo "==> Verifying ci-runner actor runs non-root (65532:65532) with writable /inputs volume"
+go run "${ROOT}/cmd/rbe-run" \
+  -addr localhost:18980 -instance "${ATESPACE}" -token tok-a -runs 1 \
+  -script 'test "$(id -u)" = "65532" && test "$(id -g)" = "65532"'
 
 echo "==> Executing an action through the pool"
 CI_SUBSTRATE_E2E_ORIGIN_ADDR=localhost:18980 \

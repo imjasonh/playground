@@ -1,8 +1,0 @@
-exports_files(
-    [
-        "05-telemetry.yaml",
-        "10-cas.yaml",
-        "20-cascache.yaml",
-    ],
-    visibility = ["//internal/substrate:__pkg__"],
-)
