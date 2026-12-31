@@ -8,7 +8,7 @@
     "vendor": "node scripts/vendor.js"
   },
   "devDependencies": {
-    "@marp-team/marp-core": "^4.4.0",
+    "@marp-team/marp-core": "^5.1.0",
     "esbuild": "^0.28.2"
   },
   "private": true,
