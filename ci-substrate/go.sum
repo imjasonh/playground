@@ -1,3 +1,4 @@
+cloud.google.com/go v0.123.0 h1:2NAUJwPR47q+E35uaJeYoNhuNEM9kM8SjgRgdeOJUSE=
 cloud.google.com/go/longrunning v1.6.0 h1:Bq/qwA7qNnSniVX0MUiy+VxUkLL/6b2tS33Zup29nVU=
 cloud.google.com/go/longrunning v1.6.0/go.mod h1:4LCDE2kCTCkPpOOYBC5V4lMK48reUYaLPy6tHryhbDI=
 github.com/bazelbuild/remote-apis v0.0.0-20261215222534-034bc9824afe h1:2eJRZ1yhLYgvlgnsyJil6Pu/mxQ6XGc6yBn7FwReolw=

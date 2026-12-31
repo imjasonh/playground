@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	cuelang.org/go v0.18.1
-	github.com/alex-pinkus/tree-sitter-swift/bindings/go v0.7.6
+	github.com/alex-pinkus/tree-sitter-swift/bindings/go v0.7.8
 	github.com/andybalholm/brotli v1.3.0
 	github.com/tetratelabs/wazero v1.12.0
 	github.com/tree-sitter-grammars/tree-sitter-hcl v1.2.0
