@@ -1150,8 +1150,8 @@ func TestReplicaClient_WriteLTXFile_WholeFileClone(t *testing.T) {
 		if !bytes.Equal(gotData, ltxData) {
 			t.Fatal("replica contents mismatch after stale .tmp replacement")
 		}
-		if tmpFiles := findTmpFiles(t, c.Path()); len(tmpFiles) > 0 {
-			t.Fatalf("leftover .tmp files: %v", tmpFiles)
+		if tmpFiles := findTmpFiles(t, c.Path()); len(tmpFiles) != 1 || tmpFiles[0] != dstPath+".tmp" {
+			t.Fatalf("unexpected leftover .tmp files: %v", tmpFiles)
 		}
 	})
 

@@ -142,6 +142,11 @@ released version and on `main`. Each change covers a different race:
   synced overlay, and `TestVFSFile_WritableSQLSameTXIDCompactionRepoint`
   checks that the poll leaves the snapshot fresh instead of checking that it
   queues no `pendingCommit`.
+- Unique file-replica temp files (`0a2c4c89`):
+  `TestReplicaClient_WriteLTXFile_Clone/StaleTempFileReplaced` expected
+  `WriteLTXFile` to overwrite a pre-existing `dstPath + ".tmp"` file. Because
+  each write uses its own temp file, the test checks that no new `.tmp` files
+  remain besides that pre-seeded file.
 
 `go test -tags vfs ./cmd/litestream-vfs` fails four
 `TestHydration_E2E_SQLiteCLI` tests here with or without the patches; they

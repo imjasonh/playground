@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -204,22 +205,16 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		return nil, err
 	}
 
-<<<<<<< HEAD
-	// Write LTX file to temporary file next to destination path. Each write
-	// gets its own temporary file: replicas that share the directory can
-	// write the same LTX file at once, such as when they compact the same
-	// range, and a shared one would interleave their bytes.
-	f, err := os.CreateTemp(filepath.Dir(filename), filepath.Base(filename)+".*.tmp")
-=======
 	// Write LTX file to temporary file next to destination path, using a
 	// copy-on-write clone when supported for eligible whole-file sources.
-	tmpFilename := filename + ".tmp"
+	// Each write gets its own temporary file: replicas that share the directory
+	// can write the same LTX file at once, such as when they compact the same
+	// range, and a shared one would interleave their bytes.
+	tmpFilename := fmt.Sprintf("%s.%x.tmp", filename, rand.Uint64())
 	f, err := writeTempLTXFile(tmpFilename, srcFile, fullReader, fileInfo)
->>>>>>> 07a5aac8fda88f2cce5be95416b0dc36b91fe9b8
 	if err != nil {
 		return nil, err
 	}
-	tmpFilename := f.Name()
 
 	// Clean up temp file on error. On successful rename, the temp file
 	// becomes the final file and should not be removed.
@@ -230,20 +225,6 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		}
 	}()
 
-<<<<<<< HEAD
-	if fileInfo != nil {
-		if err := f.Chmod(fileInfo.Mode()); err != nil {
-			return nil, err
-		}
-	}
-	uid, gid := internal.Fileinfo(fileInfo)
-	_ = f.Chown(uid, gid)
-
-	if _, err := io.Copy(f, fullReader); err != nil {
-		return nil, err
-	}
-=======
->>>>>>> 07a5aac8fda88f2cce5be95416b0dc36b91fe9b8
 	if err := f.Sync(); err != nil {
 		return nil, err
 	}
@@ -281,7 +262,6 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	return info, nil
 }
 
-<<<<<<< HEAD
 func (c *ReplicaClient) writeL0CreateOnly(ctx context.Context, minTXID, maxTXID ltx.TXID, rd io.Reader) (*ltx.FileInfo, error) {
 	data, ts, err := litestream.ReadLTXUpload(rd)
 	if err != nil {
@@ -318,7 +298,8 @@ func (c *ReplicaClient) writeL0CreateOnly(ctx context.Context, minTXID, maxTXID 
 		return nil, err
 	}
 	return &ltx.FileInfo{Level: 0, MinTXID: minTXID, MaxTXID: maxTXID, Size: int64(len(data)), CreatedAt: ts}, nil
-=======
+}
+
 // cloneableSourceFile returns the underlying *os.File if rd is a regular file
 // positioned at offset 0, making it eligible for a whole-file copy-on-write clone.
 func cloneableSourceFile(rd io.Reader) *os.File {
@@ -359,7 +340,6 @@ func copyTempLTXFile(tmpFilename string, fullReader io.Reader, fileInfo os.FileI
 		return nil, err
 	}
 	return f, nil
->>>>>>> 07a5aac8fda88f2cce5be95416b0dc36b91fe9b8
 }
 
 // DeleteLTXFiles deletes LTX files.
