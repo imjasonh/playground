@@ -40,9 +40,9 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-openapi/jsonpointer v1.0.6 // indirect
 	github.com/go-openapi/jsonreference v1.0.5 // indirect
-	github.com/go-openapi/swag/jsonutils v0.31.0 // indirect
-	github.com/go-openapi/swag/pools v0.31.0 // indirect
-	github.com/go-openapi/swag/typeutils v0.31.0 // indirect
+	github.com/go-openapi/swag/jsonutils v0.32.0 // indirect
+	github.com/go-openapi/swag/pools v0.32.0 // indirect
+	github.com/go-openapi/swag/typeutils v0.32.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/google/gnostic-models v0.7.3 // indirect
 	github.com/google/go-containerregistry v0.22.1 // indirect

@@ -13,7 +13,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "dompurify": "^3.5.2",
+    "dompurify": "^3.5.3",
     "marked": "^18.4.5"
   }
 }
