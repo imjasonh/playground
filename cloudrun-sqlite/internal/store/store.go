@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -197,6 +198,9 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("init replica client: %w", err)
 	}
 	client := &monitoredClient{ReplicaClient: raw}
+	if dir, ok := strings.CutPrefix(cfg.ReplicaURL, "file://"); ok {
+		client.fileLockPath = filepath.Join(dir, ".write.lock")
+	}
 
 	vfs := litestream.NewVFS(client, &l.Logger)
 	vfs.OpenPrefetch = true

@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -207,10 +206,7 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 
 	// Write LTX file to temporary file next to destination path, using a
 	// copy-on-write clone when supported for eligible whole-file sources.
-	// Each write gets its own temporary file: replicas that share the directory
-	// can write the same LTX file at once, such as when they compact the same
-	// range, and a shared one would interleave their bytes.
-	tmpFilename := fmt.Sprintf("%s.%x.tmp", filename, rand.Uint64())
+	tmpFilename := filename + ".tmp"
 	f, err := writeTempLTXFile(tmpFilename, srcFile, fullReader, fileInfo)
 	if err != nil {
 		return nil, err
