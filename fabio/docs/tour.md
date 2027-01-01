@@ -137,9 +137,46 @@ let ruined = blast_and_settle(&intact_ruin, &BlastConfig {
 });
 ```
 
+### 8. Pause-and-Insert Embedded Hardware (Magnets, NFC Tags & Hex Nuts)
+Declare captive hardware pockets with [`EmbeddedInsert`](../crates/fabio-core/src/inserts.rs) (`disc_magnet`, `nfc_tag`, `hex_nut`, `ballast`). Fabio snaps pause heights to printer layers, carves drop-in cavities with anti-jump crush ribs, verifies floor/roof/bridge/drop-in clearance, magnetic axial flux $B(z)$, and NFC RF metal-detuning separation, whitelists registered pockets in `no_sealed_voids`, and emits coalesced `M601` pauses in `Metadata/custom_gcode_per_print_z.xml`:
+
+```rust
+let mag = EmbeddedInsert::disc_magnet(
+    "front_autowake_magnet", 6.0.mm().dia(), 1.5.mm(), [52.0, 0.0], 0.48.mm(), Polarity::NorthUp,
+)
+.with_reach(InsertReachFace::Bottom, 0.64.mm())
+.with_min_flux(50.0, 1.8.mm());
+
+let nfc = EmbeddedInsert::nfc_tag(
+    "front_nfc_tag", 25.0.mm().dia(), 0.30.mm(), [0.0, 0.0], 1.92.mm(),
+); // Same Z = 2.40 mm pause layer on 0.16 mm layers -> coalesced into 1 M601 pause!
+
+let body = cover.subtract(mag.cavity_void(&printer)).subtract(nfc.cavity_void(&printer));
+check!(body, [watertight(), no_sealed_voids(0.5.mm3()), embedded_inserts_valid()]);
+let plate = Plate::new().place(body, OnBed).with_inserts([mag, nfc]);
+```
+
+### 9. Multi-Color Filaments (AMS/MMU, `M600` Swaps & Per-Filament STLs)
+Assign [`Filament`](../crates/fabio-core/src/filament.rs) spools per volume (with `flush_inlay` for non-overlapping surface inlays) or schedule single-extruder `M600` swaps via `ColorChange::at_z`. `fabio-verify` checks slot consistency, non-interpenetration, and `>= 2`-layer thickness (preventing color bleed-through); `fabio-export` writes slicer-native `extruder` / `filament_colour` / `M600` metadata (automatically eliding no-op color changes if all colors are equal) plus aligned per-filament `.stl` bundles via `export_stl_by_filament`; and `fabio-render` shades previews in true filament colors:
+
+```rust
+let green = Filament::from_hex(1, "Forest Green", "#2E5A44");
+let gold  = Filament::from_hex(2, "Metallic Gold", "#D4AF37");
+
+let (carved_base, gold_inlay) = flush_inlay(base, emblem);
+check!(carved_base, [watertight(), no_floating_shells(), multicolor_valid()]);
+
+let plate = Plate::new()
+    .place_with_filament(carved_base, Placement::Exact(RigidTransform::IDENTITY), green)
+    .place_with_filament(gold_inlay, Placement::Exact(RigidTransform::IDENTITY), gold);
+
+export_3mf(&plate, "target/coaster.3mf", ValidationLevel::Paranoid)?;
+export_stl_by_filament(&plate, "target/stls", "coaster")?; // 1 aligned .stl per slot
+```
+
 ---
 
-## Part 2: Visual Gallery of All 23 Examples
+## Part 2: Visual Gallery of All 24 Examples
 
 ### A. Everyday Functional Prints & Desk Organizers
 Examples: [`gridfinity_bin.rs`](../crates/fabio/examples/gridfinity_bin.rs), [`phone_stand.rs`](../crates/fabio/examples/phone_stand.rs), [`cable_clip.rs`](../crates/fabio/examples/cable_clip.rs), [`dfam_wall_bracket.rs`](../crates/fabio/examples/dfam_wall_bracket.rs), [`herb_planter.rs`](../crates/fabio/examples/herb_planter.rs), [`pen_cup.rs`](../crates/fabio/examples/pen_cup.rs), [`sd_card_holder.rs`](../crates/fabio/examples/sd_card_holder.rs), [`drawer_handle.rs`](../crates/fabio/examples/drawer_handle.rs), [`headphone_hook.rs`](../crates/fabio/examples/headphone_hook.rs), [`wall_hook.rs`](../crates/fabio/examples/wall_hook.rs).
@@ -155,19 +192,23 @@ Examples: [`gridfinity_bin.rs`](../crates/fabio/examples/gridfinity_bin.rs), [`p
 ---
 
 ### B. Parametric Device Cases (`kindle_case` & `iphone_case`)
-- [`kindle_case.rs`](../crates/fabio/examples/kindle_case.rs): 6 e-reader presets, woven buckram heightmap relief, debossed TTF typography, 1.75 mm captive filament-pin hinges (`FilamentPinHingeSpec`), paired catch magnet, 2-plate Bambu Lab A1 mini layout, **full 0°–360° collision-free fold-back** (`25/25` angles clear, `24/24` DST pass).
+- [`kindle_case.rs`](../crates/fabio/examples/kindle_case.rs): 6 e-reader presets, woven buckram heightmap relief, debossed TTF typography, 1.75 mm captive filament-pin hinges (`FilamentPinHingeSpec`), **sealed pause-and-insert `6 × 1.5 mm` N52 auto-wake magnet + `25 × 0.30 mm` NTAG215 NFC tag** coalescing onto a single `Z = 2.40 mm` pause on Plate 1 (plus paired catch magnet on Plate 2), 2-plate Bambu Lab A1 mini layout, **full 0°–360° collision-free fold-back** (`25/25` angles clear, `24/24` DST pass).
 - [`iphone_case.rs`](../crates/fabio/examples/iphone_case.rs): 4 iPhone models × square/hex cross-stitch backplates × solid MagSafe ring (`32/32` DST pass).
 
 ![Kindle Case 0°–360° 3D Hinge Sweep](examples/kindle_hinge_animation.gif)
 
-| Closed Book (Paperwhite 13) | 360° One-Handed Fold-Back | Plate 1 (Front + 360° Spine) | iPhone 16 Pro Max (Hex + MagSafe) |
+| Closed Book (Paperwhite 13) | 360° One-Handed Fold-Back | Sealed NFC Tag + Magnet X-Ray | Pause-Layer Cutaway (`Z = 2.38 mm`) |
 | --- | --- | --- | --- |
-| ![Kindle Closed](examples/kindle_case_assembled_closed.png) | ![Kindle 360](examples/kindle_case_assembled_360.png) | ![Kindle Plate 1](examples/kindle_case_plate1_front_and_spine.png) | ![iPhone Case](examples/iphone_case_3_16promax_hex_magsafe.png) |
+| ![Kindle Closed](examples/kindle_case_assembled_closed.png) | ![Kindle 360](examples/kindle_case_assembled_360.png) | ![Kindle Embedded Inserts](examples/kindle_case_embedded_inserts.png) | ![Kindle Pause Layer](examples/kindle_case_pause_layer.png) |
+
+| Plate 1 (Front + 360° Spine) | iPhone 16 Pro Max (Hex + MagSafe) |
+| --- | --- |
+| ![Kindle Plate 1](examples/kindle_case_plate1_front_and_spine.png) | ![iPhone Case](examples/iphone_case_3_16promax_hex_magsafe.png) |
 
 ---
 
 ### C. Print-in-Place & Moving Mechanisms
-Backed by **261 exhaustive DST size-sweep variants** in [`kinematics_tests.rs`](../crates/fabio/tests/kinematics_tests.rs), [`pip_mechanisms_gallery.rs`](../crates/fabio/examples/pip_mechanisms_gallery.rs), and [`mechanisms_stress_tests.rs`](../crates/fabio/examples/mechanisms_stress_tests.rs):
+Backed by **261 exhaustive DST size-sweep variants** in [`kinematics_tests.rs`](../crates/fabio/tests/kinematics_tests.rs), [`pip_mechanisms_gallery.rs`](../crates/fabio/examples/pip_mechanisms_gallery.rs) (now featuring a **3-color AMS print-in-place roller bearing**), and [`mechanisms_stress_tests.rs`](../crates/fabio/examples/mechanisms_stress_tests.rs):
 
 | 1. PIP Double-V Roller Bearing | 2. PIP 45° Dovetail Slide | 3. Quarter-Turn Bayonet Lock | 4. PIP Ratchet & Flexure Pawls |
 | --- | --- | --- | --- |
@@ -210,13 +251,23 @@ Backed by **261 exhaustive DST size-sweep variants** in [`kinematics_tests.rs`](
 
 ---
 
+### G. Multi-Color Filaments (AMS Flush Inlays, 3-Color Bearing & `M600` Layer Swaps)
+[`pip_mechanisms_gallery.rs`](../crates/fabio/examples/pip_mechanisms_gallery.rs) & [`multicolor_badge.rs`](../crates/fabio/examples/multicolor_badge.rs) — true-color `fabio-render` previews, multi-extruder 3MF export, aligned per-filament STL bundles (`export_stl_by_filament`), and single-extruder `M600` layer swaps:
+
+| 3-Color PIP Roller Bearing (AMS / 3 STLs) | 3-Color AMS Flush Inlay Coaster | Single-Extruder `M600` Nameplate |
+| --- | --- | --- |
+| ![3-Color Roller Bearing](examples/pip_1_roller_bearing.png) | ![AMS Flush Inlay Coaster](examples/multicolor_ams_coaster.png) | ![M600 Layered Nameplate](examples/multicolor_m600_nameplate.png) |
+
+---
+
 ## Try Any Example Locally
 
 ```bash
 cd fabio
-cargo test --release --locked --workspace                  # Full unit + kinematic + 261-variant DST suite
+cargo test --release --locked --workspace                  # Full unit + kinematic + embedded insert + multi-color + DST suite
 cargo run --release --locked -p fabio --example kindle_case
 cargo run --release --locked -p fabio --example pip_mechanisms_gallery
+cargo run --release --locked -p fabio --example multicolor_badge
 cargo run --release --locked -p fabio --example vase_mode_showcase
 cargo run --release --locked -p fabio --example asset_ingestion
 cargo run --release --locked -p fabio --example warhammer_terrain -- --physics-only
