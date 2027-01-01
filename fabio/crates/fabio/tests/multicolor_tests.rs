@@ -1,0 +1,360 @@
+use fabio::export::{
+    ValidationLevel, export_3mf, export_3mf_to_bytes, export_stl_by_filament, validate_3mf_bytes,
+};
+use fabio::prelude::*;
+use fabio::render::{ViewKind, render_single};
+use std::process::Command;
+
+#[test]
+fn ams_flush_inlay_exports_multicolor_3mf_and_per_filament_stls() {
+    let printer = fdm::default_04mm();
+    let green = Filament::from_hex(1, "Forest Green", "#2E5A44");
+    let gold = Filament::from_hex(2, "Metallic Gold", "#D4AF37");
+
+    let out = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let base = cylinder(25.mm().rad(), 4.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("coaster_base");
+            // 0.80 mm (4 layers) flush gold emblem inlaid into the top face
+            let emblem = cylinder(12.mm().rad(), 0.80.mm())
+                .align(Align::Bottom, 3.20.mm())
+                .named("gold_emblem");
+            let (carved_base, flush_emblem) = flush_inlay(base, emblem);
+
+            check!(carved_base, [watertight(), multicolor_valid()]);
+            let plate = Plate::new()
+                .place_with_filament(
+                    carved_base,
+                    Placement::Exact(RigidTransform::IDENTITY),
+                    green.clone(),
+                )
+                .place_with_filament(
+                    flush_emblem,
+                    Placement::Exact(RigidTransform::IDENTITY),
+                    gold.clone(),
+                );
+            BuildOutput::from_plate(plate)
+        })
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(
+        rep.passed,
+        "flush multi-color AMS plate should pass: {:#?}",
+        rep.outcomes
+    );
+
+    // 3MF round-trip audit must verify extruder slots [1, 2] and project_settings palette.
+    let bytes = with_printer(printer.clone(), || {
+        export_3mf_to_bytes(&out.plate, ValidationLevel::Paranoid).expect("3MF export")
+    });
+    let audit = validate_3mf_bytes(&bytes).expect("3MF audit");
+    assert_eq!(audit.extruder_slots, vec![1, 2]);
+    assert!(audit.project_settings_keys >= 2);
+    assert_eq!(audit.normal_parts, 2);
+
+    // Per-filament STL export produces 2 aligned STLs sharing the exact same origin.
+    let tmp_dir = std::env::temp_dir().join("fabio_multicolor_stl_bundle_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let stl_reports =
+        export_stl_by_filament(&out.plate, &tmp_dir, "coaster").expect("export_stl_by_filament");
+    assert_eq!(stl_reports.len(), 2);
+    assert!(
+        stl_reports[0]
+            .1
+            .path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with("coaster_slot1_forest_green.stl")
+    );
+    assert!(
+        stl_reports[1]
+            .1
+            .path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with("coaster_slot2_metallic_gold.stl")
+    );
+    assert!(stl_reports[0].1.bytes > 84 && stl_reports[1].1.bytes > 84);
+
+    // True-color render smoke test.
+    let png = tmp_dir.join("coaster_truecolor.png");
+    render_single(&out, None, ViewKind::Iso, None, 256, &png).expect("render true-color");
+    assert!(std::fs::metadata(&png).unwrap().len() > 500);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn single_extruder_m600_color_change_exports_and_slices_m600() {
+    let printer = fdm::default_04mm(); // 0.20 mm layers
+    let navy = Filament::from_hex(1, "Navy PLA", "#1E3A5F");
+    let gold = Filament::from_hex(2, "Warm Gold", "#E5B83B");
+
+    let out = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let base = cuboid(40.mm(), 20.mm(), 2.0.mm()).align(Align::Bottom, Bed::z0());
+            let raised = cuboid(30.mm(), 10.mm(), 1.2.mm()).align(Align::Bottom, 2.0.mm());
+            let badge = base.union(raised).named("layered_badge");
+            check!(badge, [single_shell(), watertight(), multicolor_valid()]);
+            let plate = Plate::new()
+                .place_with_filament(badge, OnBed, navy.clone())
+                .with_color_change(ColorChange::at_z(2.0.mm(), gold.clone()));
+            BuildOutput::from_plate(plate)
+        })
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(
+        rep.passed,
+        "M600 color-change plate should pass: {:#?}",
+        rep.outcomes
+    );
+
+    let bytes = with_printer(printer.clone(), || {
+        export_3mf_to_bytes(&out.plate, ValidationLevel::Paranoid).expect("3MF export")
+    });
+    let audit = validate_3mf_bytes(&bytes).expect("3MF audit");
+    assert_eq!(audit.color_change_layers_mm.len(), 1);
+    assert!((audit.color_change_layers_mm[0] - 2.0).abs() < 1e-3);
+
+    if Command::new("prusa-slicer")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let tmp_dir = std::env::temp_dir().join("fabio_multicolor_m600_slicer_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mf_path = tmp_dir.join("badge.3mf");
+        let gcode_path = tmp_dir.join("badge.gcode");
+        with_printer(printer.clone(), || {
+            export_3mf(&out.plate, &mf_path, ValidationLevel::Standard).expect("export 3mf");
+        });
+        let status = Command::new("prusa-slicer")
+            .args([
+                "--export-gcode",
+                "--layer-height",
+                "0.2",
+                "--first-layer-height",
+                "0.2",
+                "--color-change-gcode",
+                "M600",
+                "--output",
+                gcode_path.to_str().unwrap(),
+                mf_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke prusa-slicer");
+        assert!(
+            status.status.success(),
+            "prusa-slicer failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let gcode = std::fs::read_to_string(&gcode_path).expect("read gcode");
+        assert!(
+            gcode.contains("M600"),
+            "expected M600 color-change command in sliced G-code"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+#[test]
+fn overlapping_distinct_filaments_fail_multicolor_valid() {
+    let printer = fdm::default_04mm();
+    let red = Filament::from_hex(1, "Red", "#CC2222");
+    let white = Filament::from_hex(2, "White", "#F5F5F5");
+
+    let out = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let a = cuboid(20.mm(), 20.mm(), 4.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("base");
+            // Un-subtracted overlapping inlay!
+            let b = cuboid(10.mm(), 10.mm(), 2.mm())
+                .align(Align::Bottom, 2.mm())
+                .named("overlapping_inlay");
+            check!(a, [multicolor_valid()]);
+            BuildOutput::from_plate(
+                Plate::new()
+                    .place_with_filament(a, Placement::Exact(RigidTransform::IDENTITY), red.clone())
+                    .place_with_filament(
+                        b,
+                        Placement::Exact(RigidTransform::IDENTITY),
+                        white.clone(),
+                    ),
+            )
+        })
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(!rep.passed, "overlapping multi-color volumes must fail");
+    let outcome = rep
+        .outcomes
+        .iter()
+        .find(|o| o.check_name == "multicolor_valid")
+        .unwrap();
+    assert!(
+        outcome.message.contains("overlaps"),
+        "expected overlap failure, got: {}",
+        outcome.message
+    );
+}
+
+#[test]
+fn thin_single_layer_inlay_and_conflicting_slot_colors_fail() {
+    let printer = fdm::default_04mm(); // 0.20 mm layers -> min inlay 0.40 mm
+    let blue = Filament::from_hex(1, "Blue", "#2244AA");
+    let conflict = Filament::from_hex(1, "GreenSameSlot", "#22AA44");
+
+    let out = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let a = cuboid(20.mm(), 20.mm(), 4.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("main");
+            let thin = cuboid(6.mm(), 6.mm(), 0.15.mm())
+                .translate(20.mm(), 0.mm(), 0.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("too_thin");
+            check!(a, [multicolor_valid()]);
+            BuildOutput::from_plate(
+                Plate::new()
+                    .place_with_filament(
+                        a,
+                        Placement::Exact(RigidTransform::IDENTITY),
+                        blue.clone(),
+                    )
+                    .place_with_filament(
+                        thin,
+                        Placement::Exact(RigidTransform::IDENTITY),
+                        conflict.clone(),
+                    ),
+            )
+        })
+    });
+
+    let rep = verify_build(&out, &printer);
+    assert!(!rep.passed);
+    let outcome = rep
+        .outcomes
+        .iter()
+        .find(|o| o.check_name == "multicolor_valid")
+        .unwrap();
+    assert!(
+        outcome.message.contains("conflicts") && outcome.message.contains("bleed-through"),
+        "expected both slot conflict and bleed-through messages, got: {}",
+        outcome.message
+    );
+}
+
+#[test]
+fn single_color_multicolor_bearing_emits_no_color_change_or_extruder_switch_in_3mf() {
+    let printer = fdm::default_04mm();
+    let mono = Filament::from_hex(1, "Matte Black", "#1F2937");
+
+    let build_bearing = |outer_fil: Filament, inner_fil: Filament, roller_fil: Filament| {
+        with_printer(printer.clone(), || {
+            BuildOutput::eval(vec![], || {
+                let b = pip_roller_bearing(&PipBearingSpec::standard());
+                let mut plate = Plate::new()
+                    .place_with_filament(
+                        b.outer_race,
+                        Placement::Exact(RigidTransform::IDENTITY),
+                        outer_fil.clone(),
+                    )
+                    .place_with_filament(
+                        b.inner_race,
+                        Placement::Exact(RigidTransform::IDENTITY),
+                        inner_fil.clone(),
+                    );
+                for &r in &b.rollers {
+                    plate = plate.place_with_filament(
+                        r,
+                        Placement::Exact(RigidTransform::IDENTITY),
+                        roller_fil.clone(),
+                    );
+                }
+                check!(b.inner_race, [watertight(), multicolor_valid()]);
+                BuildOutput::from_plate(plate)
+            })
+        })
+    };
+
+    // Case A: All 3 parts share the exact same color -> NO color changes, NO multi-extruder metadata.
+    let single_out = build_bearing(mono.clone(), mono.clone(), mono.clone());
+    assert!(verify_build(&single_out, &printer).passed);
+    let single_bytes = with_printer(printer.clone(), || {
+        export_3mf_to_bytes(&single_out.plate, ValidationLevel::Paranoid).expect("single 3mf")
+    });
+    let single_audit = validate_3mf_bytes(&single_bytes).expect("single audit");
+    assert!(
+        single_audit.extruder_slots.is_empty(),
+        "single-color bearing must not emit multi-extruder switch slots, got {:?}",
+        single_audit.extruder_slots
+    );
+    assert!(
+        single_audit.color_change_layers_mm.is_empty(),
+        "single-color bearing must not emit M600 color changes, got {:?}",
+        single_audit.color_change_layers_mm
+    );
+    assert_eq!(
+        single_audit.project_settings_keys, 0,
+        "single-color bearing should not emit redundant multi-color project_settings"
+    );
+
+    // Case B: Distinct colors -> emits all 3 AMS extruder slots [1, 2, 3].
+    let multi_out = build_bearing(
+        Filament::from_hex(1, "Graphite Slate", "#475569"),
+        Filament::from_hex(2, "Cobalt Blue", "#2563EB"),
+        Filament::from_hex(3, "Signal Orange", "#EA580C"),
+    );
+    assert!(verify_build(&multi_out, &printer).passed);
+    let multi_bytes = with_printer(printer.clone(), || {
+        export_3mf_to_bytes(&multi_out.plate, ValidationLevel::Paranoid).expect("multi 3mf")
+    });
+    let multi_audit = validate_3mf_bytes(&multi_bytes).expect("multi audit");
+    assert_eq!(multi_audit.extruder_slots, vec![1, 2, 3]);
+}
+
+#[test]
+fn single_color_m600_model_elides_noop_color_change_in_3mf_and_gcode() {
+    let printer = fdm::default_04mm();
+    let navy = Filament::from_hex(1, "Navy PLA", "#1E3A5F");
+
+    // Same color passed for both base and accent -> M600 swap at Z=2.0 mm is a no-op and must be elided!
+    let out = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let base = cuboid(40.mm(), 20.mm(), 2.0.mm()).align(Align::Bottom, Bed::z0());
+            let raised = cuboid(30.mm(), 10.mm(), 1.2.mm()).align(Align::Bottom, 2.0.mm());
+            let badge = base.union(raised).named("mono_badge");
+            check!(badge, [single_shell(), watertight(), multicolor_valid()]);
+            let plate = Plate::new()
+                .place_with_filament(badge, OnBed, navy.clone())
+                .with_color_change(ColorChange::at_z(2.0.mm(), navy.clone()));
+            BuildOutput::from_plate(plate)
+        })
+    });
+
+    assert!(verify_build(&out, &printer).passed);
+    let bytes = with_printer(printer.clone(), || {
+        export_3mf_to_bytes(&out.plate, ValidationLevel::Paranoid).expect("3mf")
+    });
+    let audit = validate_3mf_bytes(&bytes).expect("audit");
+    assert!(
+        audit.color_change_layers_mm.is_empty(),
+        "no-op same-color M600 swap must be elided from 3MF, got {:?}",
+        audit.color_change_layers_mm
+    );
+    assert!(audit.extruder_slots.is_empty());
+
+    // Confirm raw 3MF ZIP does not even contain Metadata/custom_gcode_per_print_z.xml.
+    let needle = b"custom_gcode_per_print_z.xml";
+    assert!(
+        !bytes.windows(needle.len()).any(|w| w == needle),
+        "single-color 3MF must not contain Metadata/custom_gcode_per_print_z.xml"
+    );
+}

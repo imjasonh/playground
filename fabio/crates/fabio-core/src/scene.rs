@@ -2,6 +2,7 @@
 //! (build-bed printing coordinates) over shared immutable geometry handles.
 
 use crate::check_spec::CheckRequest;
+use crate::filament::{ColorChange, Filament};
 use crate::geometry::{
     Aabb3, Context, EvalWarning, KeepOut, NodeId, Solid, with_active_ctx, with_context,
 };
@@ -635,6 +636,9 @@ pub struct PlacedSolid {
     pub manifold: Arc<Manifold>,
     pub transform: RigidTransform,
     pub settings: ModifierSettings,
+    /// Optional AMS/MMU filament slot & display color for multi-color 3MF/STL export
+    /// and true-color `fabio-render` shading.
+    pub filament: Option<Filament>,
 }
 
 impl std::fmt::Debug for PlacedSolid {
@@ -645,6 +649,7 @@ impl std::fmt::Debug for PlacedSolid {
             .field("call_site", &self.call_site)
             .field("transform", &self.transform)
             .field("settings", &self.settings)
+            .field("filament", &self.filament)
             .finish()
     }
 }
@@ -683,7 +688,26 @@ impl Assembly {
         Self::default()
     }
 
-    pub fn add_solid(mut self, solid: Solid, transform: RigidTransform) -> Self {
+    pub fn add_solid(self, solid: Solid, transform: RigidTransform) -> Self {
+        self.add_solid_internal(solid, transform, None)
+    }
+
+    /// Adds a solid to the assembly tagged with a [`Filament`] color for true-color assembly renders.
+    pub fn add_solid_with_filament(
+        self,
+        solid: Solid,
+        transform: RigidTransform,
+        filament: Filament,
+    ) -> Self {
+        self.add_solid_internal(solid, transform, Some(filament))
+    }
+
+    fn add_solid_internal(
+        mut self,
+        solid: Solid,
+        transform: RigidTransform,
+        filament: Option<Filament>,
+    ) -> Self {
         let (manifold, name, call_site) = with_active_ctx(|ctx| {
             let n = ctx.node(solid.0);
             (
@@ -701,6 +725,7 @@ impl Assembly {
             manifold,
             transform,
             settings: ModifierSettings::default(),
+            filament,
         });
         self
     }
@@ -757,6 +782,9 @@ pub struct Plate {
     /// Registered pause-and-insert captive hardware pockets (`M601` pauses exported
     /// to `Metadata/custom_gcode_per_print_z.xml` and verified by `fabio-verify`).
     pub inserts: Vec<EmbeddedInsert>,
+    /// Single-extruder layer-height filament swaps (`M600`, `type="1"` in
+    /// `Metadata/custom_gcode_per_print_z.xml`).
+    pub color_changes: Vec<ColorChange>,
 }
 
 impl Plate {
@@ -765,16 +793,53 @@ impl Plate {
     }
 
     pub fn place(self, solid: Solid, placement: Placement) -> Self {
-        self.place_with_settings(solid, placement, ModifierSettings::default())
+        self.place_internal(solid, placement, ModifierSettings::default(), None)
+    }
+
+    /// Places a solid on the build plate assigned to a specific AMS/MMU [`Filament`] slot.
+    pub fn place_with_filament(
+        self,
+        solid: Solid,
+        placement: Placement,
+        filament: Filament,
+    ) -> Self {
+        self.place_internal(
+            solid,
+            placement,
+            ModifierSettings::default(),
+            Some(filament),
+        )
     }
 
     /// Places a solid on the build plate with per-part slicer overrides exported
-    /// in `Metadata/model_settings.config`.
+    /// in `Metadata/Slic3r_PE_model.config`.
     pub fn place_with_settings(
+        self,
+        solid: Solid,
+        placement: Placement,
+        settings: ModifierSettings,
+    ) -> Self {
+        self.place_internal(solid, placement, settings, None)
+    }
+
+    /// Places a solid on the build plate with both a [`Filament`] slot and per-part
+    /// [`ModifierSettings`].
+    pub fn place_with_filament_and_settings(
+        self,
+        solid: Solid,
+        placement: Placement,
+        filament: Filament,
+        settings: ModifierSettings,
+    ) -> Self {
+        self.place_internal(solid, placement, settings, Some(filament))
+    }
+
+    fn place_internal(
         mut self,
         solid: Solid,
         placement: Placement,
         settings: ModifierSettings,
+        filament: Option<Filament>,
     ) -> Self {
         let (raw, name, call_site) = with_active_ctx(|ctx| {
             let n = ctx.node(solid.0);
@@ -832,6 +897,7 @@ impl Plate {
             manifold: placed,
             transform,
             settings,
+            filament,
         });
         self
     }
@@ -864,6 +930,85 @@ impl Plate {
     pub fn with_inserts(mut self, inserts: impl IntoIterator<Item = EmbeddedInsert>) -> Self {
         self.inserts.extend(inserts);
         self
+    }
+
+    /// Schedules a single-extruder layer-height filament swap (`M600`, `type="1"`).
+    pub fn with_color_change(mut self, change: ColorChange) -> Self {
+        self.color_changes.push(change);
+        self
+    }
+
+    /// Schedules multiple single-extruder layer-height filament swaps (`M600`).
+    pub fn with_color_changes(mut self, changes: impl IntoIterator<Item = ColorChange>) -> Self {
+        self.color_changes.extend(changes);
+        self
+    }
+
+    /// Returns `true` if any placed part has an assigned [`Filament`] or any
+    /// [`ColorChange`] is scheduled on this plate.
+    pub fn has_multicolor(&self) -> bool {
+        self.items.iter().any(|i| i.filament.is_some()) || !self.color_changes.is_empty()
+    }
+
+    /// Returns `true` if placed items on this plate use more than one distinct filament
+    /// color (i.e. genuine multi-extruder printing rather than a single-color print where
+    /// all parts happen to share the same color).
+    pub fn has_multiple_item_colors(&self) -> bool {
+        let mut colors: std::collections::BTreeSet<[u8; 3]> = std::collections::BTreeSet::new();
+        for item in &self.items {
+            if let Some(f) = &item.filament {
+                colors.insert(f.rgb);
+            }
+        }
+        colors.len() > 1
+    }
+
+    /// Returns the effective layer-height [`ColorChange`] entries sorted by snapped Z,
+    /// eliding any no-op swap whose target color already matches the currently active
+    /// filament (so a multi-color model rendered in a single color never emits `M600`).
+    pub fn effective_color_changes(&self, printer: &Printer) -> Vec<ColorChange> {
+        if self.color_changes.is_empty() {
+            return Vec::new();
+        }
+        let mut sorted = self.color_changes.clone();
+        sorted.sort_by_key(|cc| cc.snapped_z(printer).um());
+
+        // Starting filament color: slot-1 item if present, otherwise first tagged item.
+        let mut active_rgb: Option<[u8; 3]> = self
+            .items
+            .iter()
+            .filter_map(|i| i.filament.as_ref())
+            .find(|f| f.slot == 1)
+            .or_else(|| self.items.iter().find_map(|i| i.filament.as_ref()))
+            .map(|f| f.rgb);
+
+        let mut out = Vec::with_capacity(sorted.len());
+        for cc in sorted {
+            if active_rgb == Some(cc.filament.rgb) {
+                continue;
+            }
+            active_rgb = Some(cc.filament.rgb);
+            out.push(cc);
+        }
+        out
+    }
+
+    /// Returns the deduplicated, slot-sorted list of [`Filament`] spools referenced
+    /// by placed parts and layer color changes on this plate.
+    pub fn filament_palette(&self) -> Vec<Filament> {
+        let mut by_slot: std::collections::BTreeMap<u8, Filament> =
+            std::collections::BTreeMap::new();
+        for item in &self.items {
+            if let Some(f) = &item.filament {
+                by_slot.entry(f.slot).or_insert_with(|| f.clone());
+            }
+        }
+        for cc in &self.color_changes {
+            by_slot
+                .entry(cc.filament.slot)
+                .or_insert_with(|| cc.filament.clone());
+        }
+        by_slot.into_values().collect()
     }
 
     /// Groups all registered inserts by their quantized `pause_z` (in micrometers),

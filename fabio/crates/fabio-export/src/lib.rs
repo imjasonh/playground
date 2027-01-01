@@ -144,8 +144,10 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         .metadata
         .insert("Application".to_string(), "fabio 0.1.0".to_string());
 
-    let has_slicer_overrides =
-        !plate.modifiers.is_empty() || plate.items.iter().any(|i| !i.settings.is_empty());
+    let has_multicolor_items = plate.has_multiple_item_colors();
+    let has_slicer_overrides = !plate.modifiers.is_empty()
+        || plate.items.iter().any(|i| !i.settings.is_empty())
+        || has_multicolor_items;
 
     let mut total_tris = 0usize;
 
@@ -153,32 +155,39 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         // Slic3r / PrusaSlicer / OrcaSlicer / Bambu Studio universal multi-volume format:
         // concatenate all ModelPart and ParameterModifier meshes into a single <object id="1">
         // with exact triangle index ranges in `Metadata/Slic3r_PE_model.config` so every
-        // slicer recognizes modifiers as ParameterModifier volumes (never printable solids).
+        // slicer recognizes modifiers as ParameterModifier volumes and multi-color parts
+        // with their assigned AMS/MMU `extruder` slot.
         model
             .metadata
             .insert("slic3rpe:Version3mf".to_string(), "1".to_string());
 
         let mut merged = Mesh::new();
-        let mut volumes: Vec<(String, usize, usize, bool, fabio_core::ModifierSettings)> =
-            Vec::new();
+        let mut volumes: Vec<Slic3rVolume> = Vec::new();
 
-        let mut append_mesh =
-            |mesh: &Mesh,
-             name: String,
-             is_modifier: bool,
-             settings: fabio_core::ModifierSettings| {
-                if mesh.triangles.is_empty() {
-                    return;
-                }
-                let v_offset = merged.vertices.len() as u32;
-                let t_start = merged.triangles.len();
-                merged.vertices.extend_from_slice(&mesh.vertices);
-                for tri in &mesh.triangles {
-                    merged.add_triangle(tri.v1 + v_offset, tri.v2 + v_offset, tri.v3 + v_offset);
-                }
-                let t_end = merged.triangles.len() - 1;
-                volumes.push((name, t_start, t_end, is_modifier, settings));
-            };
+        let mut append_mesh = |mesh: &Mesh,
+                               name: String,
+                               is_modifier: bool,
+                               settings: fabio_core::ModifierSettings,
+                               extruder_slot: Option<u8>| {
+            if mesh.triangles.is_empty() {
+                return;
+            }
+            let v_offset = merged.vertices.len() as u32;
+            let t_start = merged.triangles.len();
+            merged.vertices.extend_from_slice(&mesh.vertices);
+            for tri in &mesh.triangles {
+                merged.add_triangle(tri.v1 + v_offset, tri.v2 + v_offset, tri.v3 + v_offset);
+            }
+            let t_end = merged.triangles.len() - 1;
+            volumes.push(Slic3rVolume {
+                name,
+                first_id: t_start,
+                last_id: t_end,
+                is_modifier,
+                settings,
+                extruder_slot,
+            });
+        };
 
         let mut has_normal = false;
         for item in &plate.items {
@@ -187,6 +196,11 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
                 vec![(*item.manifold).clone()]
             } else {
                 shells
+            };
+            let slot = if has_multicolor_items {
+                item.filament.as_ref().map(|f| f.slot)
+            } else {
+                None
             };
             for (shell_idx, body) in bodies.iter().enumerate() {
                 if body.is_empty() {
@@ -203,7 +217,7 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
                 } else {
                     format!("{}_shell{}", item.name, shell_idx + 1)
                 };
-                append_mesh(&mesh, obj_name, false, item.settings.clone());
+                append_mesh(&mesh, obj_name, false, item.settings.clone(), slot);
             }
         }
 
@@ -225,6 +239,7 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
                 modifier.name.clone(),
                 true,
                 modifier.settings.clone(),
+                None,
             );
         }
 
@@ -342,10 +357,17 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         }
     }
 
+    let printer = fabio_core::Printer::current();
+    let effective_swaps = plate.effective_color_changes(&printer);
     let cooling = plate.cooling.as_ref().filter(|c| !c.is_empty());
     let vase_mode = plate.vase_mode.as_ref();
-    if cooling.is_some() || vase_mode.is_some() {
-        let json = build_project_settings_json(cooling, vase_mode);
+    let palette = if has_multicolor_items || !effective_swaps.is_empty() {
+        plate.filament_palette()
+    } else {
+        Vec::new()
+    };
+    if cooling.is_some() || vase_mode.is_some() || !palette.is_empty() {
+        let json = build_project_settings_json(cooling, vase_mode, &palette);
         model.attachments.insert(
             "Metadata/project_settings.config".to_string(),
             json.into_bytes(),
@@ -357,10 +379,10 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
             .attachments
             .insert("Metadata/Slic3r_PE.config".to_string(), ini.into_bytes());
     }
-    if !plate.inserts.is_empty() {
-        let pauses = plate.coalesced_pauses(&fabio_core::Printer::current());
-        if !pauses.is_empty() {
-            let xml = build_custom_gcode_per_print_z_xml(&pauses);
+    if !plate.inserts.is_empty() || !effective_swaps.is_empty() {
+        let pauses = plate.coalesced_pauses(&printer);
+        if !pauses.is_empty() || !effective_swaps.is_empty() {
+            let xml = build_custom_gcode_per_print_z_xml(&pauses, &effective_swaps, &printer);
             model.attachments.insert(
                 "Metadata/custom_gcode_per_print_z.xml".to_string(),
                 xml.into_bytes(),
@@ -439,24 +461,31 @@ fn write_slic3r_volume_metadata(out: &mut String, settings: &fabio_core::Modifie
     }
 }
 
-fn build_slic3r_model_config_xml(
-    root_object_id: u32,
-    volumes: &[(String, usize, usize, bool, fabio_core::ModifierSettings)],
-) -> String {
+struct Slic3rVolume {
+    name: String,
+    first_id: usize,
+    last_id: usize,
+    is_modifier: bool,
+    settings: fabio_core::ModifierSettings,
+    extruder_slot: Option<u8>,
+}
+
+fn build_slic3r_model_config_xml(root_object_id: u32, volumes: &[Slic3rVolume]) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
     out.push_str(&format!(
         "  <object id=\"{root_object_id}\" instances_count=\"1\">\n"
     ));
     out.push_str("    <metadata type=\"object\" key=\"name\" value=\"fabio_plate\"/>\n");
-    for (name, first_id, last_id, is_modifier, settings) in volumes {
+    for v in volumes {
         out.push_str(&format!(
-            "    <volume firstid=\"{first_id}\" lastid=\"{last_id}\">\n"
+            "    <volume firstid=\"{}\" lastid=\"{}\">\n",
+            v.first_id, v.last_id
         ));
         out.push_str(&format!(
             "      <metadata type=\"volume\" key=\"name\" value=\"{}\"/>\n",
-            xml_escape(name)
+            xml_escape(&v.name)
         ));
-        if *is_modifier {
+        if v.is_modifier {
             out.push_str("      <metadata type=\"volume\" key=\"modifier\" value=\"1\"/>\n");
             out.push_str(
                 "      <metadata type=\"volume\" key=\"volume_type\" value=\"ParameterModifier\"/>\n",
@@ -466,7 +495,12 @@ fn build_slic3r_model_config_xml(
                 "      <metadata type=\"volume\" key=\"volume_type\" value=\"ModelPart\"/>\n",
             );
         }
-        write_slic3r_volume_metadata(&mut out, settings);
+        if let Some(slot) = v.extruder_slot {
+            out.push_str(&format!(
+                "      <metadata type=\"volume\" key=\"extruder\" value=\"{slot}\"/>\n"
+            ));
+        }
+        write_slic3r_volume_metadata(&mut out, &v.settings);
         out.push_str("    </volume>\n");
     }
     out.push_str("  </object>\n</config>\n");
@@ -474,10 +508,12 @@ fn build_slic3r_model_config_xml(
 }
 
 /// Builds a Bambu Studio / OrcaSlicer `Metadata/project_settings.config` JSON
-/// payload containing filament-level cooling overrides and/or Spiral Vase Mode settings.
+/// payload containing filament-level cooling overrides, Spiral Vase Mode settings,
+/// and/or multi-color AMS/MMU filament palette entries.
 fn build_project_settings_json(
     cooling: Option<&fabio_core::CoolingProfile>,
     vase_mode: Option<&fabio_core::VaseModeConfig>,
+    palette: &[fabio_core::Filament],
 ) -> String {
     let mut map = serde_json::Map::new();
     let mut push_arr = |k: &str, v: String| {
@@ -552,6 +588,23 @@ fn build_project_settings_json(
             serde_json::Value::String(format!("{:.3}", vm.layer_height.as_mm_f64())),
         );
     }
+    if !palette.is_empty() {
+        let max_slot = palette.iter().map(|f| f.slot).max().unwrap_or(1).max(1) as usize;
+        let mut colours = vec![serde_json::Value::String("#CCCCCC".to_string()); max_slot];
+        let mut types = vec![serde_json::Value::String("PLA".to_string()); max_slot];
+        for f in palette {
+            let idx = f.slot.saturating_sub(1) as usize;
+            if idx < max_slot {
+                colours[idx] = serde_json::Value::String(f.hex());
+                types[idx] = serde_json::Value::String(f.material.clone());
+            }
+        }
+        map.insert(
+            "filament_colour".to_string(),
+            serde_json::Value::Array(colours),
+        );
+        map.insert("filament_type".to_string(), serde_json::Value::Array(types));
+    }
     serde_json::to_string_pretty(&serde_json::Value::Object(map))
         .expect("JSON serialization of project_settings map cannot fail")
 }
@@ -575,16 +628,45 @@ fn build_slic3r_vase_config_ini(vm: &fabio_core::VaseModeConfig) -> String {
 }
 
 /// Builds a PrusaSlicer / OrcaSlicer / Bambu Studio `Metadata/custom_gcode_per_print_z.xml`
-/// payload emitting native `PausePrint` (`type="2"`) markers at each coalesced insert roof height.
-fn build_custom_gcode_per_print_z_xml(pauses: &[fabio_core::PauseLayer]) -> String {
+/// payload emitting native `PausePrint` (`type="2"`, `M601`) and `ColorChange` (`type="1"`, `M600`)
+/// markers sorted by `print_z`.
+fn build_custom_gcode_per_print_z_xml(
+    pauses: &[fabio_core::PauseLayer],
+    color_changes: &[fabio_core::ColorChange],
+    printer: &fabio_core::Printer,
+) -> String {
+    // Tuple: (z_um, type_id, extruder, color_hex, extra_msg)
+    let mut entries: Vec<(i64, u8, u8, String, String)> = Vec::new();
+    for p in pauses {
+        entries.push((
+            (p.print_z_mm * 1000.0).round() as i64,
+            2,
+            1,
+            String::new(),
+            p.message.clone(),
+        ));
+    }
+    for cc in color_changes {
+        let snapped = cc.snapped_z(printer);
+        entries.push((
+            snapped.um(),
+            1,
+            cc.filament.slot.max(1),
+            cc.filament.hex(),
+            cc.prompt(),
+        ));
+    }
+    entries.sort_by_key(|e| (e.0, e.1));
+
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<custom_gcodes_per_print_z>\n  <mode value=\"SingleExtruder\"/>\n",
     );
-    for p in pauses {
+    for (z_um, typ, ext, color, extra) in entries {
+        let z_mm = (z_um as f64) / 1000.0;
         out.push_str(&format!(
-            "  <code print_z=\"{:.3}\" type=\"2\" extruder=\"1\" color=\"\" extra=\"{}\"/>\n",
-            p.print_z_mm,
-            xml_escape(&p.message)
+            "  <code print_z=\"{z_mm:.3}\" type=\"{typ}\" extruder=\"{ext}\" color=\"{}\" extra=\"{}\"/>\n",
+            xml_escape(&color),
+            xml_escape(&extra)
         ));
     }
     out.push_str("</custom_gcodes_per_print_z>\n");
@@ -807,6 +889,8 @@ pub struct ArchiveAudit {
     pub model_settings_keys: usize,
     pub project_settings_keys: usize,
     pub pause_layers_mm: Vec<f64>,
+    pub color_change_layers_mm: Vec<f64>,
+    pub extruder_slots: Vec<u8>,
     pub validation_errors: usize,
     pub validation_warnings: usize,
 }
@@ -967,6 +1051,7 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
     let mut normal_parts = 0usize;
     let mut modifier_parts = 0usize;
     let mut model_settings_keys = 0usize;
+    let mut extruder_slot_set: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
     if let Ok(xml_bytes) = archiver.read_entry("Metadata/Slic3r_PE_model.config") {
         let xml = std::str::from_utf8(&xml_bytes).map_err(|e| {
             ExportError::ArchiveAuditFailed(format!(
@@ -1009,6 +1094,11 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
                     && !line.contains("key=\"modifier\"")
                 {
                     model_settings_keys += 1;
+                    if line.contains("key=\"extruder\"")
+                        && let Some(slot) = extract_xml_u32_attr(line, "value")
+                    {
+                        extruder_slot_set.insert(slot as u8);
+                    }
                 }
             }
             pos = vol_start + rel_end + "</volume>".len();
@@ -1068,6 +1158,7 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
     }
 
     let mut pause_layers_mm = Vec::new();
+    let mut color_change_layers_mm = Vec::new();
     if let Ok(xml_bytes) = archiver.read_entry("Metadata/custom_gcode_per_print_z.xml") {
         let xml = std::str::from_utf8(&xml_bytes).map_err(|e| {
             ExportError::ArchiveAuditFailed(format!(
@@ -1107,10 +1198,15 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
                     "non-positive or non-finite print_z={z_mm} in Metadata/custom_gcode_per_print_z.xml"
                 )));
             }
-            pause_layers_mm.push(z_mm);
+            let code_type = extract_xml_u32_attr(tag, "type").unwrap_or(2);
+            if code_type == 1 {
+                color_change_layers_mm.push(z_mm);
+            } else {
+                pause_layers_mm.push(z_mm);
+            }
             pos = start + rel_end + 1;
         }
-        if pause_layers_mm.is_empty() {
+        if pause_layers_mm.is_empty() && color_change_layers_mm.is_empty() {
             return Err(ExportError::ArchiveAuditFailed(
                 "Metadata/custom_gcode_per_print_z.xml contains zero <code> entries".to_string(),
             ));
@@ -1126,6 +1222,8 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
         model_settings_keys,
         project_settings_keys,
         pause_layers_mm,
+        color_change_layers_mm,
+        extruder_slots: extruder_slot_set.into_iter().collect(),
         validation_errors,
         validation_warnings,
     })
@@ -1218,6 +1316,54 @@ pub fn export_stl(plate: &Plate, path: impl AsRef<Path>) -> Result<ExportReport,
         validation_warnings: 0,
         slicer_check: None,
     })
+}
+
+/// Exports a multi-color [`Plate`] as one aligned binary `.stl` file per [`Filament`](fabio_core::Filament)
+/// slot (e.g. `<prefix>_slot1_forest_green.stl`, `<prefix>_slot2_metallic_gold.stl`), sharing the
+/// exact same coordinate origin so dragging all files into PrusaSlicer / OrcaSlicer / Bambu Studio
+/// snaps them together as a single multi-part object.
+pub fn export_stl_by_filament(
+    plate: &Plate,
+    out_dir: impl AsRef<Path>,
+    prefix: &str,
+) -> Result<Vec<(fabio_core::Filament, ExportReport)>, ExportError> {
+    if plate.items.is_empty() {
+        return Err(ExportError::EmptyPlate);
+    }
+    let out_dir = out_dir.as_ref();
+    std::fs::create_dir_all(out_dir)?;
+
+    let mut groups: std::collections::BTreeMap<
+        u8,
+        (fabio_core::Filament, Vec<fabio_core::PlacedSolid>),
+    > = std::collections::BTreeMap::new();
+    for item in &plate.items {
+        let fil = item
+            .filament
+            .clone()
+            .unwrap_or_else(|| fabio_core::Filament::new(1, "default", [204, 204, 204]));
+        groups
+            .entry(fil.slot)
+            .or_insert_with(|| (fil, Vec::new()))
+            .1
+            .push(item.clone());
+    }
+
+    let mut reports = Vec::with_capacity(groups.len());
+    for (slot, (fil, items)) in groups {
+        let sub_plate = Plate {
+            items,
+            modifiers: Vec::new(),
+            cooling: None,
+            vase_mode: None,
+            inserts: Vec::new(),
+            color_changes: Vec::new(),
+        };
+        let path = out_dir.join(format!("{prefix}_slot{slot}_{}.stl", fil.file_slug()));
+        let rep = export_stl(&sub_plate, &path)?;
+        reports.push((fil, rep));
+    }
+    Ok(reports)
 }
 
 fn parse_slicer_output(stdout: &str, stderr: &str) -> (Option<String>, Option<f64>, Vec<String>) {

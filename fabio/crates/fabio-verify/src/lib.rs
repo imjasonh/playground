@@ -10,8 +10,8 @@ pub use checks::{
     CheckOutcome, CheckStatus, CustomValidator, VerifyReport, check_cooling_profile,
     check_embedded_inserts, check_expected_shells, check_fits_bed, check_keepout_disjoint,
     check_max_overhang, check_min_bed_contact, check_min_clearance, check_min_wall_thickness,
-    check_modifier_volumes, check_no_floating_shells, check_no_hanging_islands,
-    check_no_hanging_tips, check_no_sealed_voids, check_single_shell,
+    check_modifier_volumes, check_multicolor_plate, check_no_floating_shells,
+    check_no_hanging_islands, check_no_hanging_tips, check_no_sealed_voids, check_single_shell,
     check_slicer_modifier_settings, check_watertight, check_within_footprint, verify_build,
     verify_build_with_custom,
 };

@@ -276,13 +276,33 @@ fn render_tile(out: &BuildOutput, failing_tris: &HashSet<u32>, spec: &TileSpec<'
     let z_bias = diag * 0.012;
     let cos_thresh = 25.0f64.to_radians().cos();
 
-    // Rasterize each placed solid with a distinct muted palette color and collect
-    // crease edges per item (tracking cumulative triangle offset for failing_tris).
+    // Pre-sort M600 layer color swaps by ascending Z so single-extruder multi-color
+    // prints render with pixel-accurate horizontal filament bands.
+    let mut sorted_swaps: Vec<(f64, [f64; 3])> = out
+        .plate
+        .color_changes
+        .iter()
+        .map(|cc| {
+            let rgb = cc.filament.rgb;
+            (
+                cc.z.as_mm_f64(),
+                [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
+            )
+        })
+        .collect();
+    sorted_swaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Rasterize each placed solid with its assigned Filament RGB color (falling back
+    // to a distinct muted palette color) and collect crease edges per item.
     let mut tri_offset = 0usize;
     let mut crease_segments: Vec<([f64; 3], [f64; 3])> = Vec::new();
 
     for (part_idx, item) in out.plate.items.iter().enumerate() {
-        let base_color = PART_PALETTE[part_idx % PART_PALETTE.len()];
+        let base_color = if let Some(fil) = &item.filament {
+            [fil.rgb[0] as f64, fil.rgb[1] as f64, fil.rgb[2] as f64]
+        } else {
+            PART_PALETTE[part_idx % PART_PALETTE.len()]
+        };
         let gl = item.manifold.get_mesh_gl64(0);
         let np = gl.num_prop as usize;
         let num_tris = gl.tri_verts.len() / 3;
@@ -372,7 +392,20 @@ fn render_tile(out: &BuildOutput, failing_tris: &HashSet<u32>, spec: &TileSpec<'
                             let idx = py * width + px;
                             if z < zbuf[idx] {
                                 zbuf[idx] = z;
-                                let col = if is_fail { fail_color } else { base_color };
+                                let col = if is_fail {
+                                    fail_color
+                                } else if !sorted_swaps.is_empty() {
+                                    let world_z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                                    let mut band = base_color;
+                                    for &(swap_z, swap_rgb) in &sorted_swaps {
+                                        if world_z > swap_z + 0.01 {
+                                            band = swap_rgb;
+                                        }
+                                    }
+                                    band
+                                } else {
+                                    base_color
+                                };
                                 // Diagonal cross-hatch on cutaway interior back-faces.
                                 let hatch = if cutaway.is_some() && is_back && ((px + py) % 8 < 2) {
                                     0.55
@@ -689,6 +722,7 @@ fn assembly_as_plate_output(out: &BuildOutput) -> BuildOutput {
         cooling: None,
         vase_mode: None,
         inserts: Vec::new(),
+        color_changes: Vec::new(),
     };
     BuildOutput::from_plate(plate)
 }
