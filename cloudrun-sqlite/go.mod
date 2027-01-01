@@ -6,7 +6,7 @@ require (
 	cloud.google.com/go/compute/metadata v0.10.0
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.63.0
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/trace v1.39.0
-	github.com/benbjohnson/litestream v0.5.21
+	github.com/benbjohnson/litestream v0.5.22
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/fsouza/fake-gcs-server v1.47.3
 	github.com/mattn/go-sqlite3 v1.14.55
@@ -54,7 +54,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.6 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.6 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.6 // indirect
-	github.com/aws/smithy-go v1.33.1 // indirect
+	github.com/aws/smithy-go v1.34.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cncf/xds/go v0.0.0-20261229163640-f084f7676d01 // indirect

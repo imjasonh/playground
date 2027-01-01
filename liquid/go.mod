@@ -8,7 +8,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.12.4
 	github.com/imjasonh/playground/uatu/go v0.0.0
 	github.com/imjasonh/playground/wehadababyitsaboy/go v0.0.0
-	github.com/lrstanley/bubblezone/v2 v2.0.1
+	github.com/lrstanley/bubblezone/v2 v2.0.2
 	github.com/lucasb-eyer/go-colorful v1.5.0
 	github.com/spf13/cobra v1.10.2
 )
