@@ -12,7 +12,7 @@ replace (
 require (
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/imjasonh/playground/git-k8s v0.0.0-00010101000000-000000000000
-	github.com/imjasonh/playground/kube v0.0.0-20261231061631-6ebc4ee12fe2
+	github.com/imjasonh/playground/kube v0.0.0-20270102023355-f785eba82f02
 	github.com/imjasonh/playground/uatu-k8s v0.0.0-00010101000000-000000000000
 	github.com/imjasonh/playground/uatu/go v0.0.0-00010101000000-000000000000
 	k8s.io/api v0.38.0
@@ -40,9 +40,9 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-openapi/jsonpointer v1.0.6 // indirect
 	github.com/go-openapi/jsonreference v1.0.5 // indirect
-	github.com/go-openapi/swag/jsonutils v0.32.0 // indirect
-	github.com/go-openapi/swag/pools v0.32.0 // indirect
-	github.com/go-openapi/swag/typeutils v0.32.0 // indirect
+	github.com/go-openapi/swag/jsonutils v0.33.0 // indirect
+	github.com/go-openapi/swag/pools v0.33.0 // indirect
+	github.com/go-openapi/swag/typeutils v0.33.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/google/gnostic-models v0.7.3 // indirect
 	github.com/google/go-containerregistry v0.22.1 // indirect
