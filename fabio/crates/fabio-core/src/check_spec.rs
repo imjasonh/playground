@@ -52,6 +52,10 @@ pub enum CheckKind {
     },
     MinPlateClearance(Length),
     KeepoutDisjoint,
+    RetainsKeepout {
+        keepout_name: String,
+        min_overhang: Length,
+    },
     MinWallThickness(Length),
     FitsBed,
     WithinFootprint {
@@ -82,6 +86,7 @@ impl CheckKind {
             CheckKind::SweptClearance { .. } => "swept_clearance",
             CheckKind::MinPlateClearance(_) => "min_plate_clearance",
             CheckKind::KeepoutDisjoint => "keepout_disjoint",
+            CheckKind::RetainsKeepout { .. } => "retains_keepout",
             CheckKind::MinWallThickness(_) => "min_wall_thickness",
             CheckKind::FitsBed => "fits_bed",
             CheckKind::WithinFootprint { .. } => "within_footprint",
@@ -248,6 +253,16 @@ pub const fn min_plate_clearance(min: Length) -> CheckKind {
 
 pub const fn keepout_disjoint() -> CheckKind {
     CheckKind::KeepoutDisjoint
+}
+
+/// Verifies the target enclosure physically retains the named `KeepOut` device along `+Z`
+/// via opposing inward retaining lips overhanging above the keepout's top face by at least
+/// `min_overhang` on at least one opposing axis pair (`±X` or `±Y`).
+pub fn retains_keepout(keepout_name: impl Into<String>, min_overhang: Length) -> CheckKind {
+    CheckKind::RetainsKeepout {
+        keepout_name: keepout_name.into(),
+        min_overhang,
+    }
 }
 
 pub const fn min_wall_thickness(mm: Length) -> CheckKind {
