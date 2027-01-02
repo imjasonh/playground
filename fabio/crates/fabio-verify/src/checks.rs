@@ -1072,6 +1072,127 @@ pub fn check_keepout_disjoint(
     out
 }
 
+/// 7b. `retains_keepout`: verifies an enclosure physically retains a `KeepOut` device along `+Z`
+/// via opposing inward retaining lips overhanging above `keepout.max_z` on at least one opposing
+/// axis pair (`±X` or `±Y`) by at least `min_overhang`.
+pub fn check_retains_keepout(
+    solid: &Manifold,
+    keepout: &Manifold,
+    solid_name: &str,
+    keepout_name: &str,
+    min_overhang: Length,
+    site: CallSiteId,
+    prov: &ProvenanceTable,
+) -> CheckOutcome {
+    let req = min_overhang.as_mm_f64().max(0.1);
+    let ko_bb = Aabb3::from_manifold(keepout);
+    let ko_h_z = (ko_bb.max[2] - ko_bb.min[2]).max(0.1);
+    let z_top = ko_bb.max[2];
+    let cx = 0.5 * (ko_bb.min[0] + ko_bb.max[0]);
+    let cy = 0.5 * (ko_bb.min[1] + ko_bb.max[1]);
+
+    // Project the exact KeepOut XY silhouette upward from z_top to z_top + 10 mm.
+    let proj_h = 10.0;
+    let ko_proj = keepout
+        .translate(Vec3::new(0.0, 0.0, -ko_bb.min[2]))
+        .scale(Vec3::new(1.0, 1.0, proj_h / ko_h_z))
+        .translate(Vec3::new(0.0, 0.0, z_top));
+
+    let overlap = solid.intersection(&ko_proj);
+    let (ov_neg_x, ov_pos_x, ov_neg_y, ov_pos_y) = if overlap.is_empty() || overlap.volume() <= 1e-4
+    {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        let measure_half = |ox: f64, oy: f64, sx: f64, sy: f64| -> Option<Aabb3> {
+            let box_m = Manifold::cube(Vec3::new(sx, sy, proj_h + 2.0), false)
+                .translate(Vec3::new(ox, oy, z_top - 1.0));
+            let part = overlap.intersection(&box_m);
+            if part.is_empty() || part.volume() <= 1e-5 {
+                None
+            } else {
+                Some(Aabb3::from_manifold(&part))
+            }
+        };
+        let ko_w = (ko_bb.max[0] - ko_bb.min[0]).max(1.0);
+        let ko_h = (ko_bb.max[1] - ko_bb.min[1]).max(1.0);
+        let mid_y_span = 0.50 * ko_h;
+        let mid_x_span = 0.50 * ko_w;
+        let nx = measure_half(
+            ko_bb.min[0] - 2.0,
+            cy - 0.5 * mid_y_span,
+            (cx - ko_bb.min[0]) + 2.0,
+            mid_y_span,
+        )
+        .map(|b| (b.max[0] - ko_bb.min[0]).max(0.0))
+        .unwrap_or(0.0);
+        let px = measure_half(
+            cx,
+            cy - 0.5 * mid_y_span,
+            (ko_bb.max[0] - cx) + 2.0,
+            mid_y_span,
+        )
+        .map(|b| (ko_bb.max[0] - b.min[0]).max(0.0))
+        .unwrap_or(0.0);
+        let ny = measure_half(
+            cx - 0.5 * mid_x_span,
+            ko_bb.min[1] - 2.0,
+            mid_x_span,
+            (cy - ko_bb.min[1]) + 2.0,
+        )
+        .map(|b| (b.max[1] - ko_bb.min[1]).max(0.0))
+        .unwrap_or(0.0);
+        let py = measure_half(
+            cx - 0.5 * mid_x_span,
+            cy,
+            mid_x_span,
+            (ko_bb.max[1] - cy) + 2.0,
+        )
+        .map(|b| (ko_bb.max[1] - b.min[1]).max(0.0))
+        .unwrap_or(0.0);
+        (nx, px, ny, py)
+    };
+
+    let x_pair = ov_neg_x.min(ov_pos_x);
+    let y_pair = ov_neg_y.min(ov_pos_y);
+    let best_opposing = x_pair.max(y_pair);
+    let margin = best_opposing - req;
+    let pass = margin >= -1e-4;
+    let culprits = vec![site];
+    let mut out = CheckOutcome {
+        check_name: "retains_keepout".to_string(),
+        status: if pass {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        margin,
+        unit: "mm".to_string(),
+        region: if pass { None } else { Some(ko_bb) },
+        culprit_spans: CheckOutcome::resolve_spans(&culprits, prov),
+        culprits,
+        failing_tris: Vec::new(),
+        message: if pass {
+            format!(
+                "`{solid_name}` retains `{keepout_name}` along +Z (opposing overhang {best_opposing:.2} mm >= {req:.2} mm; ±X=({ov_neg_x:.2}, {ov_pos_x:.2}), ±Y=({ov_neg_y:.2}, {ov_pos_y:.2}))"
+            )
+        } else {
+            format!(
+                "`{solid_name}` does not retain `{keepout_name}` along +Z (best opposing overhang {best_opposing:.2} mm < {req:.2} mm; ±X=({ov_neg_x:.2}, {ov_pos_x:.2}), ±Y=({ov_neg_y:.2}, {ov_pos_y:.2}))"
+            )
+        },
+        help: if pass {
+            None
+        } else {
+            Some(
+                "add inward 45° self-supporting retaining bezel lips above the KeepOut top face on opposing walls so the device cannot fall out"
+                    .to_string(),
+            )
+        },
+    };
+    apply_suppression(&mut out, prov);
+    out
+}
+
 /// 8. `min_wall_thickness(mm)`: inward face-centroid raycasts against a
 ///    `parry3d-f64` BVH `TriMesh` (filtering out orthogonal corner hits via
 ///    opposing-normal alignment) supplemented by stratified 2D Z-slice erosion.
@@ -2126,6 +2247,45 @@ pub fn verify_build_with_custom(
                         message: "no keepout volumes declared".to_string(),
                         help: None,
                     })
+                }
+                CheckKind::RetainsKeepout {
+                    keepout_name,
+                    min_overhang,
+                } => {
+                    let target_name = target_item
+                        .map(|i| i.name.as_str())
+                        .unwrap_or("target_solid");
+                    if let Some(ko) = out
+                        .assembly
+                        .keepouts
+                        .iter()
+                        .find(|k| k.name == *keepout_name)
+                    {
+                        check_retains_keepout(
+                            target_manifold,
+                            &ko.manifold,
+                            target_name,
+                            &ko.name,
+                            *min_overhang,
+                            target_site,
+                            &out.provenance,
+                        )
+                    } else {
+                        CheckOutcome {
+                            check_name: "retains_keepout".to_string(),
+                            status: CheckStatus::Fail,
+                            margin: -min_overhang.as_mm_f64(),
+                            unit: "mm".to_string(),
+                            region: None,
+                            culprits: vec![target_site],
+                            culprit_spans: CheckOutcome::resolve_spans(&[target_site], &out.provenance),
+                            failing_tris: vec![],
+                            message: format!(
+                                "KeepOut `{keepout_name}` not found in assembly for retains_keepout check"
+                            ),
+                            help: Some("ensure the device KeepOut is added to Assembly::add_keepout with a matching .named(...)".to_string()),
+                        }
+                    }
                 }
                 CheckKind::MinPlateClearance(min) => {
                     let mut worst: Option<CheckOutcome> = None;

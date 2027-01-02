@@ -1,18 +1,26 @@
-//! Parametric iPhone cross-stitch case stress test across 4 iPhone models
+//! Parametric iPhone cross-stitch case across 4 iPhone models
 //! (13 mini, 15, 16 Pro, 16 Pro Max), 2 backplate stitch lattices (Square Aida
-//! & Hexagonal honeycomb), 2 stitch pitches, and optional solid MagSafe ring.
+//! & Hexagonal honeycomb), 2 stitch pitches, and optional MagSafe ring pocket.
 //!
-//! Exercises high-hole-count 2D perforated plate extrusion (`section_with_holes`),
-//! exact rounded-rectangle SDF clearance filtering (`sdf_rounded_rect`),
-//! pill/stadium side button & USB-C cutouts (`stadium_section` + `subtract_all`),
-//! dual `KeepOut` envelopes (phone body + camera island), full FDM DFM checks,
-//! exhaustive DST verification across all 32 variants, 4-view PNG rendering,
-//! and Paranoid-validated 3MF export.
+//! Features:
+//! - 45° self-supporting inward screen-retaining bezel lip (`0.80 mm` overhang)
+//!   verified via `retains_keepout("phone_body_keepout", 0.45.mm())`
+//! - `0.70 mm` recessed inner cross-stitch thread pocket so embroidery floss backs
+//!   and knots sit flush without pushing the phone out
+//! - Per-model button & port coordinates (`PhoneSpec`) with 45° outer finger-access
+//!   chamfers and a beveled capacitive Camera Control swipe funnel on 16 Pro / Pro Max
+//! - Companion press-fit raised camera-lens protection bezel ring on the same build
+//!   plate (contrasting `Filament` accent) shielding protruding camera lenses
+//! - Recessed `0.60 mm` inner MagSafe steel/magnet ring pocket (1.0 mm membrane)
+//! - `0.80 mm` 45° bottom comfort chamfer, `0.40 mm` top rim bevel, 20-segment corners,
+//!   and `ModifierSettings::solid_reinforcement()` on fragile port/button pillars
+//! - Exhaustive DST verification across all 32 variants, Paranoid 3MF export,
+//!   live `prusa-slicer` check, and true-color 4-view + cutaway PNG renders.
 //!
 //! Run:
 //!   cargo run --release --package fabio --example iphone_case
 
-use fabio::export::{ValidationLevel, export_3mf};
+use fabio::export::{ValidationLevel, export_3mf, run_slicer_check, validate_3mf_archive};
 use fabio::prelude::*;
 use fabio::rand;
 use fabio::render::{CutPlane, ViewKind, render_sheet, render_single};
@@ -31,7 +39,19 @@ struct PhoneSpec {
     cam_h: f64,
     cam_r: f64,
     cam_inset: f64,
-    has_camera_control: bool,
+    /// Camera lens protrusion past the back glass (used to size the raised camera bezel ring).
+    cam_protrusion: f64,
+    /// Per-model button & port geometry (distances from top/bottom edges in mm).
+    action_from_top: f64,
+    action_len: f64,
+    vol_up_from_top: f64,
+    vol_down_from_top: f64,
+    power_from_top: f64,
+    power_len: f64,
+    cam_ctrl_from_bottom: Option<f64>,
+    port_w: f64,
+    port_h: f64,
+    speaker_offset_x: f64,
 }
 
 const IPHONE_MODELS: [PhoneSpec; 4] = [
@@ -45,7 +65,17 @@ const IPHONE_MODELS: [PhoneSpec; 4] = [
         cam_h: 29.5,
         cam_r: 6.5,
         cam_inset: 4.5,
-        has_camera_control: false,
+        cam_protrusion: 3.5,
+        action_from_top: 26.5,
+        action_len: 6.4, // physical mute switch
+        vol_up_from_top: 38.5,
+        vol_down_from_top: 50.5,
+        power_from_top: 44.0,
+        power_len: 11.4,
+        cam_ctrl_from_bottom: None,
+        port_w: 11.2, // Lightning connector
+        port_h: 5.6,
+        speaker_offset_x: 16.0,
     },
     PhoneSpec {
         name: "iPhone 15",
@@ -57,7 +87,17 @@ const IPHONE_MODELS: [PhoneSpec; 4] = [
         cam_h: 32.0,
         cam_r: 7.5,
         cam_inset: 4.8,
-        has_camera_control: false,
+        cam_protrusion: 3.6,
+        action_from_top: 30.0,
+        action_len: 7.0,
+        vol_up_from_top: 44.0,
+        vol_down_from_top: 57.5,
+        power_from_top: 49.0,
+        power_len: 11.6,
+        cam_ctrl_from_bottom: None,
+        port_w: 11.8, // USB-C (stays <= 12 mm max_bridge, chamfered outer funnel to 13.6 mm)
+        port_h: 6.4,
+        speaker_offset_x: 19.5,
     },
     PhoneSpec {
         name: "iPhone 16 Pro",
@@ -69,7 +109,17 @@ const IPHONE_MODELS: [PhoneSpec; 4] = [
         cam_h: 38.0,
         cam_r: 8.5,
         cam_inset: 5.0,
-        has_camera_control: true,
+        cam_protrusion: 4.1,
+        action_from_top: 31.0,
+        action_len: 7.2,
+        vol_up_from_top: 45.0,
+        vol_down_from_top: 58.5,
+        power_from_top: 50.0,
+        power_len: 11.6,
+        cam_ctrl_from_bottom: Some(42.0),
+        port_w: 11.8,
+        port_h: 6.4,
+        speaker_offset_x: 19.5,
     },
     PhoneSpec {
         name: "iPhone 16 Pro Max",
@@ -81,7 +131,17 @@ const IPHONE_MODELS: [PhoneSpec; 4] = [
         cam_h: 38.0,
         cam_r: 8.5,
         cam_inset: 5.2,
-        has_camera_control: true,
+        cam_protrusion: 4.1,
+        action_from_top: 33.5,
+        action_len: 7.2,
+        vol_up_from_top: 48.0,
+        vol_down_from_top: 62.0,
+        power_from_top: 55.0,
+        power_len: 11.6,
+        cam_ctrl_from_bottom: Some(46.5),
+        port_w: 11.8,
+        port_h: 6.4,
+        speaker_offset_x: 21.5,
     },
 ];
 
@@ -91,43 +151,101 @@ enum StitchPattern {
     Hex,
 }
 
-const CLEARANCE_MM: f64 = 0.35;
+const CLEARANCE_MM: f64 = 0.25;
 const WALL_MM: f64 = 1.8;
-const BACK_T_MM: f64 = 1.8;
-const SCREEN_LIP_MM: f64 = 1.2;
+const BACK_T_MM: f64 = 1.6;
+/// Recessed inner clearance pocket below the phone back glass for embroidery floss tails/knots.
+const THREAD_RECESS_MM: f64 = 0.70;
+/// 45° self-supporting inward bezel lip overhanging above the phone's front screen perimeter.
+const RETAIN_LIP_MM: f64 = 0.80;
+const LIP_STRAIGHT_MM: f64 = 0.60;
+const OUTER_BOT_CHAMFER_MM: f64 = 0.80;
+const OUTER_TOP_CHAMFER_MM: f64 = 0.40;
+const CORNER_SEGS: i32 = 20;
+const CAM_SEGS: i32 = 12;
 
-/// Builds a horizontal pill/stadium cutout penetrating a left/right (`±X`) side wall.
+/// Builds a horizontal pill/stadium cutout penetrating a left/right (`±X`) side wall,
+/// plus a 45° outer finger-access chamfer funnel (`outer_sign` = `-1.0` for left wall, `+1.0` for right).
 fn side_wall_slot(
-    x_pos: f64,
+    wall_outer_x: f64,
+    outer_sign: f64,
     y_pos: f64,
     z_pos: f64,
     len_y: f64,
     height_z: f64,
-    depth_x: f64,
+    chamfer: f64,
 ) -> Void {
-    let sec = stadium_section(len_y.mm(), height_z.mm(), 6);
-    // Extrude along Z, then rotate so section X -> +Y, section Y -> +Z, extrude Z -> +X.
-    extrude_void(&sec, depth_x.mm())
+    let depth_x = WALL_MM + 3.0;
+    let wall_mid_x = wall_outer_x - outer_sign * 0.5 * WALL_MM;
+    let core_sec = stadium_section(len_y.mm(), height_z.mm(), 8);
+    let core = extrude(&core_sec, depth_x.mm())
         .translate(0.mm(), 0.mm(), (-0.5 * depth_x).mm())
         .rotate(90.deg(), 0.deg(), 90.deg())
-        .translate(x_pos.mm(), y_pos.mm(), z_pos.mm())
+        .translate(wall_mid_x.mm(), y_pos.mm(), z_pos.mm());
+
+    if chamfer <= 0.05 {
+        return core.as_void();
+    }
+    // 45° outer finger-access funnel widening from inner slot to +2*chamfer at outer wall face.
+    let thin = 0.04;
+    let inner_s = extrude(&core_sec, thin.mm())
+        .rotate(90.deg(), 0.deg(), 90.deg())
+        .translate(
+            (wall_outer_x - outer_sign * chamfer).mm(),
+            y_pos.mm(),
+            z_pos.mm(),
+        );
+    let outer_sec = stadium_section(
+        (len_y + 2.0 * chamfer).mm(),
+        (height_z + 2.0 * chamfer).mm(),
+        8,
+    );
+    let outer_s = extrude(&outer_sec, thin.mm())
+        .rotate(90.deg(), 0.deg(), 90.deg())
+        .translate(
+            (wall_outer_x + outer_sign * 0.4).mm(),
+            y_pos.mm(),
+            z_pos.mm(),
+        );
+    let funnel = Solid::hull(&[inner_s, outer_s]);
+    core.union(funnel).as_void()
 }
 
-/// Builds a horizontal pill/stadium cutout penetrating the bottom (`-Y`) wall.
+/// Builds a horizontal pill/stadium cutout penetrating the bottom (`-Y`) wall
+/// with a 45° outer cable-plug chamfer funnel.
 fn bottom_wall_slot(
     x_pos: f64,
-    y_pos: f64,
+    wall_outer_y: f64,
     z_pos: f64,
     width_x: f64,
     height_z: f64,
-    depth_y: f64,
+    chamfer: f64,
 ) -> Void {
-    let sec = stadium_section(width_x.mm(), height_z.mm(), 6);
-    // Extrude along Z, rotate around X by 90 deg so section X -> +X, section Y -> +Z, extrude Z -> -Y.
-    extrude_void(&sec, depth_y.mm())
+    let depth_y = WALL_MM + 3.0;
+    let wall_mid_y = wall_outer_y + 0.5 * WALL_MM;
+    let core_sec = stadium_section(width_x.mm(), height_z.mm(), 8);
+    let core = extrude(&core_sec, depth_y.mm())
         .translate(0.mm(), 0.mm(), (-0.5 * depth_y).mm())
         .rotate(90.deg(), 0.deg(), 0.deg())
-        .translate(x_pos.mm(), y_pos.mm(), z_pos.mm())
+        .translate(x_pos.mm(), wall_mid_y.mm(), z_pos.mm());
+
+    if chamfer <= 0.05 {
+        return core.as_void();
+    }
+    let thin = 0.04;
+    let inner_s = extrude(&core_sec, thin.mm())
+        .rotate(90.deg(), 0.deg(), 0.deg())
+        .translate(x_pos.mm(), (wall_outer_y + chamfer).mm(), z_pos.mm());
+    let outer_sec = stadium_section(
+        (width_x + 2.0 * chamfer).mm(),
+        (height_z + 2.0 * chamfer).mm(),
+        8,
+    );
+    let outer_s = extrude(&outer_sec, thin.mm())
+        .rotate(90.deg(), 0.deg(), 0.deg())
+        .translate(x_pos.mm(), (wall_outer_y - 0.4).mm(), z_pos.mm());
+    let funnel = Solid::hull(&[inner_s, outer_s]);
+    core.union(funnel).as_void()
 }
 
 struct StitchLayout {
@@ -143,6 +261,10 @@ struct StitchLayout {
     cam_cut_w: f64,
     cam_cut_h: f64,
     cam_cut_r: f64,
+}
+
+fn magsafe_center_y(spec: PhoneSpec) -> f64 {
+    if spec.height < 140.0 { -4.0 } else { 0.0 }
 }
 
 fn generate_stitch_holes(cfg: &StitchLayout) -> Vec<CrossSection> {
@@ -175,21 +297,19 @@ fn generate_stitch_holes(cfg: &StitchLayout) -> Vec<CrossSection> {
         StitchPattern::Hex => hex_grid_points(cfg.inner_w.mm(), cfg.inner_h.mm(), cfg.pitch.mm()),
     };
 
-    // Perimeter & camera island solid border margins prevent thin corner slivers.
-    let edge_margin = bound_r + 2.0;
-    let cam_margin = bound_r + 2.4;
-    let mag_inner = 22.0 - bound_r - 1.2;
-    let mag_outer = 28.5 + bound_r + 1.2;
-    // Slight downward shift of MagSafe center on smaller phones to clear camera island.
-    let mag_cy = if cfg.spec.height < 140.0 { -4.0 } else { 0.0 };
+    // Keep stitch holes inside the recessed thread pocket (2.6 mm inside inner perimeter rail)
+    // and outside the camera reinforcement collar.
+    let edge_margin = bound_r + 2.8;
+    let cam_margin = bound_r + 2.6;
+    let mag_inner = 21.8 - bound_r - 1.2;
+    let mag_outer = 28.6 + bound_r + 1.2;
+    let mag_cy = magsafe_center_y(cfg.spec);
 
     let mut holes = Vec::with_capacity(raw_pts.len());
     for [x, y] in raw_pts {
-        // Must stay strictly inside the inner pocket floor with solid perimeter rim.
         if sdf_rounded_rect(x, y, 0.0, 0.0, cfg.inner_w, cfg.inner_h, cfg.inner_r) > -edge_margin {
             continue;
         }
-        // Must stay outside the camera island cutout + solid reinforcement bezel.
         if sdf_rounded_rect(
             x,
             y,
@@ -202,7 +322,6 @@ fn generate_stitch_holes(cfg: &StitchLayout) -> Vec<CrossSection> {
         {
             continue;
         }
-        // Optional solid MagSafe ring keep-out (leaves stitchable circle inside + field outside).
         if cfg.magsafe_ring {
             let r = x.hypot(y - mag_cy);
             if r > mag_inner && r < mag_outer {
@@ -212,6 +331,113 @@ fn generate_stitch_holes(cfg: &StitchLayout) -> Vec<CrossSection> {
         holes.push(translate_section(&base_hole, x.mm(), y.mm()));
     }
     holes
+}
+
+/// Builds the outer case shell with a 0.80 mm 45° bottom comfort chamfer and 0.40 mm 45° top rim bevel.
+fn build_chamfered_outer_shell(outer_w: f64, outer_h: f64, outer_r: f64, total_h: f64) -> Solid {
+    let thin = 0.04;
+    let full = rounded_rect_section(outer_w.mm(), outer_h.mm(), outer_r.mm(), CORNER_SEGS);
+    let bot = rounded_rect_section(
+        (outer_w - 2.0 * OUTER_BOT_CHAMFER_MM).mm(),
+        (outer_h - 2.0 * OUTER_BOT_CHAMFER_MM).mm(),
+        (outer_r - OUTER_BOT_CHAMFER_MM).max(1.0).mm(),
+        CORNER_SEGS,
+    );
+    let top = rounded_rect_section(
+        (outer_w - 2.0 * OUTER_TOP_CHAMFER_MM).mm(),
+        (outer_h - 2.0 * OUTER_TOP_CHAMFER_MM).mm(),
+        (outer_r - OUTER_TOP_CHAMFER_MM).max(1.0).mm(),
+        CORNER_SEGS,
+    );
+
+    let bot_chamfer = Solid::hull(&[
+        extrude(&bot, thin.mm()),
+        extrude(&full, thin.mm()).translate(0.mm(), 0.mm(), OUTER_BOT_CHAMFER_MM.mm()),
+    ]);
+    let mid_h = total_h - OUTER_BOT_CHAMFER_MM - OUTER_TOP_CHAMFER_MM;
+    let mid =
+        extrude(&full, (mid_h + thin).mm()).translate(0.mm(), 0.mm(), OUTER_BOT_CHAMFER_MM.mm());
+    let top_chamfer = Solid::hull(&[
+        extrude(&full, thin.mm()).translate(0.mm(), 0.mm(), (total_h - OUTER_TOP_CHAMFER_MM).mm()),
+        extrude(&top, thin.mm()).translate(0.mm(), 0.mm(), (total_h - thin).mm()),
+    ]);
+    Solid::union_all(&[bot_chamfer, mid, top_chamfer])
+}
+
+/// Companion press-fit raised camera-lens protection bezel ring printed flat on `Z = 0`
+/// next to the case (in a contrasting accent filament). Seats into the camera cutout from
+/// the back and projects `>= 0.6 mm` past the phone's protruding camera lenses.
+fn build_camera_bezel_ring(
+    spec: PhoneSpec,
+    cam_cut_w: f64,
+    cam_cut_h: f64,
+    cam_cut_r: f64,
+) -> Solid {
+    let bezel_wall = 1.8;
+    let flange_w = 1.6;
+    let clearance = 0.15;
+    // Inner optical opening clears the camera island with 0.4 mm radial clearance.
+    let open_w = spec.cam_w + 0.8;
+    let open_h = spec.cam_h + 0.8;
+    let open_r = spec.cam_r + 0.4;
+
+    // Outer sleeve fits snugly inside cam_cut_w/h (cam_cut = spec.cam + 4.4 mm).
+    let sleeve_w = cam_cut_w - 2.0 * clearance;
+    let sleeve_h = cam_cut_h - 2.0 * clearance;
+    let sleeve_r = (cam_cut_r - clearance).max(1.0);
+
+    // Protruding back flange overlaps the backplate rim by flange_w and rises high enough
+    // to shield spec.cam_protrusion + 0.6 mm above the back glass.
+    let guard_h = (spec.cam_protrusion - BACK_T_MM + 0.7).max(2.0);
+    let flange_outer_w = cam_cut_w + 2.0 * flange_w;
+    let flange_outer_h = cam_cut_h + 2.0 * flange_w;
+    let flange_outer_r = cam_cut_r + flange_w;
+    let thin = 0.04;
+    let ch = 0.6;
+
+    // Guard ring with 45° outer comfort bevel at Z = 0 (printed face-down for crisp top face).
+    let guard_bot = rounded_rect_section(
+        (flange_outer_w - 2.0 * ch).mm(),
+        (flange_outer_h - 2.0 * ch).mm(),
+        (flange_outer_r - ch).max(1.0).mm(),
+        CAM_SEGS,
+    );
+    let guard_full = rounded_rect_section(
+        flange_outer_w.mm(),
+        flange_outer_h.mm(),
+        flange_outer_r.mm(),
+        CAM_SEGS,
+    );
+    let guard_solid = Solid::union_all(&[
+        Solid::hull(&[
+            extrude(&guard_bot, thin.mm()),
+            extrude(&guard_full, thin.mm()).translate(0.mm(), 0.mm(), ch.mm()),
+        ]),
+        extrude(&guard_full, (guard_h - ch).mm()).translate(0.mm(), 0.mm(), ch.mm()),
+    ]);
+
+    // Press-fit locating collar that slides into the case's camera cutout (thickness = BACK_T_MM - 0.2).
+    let collar_h = (BACK_T_MM - 0.2).max(1.0);
+    let collar_sec = rounded_rect_section(
+        sleeve_w.max(open_w + 2.0 * bezel_wall).mm(),
+        sleeve_h.max(open_h + 2.0 * bezel_wall).mm(),
+        sleeve_r.mm(),
+        CAM_SEGS,
+    );
+    let collar =
+        extrude(&collar_sec, (collar_h + 0.2).mm()).translate(0.mm(), 0.mm(), (guard_h - 0.2).mm());
+
+    let open_sec = rounded_rect_section(open_w.mm(), open_h.mm(), open_r.mm(), CAM_SEGS);
+    let bore = extrude_void(&open_sec, (guard_h + collar_h + 2.0).mm()).translate(
+        0.mm(),
+        0.mm(),
+        (-1.0).mm(),
+    );
+
+    guard_solid
+        .union(collar)
+        .subtract(bore)
+        .named("camera_bezel_ring")
 }
 
 fn build_iphone_case() -> BuildOutput {
@@ -237,24 +463,75 @@ fn build_iphone_case() -> BuildOutput {
         let outer_w = inner_w + 2.0 * WALL_MM;
         let outer_h = inner_h + 2.0 * WALL_MM;
         let outer_r = inner_r + WALL_MM;
-        let total_h = BACK_T_MM + spec.depth + SCREEN_LIP_MM;
+
+        let phone_z0 = BACK_T_MM + THREAD_RECESS_MM;
+        let z_lip_start = phone_z0 + spec.depth + 0.15;
+        let total_h = z_lip_start + RETAIN_LIP_MM + LIP_STRAIGHT_MM;
 
         // Camera island cutout sits at top-right (+X, +Y) when viewing into the
-        // screen cavity (i.e. top-left when viewing the back face).
-        let cam_cut_w = spec.cam_w + 1.4;
-        let cam_cut_h = spec.cam_h + 1.4;
-        let cam_cut_r = spec.cam_r + 0.7;
+        // screen cavity (top-left when viewing the back face). Sized to accept the
+        // press-fit raised camera bezel ring (1.8 mm collar wall + 0.4 mm lens clearance).
+        let cam_cut_w = spec.cam_w + 4.4;
+        let cam_cut_h = spec.cam_h + 4.4;
+        let cam_cut_r = spec.cam_r + 2.2;
         let cam_cx = 0.5 * spec.width - spec.cam_inset - 0.5 * spec.cam_w;
         let cam_cy = 0.5 * spec.height - spec.cam_inset - 0.5 * spec.cam_h;
 
-        let outer_sec = rounded_rect_section(outer_w.mm(), outer_h.mm(), outer_r.mm(), 8);
-        let inner_sec = rounded_rect_section(inner_w.mm(), inner_h.mm(), inner_r.mm(), 8);
+        let outer_shell = build_chamfered_outer_shell(outer_w, outer_h, outer_r, total_h);
+
+        // 1. Inner cavity void:
+        //    - Recessed cross-stitch thread pocket (2.4 mm inset from inner perimeter) at Z = BACK_T_MM..phone_z0
+        //    - Full phone body cavity at Z = phone_z0..z_lip_start
+        //    - 45° inward screen-retaining bezel lip tapering by RETAIN_LIP_MM = 0.80 mm
+        //    - Top screen opening through Z = total_h + 1.0
+        let rail_w = 2.4;
+        let thread_pocket_sec = rounded_rect_section(
+            (inner_w - 2.0 * rail_w).mm(),
+            (inner_h - 2.0 * rail_w).mm(),
+            (inner_r - rail_w).max(2.0).mm(),
+            CORNER_SEGS,
+        );
+        let thread_pocket = extrude(&thread_pocket_sec, (THREAD_RECESS_MM + 0.4).mm()).translate(
+            0.mm(),
+            0.mm(),
+            BACK_T_MM.mm(),
+        );
+
+        let inner_sec = rounded_rect_section(inner_w.mm(), inner_h.mm(), inner_r.mm(), CORNER_SEGS);
+        let lip_sec = rounded_rect_section(
+            (inner_w - 2.0 * RETAIN_LIP_MM).mm(),
+            (inner_h - 2.0 * RETAIN_LIP_MM).mm(),
+            (inner_r - RETAIN_LIP_MM).max(2.0).mm(),
+            CORNER_SEGS,
+        );
+        let thin = 0.04;
+        let phone_cav = extrude(&inner_sec, (z_lip_start - phone_z0 + thin).mm()).translate(
+            0.mm(),
+            0.mm(),
+            phone_z0.mm(),
+        );
+        let lip_taper = Solid::hull(&[
+            extrude(&inner_sec, thin.mm()).translate(0.mm(), 0.mm(), z_lip_start.mm()),
+            extrude(&lip_sec, thin.mm()).translate(
+                0.mm(),
+                0.mm(),
+                (z_lip_start + RETAIN_LIP_MM).mm(),
+            ),
+        ]);
+        let screen_opening = extrude(&lip_sec, (LIP_STRAIGHT_MM + 1.5).mm()).translate(
+            0.mm(),
+            0.mm(),
+            (z_lip_start + RETAIN_LIP_MM).mm(),
+        );
+        let inner_cavity =
+            Solid::union_all(&[thread_pocket, phone_cav, lip_taper, screen_opening]).as_void();
+
+        // 2. Perforated cross-stitch holes + camera cutout through the backplate (single 2D boolean).
         let cam_sec = translate_section(
-            &rounded_rect_section(cam_cut_w.mm(), cam_cut_h.mm(), cam_cut_r.mm(), 6),
+            &rounded_rect_section(cam_cut_w.mm(), cam_cut_h.mm(), cam_cut_r.mm(), CAM_SEGS),
             cam_cx.mm(),
             cam_cy.mm(),
         );
-
         let mut back_holes = generate_stitch_holes(&StitchLayout {
             spec,
             pattern,
@@ -270,70 +547,138 @@ fn build_iphone_case() -> BuildOutput {
             cam_cut_r,
         });
         back_holes.push(cam_sec);
+        let back_holes_union = section_union(&back_holes);
+        let back_perforations = extrude_void(&back_holes_union, (phone_z0 + 1.2).mm()).translate(
+            0.mm(),
+            0.mm(),
+            (-0.6).mm(),
+        );
 
-        // Single 2D-to-3D extrusion for the entire perforated backplate + camera cutout.
-        let back_sec = section_with_holes(&outer_sec, &back_holes);
-        let backplate = extrude(&back_sec, BACK_T_MM.mm()).named("stitch_backplate");
+        let mut cutouts: Vec<Void> = vec![inner_cavity, back_perforations];
 
-        // Perimeter bumper walls overlapping 0.2 mm into the backplate for a clean union.
-        let rim_sec = section_with_holes(&outer_sec, &[inner_sec]);
-        let rim_h = total_h - BACK_T_MM + 0.2;
-        let rim = extrude(&rim_sec, rim_h.mm())
-            .translate(0.mm(), 0.mm(), (BACK_T_MM - 0.2).mm())
-            .named("perimeter_rim");
-
-        // Side wall pill/stadium cutouts (all spans kept <= 13.5 mm < 15 mm max_bridge).
-        let wall_z = BACK_T_MM + 0.5 * spec.depth;
-        let cut_depth = WALL_MM + 3.0;
-        let left_x = -0.5 * (inner_w + WALL_MM);
-        let right_x = 0.5 * (inner_w + WALL_MM);
-        let bottom_y = -0.5 * (inner_h + WALL_MM);
-
-        let top_y = 0.5 * spec.height;
-        let mut cutouts = vec![
-            // Bottom edge: USB-C charging port + symmetric speaker/mic grilles.
-            bottom_wall_slot(0.0, bottom_y, wall_z, 12.6, 5.6, cut_depth).named("usbc_port"),
-            bottom_wall_slot(
-                -(0.5 * inner_w - 14.5),
-                bottom_y,
-                wall_z,
-                7.6,
-                2.8,
-                cut_depth,
-            )
-            .named("speaker_left"),
-            bottom_wall_slot(0.5 * inner_w - 14.5, bottom_y, wall_z, 7.6, 2.8, cut_depth)
-                .named("speaker_right"),
-            // Left edge (screen view): Action/Mute, Volume Up, Volume Down (with pillar between).
-            side_wall_slot(left_x, top_y - 31.0, wall_z, 7.2, 3.8, cut_depth).named("action_slot"),
-            side_wall_slot(left_x, top_y - 45.5, wall_z, 10.5, 3.8, cut_depth).named("vol_up_slot"),
-            side_wall_slot(left_x, top_y - 59.5, wall_z, 10.5, 3.8, cut_depth)
-                .named("vol_down_slot"),
-            // Right edge (screen view): Side / Power button.
-            side_wall_slot(right_x, top_y - 50.0, wall_z, 13.2, 3.8, cut_depth).named("power_slot"),
-        ];
-
-        if spec.has_camera_control {
+        // 3. Optional 0.60 mm recessed inner MagSafe steel/magnet ring pocket (leaves 1.0 mm
+        //    membrane behind an adhesive MagSafe ring for strong magnetic attachment).
+        if magsafe_ring {
+            let mag_cy = magsafe_center_y(spec);
+            let mag_ring_sec = section_difference(
+                &circle_section(27.6.mm().rad(), 48),
+                &[circle_section(22.8.mm().rad(), 48)],
+            );
             cutouts.push(
-                side_wall_slot(right_x, -top_y + 42.0, wall_z, 12.6, 4.0, cut_depth)
-                    .named("camera_control_slot"),
+                extrude_void(&mag_ring_sec, 0.80.mm())
+                    .translate(0.mm(), mag_cy.mm(), (BACK_T_MM - 0.60).mm())
+                    .named("magsafe_inner_pocket"),
             );
         }
 
-        let case_body = backplate
-            .union(rim)
+        // 4. Per-model side button & bottom port cutouts with 45° outer finger/plug chamfers.
+        let wall_z = phone_z0 + 0.5 * spec.depth;
+        let left_outer_x = -0.5 * outer_w;
+        let right_outer_x = 0.5 * outer_w;
+        let bot_outer_y = -0.5 * outer_h;
+        let top_y = 0.5 * spec.height;
+        let bot_y = -0.5 * spec.height;
+
+        cutouts.push(
+            bottom_wall_slot(0.0, bot_outer_y, wall_z, spec.port_w, spec.port_h, 0.9)
+                .named("charging_port"),
+        );
+        cutouts.push(
+            bottom_wall_slot(-spec.speaker_offset_x, bot_outer_y, wall_z, 7.2, 2.8, 0.5)
+                .named("speaker_left"),
+        );
+        cutouts.push(
+            bottom_wall_slot(spec.speaker_offset_x, bot_outer_y, wall_z, 7.2, 2.8, 0.5)
+                .named("speaker_right"),
+        );
+        cutouts.push(
+            side_wall_slot(
+                left_outer_x,
+                -1.0,
+                top_y - spec.action_from_top,
+                wall_z,
+                spec.action_len,
+                3.8,
+                0.65,
+            )
+            .named("action_slot"),
+        );
+        cutouts.push(
+            side_wall_slot(
+                left_outer_x,
+                -1.0,
+                top_y - spec.vol_up_from_top,
+                wall_z,
+                10.4,
+                3.8,
+                0.65,
+            )
+            .named("vol_up_slot"),
+        );
+        cutouts.push(
+            side_wall_slot(
+                left_outer_x,
+                -1.0,
+                top_y - spec.vol_down_from_top,
+                wall_z,
+                10.4,
+                3.8,
+                0.65,
+            )
+            .named("vol_down_slot"),
+        );
+        cutouts.push(
+            side_wall_slot(
+                right_outer_x,
+                1.0,
+                top_y - spec.power_from_top,
+                wall_z,
+                spec.power_len,
+                3.8,
+                0.65,
+            )
+            .named("power_slot"),
+        );
+
+        if let Some(cc_from_bot) = spec.cam_ctrl_from_bottom {
+            // 11.6 mm inner bridge (< 12 mm max_bridge) with wide 1.2 mm 45° outer swipe scoop
+            // (14.0 mm × 6.6 mm outer opening) for capacitive zoom sliding.
+            cutouts.push(
+                side_wall_slot(
+                    right_outer_x,
+                    1.0,
+                    bot_y + cc_from_bot,
+                    wall_z,
+                    11.6,
+                    4.2,
+                    1.2,
+                )
+                .named("camera_control_slot"),
+            );
+        }
+
+        let case_body = outer_shell
             .subtract_all(&cutouts)
             .named(format!("iphone_case_{}", spec.name.replace(' ', "_")));
 
-        // Assembly KeepOuts: phone body inside cavity + camera island optical cone.
+        // Companion press-fit raised camera bezel ring placed cleanly beside the case.
+        let bezel_offset_x = 0.5 * outer_w + 0.5 * (cam_cut_w + 3.2) + 6.0;
+        let cam_bezel = build_camera_bezel_ring(spec, cam_cut_w, cam_cut_h, cam_cut_r).translate(
+            bezel_offset_x.mm(),
+            0.mm(),
+            0.mm(),
+        );
+
+        // Assembly KeepOuts: phone body seated on the perimeter rail (above the 0.70 mm stitch
+        // thread pocket) + camera island optical cone.
         let phone_sec = rounded_rect_section(
-            (spec.width - 0.2).mm(),
-            (spec.height - 0.2).mm(),
-            (spec.corner_r - 0.1).mm(),
-            6,
+            (spec.width - 0.1).mm(),
+            (spec.height - 0.1).mm(),
+            (spec.corner_r - 0.05).mm(),
+            12,
         );
         let phone_ko = extrude(&phone_sec, spec.depth.mm())
-            .translate(0.mm(), 0.mm(), (BACK_T_MM + 0.05).mm())
+            .translate(0.mm(), 0.mm(), (phone_z0 + 0.02).mm())
             .as_keepout()
             .named("phone_body_keepout");
 
@@ -342,12 +687,12 @@ fn build_iphone_case() -> BuildOutput {
                 (spec.cam_w - 0.4).mm(),
                 (spec.cam_h - 0.4).mm(),
                 (spec.cam_r - 0.2).mm(),
-                6,
+                8,
             ),
             cam_cx.mm(),
             cam_cy.mm(),
         );
-        let cam_ko = extrude(&cam_ko_sec, (BACK_T_MM + 2.0).mm())
+        let cam_ko = extrude(&cam_ko_sec, (phone_z0 + 2.0).mm())
             .translate(0.mm(), 0.mm(), (-1.0).mm())
             .as_keepout()
             .named("camera_island_keepout");
@@ -368,13 +713,60 @@ fn build_iphone_case() -> BuildOutput {
                 no_hanging_islands(),
                 max_overhang(45.deg()),
                 keepout_disjoint(),
-                min_bed_contact(1500.mm2()),
+                retains_keepout("phone_body_keepout", 0.45.mm()),
+                min_bed_contact(1400.mm2()),
                 min_wall_thickness(2 * p.nozzle),
                 fits_bed(),
             ]
         );
+        check!(
+            cam_bezel,
+            [
+                watertight(),
+                single_shell(),
+                no_floating_shells(),
+                max_overhang(45.deg()),
+                min_plate_clearance(4.0.mm()),
+                fits_bed(),
+                multicolor_valid(),
+            ]
+        );
 
-        BuildOutput::new(asm, Plate::new().place(case_body, OnBed))
+        // Reinforce the fragile bottom USB-C port bridge and left-side button pillar zone.
+        let port_mod = cuboid(24.mm(), (WALL_MM + 2.0).mm(), total_h.mm())
+            .translate(
+                0.mm(),
+                (bot_outer_y + 0.5 * WALL_MM).mm(),
+                (0.5 * total_h).mm(),
+            )
+            .named("port_bridge_reinforcement");
+        let button_pillar_mod = cuboid((WALL_MM + 2.0).mm(), 48.mm(), total_h.mm())
+            .translate(
+                (left_outer_x + 0.5 * WALL_MM).mm(),
+                (top_y - 45.0).mm(),
+                (0.5 * total_h).mm(),
+            )
+            .named("button_pillar_reinforcement");
+
+        let body_fil = Filament::from_hex(1, "Forest Green TPU", "#2E5A44").with_material("TPU");
+        let bezel_fil =
+            Filament::from_hex(2, "Metallic Gold PETG", "#D4AF37").with_material("PETG");
+
+        let plate = Plate::new()
+            .place_with_filament(
+                case_body,
+                Placement::Exact(RigidTransform::IDENTITY),
+                body_fil,
+            )
+            .add_modifier_for_last(port_mod, ModifierSettings::solid_reinforcement())
+            .add_modifier_for_last(button_pillar_mod, ModifierSettings::solid_reinforcement())
+            .place_with_filament(
+                cam_bezel,
+                Placement::Exact(RigidTransform::IDENTITY),
+                bezel_fil,
+            );
+
+        BuildOutput::new(asm, plate)
     })
 }
 
@@ -427,7 +819,9 @@ fn main() {
 
     for (stem, choices) in variants {
         let tv = Instant::now();
-        let sample = BuildOutput::eval(choices, build_iphone_case);
+        let sample = with_printer(printer.clone(), || {
+            BuildOutput::eval(choices, build_iphone_case)
+        });
         let info = inspect_build(&sample, Some(1.0));
         println!(
             "{stem}: size={:.1}x{:.1}x{:.1}mm vol={:.1}mm3 shells={} tris={} ({:.0}ms)",
@@ -440,32 +834,52 @@ fn main() {
             tv.elapsed().as_secs_f64() * 1000.0
         );
         let doc_png = docs_dir.join(format!("{stem}.png"));
-        render_sheet(&sample, None, None, 720, &doc_png).expect("sheet render should succeed");
+        with_printer(printer.clone(), || {
+            render_sheet(&sample, None, None, 720, &doc_png).expect("sheet render should succeed");
+        });
     }
 
-    // Export cutaway + Paranoid-validated 3MF for the iPhone 16 Pro Max hex + MagSafe variant.
-    let sample = BuildOutput::eval(vec![3, 1, 1, 1], build_iphone_case);
+    // Export cutaway + Paranoid-validated multi-color 3MF + live prusa-slicer check for 16 Pro Max.
+    let sample = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![3, 1, 1, 1], build_iphone_case)
+    });
     let cut_png = out_dir.join("iphone_case_cutaway.png");
     let threemf = out_dir.join("iphone_case_16promax_hex.3mf");
-    render_single(
-        &sample,
-        None,
-        ViewKind::Iso,
-        Some(CutPlane {
-            axis: 1,
-            value: 0.0,
-        }),
-        640,
-        &cut_png,
-    )
-    .expect("cutaway render should succeed");
-    let exp = export_3mf(&sample.plate, &threemf, ValidationLevel::Paranoid)
-        .expect("3MF export should pass Paranoid validation");
+    with_printer(printer.clone(), || {
+        render_single(
+            &sample,
+            None,
+            ViewKind::Iso,
+            Some(CutPlane {
+                axis: 1,
+                value: 0.0,
+            }),
+            640,
+            &cut_png,
+        )
+        .expect("cutaway render should succeed");
+    });
+    let exp = with_printer(printer.clone(), || {
+        export_3mf(&sample.plate, &threemf, ValidationLevel::Paranoid)
+            .expect("3MF export should pass Paranoid validation")
+    });
+    let audit = validate_3mf_archive(&threemf).expect("3MF archive audit should pass");
+    let slicer = run_slicer_check(&threemf, None);
+    let slicer_label = match &slicer {
+        Some(sc) if sc.ok => "prusa-slicer:OK",
+        Some(sc) => {
+            eprintln!("prusa-slicer failed: {:?}", sc.warnings);
+            std::process::exit(1);
+        }
+        None => "prusa-slicer:not-installed",
+    };
     println!(
-        "wrote {} and {} ({} bytes, {} tris)",
+        "wrote {} and {} ({} bytes, {} tris, slots={:?}, modifiers={}, {slicer_label})",
         cut_png.display(),
         threemf.display(),
         exp.bytes,
-        exp.triangle_count
+        exp.triangle_count,
+        audit.extruder_slots,
+        audit.modifier_parts,
     );
 }

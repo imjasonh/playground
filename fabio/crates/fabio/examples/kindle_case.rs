@@ -1385,6 +1385,7 @@ fn build_plate_2(cfg: &KindleCaseConfig, printer: &Printer, font: &Font) -> Buil
                     embedded_inserts_valid(),
                     fits_bed(),
                     keepout_disjoint(),
+                    retains_keepout("kindle_body_keepout", 0.6.mm()),
                 ]
             );
 
