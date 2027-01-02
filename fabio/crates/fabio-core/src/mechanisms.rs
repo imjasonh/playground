@@ -702,7 +702,8 @@ pub struct FilamentPinHingeSpec {
 
 impl FilamentPinHingeSpec {
     /// Standard FDM 1.75 mm filament-pin hinge (`0.32 mm` slide / `0.45 mm` axial clearances,
-    /// `1.2 mm` minimum teardrop crown wall, `1.6 mm` blind bottom cap, `0.15 mm` top pinch).
+    /// `1.2 mm` minimum teardrop crown wall, `1.6 mm` blind bottom cap, `0.26 mm` radial top pinch
+    /// over `4.5 mm` yielding a `0.06 mm` radial friction grip on 1.75 mm filament).
     pub fn standard_175(length: Length, segments: usize) -> Self {
         Self {
             length,
@@ -714,8 +715,8 @@ impl FilamentPinHingeSpec {
             max_overhang: 45.deg(),
             leadin_chamfer: 0.55.mm(),
             bottom_end_cap: 1.6.mm(),
-            top_pinch_radial: 0.15.mm(),
-            top_pinch_length: 3.5.mm(),
+            top_pinch_radial: 0.26.mm(),
+            top_pinch_length: 4.5.mm(),
         }
     }
 
@@ -724,6 +725,13 @@ impl FilamentPinHingeSpec {
         (self.pin_dia.to_radius().as_mm_f64() + self.slide_clearance.as_mm_f64())
             .mm()
             .rad()
+    }
+
+    /// Radial clearance inside the top friction-pinch retention zone (`pinch_r - pin_r`).
+    pub fn pinch_clearance_mm(&self) -> f64 {
+        let bore_r = self.bore_radius().as_mm_f64();
+        let pinch_r = (bore_r - self.top_pinch_radial.as_mm_f64().max(0.0)).max(0.4);
+        pinch_r - self.pin_dia.to_radius().as_mm_f64()
     }
 
     /// Distance from bore center to the pointed 12-o'clock teardrop apex (`bore_r / sin(max_overhang)`).

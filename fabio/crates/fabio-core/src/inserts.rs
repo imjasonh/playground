@@ -450,6 +450,94 @@ impl EmbeddedInsert {
         let b_tesla = 0.5 * grade_br_t * (term1 - term2);
         Some(b_tesla * 1000.0)
     }
+
+    /// Center of the physical insert in local print coordinates `(x, y, z)` in mm.
+    pub fn center_mm(&self) -> [f64; 3] {
+        [
+            self.center_xy_mm[0],
+            self.center_xy_mm[1],
+            self.floor_z.as_mm_f64() + 0.5 * self.kind.height().as_mm_f64(),
+        ]
+    }
+
+    /// Unit dipole vector (South → North) in local print coordinates, or `None` for non-magnets
+    /// or unconstrained `Polarity::Any`.
+    pub fn dipole_local_dir(&self) -> Option<[f64; 3]> {
+        match self.kind {
+            InsertKind::DiscMagnet { polarity, .. } => match polarity {
+                Polarity::NorthUp => Some([0.0, 0.0, 1.0]),
+                Polarity::SouthUp => Some([0.0, 0.0, -1.0]),
+                Polarity::Any => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Result of evaluating a mated pair of embedded disc magnets in an assembled 3D pose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MagneticPairReport {
+    /// Center-to-center 3D distance in mm.
+    pub center_distance_mm: f64,
+    /// Approximate face-to-face air + plastic gap in mm (`center_distance - 0.5*(h_a + h_b)`).
+    pub face_gap_mm: f64,
+    /// Cosine of angle between the two world-space dipole vectors (`+1.0` = parallel/attracting
+    /// head-to-tail along the axis; `-1.0` = opposing/repelling like poles).
+    pub dipole_dot: f64,
+    /// True when the two coaxial facing magnets attract (opposite poles face each other).
+    pub attracts: bool,
+}
+
+/// Evaluates whether two [`EmbeddedInsert`] disc magnets, placed in world space by arbitrary
+/// sequences of [`RigidTransform`]s (`transforms_a`, `transforms_b`), attract or repel each other
+/// and returns their exact center distance and face-to-face gap.
+///
+/// For coaxial face-to-face disc magnets, opposite poles face each other (head-to-tail
+/// attraction) when their world-space dipole vectors point in the **same** direction
+/// (`dipole_dot > 0.7`, and both are reasonably aligned with the separation vector).
+pub fn evaluate_magnetic_pair(
+    a: &EmbeddedInsert,
+    transforms_a: &[crate::scene::RigidTransform],
+    b: &EmbeddedInsert,
+    transforms_b: &[crate::scene::RigidTransform],
+) -> Option<MagneticPairReport> {
+    let mut pa = a.center_mm();
+    let mut da = a.dipole_local_dir()?;
+    for t in transforms_a {
+        pa = t.transform_point(pa);
+        da = t.transform_vector(da);
+    }
+    let mut pb = b.center_mm();
+    let mut db = b.dipole_local_dir()?;
+    for t in transforms_b {
+        pb = t.transform_point(pb);
+        db = t.transform_vector(db);
+    }
+    let dx = pb[0] - pa[0];
+    let dy = pb[1] - pa[1];
+    let dz = pb[2] - pa[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let face_gap =
+        (dist - 0.5 * (a.kind.height().as_mm_f64() + b.kind.height().as_mm_f64())).max(0.0);
+    let dipole_dot = da[0] * db[0] + da[1] * db[1] + da[2] * db[2];
+    // For face-to-face coaxial magnets, the axial dipole interaction energy is
+    // U ∝ (m_a · m_b) - 3 (m_a · r_hat)(m_b · r_hat), which is negative (attracting)
+    // when m_a · m_b > 0 and both dipoles align along the separation vector r_hat.
+    let attracts = if dist > 1e-6 {
+        let r_hat = [dx / dist, dy / dist, dz / dist];
+        let a_r = da[0] * r_hat[0] + da[1] * r_hat[1] + da[2] * r_hat[2];
+        let b_r = db[0] * r_hat[0] + db[1] * r_hat[1] + db[2] * r_hat[2];
+        let u_proxy = dipole_dot - 3.0 * a_r * b_r;
+        u_proxy < -0.5
+    } else {
+        dipole_dot > 0.5
+    };
+    Some(MagneticPairReport {
+        center_distance_mm: dist,
+        face_gap_mm: face_gap,
+        dipole_dot,
+        attracts,
+    })
 }
 
 /// Coalesced pause layer emitted into 3MF `Metadata/custom_gcode_per_print_z.xml`.
