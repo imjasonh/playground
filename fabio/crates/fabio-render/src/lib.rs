@@ -212,7 +212,12 @@ fn draw_line_3d(fb: &mut FrameBuf<'_>, pa: [f64; 3], pb: [f64; 3], style: LineSt
     }
 }
 
-fn render_tile(out: &BuildOutput, failing_tris: &HashSet<u32>, spec: &TileSpec<'_>) -> Vec<u8> {
+fn render_tile(
+    out: &BuildOutput,
+    failing_tris: &HashSet<u32>,
+    spec: &TileSpec<'_>,
+    printer: &fabio_core::Printer,
+) -> Vec<u8> {
     let TileSpec {
         view,
         label,
@@ -276,16 +281,16 @@ fn render_tile(out: &BuildOutput, failing_tris: &HashSet<u32>, spec: &TileSpec<'
     let z_bias = diag * 0.012;
     let cos_thresh = 25.0f64.to_radians().cos();
 
-    // Pre-sort M600 layer color swaps by ascending Z so single-extruder multi-color
-    // prints render with pixel-accurate horizontal filament bands.
+    // Pre-sort effective layer-snapped M600 color swaps by ascending Z so single-extruder
+    // multi-color renders match the exact exported schedule.
     let mut sorted_swaps: Vec<(f64, [f64; 3])> = out
         .plate
-        .color_changes
+        .effective_color_changes(printer)
         .iter()
         .map(|cc| {
             let rgb = cc.filament.rgb;
             (
-                cc.z.as_mm_f64(),
+                cc.snapped_z(printer).as_mm_f64(),
                 [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
             )
         })
@@ -597,6 +602,7 @@ pub fn render_sheet(
         (half, half, ViewKind::Iso, "ISO"),
     ];
 
+    let printer = fabio_core::Printer::current();
     use rayon::prelude::*;
     let rendered: Vec<(usize, usize, Vec<u8>)> = tiles
         .par_iter()
@@ -609,7 +615,7 @@ pub fn render_sheet(
                 width: half,
                 height: half,
             };
-            (ox, oy, render_tile(out, &failing, &spec))
+            (ox, oy, render_tile(out, &failing, &spec, &printer))
         })
         .collect();
 
@@ -695,7 +701,8 @@ pub fn render_single(
         width: dim,
         height: dim,
     };
-    let buf = render_tile(out, &failing, &spec);
+    let printer = fabio_core::Printer::current();
+    let buf = render_tile(out, &failing, &spec, &printer);
     let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
         ImageBuffer::from_raw(dim as u32, dim as u32, buf).expect("buffer size matches");
     if let Some(parent) = output_path.as_ref().parent()
@@ -765,6 +772,7 @@ pub fn render_seed_grid(
     let total_w = cols * ts;
     let total_h = rows * ts;
 
+    let printer = fabio_core::Printer::current();
     use rayon::prelude::*;
     let tiles: Vec<(usize, Vec<u8>)> = variants
         .par_iter()
@@ -782,7 +790,7 @@ pub fn render_seed_grid(
                 width: ts,
                 height: ts,
             };
-            (idx, render_tile(out, &failing, &spec))
+            (idx, render_tile(out, &failing, &spec, &printer))
         })
         .collect();
 
@@ -861,7 +869,7 @@ pub fn render_inserts_view(
         width: dim,
         height: dim,
     };
-    let mut buf = render_tile(out, &HashSet::new(), &spec);
+    let mut buf = render_tile(out, &HashSet::new(), &spec, printer);
 
     // Draw vector highlight overlays onto a transparent tiny_skia Pixmap and composite over `buf`.
     if let Some(mut pix) = Pixmap::new(dim as u32, dim as u32) {

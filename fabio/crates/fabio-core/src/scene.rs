@@ -950,22 +950,29 @@ impl Plate {
         self.items.iter().any(|i| i.filament.is_some()) || !self.color_changes.is_empty()
     }
 
-    /// Returns `true` if placed items on this plate use more than one distinct filament
-    /// color (i.e. genuine multi-extruder printing rather than a single-color print where
-    /// all parts happen to share the same color).
+    /// Returns `true` if placed items on this plate require more than one distinct
+    /// filament `(rgb, material)` or mix tagged non-slot-1 parts with untagged default-slot parts.
     pub fn has_multiple_item_colors(&self) -> bool {
-        let mut colors: std::collections::BTreeSet<[u8; 3]> = std::collections::BTreeSet::new();
+        let mut distinct: std::collections::BTreeSet<([u8; 3], String)> =
+            std::collections::BTreeSet::new();
+        let mut has_untagged = false;
+        let mut has_non_default_slot = false;
         for item in &self.items {
             if let Some(f) = &item.filament {
-                colors.insert(f.rgb);
+                distinct.insert((f.rgb, f.material.to_ascii_uppercase()));
+                if f.slot != 1 {
+                    has_non_default_slot = true;
+                }
+            } else {
+                has_untagged = true;
             }
         }
-        colors.len() > 1
+        distinct.len() > 1 || (has_untagged && has_non_default_slot)
     }
 
     /// Returns the effective layer-height [`ColorChange`] entries sorted by snapped Z,
-    /// eliding any no-op swap whose target color already matches the currently active
-    /// filament (so a multi-color model rendered in a single color never emits `M600`).
+    /// eliding any no-op swap whose target `(rgb, material)` already matches the currently
+    /// active filament (so a multi-color model rendered in a single color/material never emits `M600`).
     pub fn effective_color_changes(&self, printer: &Printer) -> Vec<ColorChange> {
         if self.color_changes.is_empty() {
             return Vec::new();
@@ -973,21 +980,22 @@ impl Plate {
         let mut sorted = self.color_changes.clone();
         sorted.sort_by_key(|cc| cc.snapped_z(printer).um());
 
-        // Starting filament color: slot-1 item if present, otherwise first tagged item.
-        let mut active_rgb: Option<[u8; 3]> = self
+        // Starting filament identity: slot-1 item if present, otherwise first tagged item.
+        let mut active: Option<([u8; 3], String)> = self
             .items
             .iter()
             .filter_map(|i| i.filament.as_ref())
             .find(|f| f.slot == 1)
             .or_else(|| self.items.iter().find_map(|i| i.filament.as_ref()))
-            .map(|f| f.rgb);
+            .map(|f| (f.rgb, f.material.to_ascii_uppercase()));
 
         let mut out = Vec::with_capacity(sorted.len());
         for cc in sorted {
-            if active_rgb == Some(cc.filament.rgb) {
+            let key = (cc.filament.rgb, cc.filament.material.to_ascii_uppercase());
+            if active.as_ref() == Some(&key) {
                 continue;
             }
-            active_rgb = Some(cc.filament.rgb);
+            active = Some(key);
             out.push(cc);
         }
         out

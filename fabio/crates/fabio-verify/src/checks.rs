@@ -1979,11 +1979,25 @@ pub fn verify_build_with_custom(
         .unwrap_or(CallSiteId(0));
     let mut outcomes = Vec::new();
 
+    let floating_check_manifold = || -> std::borrow::Cow<'_, Manifold> {
+        if out.plate.items.len() > 1 {
+            let merged = out.plate.items[1..]
+                .iter()
+                .fold((*out.plate.items[0].manifold).clone(), |acc, item| {
+                    acc.union(&item.manifold)
+                });
+            std::borrow::Cow::Owned(merged)
+        } else {
+            std::borrow::Cow::Borrowed(&combined)
+        }
+    };
+
     if out.checks.is_empty() {
         // Run baseline printability invariants when no explicit check! list was given.
         outcomes.push(check_watertight(&combined, default_site, &out.provenance));
+        let fc = floating_check_manifold();
         outcomes.push(check_no_floating_shells(
-            &combined,
+            fc.as_ref(),
             printer,
             default_site,
             &out.provenance,
@@ -2021,16 +2035,8 @@ pub fn verify_build_with_custom(
                     check_watertight(target_manifold, target_site, &out.provenance)
                 }
                 CheckKind::NoFloatingShells => {
-                    if out.plate.has_multiple_item_colors() && out.plate.items.len() > 1 {
-                        let merged = out.plate.items[1..]
-                            .iter()
-                            .fold((*out.plate.items[0].manifold).clone(), |acc, item| {
-                                acc.union(&item.manifold)
-                            });
-                        check_no_floating_shells(&merged, printer, target_site, &out.provenance)
-                    } else {
-                        check_no_floating_shells(&combined, printer, target_site, &out.provenance)
-                    }
+                    let fc = floating_check_manifold();
+                    check_no_floating_shells(fc.as_ref(), printer, target_site, &out.provenance)
                 }
                 CheckKind::NoSealedVoids { max_void_mm3 } => {
                     let insert_aabbs: Vec<Aabb3> = out
@@ -3374,7 +3380,7 @@ pub fn check_multicolor_plate(
     let mut slot_rgb: std::collections::HashMap<u8, ([u8; 3], String)> =
         std::collections::HashMap::new();
 
-    // 1. Validate slots, color consistency, and minimum inlay Z thickness.
+    // 1. Validate slots, color consistency, and minimum inlay Z thickness per shell.
     let mut item_aabbs: Vec<Aabb3> = Vec::with_capacity(plate.items.len());
     for item in &plate.items {
         let bb = Aabb3::from_manifold(&item.manifold);
@@ -3406,31 +3412,53 @@ pub fn check_multicolor_plate(
                 slot_rgb.insert(f.slot, (f.rgb, f.name.clone()));
             }
 
-            let h_z = bb.max[2] - bb.min[2];
-            let z_margin = h_z - min_inlay_z;
-            if z_margin < -0.01 {
-                worst_margin = worst_margin.min(z_margin);
-                worst_region = Some(bb);
-                issues.push(format!(
-                    "{}: multi-color thickness {h_z:.2} mm < 2 layers ({min_inlay_z:.2} mm; risk of color bleed-through)",
-                    item.name
-                ));
+            let shells = item.manifold.decompose();
+            let positive_shells: Vec<_> = shells.into_iter().filter(|s| s.volume() > 0.0).collect();
+            let shell_bbs: Vec<Aabb3> = if positive_shells.is_empty() {
+                vec![bb]
             } else {
-                worst_margin = worst_margin.min(z_margin);
+                positive_shells.iter().map(Aabb3::from_manifold).collect()
+            };
+            for (shell_idx, sbb) in shell_bbs.iter().enumerate() {
+                let h_z = sbb.max[2] - sbb.min[2];
+                let z_margin = h_z - min_inlay_z;
+                if z_margin < -0.01 {
+                    worst_margin = worst_margin.min(z_margin);
+                    worst_region = Some(*sbb);
+                    if shell_bbs.len() > 1 {
+                        issues.push(format!(
+                            "{} (shell {}): multi-color thickness {h_z:.2} mm < 2 layers ({min_inlay_z:.2} mm; risk of color bleed-through)",
+                            item.name,
+                            shell_idx + 1
+                        ));
+                    } else {
+                        issues.push(format!(
+                            "{}: multi-color thickness {h_z:.2} mm < 2 layers ({min_inlay_z:.2} mm; risk of color bleed-through)",
+                            item.name
+                        ));
+                    }
+                } else {
+                    worst_margin = worst_margin.min(z_margin);
+                }
             }
         }
     }
 
-    // 2. Check pairwise non-interpenetration between distinct-filament items.
+    // 2. Check pairwise non-interpenetration between distinct-filament items
+    // (treating untagged items as default slot 1).
     for i in 0..plate.items.len() {
-        let Some(fi) = &plate.items[i].filament else {
-            continue;
-        };
+        let slot_i = plate.items[i]
+            .filament
+            .as_ref()
+            .map(|f| f.slot)
+            .unwrap_or(1);
         for j in (i + 1)..plate.items.len() {
-            let Some(fj) = &plate.items[j].filament else {
-                continue;
-            };
-            if fi.slot == fj.slot || !aabb_overlaps(&item_aabbs[i], &item_aabbs[j]) {
+            let slot_j = plate.items[j]
+                .filament
+                .as_ref()
+                .map(|f| f.slot)
+                .unwrap_or(1);
+            if slot_i == slot_j || !aabb_overlaps(&item_aabbs[i], &item_aabbs[j]) {
                 continue;
             }
             let inter = plate.items[i]
@@ -3441,14 +3469,20 @@ pub fn check_multicolor_plate(
                 worst_margin = worst_margin.min(-overlap_vol);
                 worst_region = Some(Aabb3::from_manifold(&inter));
                 issues.push(format!(
-                    "'{}' (slot {}) overlaps '{}' (slot {}) by {overlap_vol:.2} mm³",
-                    plate.items[i].name, fi.slot, plate.items[j].name, fj.slot
+                    "'{}' (slot {slot_i}) overlaps '{}' (slot {slot_j}) by {overlap_vol:.2} mm³",
+                    plate.items[i].name, plate.items[j].name
                 ));
             }
         }
     }
 
     // 3. Validate single-extruder M600 layer color changes.
+    let layer_h_mm = printer.layer_h.as_mm_f64().max(0.05);
+    let pause_z_ums: std::collections::HashSet<i64> = plate
+        .coalesced_pauses(printer)
+        .iter()
+        .map(|p| (p.print_z_mm * 1000.0).round() as i64)
+        .collect();
     let mut seen_swap_z: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for cc in &plate.color_changes {
         if !(1..=16).contains(&cc.filament.slot) {
@@ -3457,21 +3491,54 @@ pub fn check_multicolor_plate(
                 "color_change '{}': filament slot {} out of range 1..=16",
                 cc.filament.name, cc.filament.slot
             ));
+        } else if let Some((prev_rgb, prev_name)) = slot_rgb.get(&cc.filament.slot) {
+            if *prev_rgb != cc.filament.rgb {
+                worst_margin = worst_margin.min(-1.0);
+                issues.push(format!(
+                    "color_change '{}': filament slot {} color {} conflicts with '{}' (#{:02X}{:02X}{:02X})",
+                    cc.filament.name,
+                    cc.filament.slot,
+                    cc.filament.hex(),
+                    prev_name,
+                    prev_rgb[0],
+                    prev_rgb[1],
+                    prev_rgb[2]
+                ));
+            }
+        } else {
+            slot_rgb.insert(
+                cc.filament.slot,
+                (cc.filament.rgb, cc.filament.name.clone()),
+            );
         }
         let z_mm = cc.z.as_mm_f64();
-        if z_mm <= 0.0 || (plate_max_z > 0.0 && z_mm >= plate_max_z - 0.01) {
+        let snapped = cc.snapped_z(printer);
+        let snapped_mm = snapped.as_mm_f64();
+        if z_mm <= 0.0
+            || snapped_mm <= 0.0
+            || (plate_max_z > 0.0
+                && (z_mm >= plate_max_z - 0.01 || snapped_mm >= plate_max_z - 0.01))
+        {
             worst_margin = worst_margin.min(-1.0);
             issues.push(format!(
-                "color_change '{}' at Z={z_mm:.2} mm is outside printable height (0.00..{plate_max_z:.2} mm)",
+                "color_change '{}' at Z={z_mm:.2} mm (snapped {snapped_mm:.2} mm) is outside printable height (0.00..{plate_max_z:.2} mm)",
                 cc.filament.name
             ));
         }
-        let snapped = cc.snapped_z(printer);
         if !seen_swap_z.insert(snapped.um()) {
             worst_margin = worst_margin.min(-1.0);
             issues.push(format!(
-                "duplicate color_change at snapped Z={:.2} mm",
-                snapped.as_mm_f64()
+                "duplicate color_change at snapped Z={snapped_mm:.2} mm"
+            ));
+        }
+        // Reject color swaps that land on the same PrusaSlicer print_z layer as an
+        // embedded-insert M601 pause (PrusaSlicer only supports one custom event per layer).
+        let swap_print_z_um = ((snapped_mm + layer_h_mm) * 1000.0).round() as i64;
+        if pause_z_ums.contains(&swap_print_z_um) || pause_z_ums.contains(&snapped.um()) {
+            worst_margin = worst_margin.min(-1.0);
+            issues.push(format!(
+                "color_change '{}' at snapped Z={snapped_mm:.2} mm collides with an embedded-insert pause layer",
+                cc.filament.name
             ));
         }
     }

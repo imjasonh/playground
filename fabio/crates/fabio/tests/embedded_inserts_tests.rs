@@ -61,7 +61,7 @@ fn valid_sealed_magnet_passes_verification_3mf_audit_and_slicer_pause() {
 
     // Live prusa-slicer check (if installed): confirm M601 pause is emitted into G-code.
     if Command::new("prusa-slicer")
-        .arg("--version")
+        .arg("--help")
         .output()
         .is_ok_and(|o| o.status.success())
     {
@@ -93,9 +93,13 @@ fn valid_sealed_magnet_passes_verification_3mf_audit_and_slicer_pause() {
             String::from_utf8_lossy(&status.stderr)
         );
         let gcode = std::fs::read_to_string(&gcode_path).expect("read gcode");
+        let has_executable_m601 = gcode.lines().any(|line| {
+            let cmd = line.split(';').next().unwrap_or("").trim();
+            cmd == "M601" || cmd.starts_with("M601 ")
+        });
         assert!(
-            gcode.contains("M601"),
-            "expected M601 pause command in sliced G-code for embedded magnet"
+            has_executable_m601,
+            "expected executable (non-comment) M601 pause command in sliced G-code for embedded magnet"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

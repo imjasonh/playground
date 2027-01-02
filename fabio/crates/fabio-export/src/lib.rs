@@ -145,9 +145,14 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         .insert("Application".to_string(), "fabio 0.1.0".to_string());
 
     let has_multicolor_items = plate.has_multiple_item_colors();
+    let has_non_default_slot = plate
+        .items
+        .iter()
+        .any(|i| i.filament.as_ref().is_some_and(|f| f.slot > 1));
+    let emit_extruder_slots = has_multicolor_items || has_non_default_slot;
     let has_slicer_overrides = !plate.modifiers.is_empty()
         || plate.items.iter().any(|i| !i.settings.is_empty())
-        || has_multicolor_items;
+        || emit_extruder_slots;
 
     let mut total_tris = 0usize;
 
@@ -197,8 +202,8 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
             } else {
                 shells
             };
-            let slot = if has_multicolor_items {
-                item.filament.as_ref().map(|f| f.slot)
+            let slot = if emit_extruder_slots {
+                Some(item.filament.as_ref().map(|f| f.slot).unwrap_or(1))
             } else {
                 None
             };
@@ -361,7 +366,7 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
     let effective_swaps = plate.effective_color_changes(&printer);
     let cooling = plate.cooling.as_ref().filter(|c| !c.is_empty());
     let vase_mode = plate.vase_mode.as_ref();
-    let palette = if has_multicolor_items || !effective_swaps.is_empty() {
+    let palette = if emit_extruder_slots || !effective_swaps.is_empty() {
         plate.filament_palette()
     } else {
         Vec::new()
@@ -383,10 +388,14 @@ pub fn build_3mf_model(plate: &Plate) -> Result<(Model, usize), ExportError> {
         let pauses = plate.coalesced_pauses(&printer);
         if !pauses.is_empty() || !effective_swaps.is_empty() {
             let xml = build_custom_gcode_per_print_z_xml(&pauses, &effective_swaps, &printer);
+            let bytes = xml.into_bytes();
             model.attachments.insert(
-                "Metadata/custom_gcode_per_print_z.xml".to_string(),
-                xml.into_bytes(),
+                "Metadata/Prusa_Slicer_custom_gcode_per_print_z.xml".to_string(),
+                bytes.clone(),
             );
+            model
+                .attachments
+                .insert("Metadata/custom_gcode_per_print_z.xml".to_string(), bytes);
         }
     }
 
@@ -627,20 +636,25 @@ fn build_slic3r_vase_config_ini(vm: &fabio_core::VaseModeConfig) -> String {
     )
 }
 
-/// Builds a PrusaSlicer / OrcaSlicer / Bambu Studio `Metadata/custom_gcode_per_print_z.xml`
-/// payload emitting native `PausePrint` (`type="2"`, `M601`) and `ColorChange` (`type="1"`, `M600`)
+/// Builds a PrusaSlicer / OrcaSlicer / Bambu Studio `custom_gcode_per_print_z.xml`
+/// payload emitting native `ColorChange` (`type="0"`, `M600`) and `PausePrint` (`type="1"`, `M601`)
 /// markers sorted by `print_z`.
+///
+/// PrusaSlicer applies each event *before* extruding the layer whose top is at `print_z`, so a
+/// [`ColorChange`] transitioning above `snapped_z` is emitted at `snapped_z + layer_height`.
 fn build_custom_gcode_per_print_z_xml(
     pauses: &[fabio_core::PauseLayer],
     color_changes: &[fabio_core::ColorChange],
     printer: &fabio_core::Printer,
 ) -> String {
+    let layer_h_um = printer.layer_h.um().max(50);
     // Tuple: (z_um, type_id, extruder, color_hex, extra_msg)
+    // PrusaSlicer CustomGCode::Type: ColorChange = 0, PausePrint = 1, ToolChange = 2.
     let mut entries: Vec<(i64, u8, u8, String, String)> = Vec::new();
     for p in pauses {
         entries.push((
             (p.print_z_mm * 1000.0).round() as i64,
-            2,
+            1,
             1,
             String::new(),
             p.message.clone(),
@@ -648,9 +662,10 @@ fn build_custom_gcode_per_print_z_xml(
     }
     for cc in color_changes {
         let snapped = cc.snapped_z(printer);
+        let first_new_layer_top_um = snapped.um() + layer_h_um;
         entries.push((
-            snapped.um(),
-            1,
+            first_new_layer_top_um,
+            0,
             cc.filament.slot.max(1),
             cc.filament.hex(),
             cc.prompt(),
@@ -1094,9 +1109,18 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
                     && !line.contains("key=\"modifier\"")
                 {
                     model_settings_keys += 1;
-                    if line.contains("key=\"extruder\"")
-                        && let Some(slot) = extract_xml_u32_attr(line, "value")
-                    {
+                    if line.contains("key=\"extruder\"") {
+                        let Some(slot) = extract_xml_u32_attr(line, "value") else {
+                            return Err(ExportError::ArchiveAuditFailed(
+                                "Slic3r_PE_model.config extruder metadata missing or malformed value"
+                                    .to_string(),
+                            ));
+                        };
+                        if !(1..=16).contains(&slot) {
+                            return Err(ExportError::ArchiveAuditFailed(format!(
+                                "Slic3r_PE_model.config extruder value {slot} out of valid range 1..=16"
+                            )));
+                        }
                         extruder_slot_set.insert(slot as u8);
                     }
                 }
@@ -1159,10 +1183,13 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
 
     let mut pause_layers_mm = Vec::new();
     let mut color_change_layers_mm = Vec::new();
-    if let Ok(xml_bytes) = archiver.read_entry("Metadata/custom_gcode_per_print_z.xml") {
+    let custom_gcode_entry = archiver
+        .read_entry("Metadata/Prusa_Slicer_custom_gcode_per_print_z.xml")
+        .or_else(|_| archiver.read_entry("Metadata/custom_gcode_per_print_z.xml"));
+    if let Ok(xml_bytes) = custom_gcode_entry {
         let xml = std::str::from_utf8(&xml_bytes).map_err(|e| {
             ExportError::ArchiveAuditFailed(format!(
-                "Metadata/custom_gcode_per_print_z.xml is not valid UTF-8: {e}"
+                "custom_gcode_per_print_z.xml is not valid UTF-8: {e}"
             ))
         })?;
         let mut pos = 0usize;
@@ -1170,45 +1197,53 @@ pub fn validate_3mf_bytes(bytes: &[u8]) -> Result<ArchiveAudit, ExportError> {
             let start = pos + rel;
             let Some(rel_end) = xml[start..].find('>') else {
                 return Err(ExportError::ArchiveAuditFailed(
-                    "unclosed <code> tag in Metadata/custom_gcode_per_print_z.xml".to_string(),
+                    "unclosed <code> tag in custom_gcode_per_print_z.xml".to_string(),
                 ));
             };
             let tag = &xml[start..start + rel_end + 1];
             let needle = "print_z=\"";
             let Some(pz_idx) = tag.find(needle) else {
                 return Err(ExportError::ArchiveAuditFailed(
-                    "Metadata/custom_gcode_per_print_z.xml <code> missing print_z".to_string(),
+                    "custom_gcode_per_print_z.xml <code> missing print_z".to_string(),
                 ));
             };
             let rest = &tag[pz_idx + needle.len()..];
             let Some(quote_end) = rest.find('"') else {
                 return Err(ExportError::ArchiveAuditFailed(
-                    "unterminated print_z attribute in Metadata/custom_gcode_per_print_z.xml"
-                        .to_string(),
+                    "unterminated print_z attribute in custom_gcode_per_print_z.xml".to_string(),
                 ));
             };
             let z_mm: f64 = rest[..quote_end].parse().map_err(|e| {
                 ExportError::ArchiveAuditFailed(format!(
-                    "invalid print_z value '{}' in Metadata/custom_gcode_per_print_z.xml: {e}",
+                    "invalid print_z value '{}' in custom_gcode_per_print_z.xml: {e}",
                     &rest[..quote_end]
                 ))
             })?;
             if !z_mm.is_finite() || z_mm <= 0.0 {
                 return Err(ExportError::ArchiveAuditFailed(format!(
-                    "non-positive or non-finite print_z={z_mm} in Metadata/custom_gcode_per_print_z.xml"
+                    "non-positive or non-finite print_z={z_mm} in custom_gcode_per_print_z.xml"
                 )));
             }
-            let code_type = extract_xml_u32_attr(tag, "type").unwrap_or(2);
-            if code_type == 1 {
-                color_change_layers_mm.push(z_mm);
-            } else {
-                pause_layers_mm.push(z_mm);
+            // PrusaSlicer CustomGCode::Type: ColorChange = 0, PausePrint = 1.
+            let code_type = extract_xml_u32_attr(tag, "type").ok_or_else(|| {
+                ExportError::ArchiveAuditFailed(
+                    "custom_gcode_per_print_z.xml <code> missing or malformed type".to_string(),
+                )
+            })?;
+            match code_type {
+                0 => color_change_layers_mm.push(z_mm),
+                1 => pause_layers_mm.push(z_mm),
+                other => {
+                    return Err(ExportError::ArchiveAuditFailed(format!(
+                        "unsupported custom_gcode_per_print_z.xml <code> type={other}"
+                    )));
+                }
             }
             pos = start + rel_end + 1;
         }
         if pause_layers_mm.is_empty() && color_change_layers_mm.is_empty() {
             return Err(ExportError::ArchiveAuditFailed(
-                "Metadata/custom_gcode_per_print_z.xml contains zero <code> entries".to_string(),
+                "custom_gcode_per_print_z.xml contains zero <code> entries".to_string(),
             ));
         }
     }
@@ -1322,6 +1357,9 @@ pub fn export_stl(plate: &Plate, path: impl AsRef<Path>) -> Result<ExportReport,
 /// slot (e.g. `<prefix>_slot1_forest_green.stl`, `<prefix>_slot2_metallic_gold.stl`), sharing the
 /// exact same coordinate origin so dragging all files into PrusaSlicer / OrcaSlicer / Bambu Studio
 /// snaps them together as a single multi-part object.
+///
+/// Supports both multi-body AMS/MMU plates and single-extruder layered `M600` [`ColorChange`](fabio_core::ColorChange)
+/// plates (partitioning geometry along each effective layer-snapped Z boundary).
 pub fn export_stl_by_filament(
     plate: &Plate,
     out_dir: impl AsRef<Path>,
@@ -1333,20 +1371,78 @@ pub fn export_stl_by_filament(
     let out_dir = out_dir.as_ref();
     std::fs::create_dir_all(out_dir)?;
 
+    let printer = fabio_core::Printer::current();
+    let effective_swaps = plate.effective_color_changes(&printer);
+
     let mut groups: std::collections::BTreeMap<
         u8,
         (fabio_core::Filament, Vec<fabio_core::PlacedSolid>),
     > = std::collections::BTreeMap::new();
-    for item in &plate.items {
-        let fil = item
-            .filament
-            .clone()
-            .unwrap_or_else(|| fabio_core::Filament::new(1, "default", [204, 204, 204]));
-        groups
-            .entry(fil.slot)
-            .or_insert_with(|| (fil, Vec::new()))
-            .1
-            .push(item.clone());
+
+    if effective_swaps.is_empty() {
+        for item in &plate.items {
+            let fil = item
+                .filament
+                .clone()
+                .unwrap_or_else(|| fabio_core::Filament::new(1, "default", [204, 204, 204]));
+            groups
+                .entry(fil.slot)
+                .or_insert_with(|| (fil, Vec::new()))
+                .1
+                .push(item.clone());
+        }
+    } else {
+        // Partition every item along the sorted effective Z-band boundaries.
+        let bb = plate.bounds();
+        let pad = 2.0;
+        let sx = (bb.max[0] - bb.min[0]).max(1.0) + 2.0 * pad;
+        let sy = (bb.max[1] - bb.min[1]).max(1.0) + 2.0 * pad;
+        let ox = bb.min[0] - pad;
+        let oy = bb.min[1] - pad;
+        let z_min = bb.min[2] - pad;
+        let z_max = bb.max[2] + pad;
+
+        let mut sorted = effective_swaps;
+        sorted.sort_by_key(|cc| cc.snapped_z(&printer).um());
+
+        for item in &plate.items {
+            let base_fil = item
+                .filament
+                .clone()
+                .unwrap_or_else(|| fabio_core::Filament::new(1, "default", [204, 204, 204]));
+
+            let mut bands: Vec<(f64, f64, fabio_core::Filament)> = Vec::new();
+            let mut cur_z = z_min;
+            let mut cur_fil = base_fil;
+            for cc in &sorted {
+                let sz = cc.snapped_z(&printer).as_mm_f64();
+                if sz > cur_z + 1e-6 {
+                    bands.push((cur_z, sz, cur_fil));
+                    cur_z = sz;
+                }
+                cur_fil = cc.filament.clone();
+            }
+            if z_max > cur_z + 1e-6 {
+                bands.push((cur_z, z_max, cur_fil));
+            }
+
+            for (z0, z1, fil) in bands {
+                let slab = Manifold::cube(manifold_rust::linalg::Vec3::new(sx, sy, z1 - z0), false)
+                    .translate(manifold_rust::linalg::Vec3::new(ox, oy, z0));
+                let clipped = item.manifold.intersection(&slab);
+                if clipped.is_empty() || clipped.volume() <= 1e-6 {
+                    continue;
+                }
+                let mut band_item = item.clone();
+                band_item.manifold = std::sync::Arc::new(clipped);
+                band_item.filament = Some(fil.clone());
+                groups
+                    .entry(fil.slot)
+                    .or_insert_with(|| (fil, Vec::new()))
+                    .1
+                    .push(band_item);
+            }
+        }
     }
 
     let mut reports = Vec::with_capacity(groups.len());

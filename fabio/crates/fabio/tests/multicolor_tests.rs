@@ -120,10 +120,25 @@ fn single_extruder_m600_color_change_exports_and_slices_m600() {
     });
     let audit = validate_3mf_bytes(&bytes).expect("3MF audit");
     assert_eq!(audit.color_change_layers_mm.len(), 1);
-    assert!((audit.color_change_layers_mm[0] - 2.0).abs() < 1e-3);
+    // PrusaSlicer applies custom_gcode_per_print_z before extruding the layer whose top is print_z,
+    // so a swap above Z=2.00 mm on a 0.20 mm printer is emitted at print_z=2.20 mm.
+    assert!((audit.color_change_layers_mm[0] - 2.2).abs() < 1e-3);
+
+    // Layered M600 plates should also partition into per-filament STLs via export_stl_by_filament.
+    let tmp_stl = std::env::temp_dir().join("fabio_multicolor_m600_stl_split_test");
+    let _ = std::fs::remove_dir_all(&tmp_stl);
+    let layered_stls = with_printer(printer.clone(), || {
+        export_stl_by_filament(&out.plate, &tmp_stl, "badge").expect("layered stl export")
+    });
+    assert_eq!(
+        layered_stls.len(),
+        2,
+        "expected 2 Z-partitioned STLs for layered M600 plate"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_stl);
 
     if Command::new("prusa-slicer")
-        .arg("--version")
+        .arg("--help")
         .output()
         .is_ok_and(|o| o.status.success())
     {
@@ -155,9 +170,13 @@ fn single_extruder_m600_color_change_exports_and_slices_m600() {
             String::from_utf8_lossy(&status.stderr)
         );
         let gcode = std::fs::read_to_string(&gcode_path).expect("read gcode");
+        let has_executable_m600 = gcode.lines().any(|line| {
+            let cmd = line.split(';').next().unwrap_or("").trim();
+            cmd == "M600" || cmd.starts_with("M600 ")
+        });
         assert!(
-            gcode.contains("M600"),
-            "expected M600 color-change command in sliced G-code"
+            has_executable_m600,
+            "expected executable (non-comment) M600 color-change command in sliced G-code"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -448,4 +467,112 @@ fn print_estimate_accounts_for_ams_toolchanges_purge_and_single_color_zero_overh
     assert_eq!(mono_est.purge_grams, 0.0);
     assert_eq!(mono_est.prime_tower_grams, 0.0);
     assert_eq!(mono_est.toolchange_time_s, 0.0);
+}
+
+#[test]
+fn copilot_review_edge_cases_are_guarded() {
+    let printer = fdm::default_04mm(); // 0.20 mm layers
+
+    // 1. Single-color plate explicitly selecting slot 2 preserves extruder slot 2 and palette.
+    let slot2_gold = Filament::from_hex(2, "Gold PLA", "#D4AF37");
+    let single_slot2 = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let b = cuboid(16.mm(), 16.mm(), 4.mm()).align(Align::Bottom, Bed::z0());
+            BuildOutput::from_plate(Plate::new().place_with_filament(b, OnBed, slot2_gold.clone()))
+        })
+    });
+    let bytes = with_printer(printer.clone(), || {
+        export_3mf_to_bytes(&single_slot2.plate, ValidationLevel::Paranoid).expect("3mf")
+    });
+    let audit = validate_3mf_bytes(&bytes).expect("audit");
+    assert_eq!(audit.extruder_slots, vec![2]);
+    assert!(audit.project_settings_keys >= 2);
+
+    // 2. Same RGB but different material (PLA -> PETG) is NOT elided as a no-op color change.
+    let red_pla = Filament::from_hex(1, "Red PLA", "#CC2222").with_material("PLA");
+    let red_petg = Filament::from_hex(2, "Red PETG", "#CC2222").with_material("PETG");
+    let mat_swap = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let b = cuboid(16.mm(), 16.mm(), 4.mm()).align(Align::Bottom, Bed::z0());
+            BuildOutput::from_plate(
+                Plate::new()
+                    .place_with_filament(b, OnBed, red_pla.clone())
+                    .with_color_change(ColorChange::at_z(2.0.mm(), red_petg.clone())),
+            )
+        })
+    });
+    assert_eq!(mat_swap.plate.effective_color_changes(&printer).len(), 1);
+
+    // 3. Untagged default-slot-1 item overlapping a slot-2 item fails multicolor_valid().
+    let untagged_overlap = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let a = cuboid(20.mm(), 20.mm(), 4.mm())
+                .align(Align::Bottom, Bed::z0())
+                .named("untagged_base");
+            let b = cuboid(10.mm(), 10.mm(), 2.mm())
+                .align(Align::Bottom, 2.mm())
+                .named("slot2_overlap");
+            check!(a, [multicolor_valid()]);
+            BuildOutput::from_plate(
+                Plate::new()
+                    .place(a, Placement::Exact(RigidTransform::IDENTITY))
+                    .place_with_filament(
+                        b,
+                        Placement::Exact(RigidTransform::IDENTITY),
+                        slot2_gold.clone(),
+                    ),
+            )
+        })
+    });
+    assert!(!verify_build(&untagged_overlap, &printer).passed);
+
+    // 4. Coincident PauseLayer + ColorChange at the same print_z fails multicolor_valid().
+    let collision = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let block = cuboid(24.mm(), 24.mm(), 6.mm()).align(Align::Bottom, Bed::z0());
+            // Pause is at 0.60 + 2.00 + 0.40 = 3.00 mm.
+            let mag = EmbeddedInsert::disc_magnet(
+                "mag",
+                6.0.mm().dia(),
+                2.0.mm(),
+                [0.0, 0.0],
+                0.60.mm(),
+                Polarity::NorthUp,
+            );
+            let body = block.subtract(mag.cavity_void(&printer));
+            check!(body, [multicolor_valid()]);
+            // Color change above 2.80 mm has first new-color layer top at 3.00 mm -> collides!
+            BuildOutput::from_plate(
+                Plate::new()
+                    .place_with_filament(body, OnBed, red_pla.clone())
+                    .with_insert(mag)
+                    .with_color_change(ColorChange::at_z(2.80.mm(), slot2_gold.clone())),
+            )
+        })
+    });
+    let col_rep = verify_build(&collision, &printer);
+    assert!(
+        !col_rep.passed
+            && col_rep
+                .outcomes
+                .iter()
+                .any(|o| o.message.contains("collides")),
+        "expected pause/color_change collision failure, got: {:#?}",
+        col_rep.outcomes
+    );
+
+    // 5. ColorChange with conflicting RGB on an existing slot fails multicolor_valid().
+    let conflict_cc = Filament::from_hex(1, "BlueOnSlot1", "#2244AA");
+    let cc_conflict = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let b = cuboid(16.mm(), 16.mm(), 4.mm()).align(Align::Bottom, Bed::z0());
+            check!(b, [multicolor_valid()]);
+            BuildOutput::from_plate(
+                Plate::new()
+                    .place_with_filament(b, OnBed, red_pla.clone())
+                    .with_color_change(ColorChange::at_z(2.0.mm(), conflict_cc.clone())),
+            )
+        })
+    });
+    assert!(!verify_build(&cc_conflict, &printer).passed);
 }
