@@ -39,7 +39,10 @@ pub use geometry::{
     spacer, sphere, square_grid_points, stadium_section, translate_section, with_active_ctx,
     with_active_ctx_mut, with_context,
 };
-pub use inserts::{EmbeddedInsert, InsertKind, InsertReachFace, PauseLayer, Polarity};
+pub use inserts::{
+    EmbeddedInsert, InsertKind, InsertReachFace, MagneticPairReport, PauseLayer, Polarity,
+    evaluate_magnetic_pair,
+};
 pub use mechanisms::{
     BayonetLock, BayonetLockSpec, DovetailSlide, DovetailSlideSpec, FilamentPinHingeSpec, GearSpec,
     PipBearing, PipBearingSpec, PipHingeSpec, PipRatchet, PlanetaryGearset, RatchetSpec,

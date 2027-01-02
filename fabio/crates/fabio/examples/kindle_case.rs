@@ -78,6 +78,10 @@ struct DeviceSpec {
     pwr_pos: PowerPos,
     pwr_offset: f64,
     usb_offset: f64,
+    /// Distance of the device's Hall-effect auto-wake sensor inward from its fore-edge (right).
+    hall_sensor_from_fore: f64,
+    /// Distance of the device's Hall-effect auto-wake sensor upward from its bottom edge.
+    hall_sensor_from_bottom: f64,
 }
 
 const DEVICE_PRESETS: [DeviceSpec; 6] = [
@@ -90,6 +94,8 @@ const DEVICE_PRESETS: [DeviceSpec; 6] = [
         pwr_pos: PowerPos::SideRight,
         pwr_offset: 34.0,
         usb_offset: 0.0,
+        hall_sensor_from_fore: 10.5,
+        hall_sensor_from_bottom: 62.0,
     },
     DeviceSpec {
         label: "Kindle Paperwhite 12th Gen / Colorsoft (2024)",
@@ -100,6 +106,8 @@ const DEVICE_PRESETS: [DeviceSpec; 6] = [
         pwr_pos: PowerPos::Bottom,
         pwr_offset: 22.0,
         usb_offset: 0.0,
+        hall_sensor_from_fore: 10.5,
+        hall_sensor_from_bottom: 63.0,
     },
     DeviceSpec {
         label: "Kindle Paperwhite 11th Gen (2021)",
@@ -110,6 +118,8 @@ const DEVICE_PRESETS: [DeviceSpec; 6] = [
         pwr_pos: PowerPos::Bottom,
         pwr_offset: 22.0,
         usb_offset: 0.0,
+        hall_sensor_from_fore: 10.0,
+        hall_sensor_from_bottom: 61.5,
     },
     DeviceSpec {
         label: "Kindle Basic 13th Gen 6-inch (2026)",
@@ -120,6 +130,8 @@ const DEVICE_PRESETS: [DeviceSpec; 6] = [
         pwr_pos: PowerPos::SideRight,
         pwr_offset: 30.0,
         usb_offset: 0.0,
+        hall_sensor_from_fore: 9.5,
+        hall_sensor_from_bottom: 54.0,
     },
     DeviceSpec {
         label: "Kindle Basic 11th Gen 6-inch (2022/2024)",
@@ -130,6 +142,8 @@ const DEVICE_PRESETS: [DeviceSpec; 6] = [
         pwr_pos: PowerPos::Bottom,
         pwr_offset: 20.0,
         usb_offset: 0.0,
+        hall_sensor_from_fore: 9.5,
+        hall_sensor_from_bottom: 56.0,
     },
     DeviceSpec {
         label: "Kobo Clara BW / Colour (2024)",
@@ -140,6 +154,8 @@ const DEVICE_PRESETS: [DeviceSpec; 6] = [
         pwr_pos: PowerPos::None,
         pwr_offset: 0.0,
         usb_offset: 0.0,
+        hall_sensor_from_fore: 11.0,
+        hall_sensor_from_bottom: 58.0,
     },
 ];
 
@@ -176,8 +192,10 @@ impl KindleCaseConfig {
             spine_title: "EX LIBRIS".to_string(),
             call_number_1: "QA76".to_string(),
             call_number_2: ".K56".to_string(),
-            weave_pitch: 2.0,
-            weave_depth: 0.30,
+            // 2.4 mm pitch & exact 2-layer (0.32 mm at 0.16 mm layers) relief for crisp FDM weave
+            // with ~35% fewer triangles than 2.0 mm pitch.
+            weave_pitch: 2.4,
+            weave_depth: 0.32,
             deboss_depth: 0.55,
             hinge_segments: 11,
         }
@@ -244,7 +262,6 @@ impl KindleCaseDims {
         let groove_gap = 0.60;
 
         let board_t = 3.2;
-        let board_overhang_h = 4.0;
         let board_overhang_v_target = 3.5;
         let border_margin = 5.5;
         let spine_crown = 2.0;
@@ -254,12 +271,12 @@ impl KindleCaseDims {
         let cav_h = dev.height + 2.0 * fit_clear;
         let cav_t = dev.thickness + 2.0 * fit_clear;
 
-        // Keep 0.8 mm margin from each bed Y edge (178.4 mm on 180 mm A1 mini bed)
+        // Keep >= 1.0 mm margin from each bed Y edge (178.0 mm on 180 mm A1 mini bed)
         // when possible, while never clamping below cav_h + 2*min_ledge (e.g. Paperwhite 12
-        // at 176.7 mm needs 179.6 mm <= 180.0 mm so the top corner stops clear the device).
+        // at 176.7 mm needs 179.6 mm <= 180.0 mm so top/bottom ledges stay >= min_wall).
         let min_ledge = 1.2;
         let min_ledge_v = 1.6;
-        let max_board_h = bed[1] - 1.6;
+        let max_board_h = bed[1] - 2.0;
         let raw_board_h = cav_h + 2.0 * (min_ledge_v + board_overhang_v_target);
         let board_h = if cfg.constrain_build_y {
             raw_board_h.min(max_board_h).max(cav_h + 2.0 * min_ledge)
@@ -280,7 +297,12 @@ impl KindleCaseDims {
         let inner_book_t = cradle_t + 1.8;
         let hinge_x_front = inner_book_t / 2.0 + barrel_r;
         let hinge_x_back = -(inner_book_t / 2.0 + (board_t - barrel_r));
-        let board_w = cradle_w + board_overhang_h + 2.0;
+        // True 5.2 mm hardcover fore-edge overhang past the cradle outer wall (c_x1):
+        // keeps the 2.4 mm snap-clip gusset flush inside the board AND houses the 4 × 1.5 mm
+        // fore-edge magnetic closure boss with >= 1.25 mm outer wall even after the 0.8 mm chamfer.
+        let c_x0 = barrel_r + groove_gap + 2.0;
+        let c_x1 = c_x0 + cradle_w;
+        let board_w = c_x1 + 5.2;
 
         // 360-deg fold-back spine corridor:
         // Keeping the spine body strictly inside [spine_foot_l, spine_foot_r] guarantees that
@@ -295,7 +317,7 @@ impl KindleCaseDims {
 
         let plate_front_x = board_w + barrel_r;
         let plate_spine_x = (hinge_x_front + barrel_r) - (hinge_x_back - barrel_r);
-        let plate_1_total_x = plate_front_x + plate_spine_x + 6.0;
+        let plate_1_total_x = plate_front_x + plate_spine_x + 4.0;
 
         assert!(board_t >= min_wall);
         assert!(cradle_wall >= min_wall);
@@ -335,20 +357,42 @@ impl KindleCaseDims {
             plate_1_total_x,
         }
     }
+
+    fn cradle_x0(&self) -> f64 {
+        self.barrel_r + self.groove_gap + 2.0
+    }
+
+    fn cradle_x1(&self) -> f64 {
+        self.cradle_x0() + self.cradle_w
+    }
+
+    /// Per-device Hall-effect auto-wake magnet center in local flat-cover coordinates.
+    fn hall_magnet_xy(&self) -> [f64; 2] {
+        let dev_fore_x = self.cradle_x0() + self.cradle_wall + self.fit_clear + self.dev.width;
+        let x = (dev_fore_x - self.dev.hall_sensor_from_fore).min(self.board_w - 10.0);
+        let y = (self.ledge_v + self.fit_clear + self.dev.hall_sensor_from_bottom)
+            .clamp(18.0, self.board_h - 18.0);
+        [x, y]
+    }
+
+    /// Fore-edge closure latch magnet center in local flat-cover coordinates (inside the
+    /// solid lower-mid clip segment `[0.22*H, 0.42*H]` and inside the 5.2 mm fore-edge overhang).
+    fn closure_magnet_xy(&self) -> [f64; 2] {
+        [self.cradle_x1() + 1.0, self.board_h * 0.32]
+    }
 }
 
-/// Sealed 6 × 1.5 mm N52 auto-wake magnet inside the front cover:
-/// 3-layer (`0.48 mm`) inner skin on 0.16 mm A1 mini layers, pause at `Z = 2.40 mm`
-/// (layer 15), bridged seamlessly under 5 layers (`0.80 mm`) of buckram cover.
+/// Sealed 6 × 1.5 mm N52 auto-wake magnet inside the front cover positioned over the
+/// device-specific Hall-effect sensor: 3-layer (`0.48 mm`) inner skin on 0.16 mm A1 mini
+/// layers, pause at `Z = 2.40 mm` (layer 15), bridged seamlessly under 5 layers (`0.80 mm`)
+/// of buckram cover.
 fn front_magnet_insert(d: &KindleCaseDims, offset_xy: [f64; 2]) -> EmbeddedInsert {
+    let [mx, my] = d.hall_magnet_xy();
     EmbeddedInsert::disc_magnet(
         "front_autowake_magnet",
         6.0.mm().dia(),
         1.5.mm(),
-        [
-            d.board_w - 14.0 + offset_xy[0],
-            d.board_h * 0.36 + offset_xy[1],
-        ],
+        [mx + offset_xy[0], my + offset_xy[1]],
         0.48.mm(),
         Polarity::NorthUp,
     )
@@ -356,23 +400,66 @@ fn front_magnet_insert(d: &KindleCaseDims, offset_xy: [f64; 2]) -> EmbeddedInser
     .with_min_flux(50.0, 1.8.mm())
 }
 
+/// Sealed 4 × 1.5 mm N52 fore-edge closure magnet inside the front cover, sharing the
+/// exact same `Z = 2.40 mm` pause layer as the auto-wake magnet and NFC tag (zero extra
+/// pauses on Plate 1). Mates with [`fore_closure_magnet_insert`] at ~2.9 mm face gap when
+/// closed at 0°.
+fn front_closure_magnet_insert(d: &KindleCaseDims, offset_xy: [f64; 2]) -> EmbeddedInsert {
+    let [cx, cy] = d.closure_magnet_xy();
+    EmbeddedInsert::disc_magnet(
+        "front_closure_magnet",
+        4.0.mm().dia(),
+        1.5.mm(),
+        [cx + offset_xy[0], cy + offset_xy[1]],
+        0.48.mm(),
+        Polarity::NorthUp,
+    )
+    .with_reach(InsertReachFace::Bottom, 0.64.mm())
+    .with_min_flux(35.0, 1.5.mm())
+}
+
 /// Paired 6 × 1.5 mm N52 catch magnet sealed inside the back cover:
-/// opposite polarity (`SouthUp`) for crisp magnetic snap both when closed (0°)
-/// and folded 360° back-to-back, with a seamless 3-layer (`0.48 mm`) outer skin.
+/// uses `Polarity::NorthUp` (putting **South** on the `Z = 0` outer face) so that when
+/// folded 360° back-to-back, the back cover's South outer face **attracts** the front
+/// cover's North outer face (`Polarity::NorthUp` on `+Z`).
 fn back_magnet_insert(d: &KindleCaseDims, offset_xy: [f64; 2]) -> EmbeddedInsert {
+    let [mx, my] = d.hall_magnet_xy();
     EmbeddedInsert::disc_magnet(
         "back_catch_magnet",
         6.0.mm().dia(),
         1.5.mm(),
-        [
-            d.board_w - 14.0 + offset_xy[0],
-            d.board_h * 0.36 + offset_xy[1],
-        ],
+        [mx + offset_xy[0], my + offset_xy[1]],
         0.48.mm(),
-        Polarity::SouthUp,
+        Polarity::NorthUp,
     )
     .with_reach(InsertReachFace::Bottom, 0.64.mm())
     .with_min_flux(50.0, 1.2.mm())
+}
+
+/// Sealed 4 × 1.5 mm N52 fore-edge closure magnet embedded near the top of the fore-edge
+/// cradle boss (`Polarity::NorthUp` putting **North** toward `+Z`, attracting
+/// `front_closure_magnet`'s **South** inner face at 0° closed pose across a ~2.9 mm gap).
+fn fore_closure_magnet_insert(
+    d: &KindleCaseDims,
+    printer: &Printer,
+    offset_xy: [f64; 2],
+) -> EmbeddedInsert {
+    let [cx, cy] = d.closure_magnet_xy();
+    let lh = printer.layer_h.as_mm_f64().max(0.05);
+    let top_z = d.board_t + d.cradle_t;
+    // Leave 4 layers (~0.64 mm) solid roof above pause_z (1.5 mm magnet + 2 layers z_clearance).
+    let target_floor = top_z - 0.64 - 1.5 - 2.0 * lh;
+    let snapped_floor = (target_floor / lh).floor() * lh;
+    EmbeddedInsert::disc_magnet(
+        "fore_closure_magnet",
+        4.0.mm().dia(),
+        1.5.mm(),
+        [cx + offset_xy[0], cy + offset_xy[1]],
+        snapped_floor.mm(),
+        Polarity::NorthUp,
+    )
+    .with_reach(InsertReachFace::Top, 0.96.mm())
+    .with_min_flux(30.0, 1.5.mm())
 }
 
 /// Sealed 25 × 0.30 mm NTAG215 NFC inlay centered beneath the front cover's outer buckram
@@ -403,18 +490,53 @@ fn load_font() -> Font {
 // Shared Profile & Geometry Helpers
 // ---------------------------------------------------------------------------
 
-/// Board slab in X ∈ [0, w_x], Y ∈ [0, h_y], Z ∈ [0, t_z] with 1.2 mm fore-edge chamfers.
-fn flat_board_slab(w_x: f64, h_y: f64, t_z: f64) -> Solid {
-    let r = 1.2;
-    let sec = polygon_section(&[
-        [0.0, 0.0],
-        [w_x - r, 0.0],
-        [w_x, r],
-        [w_x, h_y - r],
-        [w_x - r, h_y],
-        [0.0, h_y],
-    ]);
-    extrude(&sec, t_z.mm())
+/// Board slab in X ∈ [0, w_x], Y ∈ [0, h_y], Z ∈ [0, t_z] with 1.2 mm fore-edge corner chamfers
+/// and optional 0.8 mm 45° outer comfort bevels along the fore-edge, top, and bottom edges.
+fn flat_board_slab(w_x: f64, h_y: f64, t_z: f64, chamfer_top: bool, chamfer_bottom: bool) -> Solid {
+    let make_sec = |inset: f64| {
+        let r = (1.2 - 0.3 * inset).max(0.5);
+        polygon_section(&[
+            [0.0, inset],
+            [w_x - inset - r, inset],
+            [w_x - inset, inset + r],
+            [w_x - inset, h_y - inset - r],
+            [w_x - inset - r, h_y - inset],
+            [0.0, h_y - inset],
+        ])
+    };
+    let ch = 0.80_f64.min(t_z * 0.35);
+    let full = make_sec(0.0);
+    let bevel = make_sec(ch);
+    let thin = 0.04;
+
+    if !chamfer_top && !chamfer_bottom {
+        return extrude(&full, t_z.mm());
+    }
+    let mut parts = Vec::new();
+    let z_lo = if chamfer_bottom {
+        let s0 = extrude(&bevel, thin.mm());
+        let s1 = extrude(&full, thin.mm()).translate(0.mm(), 0.mm(), ch.mm());
+        parts.push(Solid::hull(&[s0, s1]));
+        ch
+    } else {
+        0.0
+    };
+    let z_hi = if chamfer_top {
+        let s0 = extrude(&full, thin.mm()).translate(0.mm(), 0.mm(), (t_z - ch).mm());
+        let s1 = extrude(&bevel, thin.mm()).translate(0.mm(), 0.mm(), (t_z - thin).mm());
+        parts.push(Solid::hull(&[s0, s1]));
+        t_z - ch
+    } else {
+        t_z
+    };
+    if z_hi > z_lo + 0.02 {
+        parts.push(extrude(&full, (z_hi - z_lo + 0.04).mm()).translate(
+            0.mm(),
+            0.mm(),
+            (z_lo - 0.02).mm(),
+        ));
+    }
+    Solid::union_all(&parts)
 }
 
 /// Extrudes an XZ profile (supplied as `[x, z]` in mm) along `+Y` from `y = y0` to `y = y1`.
@@ -508,8 +630,11 @@ fn build_front_cover_flat(d: &KindleCaseDims, cfg: &KindleCaseConfig, font: &Fon
     let has_title = !cfg.cover_title.is_empty() || !cfg.cover_subtitle.is_empty();
 
     let knuckles = flat_knuckles(d, true, 1.0, x_start + 1.2, 0.0, d.board_t);
-    let slab =
-        flat_board_slab(panel_w, d.board_h, d.board_t).translate(x_start.mm(), 0.mm(), 0.mm());
+    let slab = flat_board_slab(panel_w, d.board_h, d.board_t, true, false).translate(
+        x_start.mm(),
+        0.mm(),
+        0.mm(),
+    );
 
     let mut cuts: Vec<Void> = Vec::new();
 
@@ -594,10 +719,11 @@ fn build_front_cover_flat(d: &KindleCaseDims, cfg: &KindleCaseConfig, font: &Fon
         (-0.05).mm(),
     ));
 
-    // 4. Optional sealed pause-and-insert 6 × 1.5 mm N52 auto-wake magnet + 25 × 0.3 mm NTAG215 NFC inlay
+    // 4. Optional sealed pause-and-insert auto-wake magnet, fore-edge closure magnet, and NFC inlay
     if cfg.enable_magnet_pocket {
         let printer = Printer::current();
         cuts.push(front_magnet_insert(d, [0.0, 0.0]).cavity_void(&printer));
+        cuts.push(front_closure_magnet_insert(d, [0.0, 0.0]).cavity_void(&printer));
         cuts.push(front_nfc_tag_insert(d, [0.0, 0.0]).cavity_void(&printer));
     }
 
@@ -701,9 +827,29 @@ fn c_channel_wall_y(
     extrude_xz_along_y(&polygon_section(&pts), 0.0, len_y)
 }
 
-fn build_flat_cradle(d: &KindleCaseDims) -> Solid {
-    let c_x0 = d.barrel_r + d.groove_gap + 2.0; // Spine-side outer wall X
-    let c_x1 = c_x0 + d.cradle_w; // Fore-edge outer wall X
+/// Top corner retaining wall extruded along `+X` from `x0` to `x1` with a 45° self-supporting
+/// bezel retaining lip overhanging `-Y` above the e-reader cavity.
+fn top_retaining_lip_x(wall_y: f64, lip_y: f64, lip_h: f64, h_z: f64, x0: f64, x1: f64) -> Solid {
+    let chamf_z = (h_z - lip_h - lip_y).max(0.5);
+    // YZ profile (extruded along +X via rotate([0, 90, 0]) or simpler: polygon in XY extruded along Z?
+    // Even cleaner: build in XZ, extrude along +Y by (x1 - x0), then rotate Z by -90°!)
+    let pts = vec![
+        [0.0, 0.0],
+        [wall_y, 0.0],
+        [wall_y, chamf_z],
+        [wall_y + lip_y, h_z - lip_h],
+        [wall_y + lip_y, h_z],
+        [0.0, h_z],
+    ];
+    // Extrude along +Y by (x1 - x0), then rotate -90° around Z so local +X -> -Y and local +Y -> +X.
+    extrude_xz_along_y(&polygon_section(&pts), 0.0, x1 - x0)
+        .rotate(0.deg(), 0.deg(), (-90).deg())
+        .translate(x0.mm(), 0.mm(), 0.mm())
+}
+
+fn build_flat_cradle(d: &KindleCaseDims, enable_magnet_pocket: bool) -> Solid {
+    let c_x0 = d.cradle_x0(); // Spine-side outer wall X
+    let c_x1 = d.cradle_x1(); // Fore-edge outer wall X
     let c_xmid = (c_x0 + c_x1) / 2.0;
     let gusset = 2.4;
     let usb_cutout_w = 16.0;
@@ -719,17 +865,20 @@ fn build_flat_cradle(d: &KindleCaseDims) -> Solid {
         (0.5 * h_z - overlap).mm(),
     );
 
-    // B. Top corner stops (18 mm wide at spine & fore corners)
-    let top_stop_l = cuboid(18.0.mm(), d.ledge_v.mm(), h_z.mm()).translate(
-        (c_x0 + 9.0).mm(),
-        (d.board_h - 0.5 * d.ledge_v).mm(),
-        (0.5 * h_z - overlap).mm(),
-    );
-    let top_stop_r = cuboid(18.0.mm(), d.ledge_v.mm(), h_z.mm()).translate(
-        (c_x1 - 9.0).mm(),
-        (d.board_h - 0.5 * d.ledge_v).mm(),
-        (0.5 * h_z - overlap).mm(),
-    );
+    // B. Top corner retaining stops (18 mm wide at spine & fore corners) with 45° bezel lips
+    // so the e-reader cannot slide out upward while clearing the KeepOut cavity with 0 mm³ intrusion.
+    let top_stop_l =
+        top_retaining_lip_x(d.ledge_v, d.bezel_lip, d.lip_wall, h_z, c_x0, c_x0 + 18.0).translate(
+            0.mm(),
+            d.board_h.mm(),
+            (-overlap).mm(),
+        );
+    let top_stop_r =
+        top_retaining_lip_x(d.ledge_v, d.bezel_lip, d.lip_wall, h_z, c_x1 - 18.0, c_x1).translate(
+            0.mm(),
+            d.board_h.mm(),
+            (-overlap).mm(),
+        );
 
     // C. Spine-side rigid C-channel wall with 45-deg bezel lip + 1.6 mm outer base gusset
     let spine_wall = c_channel_wall_y(
@@ -755,7 +904,26 @@ fn build_flat_cradle(d: &KindleCaseDims) -> Solid {
     )
     .translate(c_x1.mm(), 0.mm(), (-overlap).mm());
 
-    let raw_cradle = Solid::union_all(&[bot_ledge, top_stop_l, top_stop_r, spine_wall, fore_wall]);
+    let mut cradle_parts = vec![bot_ledge, top_stop_l, top_stop_r, spine_wall, fore_wall];
+
+    // E. Integrated fore-edge magnetic closure boss (flush inside the 4.6 mm fore-edge overhang,
+    // centered in the solid lower-mid clip segment [0.22*H, 0.42*H]) housing a sealed 4 × 1.5 mm
+    // N52 magnet ~2.9 mm from the paired front-cover closure magnet when closed at 0°.
+    if enable_magnet_pocket {
+        let [_cx, cy] = d.closure_magnet_xy();
+        let boss_x0 = c_x1 - d.cradle_wall;
+        let boss_x1 = c_x1 + 4.4;
+        let boss_w = boss_x1 - boss_x0; // 6.8 mm (>= 1.25 mm walls around 4.3 mm cavity)
+        let boss_len_y = 10.4;
+        let boss = cuboid(boss_w.mm(), boss_len_y.mm(), h_z.mm()).translate(
+            (0.5 * (boss_x0 + boss_x1)).mm(),
+            cy.mm(),
+            (0.5 * h_z - overlap).mm(),
+        );
+        cradle_parts.push(boss);
+    }
+
+    let raw_cradle = Solid::union_all(&cradle_parts);
 
     let mut cuts: Vec<Void> = Vec::new();
 
@@ -807,7 +975,7 @@ fn build_flat_cradle(d: &KindleCaseDims) -> Solid {
         PowerPos::None => {}
     }
 
-    // 3. Compliant flexure relief slots along fore-edge wall
+    // 3. Compliant flexure relief slots along fore-edge wall + softened 45° clip-end bevels
     let relief_ranges = [
         (d.ledge_v + 10.0, d.board_h * 0.22),
         (d.board_h * 0.42, d.board_h * 0.54),
@@ -825,21 +993,33 @@ fn build_flat_cradle(d: &KindleCaseDims) -> Solid {
                     (0.5 * cut_h - 0.5).mm(),
                 ),
             );
+            // Soften the top corners of the adjacent snap-clip ends with 1.0 mm 45° chamfers.
+            for &y_edge in &[y_lo, y_hi] {
+                cuts.push(
+                    cuboid_void(cut_w.mm(), 1.6.mm(), 1.6.mm())
+                        .rotate(45.deg(), 0.deg(), 0.deg())
+                        .translate((cut_x0 + 0.5 * cut_w).mm(), y_edge.mm(), d.cradle_t.mm()),
+                );
+            }
         }
     }
 
     raw_cradle.subtract_all(&cuts)
 }
 
-fn build_back_cover_flat(d: &KindleCaseDims, enable_magnet_pocket: bool) -> Solid {
+fn build_back_cover_flat(d: &KindleCaseDims, enable_magnet_pocket: bool, font: &Font) -> Solid {
     let x_start = d.barrel_r + d.groove_gap;
     let panel_w = d.board_w - x_start;
     let panel_cx = x_start + panel_w / 2.0;
 
     let knuckles = flat_knuckles(d, true, 1.0, x_start + 1.2, 0.0, d.board_t);
-    let slab =
-        flat_board_slab(panel_w, d.board_h, d.board_t).translate(x_start.mm(), 0.mm(), 0.mm());
-    let cradle = build_flat_cradle(d).translate(0.mm(), 0.mm(), d.board_t.mm());
+    let slab = flat_board_slab(panel_w, d.board_h, d.board_t, false, true).translate(
+        x_start.mm(),
+        0.mm(),
+        0.mm(),
+    );
+    let cradle =
+        build_flat_cradle(d, enable_magnet_pocket).translate(0.mm(), 0.mm(), d.board_t.mm());
 
     let mut cuts: Vec<Void> = Vec::new();
 
@@ -856,11 +1036,30 @@ fn build_back_cover_flat(d: &KindleCaseDims, enable_magnet_pocket: bool) -> Soli
         (-0.05).mm(),
     ));
 
-    // Paired sealed 6 × 1.5 mm N52 catch-magnet cavity aligned with the front-cover magnet:
-    // gives a positive magnetic snap both when closed (0°) AND folded 360° back-to-back!
+    // Minimalist flush colophon emblem debossed 0.32 mm (2 layers) into the outer back cover
+    // on Z = 0 (mirrored around Y so it reads right-side-up when viewing the back exterior).
+    let colophon = text_void(
+        font,
+        "EX LIBRIS",
+        0.42.mm(),
+        &TextOptions {
+            size: 4.2.mm(),
+            h_align: TextAlign::Center,
+            v_align: TextVAlign::Middle,
+            ..TextOptions::default()
+        },
+    )
+    .expect("back colophon text")
+    .rotate(0.deg(), 180.deg(), 0.deg())
+    .translate(panel_cx.mm(), (d.board_h * 0.20).mm(), 0.32.mm());
+    cuts.push(colophon);
+
+    // Paired sealed 6 × 1.5 mm N52 catch-magnet (360° fold-back attraction) AND 4 × 1.5 mm
+    // fore-edge closure magnet (0° closed snap).
     if enable_magnet_pocket {
         let printer = Printer::current();
         cuts.push(back_magnet_insert(d, [0.0, 0.0]).cavity_void(&printer));
+        cuts.push(fore_closure_magnet_insert(d, &printer, [0.0, 0.0]).cavity_void(&printer));
     }
 
     Solid::union_all(&[
@@ -874,6 +1073,12 @@ fn build_back_cover_flat(d: &KindleCaseDims, enable_magnet_pocket: bool) -> Soli
 // 3. Rounded Spine (Flat Print: 360° Fold-Back Corridor, Chamfered Gutter Foot)
 // ---------------------------------------------------------------------------
 
+/// Spine arc profile with a subtle flattened central crest plateau (`sin(t*PI)` capped at 0.92)
+/// so debossed spine typography prints with uniform depth and crisp letterforms.
+fn spine_crest_profile(t: f64) -> f64 {
+    ((t * PI).sin().min(0.92)) / 0.92
+}
+
 fn build_spine_body(d: &KindleCaseDims) -> Solid {
     let x_l = d.spine_foot_l;
     let x_r = d.spine_foot_r;
@@ -881,11 +1086,11 @@ fn build_spine_body(d: &KindleCaseDims) -> Solid {
     let ch = 0.6; // 45-deg gutter chamfer along Z = 0 for smooth hand feel when open 180°
 
     let mut pts = Vec::with_capacity(32);
-    // Outer curved arc (+Z) from x_l to x_r
+    // Outer curved arc (+Z) with flattened typography crest from x_l to x_r
     for i in 0..=24 {
         let t = i as f64 / 24.0;
         let x = x_l + w * t;
-        let z = d.spine_z_edge + d.spine_wall + d.spine_crown * (t * PI).sin();
+        let z = d.spine_z_edge + d.spine_wall + d.spine_crown * spine_crest_profile(t);
         pts.push([x, z]);
     }
     // Straight vertical sides down to chamfered flat bed foot on Z = 0
@@ -906,13 +1111,13 @@ fn spine_arc_strip_section(d: &KindleCaseDims, margin: f64, proj: f64) -> CrossS
     for i in 0..=20 {
         let t = i as f64 / 20.0;
         let x = x_l + w * t;
-        let z = d.spine_z_edge + d.spine_wall + (d.spine_crown + proj) * (t * PI).sin();
+        let z = d.spine_z_edge + d.spine_wall + (d.spine_crown + proj) * spine_crest_profile(t);
         pts.push([x, z]);
     }
     for i in (0..=20).rev() {
         let t = i as f64 / 20.0;
         let x = x_l + w * t;
-        let z = d.spine_z_edge + (d.spine_wall - 0.6) + d.spine_crown * (t * PI).sin();
+        let z = d.spine_z_edge + (d.spine_wall - 0.6) + d.spine_crown * spine_crest_profile(t);
         pts.push([x, z]);
     }
     pts.reverse();
@@ -1105,13 +1310,40 @@ fn build_plate_1(cfg: &KindleCaseConfig, printer: &Printer, font: &Font) -> Buil
                 ]
             );
 
+            let front_knuckle_mod = cuboid(
+                (2.0 * d.barrel_r + d.groove_gap + 1.5).mm(),
+                d.board_h.mm(),
+                (2.0 * d.barrel_r + 0.4).mm(),
+            )
+            .translate(
+                (x_off_front + 0.5 * (d.groove_gap + 1.5)).mm(),
+                0.mm(),
+                (d.barrel_r + 0.2).mm(),
+            )
+            .named("front_hinge_reinforcement");
+
+            let spine_knuckle_mod = cuboid(
+                (d.plate_spine_x + 0.4).mm(),
+                d.board_h.mm(),
+                (2.0 * d.barrel_r + 0.4).mm(),
+            )
+            .translate(
+                (x_off_spine + 0.5 * (d.hinge_x_back + d.hinge_x_front)).mm(),
+                0.mm(),
+                (d.barrel_r + 0.2).mm(),
+            )
+            .named("spine_hinge_reinforcement");
+
             let mut plate = Plate::new()
                 .place(front, Placement::Exact(RigidTransform::IDENTITY))
-                .place(spine, Placement::Exact(RigidTransform::IDENTITY));
+                .add_modifier_for_last(front_knuckle_mod, ModifierSettings::solid_reinforcement())
+                .place(spine, Placement::Exact(RigidTransform::IDENTITY))
+                .add_modifier_for_last(spine_knuckle_mod, ModifierSettings::solid_reinforcement());
             if cfg.enable_magnet_pocket {
                 let off = [x_off_front, -d.board_h / 2.0];
                 plate = plate
                     .with_insert(front_magnet_insert(&d, off))
+                    .with_insert(front_closure_magnet_insert(&d, off))
                     .with_insert(front_nfc_tag_insert(&d, off));
             }
             BuildOutput::from_plate(plate)
@@ -1121,14 +1353,14 @@ fn build_plate_1(cfg: &KindleCaseConfig, printer: &Printer, font: &Font) -> Buil
 
 /// Bambu A1 mini Plate 2: Back Cover + Integrated Cradle flat on Z = 0, with
 /// the seated e-reader verified via `KeepOut` (`keepout_disjoint`).
-fn build_plate_2(cfg: &KindleCaseConfig, printer: &Printer) -> BuildOutput {
+fn build_plate_2(cfg: &KindleCaseConfig, printer: &Printer, font: &Font) -> BuildOutput {
     with_printer(printer.clone(), || {
         BuildOutput::eval(vec![], || {
             let d = KindleCaseDims::compute(cfg, printer);
             let x_shift = -(d.board_w - d.barrel_r) / 2.0;
             let y_shift = -d.board_h / 2.0;
 
-            let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket)
+            let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket, font)
                 .translate(x_shift.mm(), y_shift.mm(), 0.mm())
                 .align(Align::Bottom, Bed::z0())
                 .named("back_cover_cradle");
@@ -1156,9 +1388,41 @@ fn build_plate_2(cfg: &KindleCaseConfig, printer: &Printer) -> BuildOutput {
                 ]
             );
 
-            let mut plate = Plate::new().place(back, Placement::Exact(RigidTransform::IDENTITY));
+            // Solid 100% infill + 5-perimeter reinforcement zones on the hinge knuckles
+            // and fore-edge compliant snap-clip roots for long-term fatigue resistance.
+            let back_knuckle_mod = cuboid(
+                (2.0 * d.barrel_r + d.groove_gap + 1.5).mm(),
+                d.board_h.mm(),
+                (2.0 * d.barrel_r + 0.4).mm(),
+            )
+            .translate(
+                (x_shift + 0.5 * (d.groove_gap + 1.5)).mm(),
+                0.mm(),
+                (d.barrel_r + 0.2).mm(),
+            )
+            .named("back_hinge_reinforcement");
+
+            let clip_root_mod = cuboid(
+                (d.cradle_wall + 5.0).mm(),
+                d.board_h.mm(),
+                (d.cradle_t + 1.0).mm(),
+            )
+            .translate(
+                (x_shift + d.cradle_x1() + 0.5).mm(),
+                0.mm(),
+                (d.board_t + 0.5 * d.cradle_t).mm(),
+            )
+            .named("fore_clip_root_reinforcement");
+
+            let mut plate = Plate::new()
+                .place(back, Placement::Exact(RigidTransform::IDENTITY))
+                .add_modifier_for_last(back_knuckle_mod, ModifierSettings::solid_reinforcement())
+                .add_modifier_for_last(clip_root_mod, ModifierSettings::solid_reinforcement());
             if cfg.enable_magnet_pocket {
-                plate = plate.with_insert(back_magnet_insert(&d, [x_shift, y_shift]));
+                let off = [x_shift, y_shift];
+                plate = plate
+                    .with_insert(back_magnet_insert(&d, off))
+                    .with_insert(fore_closure_magnet_insert(&d, printer, off));
             }
             BuildOutput::new(asm, plate)
         })
@@ -1203,7 +1467,7 @@ fn build_assembled_book(
 
             // back cover: translate([hinge_x_back, 0, 0]) rotate([0, 0, +half_a])
             //             rotate([90, 0, 90]) translate([0, 0, -barrel_r]) back_cover_flat()
-            let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket)
+            let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket, font)
                 .translate(0.mm(), 0.mm(), (-d.barrel_r).mm())
                 .rotate(90.deg(), 0.deg(), 0.deg())
                 .rotate(0.deg(), 0.deg(), 90.deg())
@@ -1334,7 +1598,7 @@ fn build_procedural_kindle_plates(printer: &Printer, font: &Font) -> BuildOutput
         // Also validate the back cover + cradle keepout in the same DST pass!
         let x_shift = -(d.board_w - d.barrel_r) / 2.0;
         let y_shift = -d.board_h / 2.0;
-        let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket)
+        let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket, font)
             .translate(x_shift.mm(), y_shift.mm(), 0.mm())
             .align(Align::Bottom, Bed::z0())
             .named("back_cover_cradle");
@@ -1504,7 +1768,7 @@ fn build_hinge_closeup(
                 .intersect(clip_box)
                 .named("hinge_front");
 
-            let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket)
+            let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket, font)
                 .translate(0.mm(), 0.mm(), (-d.barrel_r).mm())
                 .rotate(90.deg(), 0.deg(), 0.deg())
                 .rotate(0.deg(), 0.deg(), 90.deg())
@@ -1562,7 +1826,7 @@ fn build_assembled_book_yaw(
                 .rotate(0.deg(), 0.deg(), yaw.deg())
                 .named("assembled_front_cover");
 
-            let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket)
+            let back = build_back_cover_flat(&d, cfg.enable_magnet_pocket, font)
                 .translate(0.mm(), 0.mm(), (-d.barrel_r).mm())
                 .rotate(90.deg(), 0.deg(), 0.deg())
                 .rotate(0.deg(), 0.deg(), 90.deg())
@@ -1693,7 +1957,7 @@ fn main() {
     );
     assert!(p1_rep.passed, "Plate 1 failed: {:?}", p1_rep.outcomes);
 
-    let plate2 = build_plate_2(&hero_cfg, &printer);
+    let plate2 = build_plate_2(&hero_cfg, &printer, &font);
     let p2_rep = verify_build(&plate2, &printer);
     let p2_ins = inspect_build(&plate2, None);
     println!(

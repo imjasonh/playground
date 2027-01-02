@@ -79,6 +79,34 @@ impl RigidTransform {
         }
         out
     }
+
+    /// Rotates a direction vector by `rotate_deg` (intrinsic XYZ = `Rz * Ry * Rx`,
+    /// matching Manifold's `rotate(rx, ry, rz)`).
+    pub fn transform_vector(&self, v: [f64; 3]) -> [f64; 3] {
+        let (sx, cx) = self.rotate_deg[0].to_radians().sin_cos();
+        let (sy, cy) = self.rotate_deg[1].to_radians().sin_cos();
+        let (sz, cz) = self.rotate_deg[2].to_radians().sin_cos();
+        // Rx
+        let x1 = v[0];
+        let y1 = v[1] * cx - v[2] * sx;
+        let z1 = v[1] * sx + v[2] * cx;
+        // Ry
+        let x2 = x1 * cy + z1 * sy;
+        let y2 = y1;
+        let z2 = -x1 * sy + z1 * cy;
+        // Rz
+        [x2 * cz - y2 * sz, x2 * sz + y2 * cz, z2]
+    }
+
+    /// Transforms a 3D point in millimeters (`rotate` then `translate`).
+    pub fn transform_point(&self, p: [f64; 3]) -> [f64; 3] {
+        let r = self.transform_vector(p);
+        [
+            r[0] + self.translate[0],
+            r[1] + self.translate[1],
+            r[2] + self.translate[2],
+        ]
+    }
 }
 
 /// Multi-objective automatic FDM print orientation policy.
