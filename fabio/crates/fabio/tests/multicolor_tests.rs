@@ -358,3 +358,94 @@ fn single_color_m600_model_elides_noop_color_change_in_3mf_and_gcode() {
         "single-color 3MF must not contain Metadata/custom_gcode_per_print_z.xml"
     );
 }
+
+#[test]
+fn print_estimate_accounts_for_ams_toolchanges_purge_and_single_color_zero_overhead() {
+    let printer = fdm::default_04mm(); // 0.20 mm layers
+    let mono = Filament::from_hex(1, "Matte Black", "#1F2937");
+    let blue = Filament::from_hex(2, "Cobalt Blue", "#2563EB");
+    let orange = Filament::from_hex(3, "Signal Orange", "#EA580C");
+
+    // 1. 3-color roller bearing (all 3 colors on every layer -> heavy AMS toolchange/purge cost)
+    let bearing_3color = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let b = pip_roller_bearing(&PipBearingSpec::standard());
+            let mut plate = Plate::new()
+                .place_with_filament(
+                    b.outer_race,
+                    Placement::Exact(RigidTransform::IDENTITY),
+                    mono.clone(),
+                )
+                .place_with_filament(
+                    b.inner_race,
+                    Placement::Exact(RigidTransform::IDENTITY),
+                    blue.clone(),
+                );
+            for &r in &b.rollers {
+                plate = plate.place_with_filament(
+                    r,
+                    Placement::Exact(RigidTransform::IDENTITY),
+                    orange.clone(),
+                );
+            }
+            BuildOutput::from_plate(plate)
+        })
+    });
+
+    let ams_est = estimate_print(&bearing_3color, &printer, &PrintEstimateConfig::bambu_ams());
+    let tc_est = estimate_print(
+        &bearing_3color,
+        &printer,
+        &PrintEstimateConfig::toolchanger(),
+    );
+    assert!(ams_est.layer_count >= 40);
+    assert_eq!(ams_est.multicolor_layers, ams_est.layer_count);
+    assert!(
+        ams_est.ams_toolchanges >= ams_est.layer_count * 2,
+        "3 colors on every layer should require ~2 toolchanges/layer, got {}",
+        ams_est.ams_toolchanges
+    );
+    assert!(
+        ams_est.purge_grams > 10.0,
+        "expected substantial AMS purge waste"
+    );
+    assert!(ams_est.prime_tower_grams > 0.5);
+    assert!(ams_est.toolchange_time_s > ams_est.extrusion_time_s);
+    assert_eq!(ams_est.per_filament.len(), 3);
+    assert!(
+        tc_est.total_time_s < ams_est.total_time_s && tc_est.purge_grams < ams_est.purge_grams,
+        "toolchanger should be much faster and waste less purge than single-nozzle AMS"
+    );
+
+    // 2. Same bearing instantiated in ONE color -> 0 toolchanges, 0 purge, 0 toolchange time!
+    let bearing_mono = with_printer(printer.clone(), || {
+        BuildOutput::eval(vec![], || {
+            let b = pip_roller_bearing(&PipBearingSpec::standard());
+            let mut plate = Plate::new()
+                .place_with_filament(
+                    b.outer_race,
+                    Placement::Exact(RigidTransform::IDENTITY),
+                    mono.clone(),
+                )
+                .place_with_filament(
+                    b.inner_race,
+                    Placement::Exact(RigidTransform::IDENTITY),
+                    mono.clone(),
+                );
+            for &r in &b.rollers {
+                plate = plate.place_with_filament(
+                    r,
+                    Placement::Exact(RigidTransform::IDENTITY),
+                    mono.clone(),
+                );
+            }
+            BuildOutput::from_plate(plate)
+        })
+    });
+    let mono_est = estimate_print(&bearing_mono, &printer, &PrintEstimateConfig::bambu_ams());
+    assert_eq!(mono_est.ams_toolchanges, 0);
+    assert_eq!(mono_est.multicolor_layers, 0);
+    assert_eq!(mono_est.purge_grams, 0.0);
+    assert_eq!(mono_est.prime_tower_grams, 0.0);
+    assert_eq!(mono_est.toolchange_time_s, 0.0);
+}

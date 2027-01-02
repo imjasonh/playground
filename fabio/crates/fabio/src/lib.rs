@@ -63,8 +63,9 @@ pub mod prelude {
         Axis, LayoutBox, LayoutConflict, LayoutSolution, LayoutSolver, Sketch2d,
     };
     pub use fabio_verify::{
-        CheckOutcome, CheckStatus, DstMode, DstReport, SupportConfig, SupportPoint, SupportReason,
-        SupportResult, SupportStats, SupportStyle, VerifyReport, generate_supports, verify_build,
+        CheckOutcome, CheckStatus, DstMode, DstReport, FilamentUsage, PrintEstimate,
+        PrintEstimateConfig, SupportConfig, SupportPoint, SupportReason, SupportResult,
+        SupportStats, SupportStyle, VerifyReport, estimate_print, generate_supports, verify_build,
         verify_procedural, verify_procedural_with_extra,
     };
 }

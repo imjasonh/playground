@@ -17,8 +17,9 @@ pub use checks::{
 };
 pub use dst::{DstFailure, DstMode, DstReport, verify_procedural, verify_procedural_with_extra};
 pub use inspect::{
-    InspectReport, PairwiseDistance, PartSummary, SliceSummary, inspect_build,
-    inspect_build_filtered, measure_pairwise_distance,
+    FilamentUsage, InspectReport, PairwiseDistance, PartSummary, PrintEstimate,
+    PrintEstimateConfig, SliceSummary, estimate_print, inspect_build, inspect_build_filtered,
+    measure_pairwise_distance,
 };
 pub use supports::{
     SupportConfig, SupportPoint, SupportReason, SupportResult, SupportStats, SupportStyle,
