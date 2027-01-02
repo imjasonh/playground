@@ -4,6 +4,7 @@
 
 pub mod check_spec;
 pub mod dfam;
+pub mod filament;
 pub mod geometry;
 pub mod inserts;
 pub mod mechanisms;
@@ -17,14 +18,15 @@ pub mod vase;
 pub use check_spec::{
     CheckKind, CheckRequest, JointMotion, embedded_inserts_valid, expected_shells, fits_bed,
     keepout_disjoint, max_overhang, min_bed_contact, min_clearance, min_plate_clearance,
-    min_wall_thickness, no_floating_shells, no_hanging_islands, no_hanging_tips, no_sealed_voids,
-    register_checks, single_shell, swept_clearance, swept_prismatic_clearance,
+    min_wall_thickness, multicolor_valid, no_floating_shells, no_hanging_islands, no_hanging_tips,
+    no_sealed_voids, register_checks, single_shell, swept_clearance, swept_prismatic_clearance,
     swept_revolute_clearance, tip_stability, vase_mode_compatible, watertight, within_footprint,
 };
 pub use dfam::{
     HeatSetInsert, elephants_foot_extrude, heat_set_insert_hole, mouse_ears,
     sacrificial_counterbore, teardrop_hole, teardrop_section,
 };
+pub use filament::{ColorChange, Filament, flush_inlay};
 pub use geometry::{
     Aabb3, Align, Bed, Context, CrossSection, Datum, EvalWarning, FaceCell, FaceDir, FaceRef,
     KeepOut, NodeId, SceneNode, Shape, ShapeRole, Solid, Void, allow_check, chamfered_cuboid,

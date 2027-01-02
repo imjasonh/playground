@@ -4,6 +4,7 @@
 
 pub use fabio_core as core;
 pub use fabio_core::BuildOutput;
+pub use fabio_core::filament;
 pub use fabio_core::inserts;
 pub use fabio_core::mechanisms;
 pub use fabio_core::rand;
@@ -23,32 +24,33 @@ pub mod prelude {
     pub use fabio_core::check;
     pub use fabio_core::{
         Aabb3, Align, Angle, Area, Assembly, AutoOrient, BayonetLock, BayonetLockSpec, Bed,
-        BuildOutput, CallSiteId, CheckKind, CheckRequest, Circumradius, CoolingProfile, CountExt,
-        CrossSection, Datum, Diameter, DiametralClearance, DovetailSlide, DovetailSlideSpec,
-        EdgeLength, EmbeddedInsert, FaceCell, FaceDir, FaceRef, FilamentPinHingeSpec, Fit,
-        FlutedVaseSpec, GearSpec, HeatSetInsert, Inradius, InsertKind, InsertReachFace,
-        JointMotion, KeepOut, LayerCount, Length, Midradius, ModifierSettings, NodeId, OnBed,
-        PauseLayer, Perimeters, PipBearing, PipBearingSpec, PipHingeSpec, PipRatchet,
-        PlacedModifier, Placement, PlanetaryGearset, Plate, Polarity, Printer, RadialClearance,
-        Radius, RatchetSpec, RibbedVaseBoxSpec, RigidTransform, Shape, ShapeRole, SnapFitSpec,
-        Solid, ThreadSpec, UnitExt, VaseModeConfig, Void, Volume, allow_check, bayonet_lock,
-        chamfered_cuboid, circle_section, cube, cuboid, cuboid_void, cylinder, cylinder_segments,
-        cylinder_tapered, default_clearance, diamond_section, dovetail_slide,
+        BuildOutput, CallSiteId, CheckKind, CheckRequest, Circumradius, ColorChange,
+        CoolingProfile, CountExt, CrossSection, Datum, Diameter, DiametralClearance, DovetailSlide,
+        DovetailSlideSpec, EdgeLength, EmbeddedInsert, FaceCell, FaceDir, FaceRef, Filament,
+        FilamentPinHingeSpec, Fit, FlutedVaseSpec, GearSpec, HeatSetInsert, Inradius, InsertKind,
+        InsertReachFace, JointMotion, KeepOut, LayerCount, Length, Midradius, ModifierSettings,
+        NodeId, OnBed, PauseLayer, Perimeters, PipBearing, PipBearingSpec, PipHingeSpec,
+        PipRatchet, PlacedModifier, Placement, PlanetaryGearset, Plate, Polarity, Printer,
+        RadialClearance, Radius, RatchetSpec, RibbedVaseBoxSpec, RigidTransform, Shape, ShapeRole,
+        SnapFitSpec, Solid, ThreadSpec, UnitExt, VaseModeConfig, Void, Volume, allow_check,
+        bayonet_lock, chamfered_cuboid, circle_section, cube, cuboid, cuboid_void, cylinder,
+        cylinder_segments, cylinder_tapered, default_clearance, diamond_section, dovetail_slide,
         elephants_foot_extrude, embedded_inserts_valid, expected_shells, external_thread, extrude,
-        extrude_options, extrude_void, fdm, fits_bed, fluted_vase, format_span_excerpt,
-        heat_set_insert_hole, herringbone_gear, herringbone_ring_gear, hex_grid_points, hole,
-        hole_segments, internal_thread_void, involute_gear_section, keepout_box, keepout_disjoint,
-        loft_radial, loft_sections, max_overhang, min_bed_contact, min_clearance,
-        min_plate_clearance, min_wall_thickness, mouse_ears, no_floating_shells,
-        no_hanging_islands, no_hanging_tips, no_sealed_voids, part, pip_knuckle_hinge, pip_ratchet,
-        pip_roller_bearing, planetary_gearset, pointed_arch_section, polygon_section, random_part,
-        rect_section, regular_polygon_ring, regular_polygon_section, revolve, ribbed_vase_box,
-        rotate_section, rounded_rect_ring, rounded_rect_section, sacrificial_counterbore,
-        sdf_rounded_rect, section_difference, section_intersection, section_offset, section_union,
-        section_with_holes, single_part, single_shell, snap_fit_hook, spacer, sphere, spur_gear,
-        square_grid_points, stadium_section, swept_clearance, swept_prismatic_clearance,
-        swept_revolute_clearance, teardrop_hole, teardrop_section, tip_stability,
-        translate_section, vase_mode_compatible, watertight, with_printer, within_footprint,
+        extrude_options, extrude_void, fdm, fits_bed, flush_inlay, fluted_vase,
+        format_span_excerpt, heat_set_insert_hole, herringbone_gear, herringbone_ring_gear,
+        hex_grid_points, hole, hole_segments, internal_thread_void, involute_gear_section,
+        keepout_box, keepout_disjoint, loft_radial, loft_sections, max_overhang, min_bed_contact,
+        min_clearance, min_plate_clearance, min_wall_thickness, mouse_ears, multicolor_valid,
+        no_floating_shells, no_hanging_islands, no_hanging_tips, no_sealed_voids, part,
+        pip_knuckle_hinge, pip_ratchet, pip_roller_bearing, planetary_gearset,
+        pointed_arch_section, polygon_section, random_part, rect_section, regular_polygon_ring,
+        regular_polygon_section, revolve, ribbed_vase_box, rotate_section, rounded_rect_ring,
+        rounded_rect_section, sacrificial_counterbore, sdf_rounded_rect, section_difference,
+        section_intersection, section_offset, section_union, section_with_holes, single_part,
+        single_shell, snap_fit_hook, spacer, sphere, spur_gear, square_grid_points,
+        stadium_section, swept_clearance, swept_prismatic_clearance, swept_revolute_clearance,
+        teardrop_hole, teardrop_section, tip_stability, translate_section, vase_mode_compatible,
+        watertight, with_printer, within_footprint,
     };
     pub use fabio_import::{
         Font, HeightmapOptions, ImportError, ImportedHeightmap, ImportedMesh, ImportedSvg,
@@ -61,8 +63,9 @@ pub mod prelude {
         Axis, LayoutBox, LayoutConflict, LayoutSolution, LayoutSolver, Sketch2d,
     };
     pub use fabio_verify::{
-        CheckOutcome, CheckStatus, DstMode, DstReport, SupportConfig, SupportPoint, SupportReason,
-        SupportResult, SupportStats, SupportStyle, VerifyReport, generate_supports, verify_build,
+        CheckOutcome, CheckStatus, DstMode, DstReport, FilamentUsage, PrintEstimate,
+        PrintEstimateConfig, SupportConfig, SupportPoint, SupportReason, SupportResult,
+        SupportStats, SupportStyle, VerifyReport, estimate_print, generate_supports, verify_build,
         verify_procedural, verify_procedural_with_extra,
     };
 }

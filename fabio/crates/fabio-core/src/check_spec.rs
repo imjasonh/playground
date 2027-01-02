@@ -63,6 +63,7 @@ pub enum CheckKind {
     },
     VaseModeCompatible(VaseModeConfig),
     EmbeddedInsertsValid,
+    MulticolorValid,
 }
 
 impl CheckKind {
@@ -87,6 +88,7 @@ impl CheckKind {
             CheckKind::TipStability { .. } => "tip_stability",
             CheckKind::VaseModeCompatible(_) => "vase_mode_compatible",
             CheckKind::EmbeddedInsertsValid => "embedded_inserts_valid",
+            CheckKind::MulticolorValid => "multicolor_valid",
         }
     }
 }
@@ -287,6 +289,14 @@ pub const fn vase_mode_compatible(config: VaseModeConfig) -> CheckKind {
 /// skin thickness, and analytical axial magnetic flux $B(z)$.
 pub const fn embedded_inserts_valid() -> CheckKind {
     CheckKind::EmbeddedInsertsValid
+}
+
+/// Verifies multi-color filament configuration on the [`Plate`](crate::scene::Plate):
+/// valid AMS slots (`1..=16`), non-overlapping distinct-filament volumes, minimum
+/// inlay thickness (`>= 2` layers to prevent bleed-through), and valid layer-height
+/// `M600` [`ColorChange`](crate::filament::ColorChange) entries.
+pub const fn multicolor_valid() -> CheckKind {
+    CheckKind::MulticolorValid
 }
 
 /// Ergonomic macro matching the design doc:

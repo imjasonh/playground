@@ -212,7 +212,12 @@ fn draw_line_3d(fb: &mut FrameBuf<'_>, pa: [f64; 3], pb: [f64; 3], style: LineSt
     }
 }
 
-fn render_tile(out: &BuildOutput, failing_tris: &HashSet<u32>, spec: &TileSpec<'_>) -> Vec<u8> {
+fn render_tile(
+    out: &BuildOutput,
+    failing_tris: &HashSet<u32>,
+    spec: &TileSpec<'_>,
+    printer: &fabio_core::Printer,
+) -> Vec<u8> {
     let TileSpec {
         view,
         label,
@@ -276,13 +281,33 @@ fn render_tile(out: &BuildOutput, failing_tris: &HashSet<u32>, spec: &TileSpec<'
     let z_bias = diag * 0.012;
     let cos_thresh = 25.0f64.to_radians().cos();
 
-    // Rasterize each placed solid with a distinct muted palette color and collect
-    // crease edges per item (tracking cumulative triangle offset for failing_tris).
+    // Pre-sort effective layer-snapped M600 color swaps by ascending Z so single-extruder
+    // multi-color renders match the exact exported schedule.
+    let mut sorted_swaps: Vec<(f64, [f64; 3])> = out
+        .plate
+        .effective_color_changes(printer)
+        .iter()
+        .map(|cc| {
+            let rgb = cc.filament.rgb;
+            (
+                cc.snapped_z(printer).as_mm_f64(),
+                [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
+            )
+        })
+        .collect();
+    sorted_swaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Rasterize each placed solid with its assigned Filament RGB color (falling back
+    // to a distinct muted palette color) and collect crease edges per item.
     let mut tri_offset = 0usize;
     let mut crease_segments: Vec<([f64; 3], [f64; 3])> = Vec::new();
 
     for (part_idx, item) in out.plate.items.iter().enumerate() {
-        let base_color = PART_PALETTE[part_idx % PART_PALETTE.len()];
+        let base_color = if let Some(fil) = &item.filament {
+            [fil.rgb[0] as f64, fil.rgb[1] as f64, fil.rgb[2] as f64]
+        } else {
+            PART_PALETTE[part_idx % PART_PALETTE.len()]
+        };
         let gl = item.manifold.get_mesh_gl64(0);
         let np = gl.num_prop as usize;
         let num_tris = gl.tri_verts.len() / 3;
@@ -372,7 +397,20 @@ fn render_tile(out: &BuildOutput, failing_tris: &HashSet<u32>, spec: &TileSpec<'
                             let idx = py * width + px;
                             if z < zbuf[idx] {
                                 zbuf[idx] = z;
-                                let col = if is_fail { fail_color } else { base_color };
+                                let col = if is_fail {
+                                    fail_color
+                                } else if !sorted_swaps.is_empty() {
+                                    let world_z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                                    let mut band = base_color;
+                                    for &(swap_z, swap_rgb) in &sorted_swaps {
+                                        if world_z > swap_z + 0.01 {
+                                            band = swap_rgb;
+                                        }
+                                    }
+                                    band
+                                } else {
+                                    base_color
+                                };
                                 // Diagonal cross-hatch on cutaway interior back-faces.
                                 let hatch = if cutaway.is_some() && is_back && ((px + py) % 8 < 2) {
                                     0.55
@@ -564,6 +602,7 @@ pub fn render_sheet(
         (half, half, ViewKind::Iso, "ISO"),
     ];
 
+    let printer = fabio_core::Printer::current();
     use rayon::prelude::*;
     let rendered: Vec<(usize, usize, Vec<u8>)> = tiles
         .par_iter()
@@ -576,7 +615,7 @@ pub fn render_sheet(
                 width: half,
                 height: half,
             };
-            (ox, oy, render_tile(out, &failing, &spec))
+            (ox, oy, render_tile(out, &failing, &spec, &printer))
         })
         .collect();
 
@@ -662,7 +701,8 @@ pub fn render_single(
         width: dim,
         height: dim,
     };
-    let buf = render_tile(out, &failing, &spec);
+    let printer = fabio_core::Printer::current();
+    let buf = render_tile(out, &failing, &spec, &printer);
     let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
         ImageBuffer::from_raw(dim as u32, dim as u32, buf).expect("buffer size matches");
     if let Some(parent) = output_path.as_ref().parent()
@@ -689,6 +729,7 @@ fn assembly_as_plate_output(out: &BuildOutput) -> BuildOutput {
         cooling: None,
         vase_mode: None,
         inserts: Vec::new(),
+        color_changes: Vec::new(),
     };
     BuildOutput::from_plate(plate)
 }
@@ -731,6 +772,7 @@ pub fn render_seed_grid(
     let total_w = cols * ts;
     let total_h = rows * ts;
 
+    let printer = fabio_core::Printer::current();
     use rayon::prelude::*;
     let tiles: Vec<(usize, Vec<u8>)> = variants
         .par_iter()
@@ -748,7 +790,7 @@ pub fn render_seed_grid(
                 width: ts,
                 height: ts,
             };
-            (idx, render_tile(out, &failing, &spec))
+            (idx, render_tile(out, &failing, &spec, &printer))
         })
         .collect();
 
@@ -827,7 +869,7 @@ pub fn render_inserts_view(
         width: dim,
         height: dim,
     };
-    let mut buf = render_tile(out, &HashSet::new(), &spec);
+    let mut buf = render_tile(out, &HashSet::new(), &spec, printer);
 
     // Draw vector highlight overlays onto a transparent tiny_skia Pixmap and composite over `buf`.
     if let Some(mut pix) = Pixmap::new(dim as u32, dim as u32) {

@@ -178,18 +178,45 @@ fn main() {
 
     println!("=== Print-in-Place & Moving Mechanisms Gallery ===");
 
-    // 1. Print-in-Place Double-V Hourglass Roller Bearing
+    // 1. Print-in-Place Double-V Hourglass Roller Bearing (3-color AMS: outer race, inner race, rollers)
+    let bearing_outer_fil = Filament::from_hex(1, "Graphite Slate", "#475569");
+    let bearing_inner_fil = Filament::from_hex(2, "Cobalt Blue", "#2563EB");
+    let bearing_roller_fil = Filament::from_hex(3, "Signal Orange", "#EA580C");
     let bearing_out = BuildOutput::eval(vec![], || {
         let b = pip_roller_bearing(&PipBearingSpec::standard());
         let mut plate = Plate::new()
-            .place(b.inner_race, Placement::Exact(RigidTransform::IDENTITY))
-            .place(b.outer_race, Placement::Exact(RigidTransform::IDENTITY));
+            .place_with_filament(
+                b.inner_race,
+                Placement::Exact(RigidTransform::IDENTITY),
+                bearing_inner_fil.clone(),
+            )
+            .place_with_filament(
+                b.outer_race,
+                Placement::Exact(RigidTransform::IDENTITY),
+                bearing_outer_fil.clone(),
+            );
         let mut asm = Assembly::new()
-            .add_solid(b.inner_race, RigidTransform::IDENTITY)
-            .add_solid(b.outer_race, RigidTransform::IDENTITY);
+            .add_solid_with_filament(
+                b.inner_race,
+                RigidTransform::IDENTITY,
+                bearing_inner_fil.clone(),
+            )
+            .add_solid_with_filament(
+                b.outer_race,
+                RigidTransform::IDENTITY,
+                bearing_outer_fil.clone(),
+            );
         for &r in &b.rollers {
-            plate = plate.place(r, Placement::Exact(RigidTransform::IDENTITY));
-            asm = asm.add_solid(r, RigidTransform::IDENTITY);
+            plate = plate.place_with_filament(
+                r,
+                Placement::Exact(RigidTransform::IDENTITY),
+                bearing_roller_fil.clone(),
+            );
+            asm = asm.add_solid_with_filament(
+                r,
+                RigidTransform::IDENTITY,
+                bearing_roller_fil.clone(),
+            );
         }
         check!(
             b.inner_race,
@@ -207,6 +234,7 @@ fn main() {
                     18,
                     0.25.mm(),
                 ),
+                multicolor_valid(),
             ]
         );
         check!(
@@ -216,6 +244,13 @@ fn main() {
         BuildOutput::new(asm, plate)
     });
     verify_and_export("pip_1_roller_bearing", &bearing_out, &printer, &out_dir);
+    let bearing_stls =
+        fabio::export::export_stl_by_filament(&bearing_out.plate, &out_dir, "pip_1_roller_bearing")
+            .expect("export per-filament bearing STLs");
+    println!(
+        "  [STLs] pip_1_roller_bearing     | {} aligned per-filament STLs exported",
+        bearing_stls.len()
+    );
     render_assembly_single(
         &bearing_out,
         ViewKind::IsoBack,
